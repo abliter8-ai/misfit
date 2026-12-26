@@ -1,0 +1,92 @@
+{
+  "version": 2,
+  "repo": "abliter8-ai/torc",
+  "revision": "2fd4641a9eebc7d220362d248dda99dd83abcc96",
+  "reviewed_on": "2026-12-26",
+  "title": "ToRc (abliter8 Snapdragon Linux Fork)",
+  "type": "inference engine fork",
+  "description": "Snapdragon X Linux fork of ToRc: FITQ 2.0 kernels, Hexagon NPU overlap, NemoChonk & USB4 two-box inference.",
+  "hero": {
+    "display": "ToRc",
+    "subtitle": "Snapdragon X Linux fork for FITQ 2.0 & USB4",
+    "platform": "Snapdragon X  /  Linux",
+    "provider_icon": "platform.snapdragon",
+    "platform_icon": "system.ubuntu",
+    "split": [
+      {
+        "name": "NPU",
+        "verb": "Reads prompts",
+        "caption": "Whole-layer overlap & USB4 two-box"
+      },
+      {
+        "name": "CPU",
+        "verb": "Writes replies"
+      }
+    ],
+    "alt": "abliter8-ai/torc on Snapdragon X Linux. The Hexagon NPU reads prompts while the Oryon CPU writes replies, with planned FITQ 2.0 and Linux two-box USB4 extensions."
+  },
+  "purpose": "Run larger language models faster on **32 GB Snapdragon X mini PCs** under Linux. This fork builds on [Rendeverance/ToRc](https://github.com/Rendeverance/ToRc) (`v0.1.18`) — a Rust engine with CPU, Hexagon NPU and USB4 two-box support — to bring in abliter8's FITQ 2.0 kernels, extra model architectures, native Hexagon IQ kernels, long-context NVMe paging and Linux FastRPC hardening.",
+  "limitations": "This fork currently tracks upstream `v0.1.18` (`2fd4641a`) with no kernel or format changes merged yet. End-to-end Linux bare-metal and GenieX `v0.13.0` NPU benchmarks are in progress, and upstream's Windows Snapdragon X figures (`485 / 32 tok/s` one box, `718 / 41 tok/s` two boxes) have **not** yet been reproduced on Linux here.",
+  "support": [
+    {
+      "system": "Snapdragon X ARM64 · Ubuntu Linux · 32 GB",
+      "status": "Build and torc-kernels parity tests passed (64/64); Linux NPU and USB4 benchmarks in progress",
+      "source": "https://github.com/abliter8-ai/torc/tree/2fd4641a9eebc7d220362d248dda99dd83abcc96"
+    },
+    {
+      "system": "Windows on ARM / x86-64 / macOS",
+      "status": "Upstream v0.1.18 baseline (not re-tested in this fork)",
+      "source": "https://github.com/abliter8-ai/torc/blob/2fd4641a9eebc7d220362d248dda99dd83abcc96/PERFORMANCE.md"
+    },
+    {
+      "system": "FITQ 2.0, NemoChonk-95B, LFM3, Hexagon IQ kernels, 300K NVMe paging",
+      "status": "Planned — not yet implemented in this branch",
+      "source": "https://github.com/abliter8-ai/torc/tree/2fd4641a9eebc7d220362d248dda99dd83abcc96"
+    }
+  ],
+  "checks": [
+    {
+      "requires": "ARM64 Ubuntu Linux with Rust stable (`>= 1.85`, edition 2024; verified on `rustc 1.101.0`), `gcc`, `g++`, `cmake`, `pkg-config` and `git`. No model weights are required for the kernel tests.",
+      "command": "git clone https://github.com/abliter8-ai/torc.git\ncd torc\ngit checkout --detach 2fd4641a9eebc7d220362d248dda99dd83abcc96\ncargo build --release --workspace\ncargo test --release -p torc-kernels -- --test-threads=1",
+      "expected": "Release workspace build completes cleanly (`target/release/torc`, `torc-server`, `torc-run`, `torc-tune`, `npucheck`, `hwscan`). `torc-kernels` passes all 64 active tests across 3 binaries: `44 passed; 0 failed; 4 ignored` (unit), `2 passed; 0 failed; 0 ignored` (`gdn32`), `18 passed; 0 failed; 11 ignored` (`parity`). This checks CPU kernels and NPU guard logic only — not live NPU execution.",
+      "status": "Executed on Snapdragon X (8-core Oryon) Ubuntu Linux at commit 2fd4641a9eebc7d220362d248dda99dd83abcc96.",
+      "source": "https://github.com/abliter8-ai/torc/blob/2fd4641a9eebc7d220362d248dda99dd83abcc96/Cargo.toml"
+    }
+  ],
+  "engine": "ToRc v0.1.18 (upstream base)",
+  "upstream": "https://github.com/Rendeverance/ToRc/tree/2fd4641a9eebc7d220362d248dda99dd83abcc96",
+  "charts": {},
+  "revision_url": "https://github.com/abliter8-ai/torc/tree/2fd4641a9eebc7d220362d248dda99dd83abcc96",
+  "assets_used": [
+    {
+      "id": "brand.wordmark",
+      "label": "abliter8 wordmark",
+      "url": "https://artifacts.abliter8.ai/assets/brand/logo-mark-red.png",
+      "sha256": "dd7c0ec2e9eec30e8b734c358a84d4604dcb39a8a75f5458803ba7743d1265da"
+    },
+    {
+      "id": "brand.bitcount",
+      "label": "Bitcount Grid Single",
+      "url": "https://artifacts.abliter8.ai/assets/fonts/BitcountGridSingle.ttf",
+      "sha256": "34b019141e782d148ae1b71efc6966a27c5af9ad2a5d27f1e3e3de45cfc1b25a"
+    },
+    {
+      "id": "brand.github-sharing-card",
+      "label": "GitHub social template",
+      "url": "https://artifacts.abliter8.ai/a8-github/github-sharing-card.png",
+      "sha256": "723363f90af33cdf1d07322d082a66f4e2595d1f26edc75b935e9084bc351ea3"
+    },
+    {
+      "id": "system.ubuntu",
+      "label": "Ubuntu",
+      "url": "https://get.abliter8.ai/doc-assets/other_icons/ubuntu.png",
+      "sha256": "7fa494fadfd359a183d67fef1eed2875fc4a819d99877b1cc9893a80ec6accea"
+    },
+    {
+      "id": "platform.snapdragon",
+      "label": "Snapdragon",
+      "url": "https://get.abliter8.ai/doc-assets/other_icons/snapdragon.png",
+      "sha256": "e22fe90ad44b13a36e8bf1fc82cefa7b4b74e326799bd1fe53c8fd790915e36f"
+    }
+  ]
+}

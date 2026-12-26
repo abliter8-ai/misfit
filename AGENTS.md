@@ -1,3 +1,28 @@
+# abliter8 Snapdragon Linux Fork — Agent Notes
+
+Read [docs/abliter8/repo.json](./docs/abliter8/repo.json) and [README.md](./README.md) first. This fork (`abliter8-ai/torc`) tracks `Rendeverance/ToRc` `v0.1.18` (`2fd4641a9eebc7d220362d248dda99dd83abcc96`) as the base for Snapdragon X Linux, FITQ 2.0, `NemoChonk-Nano-95B`, `LFM3`, native Hexagon `IQ` DSP kernels, 300K NVMe paging, `DFlash2` / trimmed draft vocab and Linux FastRPC hardening.
+
+## Fork-specific rules (Linux Snapdragon X)
+
+- Do **not** cite upstream Windows benchmark figures as Linux measurements. Mark planned features explicitly until merged and benchmarked on bare-metal Linux.
+- Build and check CPU kernels / NPU guard logic with `cargo build --release --workspace && cargo test --release -p torc-kernels -- --test-threads=1` (package name is `torc-kernels`, not `kernels`).
+- On Linux, `TORC_NPU_DIR` must point at the directory containing GenieX `v0.13.0` Linux ARM64's `libggml-base.so`, `libggml.so`, `libggml-hexagon.so` and `libggml-htp-v73.so` (typically `geniex-cli-linux-arm64-v0.13.0/llama_cpp/`), and the user must have access to `/dev/fastrpc-cdsp`.
+- Always confirm actual NPU execution via `GET /health` (`"npu": "on"`; inspect `"npu_why"` otherwise) after a realistic prompt (`4K`, `16K`, `32K` — never `512`-only). Check swap (`VmSwap == 0`) and Linux `Unacc` CDSP memory before/after every run.
+- Always stop `torc-server` / `npucheck` cleanly with `Ctrl+C` or `SIGTERM` — never `SIGKILL`, which can leak FastRPC DSP memory until reboot.
+
+## Model and runtime work
+
+A successful load is the baseline. Match the exact device, workload, required features, input length, reply reserve and concurrency to the engine and weight format. Count shared memory once. Check revisions, hashes, tokenizer, draft heads and licence terms before downloading.
+
+- Reproduce benchmark controls for comparisons. For normal use, verify the release card’s sampling, stopping rules, chat template and actual server behaviour. Keep supported tools, reasoning, audio and vision available. Test each through the intended interface.
+- Evaluate credible hardware-specific engines alongside general runtimes. Separate engine gains from changes in quantisation. If a kernel is missing, identify the operation, shape, type, dispatch and build target. Check flags, drivers and upstream patches. When in scope, build or tune it, verify dispatch and compare correctness and speed to a reference.
+- Inspect cache and recurrent state layout. Reserve working buffers, other requests and headroom. Test Q8 or FP8 cache against a reference where viable. Separate allocated capacity, actual input and tested recall. A short launch test sets no context ceiling.
+- For mixtures of experts, measure routing during prompt processing and generation before fixing placement. Check how many fit, transfers, hit rates, stalls and contention. Consider CPU, GPU and NPU splits including their transfer costs.
+- Compare plain decoding with supported multi-token prediction (MTP) and compatible draft heads such as DFlash or DSpark. Inspect the checkpoint, conversion and tokenizer first. Record acceptance, output agreement, memory and end-to-end speed.
+- Repeat close results. Retest the best combination with required features together. Report time to first token, prompt and generation rates separately, peak memory, useful context and quality. For concurrent users, include queueing and latency per user alongside aggregate throughput.
+
+---
+
 # ToRc for AI agents
 
 This file is for an AI agent helping someone install, configure and run ToRc on their own machine. It covers what to
