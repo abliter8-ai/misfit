@@ -142,8 +142,12 @@ struct Out {
     wide: usize,
 }
 
-/// The backend pointer and its synchronize function, for the helper thread.
-struct Syncer(ggml::Backend, unsafe extern "C-unwind" fn(ggml::Backend));
+/// The backend pointer and its synchronize + async-compute functions, for the helper thread.
+struct Syncer(
+    ggml::Backend,
+    unsafe extern "C-unwind" fn(ggml::Backend),
+    unsafe extern "C-unwind" fn(ggml::Backend, ggml::Graph) -> i32,
+);
 // SAFETY: ggml_backend_synchronize may be called from a thread other than the one that queued the graph; only this
 // helper calls it while a graph is in flight, and the caller waits for it before doing anything else
 unsafe impl Send for Syncer {}
@@ -269,9 +273,12 @@ pub struct Npu {
     test_map: Option<usize>,
     wait_s: f64,
     graphs: u64,
-    /// seconds spent copying inputs in (begin) and outputs out (finish), and building graphs (TORC_NPU_VERBOSE prints)
+    /// seconds spent copying inputs in (begin), queueing graphs, and copying outputs out (finish), and building graphs
     copy_in_s: f64,
     copy_out_s: f64,
+    queue_s: f64,
+    /// TORC_NPU_ASYNC_QUEUE=1: run ggml_backend_graph_compute_async on the helper thread so begin() returns immediately
+    async_queue: bool,
     /// layers the check (right) had run again
     again: u64,
     build_s: f64,
@@ -345,7 +352,7 @@ impl Npu {
         if galloc.is_null() {
             return Err("NPU setup failed".into());
         }
-        let s = Syncer(g.be, g.f.ggml_backend_synchronize);
+        let s = Syncer(g.be, g.f.ggml_backend_synchronize, g.f.ggml_backend_graph_compute_async);
         let setup = || {
             // above the compute pool's threads: those are pinned one per core and spin for a while after each job, so
             // a flush waiting for one of their cores at equal priority waits for a time slice to end
@@ -355,14 +362,35 @@ impl Npu {
                 // SAFETY: plain Win32 calls on this thread
                 unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
             }
+            // On Linux, unpin the helper thread from CPU 0 when TORC_PIN=1 pinned the caller thread before NPU init
+            #[cfg(target_os = "linux")]
+            {
+                unsafe extern "C" {
+                    fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
+                }
+                let ncpu = std::thread::available_parallelism().map_or(8, |p| p.get()).min(64);
+                let mut set = [0u64; 16];
+                set[0] = if ncpu >= 64 { u64::MAX } else { (1u64 << ncpu) - 1 };
+                // SAFETY: pid 0 is this helper thread; `set` is a full 1024-bit cpu_set_t
+                unsafe {
+                    let _ = sched_setaffinity(0, std::mem::size_of_val(&set), set.as_ptr());
+                }
+            }
         };
-        let sync = move || {
+        let run = move |gf_addr: usize| -> Result<(), Fault> {
             let s = &s;
             // SAFETY: a graph was started on this backend, and nothing else touches it until it is done. Guarded: the
             // driver maps a weight buffer the first time a graph uses it, and a refused map throws here, on this
             // thread. Not watched: the engine waits for this thread's answer with a limit of its own
             let t0 = std::time::Instant::now();
+            let mut refused = false;
             let r = ggml::guarded(|| {
+                if gf_addr != 0 {
+                    let rc = unsafe { (s.2)(s.0, gf_addr as ggml::Graph) };
+                    if rc != 0 {
+                        refused = true;
+                    }
+                }
                 unsafe { (s.1)(s.0) };
                 if test_fail(TestFail::Throw) {
                     ggml::test_throw()
@@ -375,9 +403,13 @@ impl Npu {
             if test_fail(TestFail::Abort) {
                 ggml::test_abort()
             }
-            r
+            match r {
+                Ok(()) if refused => Err(Fault::Refused),
+                Ok(()) => Ok(()),
+                Err(e) => Err(Fault::Threw(e)),
+            }
         };
-        let waiter = Waiter::new(limit, setup, sync)?;
+        let waiter = Waiter::new_graph(limit, setup, run)?;
         Ok(Npu {
             g: ManuallyDrop::new(g),
             min_tokens,
@@ -404,6 +436,8 @@ impl Npu {
             graphs: 0,
             copy_in_s: 0.0,
             copy_out_s: 0.0,
+            queue_s: 0.0,
+            async_queue: env_on("TORC_NPU_ASYNC_QUEUE"),
             again: 0,
             build_s: 0.0,
             par: None,
@@ -838,6 +872,17 @@ impl Npu {
                 }
             }
             self.copy_in_s += tc.elapsed().as_secs_f64();
+            if self.async_queue && TEST_FAIL.is_none() {
+                count_graph(Kind::Plain);
+                self.gctx = c;
+                self.busy = true;
+                self.graphs += 1;
+                if !self.waiter.start_graph(gf as usize) {
+                    self.give_up("the thread that waits for it has ended".into());
+                    return false;
+                }
+                return true;
+            }
             let free = f.ggml_free;
             if !self.queue(gf, Kind::Plain) {
                 // its memory may go once whatever was queued of it is done
@@ -861,6 +906,7 @@ impl Npu {
     /// Queues a graph on the backend, which does not wait for it. False when it could not be. On the caller's thread,
     /// so watched rather than waited for: it does no more than hand the graph over, unless the DSP's queue is full.
     fn queue(&mut self, gf: Graph, kind: Kind) -> bool {
+        let tq = Instant::now();
         let (run, be) = (self.g.f.ggml_backend_graph_compute_async, self.g.be);
         count_graph(kind);
         // guarded: a weight buffer is mapped to the DSP when a graph first uses it, and a refused map throws
@@ -871,6 +917,7 @@ impl Npu {
             // SAFETY: a graph of begin's, mix_open's or a layer's, allocated, on the session it was made for
             unsafe { run(be, gf) }
         });
+        self.queue_s += tq.elapsed().as_secs_f64();
         match r {
             Ok(rc) => rc == 0,
             Err(e) => {
@@ -899,6 +946,7 @@ impl Npu {
         self.wait_s += t0.elapsed().as_secs_f64();
         match r {
             Ok(()) => return true,
+            Err(Fault::Refused) => return false,
             Err(Fault::Threw(e)) => self.fail(e),
             Err(Fault::Lost(e)) => self.give_up(e),
         }
@@ -1293,9 +1341,9 @@ impl Npu {
         (self.wait_s, self.graphs)
     }
 
-    /// (seconds building graphs, copying inputs in, copying outputs out).
-    pub fn copy_stats(&self) -> (f64, f64, f64) {
-        (self.build_s, self.copy_in_s, self.copy_out_s)
+    /// (seconds building graphs, copying inputs in, queueing graphs, copying outputs out).
+    pub fn copy_stats(&self) -> (f64, f64, f64, f64) {
+        (self.build_s, self.copy_in_s, self.queue_s, self.copy_out_s)
     }
 }
 
@@ -1609,5 +1657,24 @@ mod tests {
         for v in ["silent", "late:3", "stuck:x", "throw:mix:2", "throw:rec", "throw:rec:"] {
             assert_eq!(test_fail_of(v), None, "{v}");
         }
+    }
+
+    #[test]
+    fn async_queue_offloads_and_handles_refusal_cleanly() {
+        let d = fake::dsp(&[]);
+        let mut p = npu(d);
+        p.async_queue = true;
+        let (x, mut y) = (some(N * COLS, 5), outputs());
+        assert!(run(&mut p, &x, &mut y));
+        assert_eq!((d.count("queue"), d.count("wait"), p.broken()), (1, 1, None));
+        *d.refuse.lock().unwrap() = 1;
+        let mut y2 = outputs();
+        assert!(!run(&mut p, &x, &mut y2));
+        assert_eq!(y2, outputs(), "refused async graph must not write outputs");
+        assert_eq!((d.count("queue"), d.count("wait"), p.broken()), (2, 2, None));
+        *d.refuse.lock().unwrap() = 0;
+        assert!(run(&mut p, &x, &mut y2));
+        assert_eq!(y2, y);
+        drop(p);
     }
 }

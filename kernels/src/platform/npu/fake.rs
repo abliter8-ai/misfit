@@ -183,6 +183,9 @@ unsafe fn compute(t: T) {
     // SAFETY: within this function's contract; a node is never its own source
     unsafe {
         let y = at(t);
+        if matches!(y.op, Op::Leaf) {
+            return;
+        }
         let [a, b] = y.src;
         // a source that has a place in a buffer is read there
         for s in [a, b].into_iter().filter(|s| !s.is_null()).map(|s| at(s)).filter(|s| !s.put.is_null()) {

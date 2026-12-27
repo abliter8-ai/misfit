@@ -1339,7 +1339,7 @@ mod imp {
         TIER.get().map(|_| kernels::npu::Npu::busy_s())
     }
 
-    pub fn copy_stats() -> Option<(f64, f64, f64)> {
+    pub fn copy_stats() -> Option<(f64, f64, f64, f64)> {
         TIER.get().map(|t| t.lock().unwrap().npu.copy_stats())
     }
 
@@ -1535,7 +1535,7 @@ mod imp {
     pub fn busy_s() -> Option<f64> {
         None
     }
-    pub fn copy_stats() -> Option<(f64, f64, f64)> {
+    pub fn copy_stats() -> Option<(f64, f64, f64, f64)> {
         None
     }
     pub fn up() -> bool {
@@ -2116,7 +2116,7 @@ pub fn busy_s() -> Option<f64> {
 }
 
 /// (seconds building graphs, copying inputs in, copying outputs out), when the tier is up.
-pub fn copy_stats() -> Option<(f64, f64, f64)> {
+pub fn copy_stats() -> Option<(f64, f64, f64, f64)> {
     imp::copy_stats()
 }
 

@@ -132,3 +132,14 @@ takes no disk). Then, on the worker, `torc check <model.torc> --layers S-999` ch
 and writes `<model.torc>.layers`, which tells the engine the file is a half and keeps the split where it was cut. Set
 `TORC_PIPE_SPLIT=S` on the main machine as well. With the whole file on both machines none of this is needed, and the
 app assumes the whole file.
+
+---
+
+## Tensor Parallelism over USB4 RDMA (`NemoChonk-Nano 95B`)
+
+Unlike the layer pipeline (`TORC_PIPE`), `NemoChonk-Nano` supports 2-box Tensor Parallelism (`TORC_TP_WORLD=2`) over native USB4/Thunderbolt `libibverbs` RDMA (`TORC_TP_RDMA=1`, 2 rails `TORC_RDMA_RAILS=2` on `usb4_rdma0`/`usb4_rdma1`, `256 KiB` chunks):
+
+- **Sharding (`TORC_TP_MODE=smart`, default):** Replicates GDP-only and dense-FFN layers (`12` of `40` layers) to avoid extra RDMA syncs, and shards all `28` MoE layers (`512` routed experts + MQA `Q`/`O` + MoE-layer GDP projections) plus the 262K `Q4_K` vocabulary head (`head_half`, `131,072` rows per rank, 8-byte argmax gather). Only `57` syncs per decode pass (`0` blocking layer syncs) with async overlap (`TORC_TP_OVERLAP=1`).
+- **Prefill Wire Compression (`TORC_TP_WIRE_PREFILL=q8`):** Keeps decode activations in `bf16` (`TORC_TP_WIRE=bf16`) while compressing prefill `all_reduce` payloads `>= 32,768` floats to `Q8` (`36 B / 32 floats`, cutting 20K prefill wire traffic `4,121.5 -> 2,318.9 MB` and `+16.5%–18.3%` prefill speed with greedy parity preserved).
+- **Linux Hexagon NPU & Memory Settings (Snapdragon X Purwa 32 GB, `128K` ctx):** Use `GGML_HEXAGON_MBUF=64,64`, `TORC_NPU_MAX_MB=1750` (falls back to `1380` if needed), `TORC_NPU_BUF_MB=128`, `TORC_FITQ2_EXP_MAX_MB=15360`, `TORC_FITQ2_EXP_PREWARM_MB=15360` (`8,706` top routed experts in `Q4_K+KLAY`), `TORC_KLAY_LARGE=1`, `TORC_PIN=1`, `TORC_KV=8`, `TORC_BLOCK=1024`, and pin USB4 controller IRQs off CPU 0 (e.g. `echo 80 > /proc/irq/$irq/smp_affinity`). Leaves `~4.1–5.4 GiB` free per box at full `131,072` context (`VmSwap=0`).
+- **Persistent NVMe Prefix Marks (`TORC_NEMO_DISK_MARKS=1`):** Both ranks save and restore matched prefixes (`GDP conv+SSM` + `MQA KV/idx` + `MTP draft MQA` + `last_hidden`) atomically to NVMe (`TORC_MARK_DIR`, mode `0700`/`0600`), separating immutable pinned system/tool profiles (`pinned/`, `TORC_PROFILE_MARKS=64`, `TORC_PROFILE_MAX_MB=6144`) from rotating session marks (`TORC_MARKS=16`). Restores `126.6 MiB/rank` in `~0.48 s` (`~0.72 s` cold disk) with synchronized TP rollback on any corruption or missing peer checkpoint (`OP_DISK_MARK_SAVE` / `OP_DISK_MARK_LOAD`).

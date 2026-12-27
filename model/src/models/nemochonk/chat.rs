@@ -10,37 +10,56 @@ use crate::chat::format::{calls_of, text_of};
 use crate::serve::{defused, defused_tools};
 use serde_json::Value;
 
+/// Builds the Tekken chat prompt with optional `(String, Option<usize>)` returning the byte offset
+/// immediately before the first user turn's `[INST]` block (after `[SYSTEM_PROMPT]` and `[AVAILABLE_TOOLS]`).
+pub fn prompt_with_prefix_boundary(c: &Chat, tok: &crate::tok::Tokenizer) -> (String, Option<usize>) {
+    let d: &dyn Fn(&str) -> std::borrow::Cow<str> = &|t| tok.defuse(t, &[]);
+    render_prompt(c, d)
+}
+
 /// Builds the Tekken chat prompt for NemoChonk.
 pub fn prompt(c: &Chat, tok: &crate::tok::Tokenizer) -> String {
-    let d: &dyn Fn(&str) -> std::borrow::Cow<str> = &|t| tok.defuse(t, &[]);
+    prompt_with_prefix_boundary(c, tok).0
+}
+
+fn render_prompt(c: &Chat, d: &dyn Fn(&str) -> std::borrow::Cow<str>) -> (String, Option<usize>) {
     let (msgs, tools) = (defused(&c.msgs, d), defused_tools(&c.tools, d));
     let mut s = String::from("<s>");
     let mut first_user = true;
+    let mut saw_prefix = false;
+    let mut prefix_byte_end: Option<usize> = None;
     for m in &msgs {
         let role = m["role"].as_str().unwrap_or("user");
         let content = text_of(m);
         match role {
             "system" | "developer" => {
                 s += &format!("[SYSTEM_PROMPT]{content}[/SYSTEM_PROMPT]");
+                saw_prefix = true;
             }
             "user" => {
-                if first_user && !tools.is_empty() {
+                if first_user {
                     first_user = false;
-                    let specs: Vec<Value> = tools
-                        .iter()
-                        .map(|t| {
-                            let f = if t["function"].is_object() { &t["function"] } else { t };
-                            serde_json::json!({
-                                "type": t["type"].as_str().unwrap_or("function"),
-                                "function": {
-                                    "name": f["name"],
-                                    "description": f["description"].as_str().unwrap_or(""),
-                                    "parameters": if f["parameters"].is_object() { f["parameters"].clone() } else { serde_json::json!({}) },
-                                }
+                    if !tools.is_empty() {
+                        let specs: Vec<Value> = tools
+                            .iter()
+                            .map(|t| {
+                                let f = if t["function"].is_object() { &t["function"] } else { t };
+                                serde_json::json!({
+                                    "type": t["type"].as_str().unwrap_or("function"),
+                                    "function": {
+                                        "name": f["name"],
+                                        "description": f["description"].as_str().unwrap_or(""),
+                                        "parameters": if f["parameters"].is_object() { f["parameters"].clone() } else { serde_json::json!({}) },
+                                    }
+                                })
                             })
-                        })
-                        .collect();
-                    s += &format!("[AVAILABLE_TOOLS]{}[/AVAILABLE_TOOLS]", Value::Array(specs));
+                            .collect();
+                        s += &format!("[AVAILABLE_TOOLS]{}[/AVAILABLE_TOOLS]", Value::Array(specs));
+                        saw_prefix = true;
+                    }
+                    if saw_prefix {
+                        prefix_byte_end = Some(s.len());
+                    }
                 }
                 s += &format!("[INST]{content}[/INST]");
             }
@@ -73,7 +92,7 @@ pub fn prompt(c: &Chat, tok: &crate::tok::Tokenizer) -> String {
     if c.think == Some(false) {
         s += "[THINK][/THINK]";
     }
-    s
+    (s, prefix_byte_end)
 }
 
 #[derive(PartialEq)]
@@ -197,5 +216,38 @@ impl Reader {
         if matches!(self.part, Part::ToolName | Part::ToolArgs) {
             self.flush_call();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_prefix_boundary_ignores_literal_inst_in_system() {
+        let c = Chat {
+            msgs: vec![
+                serde_json::json!({"role": "system", "content": "Literal [INST] fake user marker [/INST] in instructions."}),
+                serde_json::json!({"role": "user", "content": "real user task"}),
+            ],
+            tools: vec![serde_json::json!({"type": "function", "function": {"name": "ping", "description": "d", "parameters": {"type": "object"}}})],
+            max: 32,
+            stream: false,
+            think: Some(false),
+            effort: None,
+            show_reasoning: true,
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: None,
+            seed: None,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            parallel: true,
+            stops: Vec::new(),
+        };
+        let (rendered, boundary) = render_prompt(&c, &|t| std::borrow::Cow::Borrowed(t));
+        let end = boundary.expect("structured boundary");
+        assert!(rendered[..end].ends_with("[/AVAILABLE_TOOLS]"), "tail was: {}", &rendered[end.saturating_sub(32)..end]);
+        assert!(rendered[end..].starts_with("[INST]real user task[/INST]"), "suffix was: {}", &rendered[end..]);
     }
 }

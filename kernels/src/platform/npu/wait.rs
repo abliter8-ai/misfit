@@ -89,6 +89,8 @@ pub enum Fault {
     Threw(String),
     /// The waiting thread is still inside ggml, or gone. Nothing it may be using can be freed.
     Lost(String),
+    /// The backend refused to queue the graph (non-fatal; drained, caller falls back to CPU).
+    Refused,
 }
 
 thread_local! {
@@ -116,7 +118,7 @@ pub(super) fn park() -> ! {
 /// The thread that waits for the NPU, so that the engine's own never does: start() has it wait for the graph just
 /// queued, and wait() takes its answer.
 pub struct Waiter {
-    go: Option<Sender<()>>,
+    go: Option<Sender<usize>>,
     done: Receiver<Result<(), Fault>>,
     thread: Option<std::thread::JoinHandle<()>>,
     limit: Option<Duration>,
@@ -135,13 +137,31 @@ impl Waiter {
         Waiter::with(limit.map(|s| Duration::from_secs(s.into())), STEP, setup, sync)
     }
 
+    /// Starts the thread with an optional graph pointer argument (`0` = sync only, non-zero = queue graph + sync).
+    pub fn new_graph(
+        limit: Option<u32>,
+        setup: impl FnOnce() + Send + 'static,
+        run: impl FnMut(usize) -> Result<(), Fault> + Send + 'static,
+    ) -> Result<Waiter, String> {
+        Waiter::with_graph(limit.map(|s| Duration::from_secs(s.into())), STEP, setup, run)
+    }
+
     fn with(
         limit: Option<Duration>,
         step: Duration,
         setup: impl FnOnce() + Send + 'static,
         mut sync: impl FnMut() -> Result<(), String> + Send + 'static,
     ) -> Result<Waiter, String> {
-        let (go, go_rx) = channel::<()>();
+        Waiter::with_graph(limit, step, setup, move |_| sync().map_err(Fault::Threw))
+    }
+
+    fn with_graph(
+        limit: Option<Duration>,
+        step: Duration,
+        setup: impl FnOnce() + Send + 'static,
+        mut run: impl FnMut(usize) -> Result<(), Fault> + Send + 'static,
+    ) -> Result<Waiter, String> {
+        let (go, go_rx) = channel::<usize>();
         let (done_tx, done) = channel();
         let thread = std::thread::Builder::new()
             .name("torc-npu".into())
@@ -150,8 +170,8 @@ impl Waiter {
                 setup();
                 // idle here: nothing is on the NPU, nobody waits for this thread, and the loop ends when the Waiter
                 // drops its end
-                while go_rx.recv().is_ok() {
-                    if done_tx.send(sync().map_err(Fault::Threw)).is_err() {
+                while let Ok(arg) = go_rx.recv() {
+                    if done_tx.send(run(arg)).is_err() {
                         break;
                     }
                 }
@@ -162,7 +182,12 @@ impl Waiter {
 
     /// Has the thread wait for what has been queued. False when it cannot.
     pub fn start(&self) -> bool {
-        !self.lost && self.go.as_ref().is_some_and(|go| go.send(()).is_ok())
+        !self.lost && self.go.as_ref().is_some_and(|go| go.send(0).is_ok())
+    }
+
+    /// Has the thread queue `gf` and wait for it asynchronously. False when it cannot.
+    pub fn start_graph(&self, gf: usize) -> bool {
+        !self.lost && self.go.as_ref().is_some_and(|go| go.send(gf).is_ok())
     }
 
     /// The answer to the last start(), waited for no longer than the limit.

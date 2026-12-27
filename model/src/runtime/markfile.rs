@@ -14,7 +14,7 @@ const MAGIC: &[u8; 8] = b"TORCMRK1";
 
 /// The switches that change the numbers a state holds, so that the same tokens read with another value of one leave
 /// another state. A new switch of that kind (SWITCHES.md: "not bit-identical", "changes the bits") belongs here.
-const NUMERICS: [&str; 32] = [
+const NUMERICS: [&str; 37] = [
     // the fast modes and what each of them turns on, which can also be set alone (lib.rs set_modes)
     "TORC_CPU_FAST",
     "TORC_QSA_IX",
@@ -49,6 +49,12 @@ const NUMERICS: [&str; 32] = [
     "TORC_NPU_ATT_SPAN",
     "TORC_NPU_PROFILE",
     "TORC_GEMMA_NPU",
+    // TP / FITQ2 dense-cache / disk-mark topology switches
+    "TORC_TP_WIRE",
+    "TORC_TP_WIRE_PREFILL",
+    "TORC_TP_MODE",
+    "TORC_FITQ2_DENSE_CACHE",
+    "TORC_NEMO_DISK_MARKS",
     // not a number but the state's shape: without drafts it lacks the MTP block's rows
     "TORC_MTP",
 ];
@@ -96,9 +102,22 @@ fn fingerprint_of(get: impl Fn(&str) -> Option<String>) -> u64 {
     u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap())
 }
 
+const MAX_MARK_READ_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_TOK_READ_BYTES: u64 = 64 * 1024 * 1024;
+
 /// How many files a machine keeps (TORC_MARKS, default 16; 0 turns it off).
 pub fn keep() -> usize {
     crate::switches::num("TORC_MARKS").unwrap_or(16)
+}
+
+/// How many pinned immutable profile checkpoints a machine keeps (TORC_PROFILE_MARKS, default 64; 0 turns it off).
+pub fn profile_keep() -> usize {
+    crate::switches::num("TORC_PROFILE_MARKS").unwrap_or(64)
+}
+
+/// Byte budget for the pinned profile pool (TORC_PROFILE_MAX_MB, default 6144 MiB).
+pub fn profile_max_bytes() -> u64 {
+    crate::switches::num::<u64>("TORC_PROFILE_MAX_MB").unwrap_or(6144) * 1024 * 1024
 }
 
 fn dir() -> PathBuf {
@@ -111,22 +130,78 @@ fn dir() -> PathBuf {
     }
 }
 
+fn pinned_dir() -> PathBuf {
+    dir().join("pinned")
+}
+
+fn ensure_private_dir(d: &PathBuf) -> std::io::Result<()> {
+    std::fs::create_dir_all(d)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn set_private_file(p: &PathBuf) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = p;
+}
+
+fn path_in(d: &PathBuf, key: u64, who: &str) -> PathBuf {
+    d.join(format!("{key:016x}-{who}.mark"))
+}
+
 fn path(key: u64, who: &str) -> PathBuf {
-    dir().join(format!("{key:016x}-{who}.mark"))
+    path_in(&dir(), key, who)
 }
 
 pub fn exists(key: u64, who: &str) -> bool {
     keep() > 0 && path(key, who).is_file()
 }
 
+pub fn exists_pinned(key: u64, who: &str) -> bool {
+    profile_keep() > 0 && path_in(&pinned_dir(), key, who).is_file()
+}
+
 /// Writes the file (through a temporary name, so a crash never leaves half a file), then keeps the newest keep() files.
 pub fn save(key: u64, who: &str, ident: u64, l0: u32, l1: u32, npos: u32, payload: &[u8]) -> std::io::Result<()> {
-    if keep() == 0 {
+    let k = keep();
+    if k == 0 {
         return Ok(());
     }
-    let d = dir();
-    std::fs::create_dir_all(&d)?;
-    let mut b = Vec::with_capacity(72 + payload.len());
+    save_in(&dir(), key, who, ident, l0, l1, npos, payload, k, None)
+}
+
+/// Saves an immutable pinned profile checkpoint in `pinned/` with separate retention & byte budget.
+pub fn save_pinned(key: u64, who: &str, ident: u64, l0: u32, l1: u32, npos: u32, payload: &[u8]) -> std::io::Result<()> {
+    let k = profile_keep();
+    if k == 0 {
+        return Ok(());
+    }
+    save_in(&pinned_dir(), key, who, ident, l0, l1, npos, payload, k, Some(profile_max_bytes()))
+}
+
+fn save_in(
+    d: &PathBuf,
+    key: u64,
+    who: &str,
+    ident: u64,
+    l0: u32,
+    l1: u32,
+    npos: u32,
+    payload: &[u8],
+    max_keep: usize,
+    max_bytes: Option<u64>,
+) -> std::io::Result<()> {
+    ensure_private_dir(d)?;
+    let mut b = Vec::with_capacity(68 + payload.len());
     b.extend_from_slice(MAGIC);
     b.extend((ident ^ fingerprint()).to_le_bytes());
     for v in [l0, l1, npos] {
@@ -135,11 +210,13 @@ pub fn save(key: u64, who: &str, ident: u64, l0: u32, l1: u32, npos: u32, payloa
     b.extend((payload.len() as u64).to_le_bytes());
     b.extend_from_slice(blake3::hash(payload).as_bytes());
     b.extend_from_slice(payload);
-    let p = path(key, who);
+    let p = path_in(d, key, who);
     let tmp = p.with_extension("tmp");
     std::fs::write(&tmp, &b)?;
+    set_private_file(&tmp);
     std::fs::rename(&tmp, &p)?;
-    prune(&d, ident ^ fingerprint());
+    set_private_file(&p);
+    prune_in(d, ident ^ fingerprint(), max_keep, max_bytes);
     Ok(())
 }
 
@@ -147,10 +224,33 @@ pub fn save(key: u64, who: &str, ident: u64, l0: u32, l1: u32, npos: u32, payloa
 /// positions asked for, and the end layer when one is asked for (None accepts whichever it holds, as for a main
 /// machine's split).
 pub fn load(key: u64, who: &str, ident: u64, l0: u32, l1: Option<u32>, npos: u32) -> Option<(Vec<u8>, u32)> {
-    if keep() == 0 {
+    load_in(&dir(), key, who, ident, l0, l1, npos, keep() > 0)
+}
+
+/// Loads a pinned profile checkpoint from `pinned/`.
+pub fn load_pinned(key: u64, who: &str, ident: u64, l0: u32, l1: Option<u32>, npos: u32) -> Option<(Vec<u8>, u32)> {
+    load_in(&pinned_dir(), key, who, ident, l0, l1, npos, profile_keep() > 0)
+}
+
+fn load_in(
+    d: &PathBuf,
+    key: u64,
+    who: &str,
+    ident: u64,
+    l0: u32,
+    l1: Option<u32>,
+    npos: u32,
+    enabled: bool,
+) -> Option<(Vec<u8>, u32)> {
+    if !enabled {
         return None;
     }
-    let p = path(key, who);
+    let p = path_in(d, key, who);
+    let meta = std::fs::metadata(&p).ok()?;
+    if meta.len() < 68 || meta.len() > MAX_MARK_READ_BYTES {
+        eprintln!("marks: {} size {} out of bounds: not used", p.display(), meta.len());
+        return None;
+    }
     let b = std::fs::read(&p).ok()?;
     let u32_at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
     let u64_at = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
@@ -174,24 +274,50 @@ pub fn load(key: u64, who: &str, ident: u64, l0: u32, l1: Option<u32>, npos: u32
 /// Saves the tokens a main machine's state was saved after, next to its file (<key>-m.tok: the identity, then the
 /// tokens), for index(), so that a new prompt can start from the longest saved state it begins with.
 pub fn save_tokens(key: u64, ident: u64, tokens: &[u32]) -> std::io::Result<()> {
-    if keep() == 0 {
+    save_tokens_in(&dir(), key, ident, tokens, keep() > 0)
+}
+
+/// Saves pinned profile prefix tokens into `pinned/<key>-m.tok`.
+pub fn save_pinned_tokens(key: u64, ident: u64, tokens: &[u32]) -> std::io::Result<()> {
+    save_tokens_in(&pinned_dir(), key, ident, tokens, profile_keep() > 0)
+}
+
+fn save_tokens_in(d: &PathBuf, key: u64, ident: u64, tokens: &[u32], enabled: bool) -> std::io::Result<()> {
+    if !enabled {
         return Ok(());
     }
+    ensure_private_dir(d)?;
     let mut b = Vec::with_capacity(8 + tokens.len() * 4);
     b.extend((ident ^ fingerprint()).to_le_bytes());
     for t in tokens {
         b.extend(t.to_le_bytes());
     }
-    std::fs::write(dir().join(format!("{key:016x}-m.tok")), b)
+    let p = d.join(format!("{key:016x}-m.tok"));
+    let tmp = p.with_extension("tok.tmp");
+    std::fs::write(&tmp, &b)?;
+    set_private_file(&tmp);
+    std::fs::rename(&tmp, &p)?;
+    set_private_file(&p);
+    Ok(())
 }
 
 /// The main machine's saved states for this model (ident): their tokens, from the .tok files that have their state
 /// file.
 pub fn index(ident: u64) -> Vec<Vec<u32>> {
-    let Ok(rd) = std::fs::read_dir(dir()) else { return Vec::new() };
+    index_in(&dir(), ident)
+}
+
+/// The pinned profile states for this model (ident) in `pinned/`.
+pub fn index_pinned(ident: u64) -> Vec<Vec<u32>> {
+    index_in(&pinned_dir(), ident)
+}
+
+fn index_in(d: &PathBuf, ident: u64) -> Vec<Vec<u32>> {
+    let Ok(rd) = std::fs::read_dir(d) else { return Vec::new() };
     rd.filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x == "tok") && p.with_extension("mark").is_file())
+        .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() >= 8 && m.len() <= MAX_TOK_READ_BYTES))
         .filter_map(|p| std::fs::read(&p).ok())
         .filter(|b| {
             b.len() >= 8 && b.len() % 4 == 0 && u64::from_le_bytes(b[..8].try_into().unwrap()) == ident ^ fingerprint()
@@ -210,25 +336,40 @@ fn file_ident(p: &PathBuf) -> u64 {
     }
 }
 
-/// Keeps the newest keep() files of this model and build (`mine`: identity ^ fingerprint), and keep() more of all the
-/// others together, so another model's states survive a switch away and back (otherwise one model's saves pushed out
-/// another's). A key's files (main machine, worker) count as one entry each, and age decides, newest first.
-fn prune(d: &PathBuf, mine: u64) {
+/// Keeps the newest `max_keep` files of `mine` (and optionally caps total byte size across the folder),
+/// while letting other models' states survive a switch away and back in the rotating pool.
+fn prune_in(d: &PathBuf, mine: u64, max_keep: usize, max_bytes: Option<u64>) {
     let Ok(rd) = std::fs::read_dir(d) else { return };
-    let mut v: Vec<(std::time::SystemTime, PathBuf)> = rd
+    let mut v: Vec<(std::time::SystemTime, u64, PathBuf)> = rd
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x == "mark"))
-        .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
+        .filter_map(|p| {
+            let m = std::fs::metadata(&p).ok()?;
+            Some((m.modified().ok()?, m.len(), p))
+        })
         .collect();
     v.sort_by_key(|x| std::cmp::Reverse(x.0));
-    let (mut n_mine, mut n_other) = (0usize, 0usize);
-    for (_, p) in v {
-        let n = if file_ident(&p) == mine { &mut n_mine } else { &mut n_other };
-        *n += 1;
-        if *n > keep() {
+    let (mut n_mine, mut n_other, mut bytes_used) = (0usize, 0usize, 0u64);
+    for (_, sz, p) in v {
+        let mine_hit = file_ident(&p) == mine;
+        let over_count = if max_bytes.is_some() {
+            n_mine += 1;
+            n_mine > max_keep
+        } else {
+            let n = if mine_hit { &mut n_mine } else { &mut n_other };
+            *n += 1;
+            *n > max_keep
+        };
+        let tok_p = p.with_extension("tok");
+        let tok_sz = std::fs::metadata(&tok_p).map_or(0, |m| m.len());
+        let entry_bytes = sz.saturating_add(tok_sz);
+        let over_bytes = max_bytes.is_some_and(|cap| bytes_used > 0 && bytes_used.saturating_add(entry_bytes) > cap);
+        if over_count || over_bytes {
             let _ = std::fs::remove_file(&p);
-            let _ = std::fs::remove_file(p.with_extension("tok"));
+            let _ = std::fs::remove_file(&tok_p);
+        } else {
+            bytes_used = bytes_used.saturating_add(entry_bytes);
         }
     }
 }
@@ -303,5 +444,26 @@ mod tests {
         }
         // a switch that only picks a kernel with the same bits leaves saved states readable
         assert_eq!(fingerprint_of(|n| (n == "TORC_ATTN_TILE").then(|| "1".to_string())), plain);
+    }
+
+    #[test]
+    fn pinned_pool_isolated_and_bounded_budget() {
+        test_dir();
+        let payload = vec![42u8; 4096];
+        save_pinned(101, "m", 77, 0, 40, 22000, &payload).unwrap();
+        save_pinned_tokens(101, 77, &[10, 20, 30]).unwrap();
+        for k in 200..220u64 {
+            save(k, "m", 77, 0, 40, 512, &[1u8; 128]).unwrap();
+        }
+        assert!(load_pinned(101, "m", 77, 0, Some(40), 22000).is_some());
+        assert_eq!(index_pinned(77), vec![vec![10, 20, 30]]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dm = std::fs::metadata(pinned_dir()).unwrap().permissions().mode() & 0o777;
+            let fm = std::fs::metadata(path_in(&pinned_dir(), 101, "m")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dm, 0o700);
+            assert_eq!(fm, 0o600);
+        }
     }
 }

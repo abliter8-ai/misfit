@@ -64,7 +64,7 @@ fn main() {
     // else the tuned value, else the rule: 512 on one machine's CPU); block=1 asks for the token-by-token read
     let block: usize = args.iter().find_map(|a| a.strip_prefix("block=")).and_then(|v| v.parse().ok()).unwrap_or(0);
     // the positional arguments are what is left once the name=value options and the flags are taken out
-    const OPTIONS: [&str; 16] = [
+    const OPTIONS: [&str; 17] = [
         "dump=",
         "block=",
         "reads=",
@@ -81,12 +81,15 @@ fn main() {
         "dwin=",
         "dconf=",
         "dflash-dump=",
+        "bench-batch=",
     ];
     const FLAGS: [&str; 6] = ["nologits", "warmup", "pipespec", "lastlogits", "klayall", "serve-tp"];
     let pos: Vec<&String> =
         args.iter().filter(|a| !OPTIONS.iter().any(|o| a.starts_with(o)) && !FLAGS.contains(&a.as_str())).collect();
-    // a pipeline, TP, or expert worker reads no tokens, so the tokens file may be left out
-    let serving = args.iter().any(|a| a.starts_with("serve-pipe=") || a.starts_with("serve-ep=") || a == "serve-tp");
+    // a pipeline, TP, batch-bench, or expert worker reads no tokens, so the tokens file may be left out
+    let serving = args
+        .iter()
+        .any(|a| a.starts_with("serve-pipe=") || a.starts_with("serve-ep=") || a == "serve-tp" || a.starts_with("bench-batch="));
     // an Inkling 2 file: a pipeline worker runs Inkling's own forward pass (below)
     let arch_name = pos.first().and_then(|p| {
         format::read::Model::open(p)
@@ -158,6 +161,83 @@ fn main() {
         });
         if let Err(e) = model::models::nemochonk::pipe::serve(&mut m, port) {
             eprintln!("torc-run: {e}");
+        }
+        return;
+    }
+    if nemochonk && let Some(spec) = args.iter().find_map(|a| a.strip_prefix("bench-batch=")) {
+        // bench-batch=B1,B2,...:STEPS — true concurrent multi-slot batched decode benchmark + B=1 parity check!
+        let (bs_str, steps_str) = spec.split_once(':').unwrap_or((spec, "48"));
+        let steps: usize = steps_str.parse().unwrap_or(48);
+        let bs: Vec<usize> = bs_str.split(',').filter_map(|s| s.parse::<usize>().ok()).filter(|&b| b >= 1).collect();
+        let mut m = match model::models::nemochonk::nemochonk::Nemo::load(pos[0], n_ctx) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("torc-run: {e}");
+                std::process::exit(1);
+            }
+        };
+        let tok = model::tok::Tokenizer::open(pos[0]).expect("tokenizer");
+        let prompts = [
+            "<s>[INST]Explain how RDMA Write bypasses the remote CPU and OS kernel in three sentences.[/INST]",
+            "<s>[INST]Write a clean Rust function that computes dot product of two i8 slices.[/INST]",
+            "<s>[INST]List four key architectural advantages of Snapdragon Oryon ARMv8.6 cores.[/INST]",
+            "<s>[INST]Compare 2-rail USB4 RDMA against TCP sockets for 2-box tensor parallelism.[/INST]",
+            "<s>[INST]Summarize the memory bandwidth roofline of sparse MoE decoding.[/INST]",
+            "<s>[INST]Explain why hugepages reduce TLB misses during long-context inference.[/INST]",
+            "<s>[INST]Describe how speculative decoding verifies multiple draft tokens in one pass.[/INST]",
+            "<s>[INST]Give a concise overview of Gated Delta Product linear attention.[/INST]",
+        ];
+        let mut enc: Vec<Vec<u32>> = prompts.iter().map(|p| tok.encode(p, true).unwrap_or_else(|_| vec![1, 2])).collect();
+        // Normalize all prompts to same token length so step-0 starts cleanly in lockstep
+        let plen = enc.iter().map(|v| v.len()).min().unwrap_or(8);
+        for v in &mut enc {
+            v.truncate(plen);
+        }
+        let max_b = bs.iter().copied().max().unwrap_or(4).min(enc.len());
+        m.ensure_slots(max_b, n_ctx.min(4096));
+        let mut ref_slot0: Vec<u32> = Vec::new();
+        for &b in &bs {
+            let b = b.min(enc.len());
+            for s in 0..b {
+                m.reset_slot(s);
+            }
+            let slot_ids: Vec<usize> = (0..b).collect();
+            let mut cur_toks: Vec<u32> = vec![0; b];
+            // Prefill each slot token-by-token (short ~20-tok prompt) using batched slots so both ranks stay in sync
+            for p in 0..plen {
+                let step_toks: Vec<u32> = (0..b).map(|s| enc[s][p]).collect();
+                let step_pos: Vec<u32> = vec![p as u32; b];
+                cur_toks = m.forward_batch_slots(&slot_ids, &step_toks, &step_pos, n_ctx.min(4096)).expect("prefill batch");
+            }
+            // Timed concurrent decode across all B independent chats!
+            let _ = model::tp::TpComm::prof_summary_and_reset();
+            let t0 = Instant::now();
+            let mut gen0: Vec<u32> = Vec::with_capacity(steps);
+            gen0.push(cur_toks[0]);
+            for st in 0..steps {
+                let step_pos: Vec<u32> = vec![(plen + st) as u32; b];
+                cur_toks = m.forward_batch_slots(&slot_ids, &cur_toks, &step_pos, n_ctx.min(4096)).expect("decode batch");
+                gen0.push(cur_toks[0]);
+            }
+            let dt = t0.elapsed().as_secs_f64();
+            let total_toks = b * steps;
+            let agg_tps = total_toks as f64 / dt;
+            let per_tps = steps as f64 / dt;
+            let (syncs, bytes, wms, _) = model::tp::TpComm::prof_summary_and_reset();
+            if b == 1 {
+                ref_slot0 = gen0.clone();
+            }
+            let parity = if ref_slot0.is_empty() {
+                "ref".to_string()
+            } else {
+                let mcnt = ref_slot0.iter().zip(&gen0).take_while(|(a, b)| a == b).count();
+                format!("{mcnt}/{}", ref_slot0.len())
+            };
+            println!(
+                "BATCH_BENCH B={b} steps={steps} wall={dt:.3}s agg_tps={agg_tps:.2} per_stream_tps={per_tps:.2} ms_per_step={:.2} tp_syncs={syncs} tp_wait_ms={wms:.1} wire_mb={:.2} slot0_parity={parity}",
+                dt * 1e3 / steps as f64,
+                bytes as f64 / 1048576.0,
+            );
         }
         return;
     }
@@ -941,11 +1021,12 @@ fn main() {
         if let Some((w, g)) = model::npu::stats() {
             eprintln!("npu: {g} graphs, {:.1} ms waited", w * 1e3);
         }
-        if let Some((b, i, o)) = model::npu::copy_stats() {
+        if let Some((b, i, q, o)) = model::npu::copy_stats() {
             eprintln!(
-                "npu: graphs built in {:.1} ms, inputs copied in {:.1} ms, outputs out {:.1} ms",
+                "npu: graphs built in {:.1} ms, inputs copied in {:.1} ms, queued in {:.1} ms, outputs out {:.1} ms",
                 b * 1e3,
                 i * 1e3,
+                q * 1e3,
                 o * 1e3
             );
         }

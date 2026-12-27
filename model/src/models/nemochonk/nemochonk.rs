@@ -23,7 +23,7 @@ use kernels::{Q8, QK, ops as kops};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum tokens per forward block.
-pub const BLOCK_MAX: usize = 1024;
+pub const BLOCK_MAX: usize = 2048;
 
 /// Phase profiler counters (nanoseconds) for `TORC_PROF=1`.
 pub const PHASES: [&str; 8] = [
@@ -37,6 +37,8 @@ pub const PHASES: [&str; 8] = [
     "moe_experts",
 ];
 pub static PROF: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+pub static MM_CPU_FB_CALLS: AtomicU64 = AtomicU64::new(0);
+pub static MM_CPU_FB_NS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn prof_add(idx: usize, t0: std::time::Instant) {
@@ -438,12 +440,48 @@ unsafe fn score_indexer_4x128_neon(
         let vws = vld1q_f32(ws.as_ptr());
         let vzero = vdupq_n_s32(0);
         let kp = idx_k.as_ptr();
-        for j in 0..avail {
+        let ks_p = idx_ks.as_ptr();
+        let mut j = 0usize;
+        while j + 2 <= avail {
+            let kja = kp.add(j * 128);
+            let kjb = kja.add(128);
+            let (mut s0, mut s1, mut s2, mut s3) = (vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0));
+            let (mut t0, mut t1, mut t2, mut t3) = (vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0));
+            let mut c = 0usize;
+            while c < 128 {
+                let kva0 = vld1q_s8(kja.add(c));
+                let kva1 = vld1q_s8(kja.add(c + 16));
+                let kvb0 = vld1q_s8(kjb.add(c));
+                let kvb1 = vld1q_s8(kjb.add(c + 16));
+                let q0a = vld1q_s8(q0.add(c));
+                let q0b = vld1q_s8(q0.add(c + 16));
+                s0 = vdotq_s32(vdotq_s32(s0, kva0, q0a), kva1, q0b);
+                t0 = vdotq_s32(vdotq_s32(t0, kvb0, q0a), kvb1, q0b);
+                let q1a = vld1q_s8(q1.add(c));
+                let q1b = vld1q_s8(q1.add(c + 16));
+                s1 = vdotq_s32(vdotq_s32(s1, kva0, q1a), kva1, q1b);
+                t1 = vdotq_s32(vdotq_s32(t1, kvb0, q1a), kvb1, q1b);
+                let q2a = vld1q_s8(q2.add(c));
+                let q2b = vld1q_s8(q2.add(c + 16));
+                s2 = vdotq_s32(vdotq_s32(s2, kva0, q2a), kva1, q2b);
+                t2 = vdotq_s32(vdotq_s32(t2, kvb0, q2a), kvb1, q2b);
+                let q3a = vld1q_s8(q3.add(c));
+                let q3b = vld1q_s8(q3.add(c + 16));
+                s3 = vdotq_s32(vdotq_s32(s3, kva0, q3a), kva1, q3b);
+                t3 = vdotq_s32(vdotq_s32(t3, kvb0, q3a), kvb1, q3b);
+                c += 32;
+            }
+            let d4a = vpaddq_s32(vpaddq_s32(s0, s1), vpaddq_s32(s2, s3));
+            let d4b = vpaddq_s32(vpaddq_s32(t0, t1), vpaddq_s32(t2, t3));
+            let sca = vaddvq_f32(vmulq_f32(vcvtq_f32_s32(vmaxq_s32(d4a, vzero)), vws)) * *ks_p.add(j);
+            let scb = vaddvq_f32(vmulq_f32(vcvtq_f32_s32(vmaxq_s32(d4b, vzero)), vws)) * *ks_p.add(j + 1);
+            scores.push((sca, j));
+            scores.push((scb, j + 1));
+            j += 2;
+        }
+        if j < avail {
             let kj = kp.add(j * 128);
-            let mut s0 = vdupq_n_s32(0);
-            let mut s1 = vdupq_n_s32(0);
-            let mut s2 = vdupq_n_s32(0);
-            let mut s3 = vdupq_n_s32(0);
+            let (mut s0, mut s1, mut s2, mut s3) = (vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0));
             let mut c = 0usize;
             while c < 128 {
                 let kv0 = vld1q_s8(kj.add(c));
@@ -454,11 +492,8 @@ unsafe fn score_indexer_4x128_neon(
                 s3 = vdotq_s32(vdotq_s32(s3, kv0, vld1q_s8(q3.add(c))), kv1, vld1q_s8(q3.add(c + 16)));
                 c += 32;
             }
-            let p01 = vpaddq_s32(s0, s1);
-            let p23 = vpaddq_s32(s2, s3);
-            let d4 = vpaddq_s32(p01, p23);
-            let pos = vmaxq_s32(d4, vzero);
-            let sc = vaddvq_f32(vmulq_f32(vcvtq_f32_s32(pos), vws)) * *idx_ks.get_unchecked(j);
+            let d4 = vpaddq_s32(vpaddq_s32(s0, s1), vpaddq_s32(s2, s3));
+            let sc = vaddvq_f32(vmulq_f32(vcvtq_f32_s32(vmaxq_s32(d4, vzero)), vws)) * *ks_p.add(j);
             scores.push((sc, j));
         }
     }
@@ -494,6 +529,17 @@ struct MoeScratch {
     sh_h: Vec<f32>,
     routed_up: Vec<f32>,
     dense_h: Vec<f32>,
+    exp_out: Vec<f32>,
+    tok_srcs: Vec<(usize, f32)>,
+    tok_cnt: Vec<usize>,
+    /// Reusable `n=1` decode buffers (zero heap allocations across all 28 MoE layers!).
+    dec_h_q8k: Vec<kernels::BlockQ8K>,
+    dec_h_q8g: Vec<kernels::Groups32>,
+    dec_h_fq8: Vec<i8>,
+    dec_h_fsx: Vec<f32>,
+    dec_h_fsum: Vec<i32>,
+    dec_partials: Vec<f32>,
+    dec_x_q8: Q8,
 }
 
 #[derive(Default)]
@@ -506,6 +552,8 @@ struct MqaScratch {
     att: Vec<f32>,
     x_ln: Vec<f32>,
     iq: Vec<f32>,
+    sel_rows: Vec<u8>,
+    sel_nv: Vec<u32>,
 }
 
 thread_local! {
@@ -514,13 +562,54 @@ thread_local! {
     static TL_MQA_SCRATCH: core::cell::RefCell<MqaScratch> = core::cell::RefCell::new(MqaScratch::default());
 }
 
-/// Matrix-vector / matrix-matrix helper: tries NPU (`n >= 32`), then direct `TY_FITQ2` from f32
-/// (zero Q8 roundtrip!), else Q8_K `apply_group_multi`.
+/// Matrix-vector / matrix-matrix helper: tries split NPU+CPU parallel execution (`TORC_NPU_CPU_SPLIT`, default `0.72`
+/// on `n >= 256`), else full NPU (`n >= min_tokens`), else direct `TY_FITQ2` / `Q8_K` CPU.
 fn mm_group(jobs: &mut [(Mat<'_>, &mut [f32])], x: &[f32], cols: usize, n: usize) {
     if jobs.is_empty() || n == 0 {
         return;
     }
+    static NPU_CPU_SPLIT: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| {
+        crate::switches::get("TORC_NPU_CPU_SPLIT")
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(0.0)
+    });
+    let split = *NPU_CPU_SPLIT;
+    if split > 0.0 && split < 1.0 && n >= 256 && crate::npu::usable() {
+        let n_npu = (((n as f32 * split) as usize) / 32 * 32).clamp(32, n - 32);
+        let n_cpu = n - n_npu;
+        let (x_npu, x_cpu) = x.split_at(n_npu * cols);
+        let mut npu_jobs: Vec<(Mat<'_>, &mut [f32])> = Vec::with_capacity(jobs.len());
+        let mut cpu_jobs: Vec<(Mat<'_>, &mut [f32])> = Vec::with_capacity(jobs.len());
+        for (m, y) in jobs.iter_mut() {
+            let (yn, yc) = y.split_at_mut(n_npu * m.rows);
+            npu_jobs.push((*m, yn));
+            cpu_jobs.push((*m, yc));
+        }
+        // SAFETY: `npu_jobs` output slices live until `npu::finish()` completes below; `cpu_jobs` writes disjoint rows.
+        if unsafe { crate::npu::apply_begin(&mut npu_jobs, x_npu, n_npu) } {
+            mm_group_cpu(&mut cpu_jobs, x_cpu, cols, n_cpu);
+            if !crate::npu::finish() {
+                mm_group_cpu(&mut npu_jobs, x_npu, cols, n_npu);
+            }
+            return;
+        }
+    }
     if crate::npu::apply(jobs, x, n) {
+        return;
+    }
+    if n >= 32 {
+        let tfb = std::time::Instant::now();
+        mm_group_cpu(jobs, x, cols, n);
+        MM_CPU_FB_CALLS.fetch_add(1, Ordering::Relaxed);
+        MM_CPU_FB_NS.fetch_add(tfb.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    } else {
+        mm_group_cpu(jobs, x, cols, n);
+    }
+}
+
+/// CPU-only variant of `mm_group` (used to run small matrices on 8 CPU cores in parallel with an active async NPU graph).
+fn mm_group_cpu(jobs: &mut [(Mat<'_>, &mut [f32])], x: &[f32], cols: usize, n: usize) {
+    if jobs.is_empty() || n == 0 {
         return;
     }
     let all_fitq2 = jobs.iter().all(|(m, _)| m.ty == kernels::TY_FITQ2);
@@ -1406,19 +1495,25 @@ struct ExpCacheCfg {
     /// Maximum GROSS promoted weight bytes per rank (default 8192 MiB = ~4,700 hottest experts = ~88% of traffic, zero OOM!).
     max_gross_bytes: usize,
     prewarm_n: usize,
+    /// Minimum batch size `n` allowed to trigger live synchronous trunk promotion (default 8 when profile-prewarmed, else 1).
+    promote_min_n: usize,
 }
 
 impl ExpCacheCfg {
     fn from_env() -> Option<Self> {
         let fmt = match crate::switches::get("TORC_FITQ2_EXP_CACHE").as_deref() {
-            Some("q4_k") | Some("q4k") | Some("12") => ExpFmt::Q4KLay,
+            Some("q4_k") | Some("q4k") | Some("q4k_lay") | Some("12") => ExpFmt::Q4KLay,
             Some("q4_0") | Some("q4") | Some("q4x4") | Some("2") => ExpFmt::Q4X4,
             _ => return None,
         };
         let promote_hits = crate::switches::num::<u32>("TORC_FITQ2_EXP_HITS").unwrap_or(8).max(1);
         let max_mb = crate::switches::num::<usize>("TORC_FITQ2_EXP_MAX_MB").unwrap_or(8192);
         let prewarm_n = crate::switches::num::<usize>("TORC_FITQ2_EXP_PREWARM").unwrap_or(0);
-        Some(Self { fmt, promote_hits, max_gross_bytes: max_mb << 20, prewarm_n })
+        let has_profile = crate::switches::get("TORC_FITQ2_EXP_PROFILE").is_some_and(|s| !s.is_empty());
+        let promote_min_n = crate::switches::num::<usize>("TORC_FITQ2_EXP_PROMOTE_MIN_N")
+            .unwrap_or(if has_profile { 8 } else { 1 })
+            .max(1);
+        Some(Self { fmt, promote_hits, max_gross_bytes: max_mb << 20, prewarm_n, promote_min_n })
     }
 }
 
@@ -1634,10 +1729,13 @@ fn unpack_fitq2_to_ggml(m: &Mat<'_>, target_ty: u32) -> Option<OwnedMat> {
     let ob = (view.cols_k / qk) * bs;
     let mut out = vec![0u8; view.rows_n * ob];
     let k = view.cols_k;
-    use rayon::prelude::*;
-    out.par_chunks_mut(128 * ob).enumerate().for_each(|(g, chunk)| {
+    let ng = view.rows_n / 128;
+    let op = SyncPtr::new(&mut out);
+    crate::pool::par_for(ng, &|g| {
         let mut gbuf = vec![0.0f32; 128 * k];
         if kernels::fitq2::fitq2_dequant_group128_f32(&view, g, &mut gbuf) {
+            // SAFETY: each group `g` owns disjoint `128 * ob` bytes in `out`.
+            let chunk = unsafe { op.slice(g * 128 * ob, 128 * ob) };
             for rl in 0..128 {
                 let row = &gbuf[rl * k..(rl + 1) * k];
                 let dst = &mut chunk[rl * ob..(rl + 1) * ob];
@@ -1664,10 +1762,10 @@ fn unpack_fitq2_to_ggml(m: &Mat<'_>, target_ty: u32) -> Option<OwnedMat> {
 
 fn build_fitq2_draft_q4(data: &[u8], rows: usize, cols: usize) -> Option<Vec<u8>> {
     let view = kernels::fitq2::Fitq2View::parse(data)?;
-    if !rows.is_multiple_of(128) || !cols.is_multiple_of(32) || view.rows_n < rows || view.cols_k != cols {
+    if !rows.is_multiple_of(128) || !cols.is_multiple_of(256) || view.rows_n < rows || view.cols_k != cols {
         return None;
     }
-    let ob = (cols / 32) * 18;
+    let ob = (cols / 256) * 144;
     let mut out = vec![0u8; rows * ob];
     let ng = rows / 128;
     let op = SyncPtr::new(&mut out);
@@ -1677,11 +1775,640 @@ fn build_fitq2_draft_q4(data: &[u8], rows: usize, cols: usize) -> Option<Vec<u8>
             // SAFETY: each group g owns disjoint [g*128*ob .. (g+1)*128*ob] bytes.
             let dst = unsafe { op.slice(g * 128 * ob, 128 * ob) };
             for rl in 0..128 {
-                quantize_row_q4_0(&gbuf[rl * cols..(rl + 1) * cols], &mut dst[rl * ob..(rl + 1) * ob]);
+                quantize_row_q4_k(&gbuf[rl * cols..(rl + 1) * cols], &mut dst[rl * ob..(rl + 1) * ob]);
             }
         }
     });
+    advise_hugepage(&out);
     Some(out)
+}
+
+/// Two-stage exact-certificate output head (`TORC_LM_HEAD_2S=256|512`):
+/// Stage 1 projects `x_par = U @ x` and evaluates a compact `Q4_K+KLAY` preview (`18 MiB` at R=256).
+/// Stage 2 evaluates exact `head_half` on top-`k0` candidates and exchanges the 8-byte global lower bound `L`.
+/// Stage 3 proves every remaining row `s_i + e_perp[i]*||x_perp|| + e_q[i]*||x_par|| <= L` (exact Cauchy-Schwarz)
+/// or evaluates only surviving rows (falling back to full `head_half` if survivors > `max_check`).
+struct LmHead2S {
+    rank: usize,
+    dm: usize,
+    rows: usize,
+    /// Orthonormal basis rows `U[rank, dm]`.
+    u: Vec<f32>,
+    /// Compact `Q4_K` preview `[rows, (rank/256)*144]` (KLAY-registered on aarch64).
+    p_q4k: Vec<u8>,
+    /// Exact per-row orthogonal residual norm `||w_i - (w_i U^T) U||_2`.
+    e_perp: Vec<f32>,
+    /// Exact per-row preview quantization error norm `||p_i - dequant(p_q4k[i])||_2`.
+    e_q: Vec<f32>,
+    k0: usize,
+    max_check: usize,
+    mode_faf: bool,
+    audit: bool,
+    m0: f32,
+    kappa: f32,
+    calls: u64,
+    fast: u64,
+    partial: u64,
+    fallback: u64,
+    checked_rows: u64,
+    audit_ok: u64,
+    audit_mismatch: u64,
+    sum_perp_ratio: f64,
+}
+
+fn mgs_orthonormalize(u: &mut [f32], rank: usize, dm: usize) -> usize {
+    let mut kept = 0usize;
+    for i in 0..rank {
+        for pass in 0..2 {
+            let _ = pass;
+            for j in 0..kept {
+                let mut dot = 0.0f64;
+                let ri = i * dm;
+                let rj = j * dm;
+                for c in 0..dm {
+                    dot += (u[ri + c] as f64) * (u[rj + c] as f64);
+                }
+                let d = dot as f32;
+                for c in 0..dm {
+                    u[ri + c] -= d * u[rj + c];
+                }
+            }
+        }
+        let ri = i * dm;
+        let mut ss = 0.0f64;
+        for c in 0..dm {
+            let v = u[ri + c] as f64;
+            ss += v * v;
+        }
+        let nrm = ss.sqrt();
+        if nrm > 1e-6 {
+            let inv = (1.0 / nrm) as f32;
+            let rk = kept * dm;
+            if kept != i {
+                for c in 0..dm {
+                    u[rk + c] = u[ri + c] * inv;
+                }
+            } else {
+                for c in 0..dm {
+                    u[ri + c] *= inv;
+                }
+            }
+            kept += 1;
+        }
+    }
+    kept
+}
+
+impl LmHead2S {
+    fn build(head: &OwnedMat, rank: usize, basis_path: Option<&str>) -> Option<LmHead2S> {
+        let rows = head.rows;
+        let dm = head.cols;
+        if rank == 0 || !rank.is_multiple_of(256) || rank > dm || !rows.is_multiple_of(4) {
+            return None;
+        }
+        let (bs, qk) = kernels::dequant::block_geometry(head.ty)?;
+        let rb = (dm / qk) * bs;
+        if head.data.len() < rows * rb {
+            return None;
+        }
+        let t0 = std::time::Instant::now();
+        let mut u = vec![0.0f32; rank * dm];
+        let mut loaded_basis = false;
+        if let Some(path) = basis_path
+            && let Ok(bytes) = std::fs::read(path)
+            && bytes.len() >= rank * dm * 4
+        {
+            for i in 0..rank * dm {
+                u[i] = f32::from_le_bytes(bytes[i * 4..(i + 1) * 4].try_into().unwrap());
+            }
+            if mgs_orthonormalize(&mut u, rank, dm) == rank {
+                loaded_basis = true;
+            }
+        }
+        if !loaded_basis {
+            // Randomized 2-step subspace iteration on stride-sampled rows of `head` (~0.3s on 8 cores).
+            let n_sub = rows.min(4096);
+            let stride = (rows / n_sub).max(1);
+            let mut w_sub = vec![0.0f32; n_sub * dm];
+            let wsp = SyncPtr::new(&mut w_sub);
+            let hdata = &head.data;
+            let hty = head.ty;
+            crate::pool::par_for(n_sub, &|si| {
+                let r = si * stride;
+                // SAFETY: disjoint row `si` in `w_sub`.
+                let dst = unsafe { wsp.slice(si * dm, dm) };
+                kops::dequantize(hty, &hdata[r * rb..(r + 1) * rb], dst);
+            });
+            // Deterministic Rademacher sketch Omega[rank, dm]
+            let mut seed: u64 = 0x9E37_79B9_7F4A_7C15 ^ (rows as u64);
+            let inv_s = 1.0f32 / (dm as f32).sqrt();
+            for v in u.iter_mut() {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                *v = if (seed & 1) == 0 { inv_s } else { -inv_s };
+            }
+            let mut y = vec![0.0f32; n_sub * rank];
+            for _step in 0..2 {
+                let yp = SyncPtr::new(&mut y);
+                let u_ro: &[f32] = &u;
+                let w_ro: &[f32] = &w_sub;
+                crate::pool::par_for(n_sub, &|si| {
+                    let wr = &w_ro[si * dm..(si + 1) * dm];
+                    let yr = unsafe { yp.slice(si * rank, rank) };
+                    for k in 0..rank {
+                        yr[k] = kops::dot_f32(wr, &u_ro[k * dm..(k + 1) * dm]);
+                    }
+                });
+                let mut u_next = vec![0.0f32; rank * dm];
+                let up = SyncPtr::new(&mut u_next);
+                let y_ro: &[f32] = &y;
+                crate::pool::par_for(rank, &|k| {
+                    let dst = unsafe { up.slice(k * dm, dm) };
+                    dst.fill(0.0);
+                    for si in 0..n_sub {
+                        let c = y_ro[si * rank + k];
+                        let wr = &w_ro[si * dm..(si + 1) * dm];
+                        for j in 0..dm {
+                            dst[j] += c * wr[j];
+                        }
+                    }
+                });
+                let kept = mgs_orthonormalize(&mut u_next, rank, dm);
+                if kept < rank {
+                    return None;
+                }
+                u = u_next;
+            }
+        }
+
+        // Project all `rows` of `head` onto `U` -> `Q4_K` preview + exact `(e_perp, e_q)` certificates.
+        let p_rb = (rank / 256) * 144;
+        let mut p_q4k = vec![0u8; rows * p_rb];
+        let mut e_perp = vec![0.0f32; rows];
+        let mut e_q = vec![0.0f32; rows];
+        let pp = SyncPtr::new(&mut p_q4k);
+        let epp = SyncPtr::new(&mut e_perp);
+        let eqp = SyncPtr::new(&mut e_q);
+        let hdata = &head.data;
+        let hty = head.ty;
+        let u_ro: &[f32] = &u;
+        let chunk = 256usize;
+        let n_chunks = rows.div_ceil(chunk);
+        crate::pool::par_for(n_chunks, &|ci| {
+            let r0 = ci * chunk;
+            let r1 = (r0 + chunk).min(rows);
+            let mut w_row = vec![0.0f32; dm];
+            let mut p_row = vec![0.0f32; rank];
+            let mut p_hat = vec![0.0f32; rank];
+            for r in r0..r1 {
+                kops::dequantize(hty, &hdata[r * rb..(r + 1) * rb], &mut w_row);
+                let nw2 = kops::dot_f32(&w_row, &w_row) as f64;
+                let mut np2 = 0.0f64;
+                for k in 0..rank {
+                    let v = kops::dot_f32(&w_row, &u_ro[k * dm..(k + 1) * dm]);
+                    p_row[k] = v;
+                    np2 += (v as f64) * (v as f64);
+                }
+                let ep = (nw2 - np2).max(0.0).sqrt() as f32;
+                // SAFETY: disjoint row `r` across chunks.
+                let pdst = unsafe { pp.slice(r * p_rb, p_rb) };
+                quantize_row_q4_k(&p_row, pdst);
+                kops::dequantize(12, pdst, &mut p_hat);
+                let mut dq2 = 0.0f64;
+                for k in 0..rank {
+                    let d = (p_row[k] - p_hat[k]) as f64;
+                    dq2 += d * d;
+                }
+                unsafe {
+                    *epp.at(r) = ep;
+                    *eqp.at(r) = dq2.sqrt() as f32;
+                }
+            }
+        });
+        advise_hugepage(&p_q4k);
+        #[cfg(target_arch = "aarch64")]
+        if crate::repack::klay_on() {
+            let _ = crate::repack::register_many_klay(&[(&p_q4k, rows, rank, 12)]);
+        }
+        let mode_faf = crate::switches::get("TORC_LM_HEAD_2S_MODE").as_deref() == Some("faf");
+        let audit = crate::switches::on("TORC_LM_HEAD_2S_AUDIT");
+        let k0 = crate::switches::num::<usize>("TORC_LM_HEAD_2S_K0").unwrap_or(128).clamp(16, rows);
+        let max_check = crate::switches::num::<usize>("TORC_LM_HEAD_2S_MAX_CHECK").unwrap_or(8192);
+        let m0 = crate::switches::get("TORC_LM_HEAD_2S_M0").and_then(|v| v.parse().ok()).unwrap_or(0.5f32);
+        let kappa = crate::switches::get("TORC_LM_HEAD_2S_KAPPA").and_then(|v| v.parse().ok()).unwrap_or(0.12f32);
+        eprintln!(
+            "nemochonk lm_head_2s: built R={rank} ({}, {:.1} MiB Q4_K+KLAY, mode={}, k0={k0}, max_check={max_check}) in {:.2} s",
+            if loaded_basis { "basis-file" } else { "w-svd" },
+            p_q4k.len() as f64 / 1048576.0,
+            if mode_faf { "faf" } else { "exact" },
+            t0.elapsed().as_secs_f64(),
+        );
+        Some(LmHead2S {
+            rank,
+            dm,
+            rows,
+            u,
+            p_q4k,
+            e_perp,
+            e_q,
+            k0,
+            max_check,
+            mode_faf,
+            audit,
+            m0,
+            kappa,
+            calls: 0,
+            fast: 0,
+            partial: 0,
+            fallback: 0,
+            checked_rows: 0,
+            audit_ok: 0,
+            audit_mismatch: 0,
+            sum_perp_ratio: 0.0,
+        })
+    }
+
+    /// Evaluates exact argmax for a single row (`x[dm]`) locally without TP communication (unit test helper).
+    #[cfg(test)]
+    fn eval_local_row(
+        &mut self,
+        x: &[f32],
+        head: &OwnedMat,
+        row_base: u32,
+        global_lb: Option<f32>,
+    ) -> ((u32, f32), f32, bool) {
+        let dm = self.dm;
+        let rank = self.rank;
+        let rows = self.rows;
+        let (bs, qk) = kernels::dequant::block_geometry(head.ty).unwrap();
+        let rb = (dm / qk) * bs;
+
+        let mut x_par = vec![0.0f32; rank];
+        let nx2 = kops::dot_f32(x, x) as f64;
+        let mut nxp2 = 0.0f64;
+        for k in 0..rank {
+            let v = kops::dot_f32(x, &self.u[k * dm..(k + 1) * dm]);
+            x_par[k] = v;
+            nxp2 += (v as f64) * (v as f64);
+        }
+        let nx_par = nxp2.sqrt() as f32;
+        let nx_perp = (nx2 - nxp2).max(0.0).sqrt() as f32;
+        let perp_ratio = if nx2 > 0.0 { (nx_perp as f64) / nx2.sqrt() } else { 0.0 };
+        self.sum_perp_ratio += perp_ratio;
+
+        // Stage 1: fast Q4_K+KLAY preview across all `rows`
+        let mut scores = vec![0.0f32; rows];
+        let p_mat = Mat { ty: 12, rows, cols: rank, data: &self.p_q4k };
+        mm_group_cpu(&mut [(p_mat, &mut scores)], &x_par, rank, 1);
+
+        // Stage 2: top-k0 exact rows from `head`
+        let mut idx: Vec<(f32, usize)> = scores.iter().enumerate().map(|(i, &s)| (s, i)).collect();
+        let k0 = self.k0.min(rows);
+        idx.select_nth_unstable_by(k0 - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let thr = idx[k0 - 1].0;
+        let mut top_ids: Vec<usize> = idx[..k0].iter().map(|&(_, i)| i).collect();
+        top_ids.sort_unstable();
+
+        let mut xq = Q8::new(dm / QK);
+        let need_g = matches!(head.ty, 2 | 3 | 6 | 7 | 8 | 20 | 39);
+        let need_k = matches!(head.ty, 10..=14 | 16..=18 | 21..=23 | 29);
+        quant_f32_to_q8_mode(x, dm, 1, &mut xq, need_k, need_g);
+        let xqv = xq.view();
+
+        let mut best_val = f32::NEG_INFINITY;
+        let mut best_idx = 0usize;
+        for &r in &top_ids {
+            let mut one = [0.0f32; 1];
+            crate::moe::dot_rows(head.ty, &head.data[r * rb..(r + 1) * rb], rb, xqv, &mut one);
+            if one[0] > best_val || (one[0] == best_val && r < best_idx) {
+                best_val = one[0];
+                best_idx = r;
+            }
+        }
+        let lb = global_lb.map_or(best_val, |g| g.max(best_val));
+        self.calls += 1;
+
+        if self.mode_faf {
+            let ok = (lb - thr) > (self.m0 + self.kappa * nx_perp);
+            if ok {
+                self.fast += 1;
+                self.checked_rows += k0 as u64;
+                if self.audit {
+                    let mut full_lg = vec![0.0f32; rows];
+                    mm_group_cpu(&mut [(head.as_mat(), &mut full_lg)], x, dm, 1);
+                    let bi = crate::ops::argmax(&full_lg) as usize;
+                    if bi == best_idx {
+                        self.audit_ok += 1;
+                    } else {
+                        self.audit_mismatch += 1;
+                    }
+                }
+                return ((row_base + best_idx as u32, best_val), nx_perp, false);
+            }
+            self.fallback += 1;
+            self.checked_rows += rows as u64;
+            let mut full_lg = vec![0.0f32; rows];
+            mm_group_cpu(&mut [(head.as_mat(), &mut full_lg)], x, dm, 1);
+            let bi = crate::ops::argmax(&full_lg) as usize;
+            return ((row_base + bi as u32, full_lg[bi]), nx_perp, true);
+        }
+
+        // Exact Cauchy-Schwarz certificate: collect every row outside `top_ids` whose exact UB > lb
+        let mut survivors: Vec<usize> = Vec::new();
+        for i in 0..rows {
+            let ub = scores[i] + self.e_perp[i] * nx_perp + self.e_q[i] * nx_par + 1e-3;
+            if ub > lb && top_ids.binary_search(&i).is_err() {
+                survivors.push(i);
+            }
+        }
+        if survivors.is_empty() {
+            self.fast += 1;
+            self.checked_rows += k0 as u64;
+            return ((row_base + best_idx as u32, best_val), nx_perp, false);
+        }
+        if survivors.len() <= self.max_check {
+            self.partial += 1;
+            self.checked_rows += (k0 + survivors.len()) as u64;
+            let n_surv = survivors.len();
+            let mut vals = vec![0.0f32; n_surv];
+            let vp = SyncPtr::new(&mut vals);
+            let sref = &survivors;
+            let hdata = &head.data;
+            let hty = head.ty;
+            let chunk = n_surv.div_ceil(16).max(32);
+            crate::pool::par_for_token(n_surv.div_ceil(chunk), &|ci| {
+                let a = ci * chunk;
+                let b = (a + chunk).min(n_surv);
+                let dst = unsafe { vp.slice(a, b - a) };
+                for (j, &r) in sref[a..b].iter().enumerate() {
+                    let mut one = [0.0f32; 1];
+                    crate::moe::dot_rows(hty, &hdata[r * rb..(r + 1) * rb], rb, xqv, &mut one);
+                    dst[j] = one[0];
+                }
+            });
+            for (j, &r) in survivors.iter().enumerate() {
+                let v = vals[j];
+                if v > best_val || (v == best_val && r < best_idx) {
+                    best_val = v;
+                    best_idx = r;
+                }
+            }
+            return ((row_base + best_idx as u32, best_val), nx_perp, false);
+        }
+        // Full exact fallback
+        self.fallback += 1;
+        self.checked_rows += rows as u64;
+        let mut full_lg = vec![0.0f32; rows];
+        mm_group_cpu(&mut [(head.as_mat(), &mut full_lg)], x, dm, 1);
+        let bi = crate::ops::argmax(&full_lg) as usize;
+        ((row_base + bi as u32, full_lg[bi]), nx_perp, true)
+    }
+
+    fn eval_tp_argmax(
+        &mut self,
+        x_head: &[f32],
+        n_rows: usize,
+        head: &OwnedMat,
+        comm: &mut crate::tp::TpComm,
+    ) -> Result<Vec<u32>> {
+        let dm = self.dm;
+        let row_base = (comm.cfg.rank * self.rows) as u32;
+        // Pass 1: fast top-k0 shortlist across all `n_rows`, then 1 tiny 8B/row RDMA reduce to tighten global lower bound `L`!
+        let rank = self.rank;
+        let rows = self.rows;
+        let (bs, qk) = kernels::dequant::block_geometry(head.ty).unwrap();
+        let rb = (dm / qk) * bs;
+
+        let mut x_par_all = vec![0.0f32; n_rows * rank];
+        let mut nx_par_all = vec![0.0f32; n_rows];
+        let mut nx_perp_all = vec![0.0f32; n_rows];
+        for r in 0..n_rows {
+            let xr = &x_head[r * dm..(r + 1) * dm];
+            let nx2 = kops::dot_f32(xr, xr) as f64;
+            let mut nxp2 = 0.0f64;
+            for k in 0..rank {
+                let v = kops::dot_f32(xr, &self.u[k * dm..(k + 1) * dm]);
+                x_par_all[r * rank + k] = v;
+                nxp2 += (v as f64) * (v as f64);
+            }
+            nx_par_all[r] = nxp2.sqrt() as f32;
+            nx_perp_all[r] = (nx2 - nxp2).max(0.0).sqrt() as f32;
+            if nx2 > 0.0 {
+                self.sum_perp_ratio += (nx_perp_all[r] as f64) / nx2.sqrt();
+            }
+        }
+        let mut scores_all = vec![0.0f32; n_rows * rows];
+        let p_mat = Mat { ty: 12, rows, cols: rank, data: &self.p_q4k };
+        mm_group_cpu(&mut [(p_mat, &mut scores_all)], &x_par_all, rank, n_rows);
+
+        let k0 = self.k0.min(rows);
+        let mut xq_all = Q8::new(n_rows * (dm / QK));
+        let need_g = matches!(head.ty, 2 | 3 | 6 | 7 | 8 | 20 | 39);
+        let need_k = matches!(head.ty, 10..=14 | 16..=18 | 21..=23 | 29);
+        quant_f32_to_q8_mode(x_head, dm, n_rows, &mut xq_all, need_k, need_g);
+
+        let mut stage2_best = Vec::with_capacity(n_rows);
+        let mut top_ids_all: Vec<Vec<usize>> = Vec::with_capacity(n_rows);
+        let mut thr_all = Vec::with_capacity(n_rows);
+        let nb = dm / QK;
+        for r in 0..n_rows {
+            let sl = &scores_all[r * rows..(r + 1) * rows];
+            let mut idx: Vec<(f32, usize)> = sl.iter().enumerate().map(|(i, &s)| (s, i)).collect();
+            idx.select_nth_unstable_by(k0 - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            thr_all.push(idx[k0 - 1].0);
+            let mut top_ids: Vec<usize> = idx[..k0].iter().map(|&(_, i)| i).collect();
+            top_ids.sort_unstable();
+            let xqv = xq_all.view().sub(r * nb..(r + 1) * nb);
+            let mut best_val = f32::NEG_INFINITY;
+            let mut best_idx = 0usize;
+            for &id in &top_ids {
+                let mut one = [0.0f32; 1];
+                crate::moe::dot_rows(head.ty, &head.data[id * rb..(id + 1) * rb], rb, xqv, &mut one);
+                if one[0] > best_val || (one[0] == best_val && id < best_idx) {
+                    best_val = one[0];
+                    best_idx = id;
+                }
+            }
+            stage2_best.push((row_base + best_idx as u32, best_val));
+            top_ids_all.push(top_ids);
+        }
+        // Global lower bound `L_global[r]` across both TP ranks (only 8 bytes/row!)
+        let global_stage2 = comm.reduce_argmax_rows(&stage2_best)?;
+
+        // Stage 3: certify or check survivors independently on each rank
+        let mut final_best = stage2_best;
+        for r in 0..n_rows {
+            self.calls += 1;
+            let lb = global_stage2[r].1;
+            let nx_perp = nx_perp_all[r];
+            let nx_par = nx_par_all[r];
+            let xr = &x_head[r * dm..(r + 1) * dm];
+            let xqv = xq_all.view().sub(r * nb..(r + 1) * nb);
+            if self.mode_faf {
+                if (lb - thr_all[r]) > (self.m0 + self.kappa * nx_perp) {
+                    self.fast += 1;
+                    self.checked_rows += k0 as u64;
+                    if self.audit {
+                        let mut full_lg = vec![0.0f32; rows];
+                        mm_group_cpu(&mut [(head.as_mat(), &mut full_lg)], xr, dm, 1);
+                        let bi = crate::ops::argmax(&full_lg) as usize;
+                        if row_base + bi as u32 == final_best[r].0 || full_lg[bi] <= lb {
+                            self.audit_ok += 1;
+                        } else {
+                            self.audit_mismatch += 1;
+                        }
+                    }
+                    continue;
+                }
+                self.fallback += 1;
+                self.checked_rows += rows as u64;
+                let mut full_lg = vec![0.0f32; rows];
+                mm_group_cpu(&mut [(head.as_mat(), &mut full_lg)], xr, dm, 1);
+                let bi = crate::ops::argmax(&full_lg) as usize;
+                final_best[r] = (row_base + bi as u32, full_lg[bi]);
+                continue;
+            }
+            let sl = &scores_all[r * rows..(r + 1) * rows];
+            let top_ids = &top_ids_all[r];
+            let mut survivors: Vec<usize> = Vec::new();
+            for i in 0..rows {
+                let ub = sl[i] + self.e_perp[i] * nx_perp + self.e_q[i] * nx_par + 1e-3;
+                if ub > lb && top_ids.binary_search(&i).is_err() {
+                    survivors.push(i);
+                }
+            }
+            if survivors.is_empty() {
+                self.fast += 1;
+                self.checked_rows += k0 as u64;
+            } else if survivors.len() <= self.max_check {
+                self.partial += 1;
+                self.checked_rows += (k0 + survivors.len()) as u64;
+                let n_surv = survivors.len();
+                let mut vals = vec![0.0f32; n_surv];
+                let vp = SyncPtr::new(&mut vals);
+                let sref = &survivors;
+                let hdata = &head.data;
+                let hty = head.ty;
+                let chunk = n_surv.div_ceil(16).max(32);
+                crate::pool::par_for_token(n_surv.div_ceil(chunk), &|ci| {
+                    let a = ci * chunk;
+                    let b = (a + chunk).min(n_surv);
+                    let dst = unsafe { vp.slice(a, b - a) };
+                    for (j, &id) in sref[a..b].iter().enumerate() {
+                        let mut one = [0.0f32; 1];
+                        crate::moe::dot_rows(hty, &hdata[id * rb..(id + 1) * rb], rb, xqv, &mut one);
+                        dst[j] = one[0];
+                    }
+                });
+                let (mut cur_id, mut cur_v) = final_best[r];
+                for (j, &id) in survivors.iter().enumerate() {
+                    let v = vals[j];
+                    let gid = row_base + id as u32;
+                    if v > cur_v || (v == cur_v && gid < cur_id) {
+                        cur_v = v;
+                        cur_id = gid;
+                    }
+                }
+                final_best[r] = (cur_id, cur_v);
+            } else {
+                self.fallback += 1;
+                self.checked_rows += rows as u64;
+                let mut full_lg = vec![0.0f32; rows];
+                mm_group_cpu(&mut [(head.as_mat(), &mut full_lg)], xr, dm, 1);
+                let bi = crate::ops::argmax(&full_lg) as usize;
+                final_best[r] = (row_base + bi as u32, full_lg[bi]);
+            }
+        }
+        let merged = comm.reduce_argmax_rows(&final_best)?;
+        Ok(merged.into_iter().map(|(id, _)| id).collect())
+    }
+
+    fn summary_and_reset(&mut self) -> Option<String> {
+        if self.calls == 0 {
+            return None;
+        }
+        let c = self.calls as f64;
+        let avg_rows = self.checked_rows as f64 / c;
+        let avg_pr = self.sum_perp_ratio / c;
+        let aud = if self.audit {
+            format!(" audit={}/{}", self.audit_ok, self.audit_ok + self.audit_mismatch)
+        } else {
+            String::new()
+        };
+        let s = format!(
+            "lm_head_2s(R={},{}): calls={} fast={}({:.1}%) partial={} fallback={}({:.1}%) avg_rows={:.0}/{} perp_ratio={:.3}{aud}",
+            self.rank,
+            if self.mode_faf { "faf" } else { "exact" },
+            self.calls,
+            self.fast,
+            100.0 * self.fast as f64 / c,
+            self.partial,
+            self.fallback,
+            100.0 * self.fallback as f64 / c,
+            avg_rows,
+            self.rows,
+            avg_pr,
+        );
+        self.calls = 0;
+        self.fast = 0;
+        self.partial = 0;
+        self.fallback = 0;
+        self.checked_rows = 0;
+        self.audit_ok = 0;
+        self.audit_mismatch = 0;
+        self.sum_perp_ratio = 0.0;
+        Some(s)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn release_shadow_pages(buf: &[u8]) -> usize {
+    const MADV_DONTNEED: i32 = 4;
+    let start = buf.as_ptr() as usize;
+    let end = start + buf.len();
+    let p0 = (start + 4095) & !4095usize;
+    let p1 = end & !4095usize;
+    if p1 > p0 {
+        unsafe extern "C" {
+            fn madvise(addr: *mut core::ffi::c_void, length: usize, advice: i32) -> i32;
+        }
+        // SAFETY: interior page-aligned slice of owned anonymous heap allocation; VA stays valid for `repack::find`.
+        unsafe {
+            if madvise(p0 as *mut core::ffi::c_void, p1 - p0, MADV_DONTNEED) == 0 {
+                return p1 - p0;
+            }
+        }
+    }
+    0
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+fn release_shadow_pages(_buf: &[u8]) -> usize {
+    0
+}
+
+fn maybe_dump_head_x(x_head: &[f32], n_rows: usize, dm: usize, rank: usize) {
+    if rank != 0 {
+        return;
+    }
+    static PATH: std::sync::LazyLock<Option<String>> =
+        std::sync::LazyLock::new(|| crate::switches::get("TORC_LM_HEAD_2S_DUMP_X").filter(|s| !s.is_empty()));
+    static WRITTEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Some(ref path) = *PATH else { return };
+    if WRITTEN.load(Ordering::Relaxed) >= 4096 {
+        return;
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let take = n_rows.min(4096usize.saturating_sub(WRITTEN.load(Ordering::Relaxed)));
+        if take > 0 {
+            let bytes = unsafe { core::slice::from_raw_parts(x_head.as_ptr().cast::<u8>(), take * dm * 4) };
+            let _ = f.write_all(bytes);
+            WRITTEN.fetch_add(take, Ordering::Relaxed);
+        }
+    }
 }
 
 /// DFlash2 layer-input feature capture buffer.
@@ -1756,6 +2483,8 @@ struct TpState {
     layers: Vec<TpLayerWeights>,
     /// Vocab-parallel `output.weight` half (`nv / 2` rows).
     head_half: Option<OwnedMat>,
+    /// Optional 2-stage exact-certificate output head (`TORC_LM_HEAD_2S`).
+    head_2s: Option<LmHead2S>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1848,6 +2577,12 @@ pub struct Nemo {
     exp_promoted_count: usize,
     /// True after `verify_begin()` so the next `OP_FWD` piggybacks verify-save on flag bit 3 (zero extra RDMA RTT).
     verify_armed: bool,
+    /// Synchronized multi-turn prompt marks (`OP_MARK_SAVE` / `OP_MARK_LOAD`) for instant Turn-2 restore in TP=2.
+    tp_marks: Vec<Option<Vec<f32>>>,
+    /// Independent concurrent chat slot states (`ensure_slots` + `forward_batch_slots`).
+    slot_gdp: Vec<Vec<Option<GdpState>>>,
+    slot_mqa: Vec<Vec<Option<MqaState>>>,
+    slot_ctx: u32,
 }
 
 fn read3(w: &Weights, name: &str) -> Result<[f32; 3]> {
@@ -1996,7 +2731,7 @@ impl Nemo {
                     let t0 = std::time::Instant::now();
                     if let Some(q4) = build_fitq2_draft_q4(head_t.data, dv, h.d_model) {
                         eprintln!(
-                            "nemochonk mtp: built FITQ2 Q4_0 draft head ({dv}x{}, {:.1} MiB in {:.2} s)",
+                            "nemochonk mtp: built FITQ2 Q4_K draft head ({dv}x{}, {:.1} MiB in {:.2} s)",
                             h.d_model,
                             q4.len() as f64 / 1048576.0,
                             t0.elapsed().as_secs_f64()
@@ -2063,21 +2798,24 @@ impl Nemo {
                 let base_off = w.file.header.experts.offset + le.first;
                 let shape = &le.pack;
 
-                use rayon::prelude::*;
-                let layer_exps: Result<Vec<ExpSlot>> = (0..ne)
-                    .into_par_iter()
-                    .map(|e| {
+                let mut slots_opt: Vec<Option<Result<ExpSlot>>> = (0..ne).map(|_| None).collect();
+                let sp = SyncPtr::new(&mut slots_opt);
+                let rf = &raw_file;
+                #[cfg(not(unix))]
+                let w_ro = &w;
+                let lat = h.moe_latent;
+                crate::pool::par_for(ne, &|e| {
+                    let res = (|| -> Result<ExpSlot> {
                         let mut pack = vec![0u8; pb];
                         #[cfg(unix)]
                         {
                             use std::os::unix::fs::FileExt;
-                            raw_file
-                                .read_exact_at(&mut pack, base_off + (e as u64) * (pb as u64))
+                            rf.read_exact_at(&mut pack, base_off + (e as u64) * (pb as u64))
                                 .map_err(|er| format::Error(format!("tp pread l={l} e={e}: {er}")))?;
                         }
                         #[cfg(not(unix))]
                         {
-                            let (p, _) = w.expert(group, e as u32)?;
+                            let (p, _) = w_ro.expert(group, e as u32)?;
                             pack.copy_from_slice(p);
                         }
                         let up_raw = shape.up.of(&pack);
@@ -2089,12 +2827,14 @@ impl Nemo {
                         advise_hugepage(&up_data);
                         advise_hugepage(&dn_data);
                         Ok(ExpSlot::from_fitq2(
-                            OwnedMat { ty: kernels::TY_FITQ2, rows: half_ff, cols: h.moe_latent, data: up_data },
-                            OwnedMat { ty: kernels::TY_FITQ2, rows: h.moe_latent, cols: half_ff, data: dn_data },
+                            OwnedMat { ty: kernels::TY_FITQ2, rows: half_ff, cols: lat, data: up_data },
+                            OwnedMat { ty: kernels::TY_FITQ2, rows: lat, cols: half_ff, data: dn_data },
                         ))
-                    })
-                    .collect();
-                let le_vec = layer_exps?;
+                    })();
+                    // SAFETY: each expert index `e` owns disjoint slot `e`.
+                    unsafe { *sp.at(e) = Some(res) };
+                });
+                let le_vec: Vec<ExpSlot> = slots_opt.into_iter().map(|o| o.unwrap()).collect::<Result<Vec<_>>>()?;
                 for slot in &le_vec {
                     if let ExpWeights::Fitq2(ref u, ref d) = slot.w {
                         total_exp_bytes += u.data.len() + d.data.len();
@@ -2341,15 +3081,15 @@ impl Nemo {
                         push_om(&mut all_klay, &mut all_q4, &dc.mtp_q);
                         push_om(&mut all_klay, &mut all_q4, &dc.mtp_output);
                     }
-                    if !all_klay.is_empty() && crate::repack::klay_on() {
-                        let kb = crate::repack::register_many_klay(&all_klay);
-                        eprintln!("nemochonk dense-cache: klay ty={tty}{} repacked {:.1} MiB", if hq { "+q5k_hq" } else { "" }, kb as f64 / 1048576.0);
-                    }
                     if let Some(ref mtp_l) = mtp
                         && let Some(ref dq4) = mtp_l.fitq2_draft_q4
                         && mtp_l.fitq2_draft_v.is_multiple_of(4)
                     {
-                        all_q4.push((dq4.as_slice(), mtp_l.fitq2_draft_v, h.d_model));
+                        all_klay.push((dq4.as_slice(), mtp_l.fitq2_draft_v, h.d_model, 12));
+                    }
+                    if !all_klay.is_empty() && crate::repack::klay_on() {
+                        let kb = crate::repack::register_many_klay(&all_klay);
+                        eprintln!("nemochonk dense-cache: klay ty={tty}{} repacked {:.1} MiB", if hq { "+q5k_hq" } else { "" }, kb as f64 / 1048576.0);
                     }
                     if !all_q4.is_empty() && crate::repack::on() {
                         let kb = crate::repack::register_many(&all_q4);
@@ -2364,7 +3104,14 @@ impl Nemo {
                 );
             }
 
-            let tp_state = TpState { comm, experts, layers: tp_layers, head_half };
+            let head_2s_rank = crate::switches::num::<usize>("TORC_LM_HEAD_2S").map(|v| if v == 1 { 256 } else { v }).unwrap_or(0);
+            let head_2s_basis = crate::switches::get("TORC_LM_HEAD_2S_BASIS").filter(|s| !s.is_empty());
+            let head_2s = if head_2s_rank > 0 {
+                head_half.as_ref().and_then(|hh| LmHead2S::build(hh, head_2s_rank, head_2s_basis.as_deref()))
+            } else {
+                None
+            };
+            let tp_state = TpState { comm, experts, layers: tp_layers, head_half, head_2s };
             // Upload this rank's dense matrices (sharded + replicated from dense_cache/file) onto Hexagon NPU!
             {
                 let mut npu_mats: Vec<Mat<'_>> = Vec::new();
@@ -2443,6 +3190,63 @@ impl Nemo {
                 }
                 crate::npu::load_mats(&npu_mats);
             }
+            // Reclaim dead duplicate `Q4_K`/`Q5_K`/`Q6_K` dense source pages on Linux once NPU upload + KLAY repack finished!
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if crate::repack::klay_on()
+                && crate::switches::get("TORC_FITQ2_DENSE_DROP_SRC").as_deref() != Some("0")
+                && crate::switches::num::<usize>("TORC_RC").unwrap_or(64).is_multiple_of(4)
+            {
+                let mut reclaimed = 0usize;
+                let mut drop_if_klay = |om: &Option<OwnedMat>| {
+                    if let Some(m) = om
+                        && matches!(m.ty, 12 | 13 | 14)
+                        && m.rows.is_multiple_of(64)
+                        && crate::repack::find(&m.data, m.rows).is_some()
+                    {
+                        reclaimed += release_shadow_pages(&m.data);
+                    }
+                };
+                for tl in &tp_state.layers {
+                    drop_if_klay(&tl.attn_q);
+                    drop_if_klay(&tl.attn_k);
+                    drop_if_klay(&tl.attn_v);
+                    drop_if_klay(&tl.attn_gate);
+                    drop_if_klay(&tl.attn_output);
+                    drop_if_klay(&tl.ffn_up);
+                    drop_if_klay(&tl.ffn_down);
+                }
+                for dc in &dense_cache {
+                    drop_if_klay(&dc.attn_q);
+                    drop_if_klay(&dc.attn_k);
+                    drop_if_klay(&dc.attn_v);
+                    drop_if_klay(&dc.attn_gate);
+                    drop_if_klay(&dc.attn_output);
+                    drop_if_klay(&dc.ffn_up);
+                    drop_if_klay(&dc.ffn_down);
+                    drop_if_klay(&dc.ffn_latent_down);
+                    drop_if_klay(&dc.ffn_latent_up);
+                    drop_if_klay(&dc.ffn_up_shexp);
+                    drop_if_klay(&dc.ffn_down_shexp);
+                    drop_if_klay(&dc.mqa_k);
+                    drop_if_klay(&dc.mqa_v);
+                    drop_if_klay(&dc.mtp_eh_proj);
+                    drop_if_klay(&dc.mtp_q);
+                    drop_if_klay(&dc.mtp_output);
+                }
+                if tp_state.head_2s.is_none() {
+                    drop_if_klay(&tp_state.head_half);
+                }
+                if let Some(ref mtp_l) = mtp
+                    && let Some(ref dq4) = mtp_l.fitq2_draft_q4
+                    && mtp_l.fitq2_draft_v.is_multiple_of(64)
+                    && crate::repack::find(dq4.as_slice(), mtp_l.fitq2_draft_v).is_some()
+                {
+                    reclaimed += release_shadow_pages(dq4.as_slice());
+                }
+                if reclaimed > 0 {
+                    eprintln!("nemochonk dense-cache: reclaimed {:.1} MiB dead pre-KLAY source pages", reclaimed as f64 / 1048576.0);
+                }
+            }
             let nh_local = if full_tp || smart_tp { h.n_head / 2 } else { h.n_head };
             let fa = Fattn::new(nh_local, 1, h.head_dim, Some(1.0 / (h.head_dim as f32).sqrt()), 0);
             // Cache blk.40 (MTP) experts in RAM on rank 0 when TORC_MTP > 0 (~330 MiB) so drafting has zero NVMe reads.
@@ -2454,30 +3258,34 @@ impl Nemo {
                 let pb = le.pack.bytes as usize;
                 let base_off = w.file.header.experts.offset + le.first;
                 let shape = &le.pack;
-                use rayon::prelude::*;
-                let loaded: Result<Vec<ExpSlot>> = (0..ne)
-                    .into_par_iter()
-                    .map(|e| {
+                let mut slots_opt: Vec<Option<Result<ExpSlot>>> = (0..ne).map(|_| None).collect();
+                let sp = SyncPtr::new(&mut slots_opt);
+                let rf = &raw_file;
+                #[cfg(not(unix))]
+                let (w_ro, mtp_g) = (&w, mtp_l.group);
+                crate::pool::par_for(ne, &|e| {
+                    let res = (|| -> Result<ExpSlot> {
                         let mut pack = vec![0u8; pb];
                         #[cfg(unix)]
                         {
                             use std::os::unix::fs::FileExt;
-                            raw_file
-                                .read_exact_at(&mut pack, base_off + (e as u64) * (pb as u64))
+                            rf.read_exact_at(&mut pack, base_off + (e as u64) * (pb as u64))
                                 .map_err(|er| format::Error(format!("tp mtp pread e={e}: {er}")))?;
                         }
                         #[cfg(not(unix))]
                         {
-                            let (p, _) = w.expert(mtp_l.group, e as u32)?;
+                            let (p, _) = w_ro.expert(mtp_g, e as u32)?;
                             pack.copy_from_slice(p);
                         }
                         Ok(ExpSlot::from_fitq2(
                             OwnedMat { ty: shape.up.ty, rows: shape.up.rows as usize, cols: shape.up.cols as usize, data: shape.up.of(&pack).to_vec() },
                             OwnedMat { ty: shape.down.ty, rows: shape.down.rows as usize, cols: shape.down.cols as usize, data: shape.down.of(&pack).to_vec() },
                         ))
-                    })
-                    .collect();
-                mtp_exps = loaded?;
+                    })();
+                    // SAFETY: each expert index `e` owns disjoint slot `e`.
+                    unsafe { *sp.at(e) = Some(res) };
+                });
+                mtp_exps = slots_opt.into_iter().map(|o| o.unwrap()).collect::<Result<Vec<_>>>()?;
                 let mb: usize = mtp_exps.iter().map(|s| match &s.w { ExpWeights::Fitq2(u, d) => u.data.len() + d.data.len(), _ => 0 }).sum();
                 eprintln!("nemochonk tp: rank 0 cached MTP blk.40 experts ({:.1} MiB in RAM)", mb as f64 / 1048576.0);
             }
@@ -2620,6 +3428,10 @@ impl Nemo {
             exp_promoted_net_bytes,
             exp_promoted_count,
             verify_armed: false,
+            tp_marks: vec![None; 8],
+            slot_gdp: Vec::new(),
+            slot_mqa: Vec::new(),
+            slot_ctx: 0,
         })
     }
 
@@ -2673,8 +3485,232 @@ impl Nemo {
         }
         if let Some(mtp) = self.mtp.as_mut() {
             mtp.mqa.reset();
+            mtp.noted.clear();
+            mtp.noted_q4.clear();
+            mtp.is_noted.fill(false);
         }
         self.dflash_clear();
+    }
+
+    /// Saves current GDP recurrent state into synchronized mark slot `slot` (both ranks in TP=2).
+    pub fn save_mark(&mut self, slot: usize) -> Result<()> {
+        if let Some(tp) = self.tp.as_mut()
+            && tp.comm.cfg.rank == 0
+        {
+            tp.comm.send_cmd(&crate::tp::TpCmd {
+                op: crate::tp::OP_MARK_SAVE,
+                pos0: slot as u32,
+                flags: 0,
+                tokens: Vec::new(),
+            })?;
+        }
+        self.save_mark_local(slot);
+        Ok(())
+    }
+
+    fn save_mark_local(&mut self, slot: usize) {
+        if slot >= self.tp_marks.len() {
+            self.tp_marks.resize(slot + 1, None);
+        }
+        self.tp_marks[slot] = Some(self.rec_state());
+    }
+
+    /// Restores GDP recurrent state from synchronized mark slot `slot` (both ranks in TP=2).
+    pub fn load_mark(&mut self, slot: usize) -> Result<()> {
+        if let Some(tp) = self.tp.as_mut()
+            && tp.comm.cfg.rank == 0
+        {
+            tp.comm.send_cmd(&crate::tp::TpCmd {
+                op: crate::tp::OP_MARK_LOAD,
+                pos0: slot as u32,
+                flags: 0,
+                tokens: Vec::new(),
+            })?;
+        }
+        self.load_mark_local(slot)
+    }
+
+    fn load_mark_local(&mut self, slot: usize) -> Result<()> {
+        let Some(Some(state)) = self.tp_marks.get(slot) else {
+            return err(format!("nemochonk: mark slot {slot} empty"));
+        };
+        let s = state.clone();
+        self.set_rec_state(&s)
+    }
+
+    /// Serializes committed GDP, MQA (KV + indexer), and optional MTP draft state at `npos` (`NMST0001`).
+    pub fn state_bytes(&self, npos: usize, include_mtp: bool) -> Vec<u8> {
+        let dm = self.h.d_model;
+        let has_mtp = include_mtp && self.mtp.is_some() && npos > 0 && self.last_hidden.len() >= dm;
+        let rec = self.rec_state();
+        let mtp_mqa = if has_mtp { self.mtp.as_ref().map(|m| &m.mqa) } else { None };
+        let h_tail = if has_mtp { Some(&self.last_hidden[self.last_hidden.len() - dm..]) } else { None };
+        encode_state_blob(self.h.head_dim, self.h.idx_head_dim, dm, npos, &rec, &self.mqa, mtp_mqa, h_tail)
+    }
+
+    /// Validates and restores a full snapshot produced by `state_bytes`; leaves state untouched on structural error.
+    pub fn set_state_bytes(&mut self, npos: usize, b: &[u8]) -> Result<Option<Vec<f32>>> {
+        if npos > self.n_ctx as usize {
+            return err(format!("nemochonk state: npos={npos} exceeds n_ctx={}", self.n_ctx));
+        }
+        let expected_rec: usize = self.gdp.iter().flatten().map(|g| g.conv.len() + g.ssm.len()).sum();
+        let hd = self.h.head_dim;
+        let idim = self.h.idx_head_dim;
+        let dm = self.h.d_model;
+        let parsed = parse_state_blob(b, npos, hd, idim, dm, expected_rec, &self.mqa, self.mtp.as_ref().map(|m| &m.mqa))?;
+        let rec_f32: Vec<f32> = parsed.rec_bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        self.set_rec_state(&rec_f32)?;
+        for (slot, m) in self.mqa.iter_mut().flatten().zip(parsed.mqa_slices.iter()) {
+            if let Err(e) = restore_mqa_slice(slot, hd, npos, m) {
+                self.reset_local();
+                return Err(e);
+            }
+        }
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.mqa.reset();
+            mtp.noted.clear();
+            mtp.noted_q4.clear();
+            mtp.is_noted.fill(false);
+            if let Some(ref pm) = parsed.mtp_slice
+                && let Err(e) = restore_mqa_slice(&mut mtp.mqa, hd, npos - 1, pm)
+            {
+                self.reset_local();
+                return Err(e);
+            }
+        }
+        let h_ret = parsed.last_h.map(|sl| {
+            let v: Vec<f32> = sl.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            self.last_hidden = v.clone();
+            v
+        });
+        self.dflash_clear();
+        Ok(h_ret)
+    }
+
+    fn save_disk_mark_local(&self, key: u64, ident: u64, npos: usize, include_mtp: bool, pinned: bool) -> bool {
+        let who = if self.tp_rank() == 1 { "r1" } else { "m" };
+        let payload = self.state_bytes(npos, include_mtp);
+        let l1 = self.h.n_layer as u32;
+        let res = if pinned {
+            crate::markfile::save_pinned(key, who, ident, 0, l1, npos as u32, &payload)
+        } else {
+            crate::markfile::save(key, who, ident, 0, l1, npos as u32, &payload)
+        };
+        if let Err(e) = &res {
+            eprintln!("nemochonk disk-mark save err ({who}): {e}");
+        }
+        res.is_ok()
+    }
+
+    fn load_disk_mark_local(&mut self, key: u64, ident: u64, npos: usize, pinned: bool) -> Option<Option<Vec<f32>>> {
+        let who = if self.tp_rank() == 1 { "r1" } else { "m" };
+        let l1 = self.h.n_layer as u32;
+        let (payload, _) = if pinned {
+            crate::markfile::load_pinned(key, who, ident, 0, Some(l1), npos as u32)?
+        } else {
+            crate::markfile::load(key, who, ident, 0, Some(l1), npos as u32)?
+        };
+        match self.set_state_bytes(npos, &payload) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                eprintln!("nemochonk disk-mark restore err ({who}): {}", e.0);
+                None
+            }
+        }
+    }
+
+    /// Saves full model prefix state to local NVMe on all TP ranks (coordinated barrier).
+    pub fn save_disk_mark(&mut self, key: u64, ident: u64, npos: usize, include_mtp: bool, pinned: bool) -> Result<bool> {
+        if let Some(tp) = self.tp.as_mut()
+            && tp.comm.cfg.rank == 0
+        {
+            tp.comm.send_cmd(&crate::tp::TpCmd {
+                op: crate::tp::OP_DISK_MARK_SAVE,
+                pos0: npos as u32,
+                flags: u32::from(include_mtp) | (u32::from(pinned) << 1),
+                tokens: vec![key as u32, (key >> 32) as u32, ident as u32, (ident >> 32) as u32],
+            })?;
+        }
+        let ok_local = self.save_disk_mark_local(key, ident, npos, include_mtp, pinned);
+        if let Some(tp) = self.tp.as_mut() {
+            let peer_ok = tp.comm.exchange_u32(u32::from(ok_local))?;
+            Ok(ok_local && peer_ok == 1)
+        } else {
+            Ok(ok_local)
+        }
+    }
+
+    /// Restores full model prefix state from local NVMe on all TP ranks; resets both peers on any mismatch/corruption.
+    pub fn load_disk_mark(&mut self, key: u64, ident: u64, npos: usize, pinned: bool) -> Result<Option<Option<Vec<f32>>>> {
+        if let Some(tp) = self.tp.as_mut()
+            && tp.comm.cfg.rank == 0
+        {
+            tp.comm.send_cmd(&crate::tp::TpCmd {
+                op: crate::tp::OP_DISK_MARK_LOAD,
+                pos0: npos as u32,
+                flags: u32::from(pinned) << 1,
+                tokens: vec![key as u32, (key >> 32) as u32, ident as u32, (ident >> 32) as u32],
+            })?;
+        }
+        let local_res = self.load_disk_mark_local(key, ident, npos, pinned);
+        if let Some(tp) = self.tp.as_mut() {
+            let peer_ok = tp.comm.exchange_u32(u32::from(local_res.is_some()))?;
+            if local_res.is_some() && peer_ok == 1 {
+                Ok(local_res)
+            } else {
+                self.reset_local();
+                Ok(None)
+            }
+        } else if local_res.is_some() {
+            Ok(local_res)
+        } else {
+            self.reset_local();
+            Ok(None)
+        }
+    }
+
+    /// Allocates `n_slots` independent per-chat recurrent + MQA KV states for true concurrent batched decode.
+    pub fn ensure_slots(&mut self, n_slots: usize, slot_ctx: u32) {
+        if self.slot_gdp.len() >= n_slots && self.slot_ctx >= slot_ctx {
+            return;
+        }
+        let kvf = crate::attn::kv_switch().ok().flatten().unwrap_or(KvFmt::I8);
+        let cap = slot_ctx as usize;
+        self.slot_ctx = slot_ctx;
+        while self.slot_gdp.len() < n_slots {
+            let mut gvec = Vec::with_capacity(self.h.n_layer);
+            let mut mvec = Vec::with_capacity(self.h.n_layer);
+            for l in 0..self.h.n_layer {
+                if self.h.is_recr(l) {
+                    let ng = if self.tp_mixer_sharded(l) { self.h.ssm_n_group / 2 } else { self.h.ssm_n_group };
+                    let ch = ng * (self.h.ssm_d_state + self.h.ssm_r * (self.h.ssm_d_state + self.h.ssm_v_dim));
+                    gvec.push(Some(GdpState::new(ch, ng, self.h.ssm_v_dim, self.h.ssm_d_state)));
+                    mvec.push(None);
+                } else {
+                    gvec.push(None);
+                    mvec.push(Some(MqaState::new(cap, self.h.head_dim, self.h.idx_head_dim, kvf)));
+                }
+            }
+            self.slot_gdp.push(gvec);
+            self.slot_mqa.push(mvec);
+        }
+    }
+
+    /// Resets one concurrent slot `s` (for a fresh chat).
+    pub fn reset_slot(&mut self, s: usize) {
+        if s < self.slot_gdp.len() {
+            for g in self.slot_gdp[s].iter_mut().flatten() {
+                g.reset();
+            }
+            for m in self.slot_mqa[s].iter_mut().flatten() {
+                m.reset();
+            }
+        }
+    }
+
+    /// Returns and resets 2-stage output head statistics (`TORC_LM_HEAD_2S`) if active.
+    pub fn lm_head_2s_summary_and_reset(&mut self) -> Option<String> {
+        self.tp.as_mut().and_then(|t| t.head_2s.as_mut()).and_then(LmHead2S::summary_and_reset)
     }
 
     /// Snapshot of all GDP conv+SSM states (for prompt marks / rollback).
@@ -2922,6 +3958,44 @@ impl Nemo {
                 crate::tp::OP_RESET => self.reset_local(),
                 crate::tp::OP_VERIFY_BEGIN => self.verify_begin_local(),
                 crate::tp::OP_VERIFY_COMMIT => self.verify_commit_local(cmd.pos0 as usize),
+                crate::tp::OP_MARK_SAVE => self.save_mark_local(cmd.pos0 as usize),
+                crate::tp::OP_MARK_LOAD => self.load_mark_local(cmd.pos0 as usize)?,
+                crate::tp::OP_DISK_MARK_SAVE => {
+                    if cmd.tokens.len() != 4 {
+                        return err("nemochonk tp: OP_DISK_MARK_SAVE bad payload");
+                    }
+                    let key = (cmd.tokens[0] as u64) | ((cmd.tokens[1] as u64) << 32);
+                    let ident = (cmd.tokens[2] as u64) | ((cmd.tokens[3] as u64) << 32);
+                    let include_mtp = (cmd.flags & 1) != 0 && self.has_mtp();
+                    let pinned = (cmd.flags & 2) != 0;
+                    let ok_local = self.save_disk_mark_local(key, ident, cmd.pos0 as usize, include_mtp, pinned);
+                    let _ = self.tp.as_mut().unwrap().comm.exchange_u32(u32::from(ok_local))?;
+                }
+                crate::tp::OP_DISK_MARK_LOAD => {
+                    if cmd.tokens.len() != 4 {
+                        return err("nemochonk tp: OP_DISK_MARK_LOAD bad payload");
+                    }
+                    let key = (cmd.tokens[0] as u64) | ((cmd.tokens[1] as u64) << 32);
+                    let ident = (cmd.tokens[2] as u64) | ((cmd.tokens[3] as u64) << 32);
+                    let pinned = (cmd.flags & 2) != 0;
+                    let local_res = self.load_disk_mark_local(key, ident, cmd.pos0 as usize, pinned);
+                    let peer_ok = self.tp.as_mut().unwrap().comm.exchange_u32(u32::from(local_res.is_some()))?;
+                    if local_res.is_none() || peer_ok != 1 {
+                        self.reset_local();
+                    }
+                }
+                crate::tp::OP_BATCH_FWD => {
+                    let b = cmd.pos0 as usize;
+                    let slot_ctx = cmd.flags;
+                    if cmd.tokens.len() == 3 * b {
+                        let slot_ids: Vec<usize> = cmd.tokens[0..b].iter().map(|&x| x as usize).collect();
+                        let positions = &cmd.tokens[b..2 * b];
+                        let toks = &cmd.tokens[2 * b..3 * b];
+                        let max_slot = slot_ids.iter().copied().max().unwrap_or(0) + 1;
+                        self.ensure_slots(max_slot, slot_ctx.max(2048));
+                        let _ = self.forward_batch_slots_impl(&slot_ids, toks, positions, slot_ctx)?;
+                    }
+                }
                 crate::tp::OP_SHUTDOWN => break,
                 other => return err(format!("nemochonk tp: unknown opcode {other}")),
             }
@@ -2938,6 +4012,444 @@ impl Nemo {
     /// Fast greedy TP=2 forward pass returning only argmax token ID(s) (`8 B/row` RDMA exchange vs `131 KB/row` full logits!).
     pub fn forward_argmax(&mut self, tokens: &[u32], pos0: u32, all_rows: bool) -> Result<Vec<u32>> {
         self.forward_argmax_impl(tokens, pos0, all_rows)
+    }
+
+    /// True concurrent multi-slot batched decode (`B` independent chats in ONE forward pass!):
+    /// shared dense projections, MoE routers/shared experts, head weights, and all 57 RDMA syncs execute ONCE
+    /// across all `B` chats, while each slot `slot_ids[b]` updates its own independent GDP & MQA KV state at `positions[b]`.
+    pub fn forward_batch_slots(&mut self, slot_ids: &[usize], tokens: &[u32], positions: &[u32], slot_ctx: u32) -> Result<Vec<u32>> {
+        let b = tokens.len();
+        if b == 0 {
+            return Ok(Vec::new());
+        }
+        if slot_ids.len() != b || positions.len() != b {
+            return err("nemochonk: forward_batch_slots length mismatch");
+        }
+        let max_slot = slot_ids.iter().copied().max().unwrap_or(0) + 1;
+        self.ensure_slots(max_slot, slot_ctx.max(2048));
+        if let Some(tp) = self.tp.as_mut()
+            && tp.comm.cfg.rank == 0
+        {
+            let mut payload = Vec::with_capacity(3 * b);
+            for &s in slot_ids {
+                payload.push(s as u32);
+            }
+            payload.extend_from_slice(positions);
+            payload.extend_from_slice(tokens);
+            tp.comm.send_cmd(&crate::tp::TpCmd {
+                op: crate::tp::OP_BATCH_FWD,
+                pos0: b as u32,
+                flags: slot_ctx.max(2048),
+                tokens: payload,
+            })?;
+        }
+        self.forward_batch_slots_impl(slot_ids, tokens, positions, slot_ctx)
+    }
+
+    fn forward_batch_slots_impl(&mut self, slot_ids: &[usize], tokens: &[u32], positions: &[u32], _slot_ctx: u32) -> Result<Vec<u32>> {
+        let n = tokens.len();
+        for (b, &pos) in positions.iter().enumerate() {
+            if pos == 0 {
+                self.reset_slot(slot_ids[b]);
+            }
+        }
+        let dm = self.h.d_model;
+        let ns = self.h.n_stream;
+        let t0 = std::time::Instant::now();
+        let emb = self.w.need("token_embd.weight")?;
+        let rb = emb.row_bytes();
+        let raw = self.w.table_rows("token_embd.weight", tokens)?;
+        let mut streams = vec![0.0f32; n * ns * dm];
+        let mut row = vec![0.0f32; dm];
+        for t in 0..n {
+            kops::dequantize(emb.t.ty, &raw[t * rb..(t + 1) * rb], &mut row);
+            for s in 0..ns {
+                streams[(t * ns + s) * dm..(t * ns + s + 1) * dm].copy_from_slice(&row);
+            }
+        }
+        prof_add(0, t0);
+
+        let mut cur = vec![0.0f32; n * dm];
+        let mut shortcut = vec![0.0f32; n * dm];
+        let mut upd = vec![0.0f32; n * dm];
+        let tp_ov = self.tp.as_ref().is_some_and(|t| t.comm.cfg.overlap);
+        for l in 0..self.h.n_layer {
+            let t_hc = std::time::Instant::now();
+            hc_read(&streams, &self.layers[l].hc_attn_read, &self.layers[l].attn_norm, self.h.rms_eps, dm, n, &mut cur);
+            let has_moe = matches!(self.layers[l].ffn, FfnWeights::Moe { .. });
+            if let FfnWeights::Moe { hc_moe_read, pre_exp_norm, .. } = &self.layers[l].ffn {
+                let norm = pre_exp_norm.as_deref().unwrap_or(&self.layers[l].attn_norm);
+                hc_read(&streams, hc_moe_read, norm, self.h.rms_eps, dm, n, &mut shortcut);
+            }
+            prof_add(0, t_hc);
+            if tp_ov && has_moe && self.tp_mixer_sharded(l) {
+                let is_recr = self.h.is_recr(l);
+                if is_recr {
+                    self.run_gdp_batch_slots(l, slot_ids, &cur, &mut upd)?;
+                } else {
+                    self.run_mqa_batch_slots(l, slot_ids, positions, &cur, &mut upd)?;
+                }
+                let t_ar = std::time::Instant::now();
+                let pending_mix = self.tp.as_mut().unwrap().comm.all_reduce_start(&upd)?;
+                prof_add(if is_recr { 1 } else { 3 }, t_ar);
+                let (group, exp_b, r_norm) = match &self.layers[l].ffn {
+                    FfnWeights::Moe { group, exp_probs_b, routed_norm, .. } => (*group, exp_probs_b.clone(), routed_norm.clone()),
+                    _ => unreachable!(),
+                };
+                let mut latent_out = self.run_moe_routed(l as u32, group, &shortcut, &exp_b, n)?;
+                let t_arf = std::time::Instant::now();
+                self.tp.as_mut().unwrap().comm.all_reduce_finish(pending_mix, &mut upd)?;
+                prof_add(if is_recr { 1 } else { 3 }, t_arf);
+                let t_hc2 = std::time::Instant::now();
+                hc_write(&mut streams, &self.layers[l].hc_attn_mix, &self.layers[l].hc_attn_write, &upd, dm, n);
+                let ffn_norm = self.layers[l].ffn_norm.as_ref().unwrap();
+                hc_read(&streams, &self.layers[l].hc_ffn_read, ffn_norm, self.h.rms_eps, dm, n, &mut cur);
+                prof_add(0, t_hc2);
+                self.run_moe_shared_and_up(l as u32, &cur, &mut latent_out, &r_norm, n, &mut upd)?;
+                let t_hc4 = std::time::Instant::now();
+                hc_write(&mut streams, &self.layers[l].hc_ffn_mix, &self.layers[l].hc_ffn_write, &upd, dm, n);
+                prof_add(0, t_hc4);
+            } else {
+                if self.h.is_recr(l) {
+                    self.run_gdp_batch_slots(l, slot_ids, &cur, &mut upd)?;
+                    if self.tp_mixer_sharded(l) {
+                        let t_ar = std::time::Instant::now();
+                        self.tp.as_mut().unwrap().comm.all_reduce_sum(&mut upd)?;
+                        prof_add(1, t_ar);
+                    }
+                } else {
+                    self.run_mqa_batch_slots(l, slot_ids, positions, &cur, &mut upd)?;
+                    if self.tp_mixer_sharded(l) {
+                        let t_ar = std::time::Instant::now();
+                        self.tp.as_mut().unwrap().comm.all_reduce_sum(&mut upd)?;
+                        prof_add(3, t_ar);
+                    }
+                }
+                let t_hc2 = std::time::Instant::now();
+                hc_write(&mut streams, &self.layers[l].hc_attn_mix, &self.layers[l].hc_attn_write, &upd, dm, n);
+                prof_add(0, t_hc2);
+                if let Some(ffn_norm) = &self.layers[l].ffn_norm {
+                    let t_hc3 = std::time::Instant::now();
+                    hc_read(&streams, &self.layers[l].hc_ffn_read, ffn_norm, self.h.rms_eps, dm, n, &mut cur);
+                    prof_add(0, t_hc3);
+                    if has_moe {
+                        let (group, exp_b, r_norm) = match &self.layers[l].ffn {
+                            FfnWeights::Moe { group, exp_probs_b, routed_norm, .. } => (*group, exp_probs_b.clone(), routed_norm.clone()),
+                            _ => unreachable!(),
+                        };
+                        self.run_moe(l as u32, group, &cur, &shortcut, &exp_b, &r_norm, n, &mut upd)?;
+                    } else {
+                        self.run_dense_ffn(l as u32, &cur, n, &mut upd)?;
+                    }
+                    let t_hc4 = std::time::Instant::now();
+                    hc_write(&mut streams, &self.layers[l].hc_ffn_mix, &self.layers[l].hc_ffn_write, &upd, dm, n);
+                    prof_add(0, t_hc4);
+                }
+            }
+        }
+        let t_head = std::time::Instant::now();
+        hc_read(&streams, &self.hc_head_read, &self.output_norm, self.h.rms_eps, dm, n, &mut cur);
+        let picks = if let Some(tp) = self.tp.as_mut()
+            && let Some(hh) = &tp.head_half
+        {
+            maybe_dump_head_x(&cur, n, dm, tp.comm.cfg.rank);
+            if let Some(ref mut h2s) = tp.head_2s {
+                h2s.eval_tp_argmax(&cur, n, hh, &mut tp.comm)?
+            } else {
+                let half = hh.rows;
+                let row_base = (tp.comm.cfg.rank * half) as u32;
+                let mut local_lg = vec![0.0f32; n * half];
+                mm_group(&mut [(hh.as_mat(), &mut local_lg)], &cur, dm, n);
+                let mut local_best = Vec::with_capacity(n);
+                for r in 0..n {
+                    let sl = &local_lg[r * half..(r + 1) * half];
+                    let bi = crate::ops::argmax(sl) as usize;
+                    local_best.push((row_base + bi as u32, sl[bi]));
+                }
+                let merged = tp.comm.reduce_argmax_rows(&local_best)?;
+                merged.into_iter().map(|(id, _)| id).collect()
+            }
+        } else {
+            let head = self.w.head()?;
+            let nv = self.h.n_vocab;
+            let mut lg = vec![0.0f32; n * nv];
+            mm_group(&mut [(Mat::of(&head), &mut lg)], &cur, dm, n);
+            (0..n).map(|r| crate::ops::argmax(&lg[r * nv..(r + 1) * nv]) as u32).collect()
+        };
+        prof_add(0, t_head);
+        Ok(picks)
+    }
+
+    fn run_gdp_batch_slots(&mut self, l: usize, slot_ids: &[usize], x: &[f32], out: &mut [f32]) -> Result<()> {
+        let n = slot_ids.len();
+        let lu = l as u32;
+        let sharded = self.tp_mixer_sharded(l);
+        let dm = self.h.d_model;
+        let ng = if sharded { self.h.ssm_n_group / 2 } else { self.h.ssm_n_group };
+        let d = self.h.ssm_d_state;
+        let v = self.h.ssm_v_dim;
+        let r = self.h.ssm_r;
+        let ch = ng * (d + d * r + v * r);
+        let (d_q, d_k, d_v, d_g) = (ng * d, ng * d * r, ng * v * r, ng * v);
+        TL_GDP_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            ensure_f32(&mut sc.q_buf, n * d_q);
+            ensure_f32(&mut sc.k_buf, n * d_k);
+            ensure_f32(&mut sc.v_buf, n * d_v);
+            ensure_f32(&mut sc.gate_buf, n * d_g);
+            ensure_f32(&mut sc.beta, n * ng * r);
+            ensure_f32(&mut sc.g_val, n * ng);
+            ensure_f32(&mut sc.qkv, n * ch);
+            ensure_f32(&mut sc.mixed, n * ch);
+            ensure_f32(&mut sc.rec_out, n * d_g);
+            let GdpScratch { q_buf, k_buf, v_buf, gate_buf, beta, g_val, qkv, mixed, rec_out } = &mut *sc;
+            let (q_buf, k_buf, v_buf, gate_buf) = (&mut q_buf[..n * d_q], &mut k_buf[..n * d_k], &mut v_buf[..n * d_v], &mut gate_buf[..n * d_g]);
+            let (beta, g_val, qkv, mixed, rec_out) = (&mut beta[..n * ng * r], &mut g_val[..n * ng], &mut qkv[..n * ch], &mut mixed[..n * ch], &mut rec_out[..n * d_g]);
+
+            let t0 = std::time::Instant::now();
+            if sharded {
+                let tl = &self.tp.as_ref().unwrap().layers[l];
+                let mq = tl.attn_q.as_ref().unwrap().as_mat();
+                let mk = tl.attn_k.as_ref().unwrap().as_mat();
+                let mv = tl.attn_v.as_ref().unwrap().as_mat();
+                let mg = tl.attn_gate.as_ref().unwrap().as_mat();
+                let mb = tl.ssm_beta.as_ref().unwrap().as_mat();
+                let ma = tl.ssm_alpha.as_ref().unwrap().as_mat();
+                if mb.ty != 0 && ma.ty != 0 {
+                    mm_group(&mut [(mq, q_buf), (mk, k_buf), (mv, v_buf), (mg, gate_buf), (mb, beta), (ma, g_val)], x, dm, n);
+                } else {
+                    mm_group(&mut [(mq, q_buf), (mk, k_buf), (mv, v_buf), (mg, gate_buf)], x, dm, n);
+                    mm_owned_mat(&mb, x, beta, n);
+                    mm_owned_mat(&ma, x, g_val, n);
+                }
+            } else {
+                let dc = &self.dense_cache[l];
+                let (tq_r, tk_r, tv_r, tg_r);
+                let mq = if let Some(ref om) = dc.attn_q { om.as_mat() } else { tq_r = self.w.layer(lu, "attn_q.weight")?; Mat::of(&tq_r) };
+                let mk = if let Some(ref om) = dc.attn_k { om.as_mat() } else { tk_r = self.w.layer(lu, "attn_k.weight")?; Mat::of(&tk_r) };
+                let mv = if let Some(ref om) = dc.attn_v { om.as_mat() } else { tv_r = self.w.layer(lu, "attn_v.weight")?; Mat::of(&tv_r) };
+                let mg = if let Some(ref om) = dc.attn_gate { om.as_mat() } else { tg_r = self.w.layer(lu, "attn_gate.weight")?; Mat::of(&tg_r) };
+                let t_beta = self.w.layer(lu, "ssm_beta.weight")?;
+                let t_alpha = self.w.layer(lu, "ssm_alpha.weight")?;
+                if t_beta.t.ty != 0 && t_alpha.t.ty != 0 {
+                    mm_group(&mut [(mq, q_buf), (mk, k_buf), (mv, v_buf), (mg, gate_buf), (Mat::of(&t_beta), beta), (Mat::of(&t_alpha), g_val)], x, dm, n);
+                } else {
+                    mm_group(&mut [(mq, q_buf), (mk, k_buf), (mv, v_buf), (mg, gate_buf)], x, dm, n);
+                    mm_any(&t_beta, x, beta, n);
+                    mm_any(&t_alpha, x, g_val, n);
+                }
+            }
+            prof_add(1, t0);
+
+            let t1 = std::time::Instant::now();
+            for t in 0..n {
+                let row = &mut qkv[t * ch..(t + 1) * ch];
+                row[..d_q].copy_from_slice(&q_buf[t * d_q..(t + 1) * d_q]);
+                row[d_q..d_q + d_k].copy_from_slice(&k_buf[t * d_k..(t + 1) * d_k]);
+                row[d_q + d_k..].copy_from_slice(&v_buf[t * d_v..(t + 1) * d_v]);
+            }
+            for b in beta.iter_mut() {
+                *b = sigmoid(*b);
+            }
+            let MixerWeights::Gdp { conv1d, a, dt_bias, ssm_norm } = &self.layers[l].mixer else { unreachable!() };
+            let decay_min = self.h.ssm_decay_min;
+            for t in 0..n {
+                let gr = &mut g_val[t * ng..(t + 1) * ng];
+                for hi in 0..ng {
+                    let mut gv = softplus(gr[hi] + dt_bias[hi]) * a[hi];
+                    if decay_min < 0.0 {
+                        gv = gv.clamp(decay_min, 0.0);
+                    }
+                    gr[hi] = gv;
+                }
+            }
+            let q_scale = 1.0f32 / (d as f32).sqrt();
+            // Update each independent slot's conv1d + GDP state (each slot `b` has 1 token)
+            for b in 0..n {
+                let state = self.slot_gdp[slot_ids[b]][l].as_mut().expect("slot GDP state");
+                run_conv1d_silu(&mut state.conv, &qkv[b * ch..(b + 1) * ch], conv1d, ch, 1, &mut mixed[b * ch..(b + 1) * ch]);
+                run_gdp_rec(
+                    &mut state.ssm,
+                    None,
+                    &mut mixed[b * ch..(b + 1) * ch],
+                    &beta[b * ng * r..(b + 1) * ng * r],
+                    &g_val[b * ng..(b + 1) * ng],
+                    ng,
+                    d,
+                    v,
+                    r,
+                    ch,
+                    1,
+                    q_scale,
+                    &mut rec_out[b * d_g..(b + 1) * d_g],
+                );
+            }
+            let eps = self.h.rms_eps;
+            let rp = SyncPtr::new(rec_out);
+            let gb_ref = &*gate_buf;
+            each(n, &|t| {
+                let ro = unsafe { rp.slice(t * d_g, d_g) };
+                let ga = &gb_ref[t * d_g..(t + 1) * d_g];
+                mul_silu_inplace(ro, ga);
+                for hi in 0..ng {
+                    let hr = &mut ro[hi * v..(hi + 1) * v];
+                    let mut ss = 0.0f64;
+                    for &val in hr.iter() {
+                        ss += (val * val) as f64;
+                    }
+                    let inv = 1.0f32 / ((ss / v as f64) as f32 + eps).sqrt();
+                    let wn = &ssm_norm[hi * v..(hi + 1) * v];
+                    for j in 0..v {
+                        hr[j] = hr[j] * inv * wn[j];
+                    }
+                }
+            });
+            prof_add(2, t1);
+
+            let t2 = std::time::Instant::now();
+            if sharded {
+                let to = self.tp.as_ref().unwrap().layers[l].attn_output.as_ref().unwrap().as_mat();
+                mm_group(&mut [(to, out)], rec_out, d_g, n);
+            } else if let Some(ref om) = self.dense_cache[l].attn_output {
+                mm_group(&mut [(om.as_mat(), out)], rec_out, d_g, n);
+            } else {
+                let to = self.w.layer(lu, "attn_output.weight")?;
+                mm_group(&mut [(Mat::of(&to), out)], rec_out, d_g, n);
+            }
+            prof_add(1, t2);
+            Ok(())
+        })
+    }
+
+    fn run_mqa_batch_slots(&mut self, l: usize, slot_ids: &[usize], positions: &[u32], x: &[f32], out: &mut [f32]) -> Result<()> {
+        let n = slot_ids.len();
+        let lu = l as u32;
+        let use_tp_mqa = self.tp_mixer_sharded(l);
+        let dm = self.h.d_model;
+        let nh = if use_tp_mqa { self.h.n_head / 2 } else { self.h.n_head };
+        let hd = self.h.head_dim;
+        let qd = nh * hd;
+        let idim = self.h.idx_head_dim;
+        let inh = self.h.idx_n_head;
+        let top_k = self.h.idx_top_k;
+        let max_any = positions.iter().copied().max().unwrap_or(0) as usize + 1;
+        let MixerWeights::Mqa { idx_q_norm, idx_q_norm_b, idx_k_norm, idx_k_norm_b } = &self.layers[l].mixer else {
+            unreachable!()
+        };
+        let (iqn, iqnb, ikn, iknb) = (idx_q_norm.clone(), idx_q_norm_b.clone(), idx_k_norm.clone(), idx_k_norm_b.clone());
+
+        TL_MQA_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            ensure_f32(&mut sc.q, n * qd);
+            ensure_f32(&mut sc.k, n * hd);
+            ensure_f32(&mut sc.v, n * hd);
+            ensure_f32(&mut sc.ik, n * idim);
+            if max_any > top_k {
+                ensure_f32(&mut sc.iw, n * inh);
+                ensure_f32(&mut sc.x_ln, n * dm);
+                ensure_f32(&mut sc.iq, n * inh * idim);
+            }
+            ensure_f32(&mut sc.att, n * qd);
+            let MqaScratch { q, k, v, ik, iw, att, x_ln, iq, .. } = &mut *sc;
+            let (q, k, v, ik, att) = (&mut q[..n * qd], &mut k[..n * hd], &mut v[..n * hd], &mut ik[..n * idim], &mut att[..n * qd]);
+
+            let t0 = std::time::Instant::now();
+            let dc = &self.dense_cache[l];
+            let (tk_ref, tv_ref, tq_r);
+            let mk = if let Some(ref om) = dc.mqa_k { om.as_mat() } else { tk_ref = self.w.layer(lu, "attn_k.weight")?; Mat::of(&tk_ref) };
+            let mv = if let Some(ref om) = dc.mqa_v { om.as_mat() } else { tv_ref = self.w.layer(lu, "attn_v.weight")?; Mat::of(&tv_ref) };
+            let t_ik = self.w.layer(lu, "indexer.attn_k.weight")?;
+            let t_ip = if max_any > top_k { Some(self.w.layer(lu, "indexer.proj.weight")?) } else { None };
+            let mq = if use_tp_mqa {
+                self.tp.as_ref().unwrap().layers[l].attn_q.as_ref().unwrap().as_mat()
+            } else if let Some(ref om) = dc.attn_q {
+                om.as_mat()
+            } else {
+                tq_r = self.w.layer(lu, "attn_q.weight")?;
+                Mat::of(&tq_r)
+            };
+            let fuse_ik = t_ik.t.ty != 0;
+            let fuse_ip = t_ip.as_ref().is_some_and(|t| t.t.ty != 0);
+            if fuse_ik && fuse_ip {
+                let mip = Mat::of(t_ip.as_ref().unwrap());
+                mm_group(&mut [(mq, q), (mk, k), (mv, v), (Mat::of(&t_ik), ik), (mip, &mut iw[..n * inh])], x, dm, n);
+            } else if fuse_ik {
+                mm_group(&mut [(mq, q), (mk, k), (mv, v), (Mat::of(&t_ik), ik)], x, dm, n);
+            } else {
+                mm_group(&mut [(mq, q), (mk, k), (mv, v)], x, dm, n);
+            }
+            prof_add(3, t0);
+
+            let t1 = std::time::Instant::now();
+            if !fuse_ik {
+                mm_any(&t_ik, x, ik, n);
+            }
+            let fa = if use_tp_mqa { &self.fattn } else { &self.fattn_full };
+            let mut ik_n = [0.0f32; 256];
+            for b in 0..n {
+                let pos = positions[b] as usize;
+                let mqa = self.slot_mqa[slot_ids[b]][l].as_mut().expect("slot MQA state");
+                mqa.kv.put_row(0, pos, hd, &k[b * hd..(b + 1) * hd], &v[b * hd..(b + 1) * hd]);
+                layer_norm(&mut ik_n[..idim], &ik[b * idim..(b + 1) * idim], &ikn, &iknb, self.h.ln_eps);
+                mqa.put_idx_k(pos, &ik_n[..idim]);
+                if pos + 1 <= top_k {
+                    fa.run_block(&mqa.kv, &q[b * qd..(b + 1) * qd], qd, 1, positions[b], &mut att[b * qd..(b + 1) * qd], None);
+                } else {
+                    let xl = &mut x_ln[b * dm..(b + 1) * dm];
+                    layer_norm(xl, &x[b * dm..(b + 1) * dm], &iqn, &iqnb, self.h.ln_eps);
+                    let t_iq = self.w.layer(lu, "indexer.attn_q_b.weight")?;
+                    let iqb = &mut iq[b * inh * idim..(b + 1) * inh * idim];
+                    mm_any(&t_iq, xl, iqb, 1);
+                    let iwb = &mut iw[b * inh..(b + 1) * inh];
+                    if !fuse_ip {
+                        mm_any(t_ip.as_ref().unwrap(), &x[b * dm..(b + 1) * dm], iwb, 1);
+                    }
+                    let w_scale = 1.0f32 / ((idim * inh) as f32).sqrt();
+                    let avail = pos + 1;
+                    let mut qi8 = [0i8; 8 * 128];
+                    let mut qs = [0.0f32; 8];
+                    for hi in 0..inh {
+                        qs[hi] = quant8(&iqb[hi * idim..(hi + 1) * idim], &mut qi8[hi * idim..(hi + 1) * idim]);
+                    }
+                    let mut scores: Vec<(f32, usize)> = Vec::with_capacity(avail);
+                    let mut dots = [0i32; 8];
+                    for j in 0..avail {
+                        ix8_dots(&mqa.idx_k[j * idim..(j + 1) * idim], &qi8[..inh * idim], idim, &mut dots[..inh]);
+                        let ks = mqa.idx_ks[j];
+                        let mut scv = 0.0f32;
+                        for hi in 0..inh {
+                            if dots[hi] > 0 {
+                                scv += (dots[hi] as f32 * qs[hi] * iwb[hi] * w_scale) * ks;
+                            }
+                        }
+                        scores.push((scv, j));
+                    }
+                    let cmp = |a: &(f32, usize), b: &(f32, usize)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
+                    scores.select_nth_unstable_by(top_k - 1, cmp);
+                    let mut sel_rows = vec![0u8; avail];
+                    for &(_, p) in &scores[..top_k] {
+                        sel_rows[p] = 1;
+                    }
+                    let sel_nv = [avail as u32];
+                    let sel = Sel { rows: &sel_rows, nv: &sel_nv, stride: avail, kp: 1 };
+                    fa.run_block(&mqa.kv, &q[b * qd..(b + 1) * qd], qd, 1, positions[b], &mut att[b * qd..(b + 1) * qd], Some(&sel));
+                }
+            }
+            prof_add(4, t1);
+
+            let t2 = std::time::Instant::now();
+            if use_tp_mqa {
+                let to = self.tp.as_ref().unwrap().layers[l].attn_output.as_ref().unwrap().as_mat();
+                mm_group(&mut [(to, out)], att, qd, n);
+            } else if let Some(ref om) = self.dense_cache[l].attn_output {
+                mm_group(&mut [(om.as_mat(), out)], att, qd, n);
+            } else {
+                let to = self.w.layer(lu, "attn_output.weight")?;
+                mm_group(&mut [(Mat::of(&to), out)], att, qd, n);
+            }
+            prof_add(3, t2);
+            Ok(())
+        })
     }
 
     fn forward_argmax_impl(&mut self, tokens: &[u32], pos0: u32, all_rows: bool) -> Result<Vec<u32>> {
@@ -3063,18 +4575,23 @@ impl Nemo {
         let picks = if let Some(tp) = self.tp.as_mut()
             && let Some(hh) = &tp.head_half
         {
-            let half = hh.rows;
-            let row_base = (tp.comm.cfg.rank * half) as u32;
-            let mut local_lg = vec![0.0f32; n_rows * half];
-            mm_group(&mut [(hh.as_mat(), &mut local_lg)], x_head, dm, n_rows);
-            let mut local_best = Vec::with_capacity(n_rows);
-            for r in 0..n_rows {
-                let sl = &local_lg[r * half..(r + 1) * half];
-                let bi = crate::ops::argmax(sl) as usize;
-                local_best.push((row_base + bi as u32, sl[bi]));
+            maybe_dump_head_x(x_head, n_rows, dm, tp.comm.cfg.rank);
+            if let Some(ref mut h2s) = tp.head_2s {
+                h2s.eval_tp_argmax(x_head, n_rows, hh, &mut tp.comm)?
+            } else {
+                let half = hh.rows;
+                let row_base = (tp.comm.cfg.rank * half) as u32;
+                let mut local_lg = vec![0.0f32; n_rows * half];
+                mm_group(&mut [(hh.as_mat(), &mut local_lg)], x_head, dm, n_rows);
+                let mut local_best = Vec::with_capacity(n_rows);
+                for r in 0..n_rows {
+                    let sl = &local_lg[r * half..(r + 1) * half];
+                    let bi = crate::ops::argmax(sl) as usize;
+                    local_best.push((row_base + bi as u32, sl[bi]));
+                }
+                let merged = tp.comm.reduce_argmax_rows(&local_best)?;
+                merged.into_iter().map(|(id, _)| id).collect()
             }
-            let merged = tp.comm.reduce_argmax_rows(&local_best)?;
-            merged.into_iter().map(|(id, _)| id).collect()
         } else {
             let head = self.w.head()?;
             let nv = self.h.n_vocab;
@@ -3273,10 +4790,36 @@ impl Nemo {
     fn bucket_moe_routes(&self, r_logits: &[f32], exp_probs_b: &[f32], n: usize) -> Vec<(u32, Vec<(usize, f32)>)> {
         let ne = self.h.n_expert;
         let k_used = self.h.n_used;
+        // Fast zero-overhead stack path for `n == 1` decode (eliminates 512 Vec allocs/layer = 14,336 allocs/tok!).
+        if n == 1 && ne <= 512 {
+            let mut scored = [(0.0f32, 0.0f32, 0u32); 512];
+            for e in 0..ne {
+                let p = sigmoid(r_logits[e]);
+                let sel = (if self.h.bias_on_logits { r_logits[e] } else { p }) + exp_probs_b[e];
+                scored[e] = (sel, p, e as u32);
+            }
+            let sl = &mut scored[..ne];
+            let cmp = |a: &(f32, f32, u32), b: &(f32, f32, u32)| b.0.total_cmp(&a.0).then(a.2.cmp(&b.2));
+            sl.select_nth_unstable_by(k_used - 1, cmp);
+            let top = &mut sl[..k_used];
+            top.sort_by(cmp);
+            let sum_p: f32 = if self.h.w_norm {
+                top.iter().map(|x| x.1).sum::<f32>().max(1e-20)
+            } else {
+                1.0
+            };
+            let mut active = Vec::with_capacity(k_used);
+            for &(_, p, e) in top.iter() {
+                let wt = (p / sum_p) * self.h.w_scale;
+                active.push((e, vec![(0usize, wt)]));
+            }
+            return active;
+        }
         let mut by_exp: Vec<Vec<(usize, f32)>> = vec![Vec::new(); ne];
+        let mut scored: Vec<(f32, f32, usize)> = Vec::with_capacity(ne);
         for t in 0..n {
             let lr = &r_logits[t * ne..(t + 1) * ne];
-            let mut scored: Vec<(f32, f32, usize)> = Vec::with_capacity(ne);
+            scored.clear();
             for e in 0..ne {
                 let p = sigmoid(lr[e]);
                 let sel = (if self.h.bias_on_logits { lr[e] } else { p }) + exp_probs_b[e];
@@ -3331,29 +4874,71 @@ impl Nemo {
         };
         let mut r_logits = vec![0.0f32; n * ne];
         let mut latent_in = vec![0.0f32; n * lat];
-        let prefetched = if is_recr {
-            self.run_gdp_local_with_overlap(l, cur, n, upd, Some((shortcut, &mut r_logits, &mut latent_in)))?
+        let (prefetched, mut out_pending) = if is_recr {
+            self.run_gdp_local_with_overlap(l, cur, n, upd, Some((shortcut, &mut r_logits, &mut latent_in)), true)?
         } else {
-            self.run_mqa_local_with_overlap(l, cur, pos0, n, upd, Some((shortcut, &mut r_logits, &mut latent_in)))?
+            self.run_mqa_local_with_overlap(l, cur, pos0, n, upd, Some((shortcut, &mut r_logits, &mut latent_in)), true)?
         };
-        let t_ar = std::time::Instant::now();
-        let pending_mix = self.tp.as_mut().unwrap().comm.all_reduce_start(upd)?;
-        prof_add(if is_recr { 1 } else { 3 }, t_ar);
 
-        let active = if prefetched {
+        let mut active = if prefetched {
             let t_rk = std::time::Instant::now();
             let act = self.bucket_moe_routes(&r_logits, &exp_b, n);
             prof_add(6, t_rk);
             act
         } else {
+            if out_pending {
+                self.finish_deferred_attn_output(l, is_recr, n, upd)?;
+                out_pending = false;
+            }
             let (li, act) = self.run_moe_route_and_ldown(lu, shortcut, &exp_b, n)?;
             latent_in = li;
             act
         };
 
-        let t_arf = std::time::Instant::now();
-        self.tp.as_mut().unwrap().comm.all_reduce_finish(pending_mix, upd)?;
-        prof_add(if is_recr { 1 } else { 3 }, t_arf);
+        // Hide NPU `attn_output` behind ~20% of routed experts, then finish `attn_output` and hide
+        // the mixer RDMA `all_reduce` (`pending_mix`) behind the remaining ~80% of routed experts!
+        let mut latent_out = if out_pending && active.len() >= 16 {
+            let prep = self.prepare_moe_experts(lu, &latent_in, &mut active, n);
+            let mut part_a = Vec::with_capacity(active.len().div_ceil(5));
+            let mut part_b = Vec::with_capacity(active.len());
+            for (i, item) in active.into_iter().enumerate() {
+                if i % 5 == 0 {
+                    part_a.push(item);
+                } else {
+                    part_b.push(item);
+                }
+            }
+            let mut lo = vec![0.0f32; n * lat];
+            self.run_moe_experts_slice(lu, group, &latent_in, &part_a, n, &prep, &mut lo);
+            self.finish_deferred_attn_output(l, is_recr, n, upd)?;
+            let t_ar = std::time::Instant::now();
+            let pending_mix = self.tp.as_mut().unwrap().comm.all_reduce_start(upd)?;
+            prof_add(if is_recr { 1 } else { 3 }, t_ar);
+            self.run_moe_experts_slice(lu, group, &latent_in, &part_b, n, &prep, &mut lo);
+            self.maybe_promote_experts(lu, &part_a, n);
+            self.maybe_promote_experts(lu, &part_b, n);
+            let t_arf = std::time::Instant::now();
+            self.tp.as_mut().unwrap().comm.all_reduce_finish(pending_mix, upd)?;
+            prof_add(if is_recr { 1 } else { 3 }, t_arf);
+            lo
+        } else {
+            if out_pending {
+                self.finish_deferred_attn_output(l, is_recr, n, upd)?;
+            }
+            let t_ar = std::time::Instant::now();
+            let pending_mix = self.tp.as_mut().unwrap().comm.all_reduce_start(upd)?;
+            prof_add(if is_recr { 1 } else { 3 }, t_ar);
+            let lo = self.run_moe_experts_only(lu, group, &latent_in, active, n)?;
+            let t_arf = std::time::Instant::now();
+            self.tp.as_mut().unwrap().comm.all_reduce_finish(pending_mix, upd)?;
+            prof_add(if is_recr { 1 } else { 3 }, t_arf);
+            lo
+        };
+
+        // Immediately kick off the 1.5 MiB `latent_out` all-reduce asynchronously behind hc_write/hc_read + shared expert!
+        let t_lat_s = std::time::Instant::now();
+        let pending_lat = self.tp.as_mut().unwrap().comm.all_reduce_start(&latent_out)?;
+        prof_add(6, t_lat_s);
 
         let t_hc2 = std::time::Instant::now();
         hc_write(streams, &self.layers[l].hc_attn_mix, &self.layers[l].hc_attn_write, upd, dm, n);
@@ -3361,21 +4946,87 @@ impl Nemo {
         hc_read(streams, &self.layers[l].hc_ffn_read, ffn_norm, self.h.rms_eps, dm, n, cur);
         prof_add(0, t_hc2);
 
+        let t_sh = std::time::Instant::now();
         let d_ff_exp_full = self.h.ff_exp_len[l];
-        let mut sh_h = vec![0.0f32; n * d_ff_exp_full];
-        let npu_started = if let Some(ref om) = self.dense_cache[l].ffn_up_shexp {
-            // SAFETY: `sh_h` stays alive until `run_moe_finish_npu_shared` calls `npu::finish()`.
-            unsafe { crate::npu::apply_begin(&mut [(om.as_mat(), &mut sh_h)], cur, n) }
-        } else {
-            let t_su = self.w.layer(lu, "ffn_up_shexp.weight")?;
-            unsafe { crate::npu::apply_begin(&mut [(Mat::of(&t_su), &mut sh_h)], cur, n) }
-        };
-        let mut latent_out = self.run_moe_experts_only(lu, group, &latent_in, active, n)?;
-        if npu_started {
-            self.run_moe_finish_npu_shared(lu, cur, &mut sh_h, &mut latent_out, &r_norm, n, upd)?;
-        } else {
-            self.run_moe_shared_and_up(lu, cur, &mut latent_out, &r_norm, n, upd)?;
-        }
+        TL_MOE_SCRATCH.with(|cell| -> Result<()> {
+            let mut sc = cell.borrow_mut();
+            ensure_f32(&mut sc.sh_h, n * d_ff_exp_full);
+            ensure_f32(&mut sc.routed_up, n * dm);
+            let MoeScratch { sh_h, routed_up, .. } = &mut *sc;
+            let sh_h = &mut sh_h[..n * d_ff_exp_full];
+            let routed_up = &mut routed_up[..n * dm];
+
+            // Shared expert up (overlapped with in-flight `pending_lat` RDMA + NPU/CPU split!)
+            if let Some(ref om) = self.dense_cache[l].ffn_up_shexp {
+                mm_group(&mut [(om.as_mat(), sh_h)], cur, dm, n);
+            } else {
+                let t_su = self.w.layer(lu, "ffn_up_shexp.weight")?;
+                mm_group(&mut [(Mat::of(&t_su), sh_h)], cur, dm, n);
+            }
+            clamped_relu2_inplace(sh_h, self.h.relu_clamp);
+
+            // Launch `ffn_down_shexp` asynchronously on NPU while finishing `pending_lat` + `rms_norm` + CPU `ffn_latent_up`!
+            let dn_npu = if let Some(ref om) = self.dense_cache[l].ffn_down_shexp {
+                // SAFETY: `sh_h` and `upd` stay alive until `npu::finish()` below.
+                unsafe { crate::npu::apply_begin(&mut [(om.as_mat(), upd)], sh_h, n) }
+            } else {
+                let t_sd = self.w.layer(lu, "ffn_down_shexp.weight")?;
+                unsafe { crate::npu::apply_begin(&mut [(Mat::of(&t_sd), upd)], sh_h, n) }
+            };
+
+            self.tp.as_mut().unwrap().comm.all_reduce_finish(pending_lat, &mut latent_out)?;
+            let eps = self.h.rms_eps;
+            if n >= 8 {
+                let lp = SyncPtr::new(&mut latent_out);
+                each(n, &|t| {
+                    // SAFETY: disjoint `[t * lat .. (t + 1) * lat]`.
+                    rms_norm_inplace(unsafe { lp.slice(t * lat, lat) }, &r_norm, eps);
+                });
+            } else {
+                for t in 0..n {
+                    rms_norm_inplace(&mut latent_out[t * lat..(t + 1) * lat], &r_norm, eps);
+                }
+            }
+
+            let overlap_lup = dn_npu && crate::switches::get("TORC_NPU_OVERLAP_LUP").is_none_or(|v| v != "0");
+            if overlap_lup {
+                if let Some(ref om) = self.dense_cache[l].ffn_latent_up {
+                    mm_group_cpu(&mut [(om.as_mat(), routed_up)], &latent_out, lat, n);
+                } else {
+                    let t_lup = self.w.layer(lu, "ffn_latent_up.weight")?;
+                    mm_group_cpu(&mut [(Mat::of(&t_lup), routed_up)], &latent_out, lat, n);
+                }
+            }
+            let dn_ok = if dn_npu { crate::npu::finish() } else { false };
+            if !dn_ok {
+                if let Some(ref om) = self.dense_cache[l].ffn_down_shexp {
+                    mm_group(&mut [(om.as_mat(), upd)], sh_h, d_ff_exp_full, n);
+                } else {
+                    let t_sd = self.w.layer(lu, "ffn_down_shexp.weight")?;
+                    mm_group(&mut [(Mat::of(&t_sd), upd)], sh_h, d_ff_exp_full, n);
+                }
+            }
+            if !overlap_lup {
+                if let Some(ref om) = self.dense_cache[l].ffn_latent_up {
+                    mm_group(&mut [(om.as_mat(), routed_up)], &latent_out, lat, n);
+                } else {
+                    let t_lup = self.w.layer(lu, "ffn_latent_up.weight")?;
+                    mm_group(&mut [(Mat::of(&t_lup), routed_up)], &latent_out, lat, n);
+                }
+            }
+            let op = SyncPtr::new(upd);
+            let rp = &*routed_up;
+            each(n, &|t| {
+                // SAFETY: disjoint `[t * dm .. (t + 1) * dm]`.
+                let dst = unsafe { op.slice(t * dm, dm) };
+                let src = &rp[t * dm..(t + 1) * dm];
+                for i in 0..dm {
+                    dst[i] += src[i];
+                }
+            });
+            Ok(())
+        })?;
+        prof_add(6, t_sh);
         Ok(())
     }
 
@@ -3389,14 +5040,64 @@ impl Nemo {
         Ok(())
     }
 
+    fn finish_deferred_attn_output(&mut self, l: usize, is_recr: bool, n: usize, upd: &mut [f32]) -> Result<()> {
+        let lu = l as u32;
+        let t_fin = std::time::Instant::now();
+        let ok = crate::npu::finish();
+        prof_add(if is_recr { 1 } else { 3 }, t_fin);
+        if ok {
+            return Ok(());
+        }
+        let t_fb = std::time::Instant::now();
+        let sharded = self.tp_mixer_sharded(l);
+        if is_recr {
+            let ng = if sharded { self.h.ssm_n_group / 2 } else { self.h.ssm_n_group };
+            let d_g = ng * self.h.ssm_v_dim;
+            let mut rec_tmp = Vec::new();
+            TL_GDP_SCRATCH.with(|cell| {
+                let sc = cell.borrow();
+                rec_tmp.extend_from_slice(&sc.rec_out[..n * d_g]);
+            });
+            if sharded {
+                let to = self.tp.as_ref().unwrap().layers[l].attn_output.as_ref().unwrap().as_mat();
+                mm_group(&mut [(to, upd)], &rec_tmp, d_g, n);
+            } else if let Some(ref om) = self.dense_cache[l].attn_output {
+                mm_group(&mut [(om.as_mat(), upd)], &rec_tmp, d_g, n);
+            } else {
+                let to = self.w.layer(lu, "attn_output.weight")?;
+                mm_group(&mut [(Mat::of(&to), upd)], &rec_tmp, d_g, n);
+            }
+        } else {
+            let nh = if sharded { self.h.n_head / 2 } else { self.h.n_head };
+            let qd = nh * self.h.head_dim;
+            let mut att_tmp = Vec::new();
+            TL_MQA_SCRATCH.with(|cell| {
+                let sc = cell.borrow();
+                att_tmp.extend_from_slice(&sc.att[..n * qd]);
+            });
+            if sharded {
+                let to = self.tp.as_ref().unwrap().layers[l].attn_output.as_ref().unwrap().as_mat();
+                mm_group(&mut [(to, upd)], &att_tmp, qd, n);
+            } else if let Some(ref om) = self.dense_cache[l].attn_output.as_ref().or(self.dense_cache[l].mtp_output.as_ref()) {
+                mm_group(&mut [(om.as_mat(), upd)], &att_tmp, qd, n);
+            } else {
+                let to = self.w.layer(lu, "attn_output.weight")?;
+                mm_group(&mut [(Mat::of(&to), upd)], &att_tmp, qd, n);
+            }
+        }
+        prof_add(if is_recr { 1 } else { 3 }, t_fb);
+        Ok(())
+    }
+
     fn run_gdp_local(&mut self, l: usize, x: &[f32], n: usize, out: &mut [f32]) -> Result<()> {
-        let _ = self.run_gdp_local_with_overlap(l, x, n, out, None)?;
+        let _ = self.run_gdp_local_with_overlap(l, x, n, out, None, false)?;
         Ok(())
     }
 
     /// GDP mixer pass using reusable hugepage scratch buffers.
-    /// On prefill (`n >= 32` + NPU), overlaps `attn_gate` (and optionally MoE `[ffn_gate_inp, ffn_latent_down]`
-    /// in a single 2-group NPU graph!) completely behind CPU `conv1d + gdp_rec`.
+    /// On prefill (`n >= 128` + NPU + `TORC_NPU_PIPE`), overlaps Half-Block B input projections behind
+    /// Half-Block A `conv1d+rec`, then overlaps `[attn_gate]` (+ optional MoE `[ffn_gate_inp, ffn_latent_down]`)
+    /// behind Half-Block B `conv1d+rec`, and optionally leaves `attn_output` in flight on NPU!
     fn run_gdp_local_with_overlap(
         &mut self,
         l: usize,
@@ -3404,7 +5105,8 @@ impl Nemo {
         n: usize,
         out: &mut [f32],
         mut moe_overlap: Option<(&[f32], &mut [f32], &mut [f32])>,
-    ) -> Result<bool> {
+        defer_out_finish: bool,
+    ) -> Result<(bool, bool)> {
         let lu = l as u32;
         let sharded = self.tp_mixer_sharded(l);
         let dm = self.h.d_model;
@@ -3441,20 +5143,180 @@ impl Nemo {
             let rec_out = &mut rec_out[..n * d_g];
 
             let npu_overlap = n >= 32 && crate::npu::usable();
-            let t0 = std::time::Instant::now();
-            let mut gate_pending = false;
-            let mut moe_pending = false;
+            let verifying = self.gdp[l].as_ref().is_some_and(|s| s.verifying);
+            let use_pipe = npu_overlap
+                && !verifying
+                && n >= 128
+                && crate::switches::get("TORC_NPU_PIPE").is_none_or(|v| v != "0");
 
-            if sharded {
+            let (mut tq_r, mut tk_r, mut tv_r, mut tg_r, mut tbeta_r, mut talpha_r) =
+                (None, None, None, None, None, None);
+            let (mq, mk, mv, mg, mb, ma, has_npu_ba) = if sharded {
                 let tl = &self.tp.as_ref().unwrap().layers[l];
-                let mq = tl.attn_q.as_ref().unwrap().as_mat();
-                let mk = tl.attn_k.as_ref().unwrap().as_mat();
-                let mv = tl.attn_v.as_ref().unwrap().as_mat();
-                let mg = tl.attn_gate.as_ref().unwrap().as_mat();
                 let mb = tl.ssm_beta.as_ref().unwrap().as_mat();
                 let ma = tl.ssm_alpha.as_ref().unwrap().as_mat();
-                if npu_overlap && mb.ty != 0 && ma.ty != 0 {
-                    // Run 5 input projections first, then launch async `[attn_gate]` (+ optional MoE router/ldown) while CPU runs conv+rec!
+                let ok = mb.ty != 0 && ma.ty != 0;
+                (
+                    tl.attn_q.as_ref().unwrap().as_mat(),
+                    tl.attn_k.as_ref().unwrap().as_mat(),
+                    tl.attn_v.as_ref().unwrap().as_mat(),
+                    tl.attn_gate.as_ref().unwrap().as_mat(),
+                    mb,
+                    ma,
+                    ok,
+                )
+            } else {
+                let dc = &self.dense_cache[l];
+                let mq = if let Some(ref om) = dc.attn_q { om.as_mat() } else { tq_r = Some(self.w.layer(lu, "attn_q.weight")?); Mat::of(tq_r.as_ref().unwrap()) };
+                let mk = if let Some(ref om) = dc.attn_k { om.as_mat() } else { tk_r = Some(self.w.layer(lu, "attn_k.weight")?); Mat::of(tk_r.as_ref().unwrap()) };
+                let mv = if let Some(ref om) = dc.attn_v { om.as_mat() } else { tv_r = Some(self.w.layer(lu, "attn_v.weight")?); Mat::of(tv_r.as_ref().unwrap()) };
+                let mg = if let Some(ref om) = dc.attn_gate { om.as_mat() } else { tg_r = Some(self.w.layer(lu, "attn_gate.weight")?); Mat::of(tg_r.as_ref().unwrap()) };
+                tbeta_r = Some(self.w.layer(lu, "ssm_beta.weight")?);
+                talpha_r = Some(self.w.layer(lu, "ssm_alpha.weight")?);
+                let tb = tbeta_r.as_ref().unwrap();
+                let ta = talpha_r.as_ref().unwrap();
+                let ok = tb.t.ty != 0 && ta.t.ty != 0;
+                (mq, mk, mv, mg, Mat::of(tb), Mat::of(ta), ok)
+            };
+
+            let mut gate_pending = false;
+            let mut moe_pending = false;
+            let ssm_norm_vec;
+            let ssm_norm: &[f32];
+            let q_scale = 1.0f32 / (d as f32).sqrt();
+
+            if use_pipe && has_npu_ba {
+                let m = n / 2;
+                let nm = n - m;
+                let br = ng * r;
+                let t0 = std::time::Instant::now();
+                mm_group(
+                    &mut [
+                        (mq, &mut q_buf[..m * d_q]),
+                        (mk, &mut k_buf[..m * d_k]),
+                        (mv, &mut v_buf[..m * d_v]),
+                        (mb, &mut beta[..m * br]),
+                        (ma, &mut g_val[..m * ng]),
+                    ],
+                    &x[..m * dm],
+                    dm,
+                    m,
+                );
+                prof_add(1, t0);
+
+                // Stage 2: Half-Block B input projections on NPU || Half-Block A pack+conv1d+rec on CPU.
+                // SAFETY: Block B slices remain live & untouched until `npu::finish()`.
+                let b_pending = unsafe {
+                    crate::npu::apply_begin(
+                        &mut [
+                            (mq, &mut q_buf[m * d_q..]),
+                            (mk, &mut k_buf[m * d_k..]),
+                            (mv, &mut v_buf[m * d_v..]),
+                            (mb, &mut beta[m * br..]),
+                            (ma, &mut g_val[m * ng..]),
+                        ],
+                        &x[m * dm..],
+                        nm,
+                    )
+                };
+                let t1a = std::time::Instant::now();
+                {
+                    let MixerWeights::Gdp { conv1d, a, dt_bias, ssm_norm: sn } = &self.layers[l].mixer else { unreachable!() };
+                    ssm_norm = sn;
+                    let decay_min = self.h.ssm_decay_min;
+                    prepare_gdp_range(
+                        &q_buf[..m * d_q], &k_buf[..m * d_k], &v_buf[..m * d_v],
+                        &mut qkv[..m * ch], &mut beta[..m * br], &mut g_val[..m * ng],
+                        a, dt_bias, decay_min, d_q, d_k, d_v, ng, r, ch, m,
+                    );
+                    let state = self.gdp[l].as_mut().expect("GDP state");
+                    run_conv1d_silu(&mut state.conv, &qkv[..m * ch], conv1d, ch, m, &mut mixed[..m * ch]);
+                    run_gdp_rec(
+                        &mut state.ssm, None, &mut mixed[..m * ch], &beta[..m * br], &g_val[..m * ng],
+                        ng, d, v, r, ch, m, q_scale, &mut rec_out[..m * d_g],
+                    );
+                }
+                let _ = ssm_norm;
+                prof_add(2, t1a);
+
+                let b_ok = if b_pending {
+                    let tf = std::time::Instant::now();
+                    let ok = crate::npu::finish();
+                    prof_add(1, tf);
+                    ok
+                } else {
+                    false
+                };
+                if !b_ok {
+                    let tfb = std::time::Instant::now();
+                    mm_group(
+                        &mut [
+                            (mq, &mut q_buf[m * d_q..]),
+                            (mk, &mut k_buf[m * d_k..]),
+                            (mv, &mut v_buf[m * d_v..]),
+                            (mb, &mut beta[m * br..]),
+                            (ma, &mut g_val[m * ng..]),
+                        ],
+                        &x[m * dm..],
+                        dm,
+                        nm,
+                    );
+                    prof_add(1, tfb);
+                }
+
+                // Stage 3: Full `[attn_gate]` (+ optional MoE router/ldown) on NPU || Half-Block B pack+conv1d+rec on CPU!
+                if let Some((shortcut, ref mut r_logits, ref mut latent_in)) = moe_overlap {
+                    let t_gate = self.w.layer(lu, "ffn_gate_inp.weight")?;
+                    let t_ldown_r;
+                    let m_ldown = if let Some(ref om) = self.dense_cache[l].ffn_latent_down {
+                        om.as_mat()
+                    } else {
+                        t_ldown_r = self.w.layer(lu, "ffn_latent_down.weight")?;
+                        Mat::of(&t_ldown_r)
+                    };
+                    if t_gate.t.ty != 0 {
+                        let mut g0 = [(mg, &mut gate_buf[..])];
+                        let mut g1 = [(Mat::of(&t_gate), &mut r_logits[..]), (m_ldown, &mut latent_in[..])];
+                        // SAFETY: `gate_buf`, `r_logits`, `latent_in` stay live and untouched until `npu::finish()` below.
+                        if unsafe { crate::npu::apply_begin_groups(&mut [(x, &mut g0), (shortcut, &mut g1)], n) } {
+                            gate_pending = true;
+                            moe_pending = true;
+                        }
+                    }
+                }
+                if !gate_pending
+                    && unsafe { crate::npu::apply_begin(&mut [(mg, gate_buf)], x, n) }
+                {
+                    gate_pending = true;
+                }
+
+                let t1b_pipe = std::time::Instant::now();
+                {
+                    let MixerWeights::Gdp { conv1d, a, dt_bias, ssm_norm: sn } = &self.layers[l].mixer else { unreachable!() };
+                    ssm_norm_vec = sn;
+                    let decay_min = self.h.ssm_decay_min;
+                    prepare_gdp_range(
+                        &q_buf[m * d_q..], &k_buf[m * d_k..], &v_buf[m * d_v..],
+                        &mut qkv[m * ch..], &mut beta[m * br..], &mut g_val[m * ng..],
+                        a, dt_bias, decay_min, d_q, d_k, d_v, ng, r, ch, nm,
+                    );
+                    let state = self.gdp[l].as_mut().expect("GDP state");
+                    run_conv1d_silu(&mut state.conv, &qkv[m * ch..], conv1d, ch, nm, &mut mixed[m * ch..]);
+                    run_gdp_rec(
+                        &mut state.ssm, None, &mut mixed[m * ch..], &beta[m * br..], &g_val[m * ng..],
+                        ng, d, v, r, ch, nm, q_scale, &mut rec_out[m * d_g..],
+                    );
+                }
+                prof_add(2, t1b_pipe);
+
+                if !gate_pending {
+                    let tfg = std::time::Instant::now();
+                    mm_group(&mut [(mg, gate_buf)], x, dm, n);
+                    prof_add(1, tfg);
+                }
+            } else {
+                let t0 = std::time::Instant::now();
+                if npu_overlap && has_npu_ba {
                     mm_group(&mut [(mq, q_buf), (mk, k_buf), (mv, v_buf), (mb, beta), (ma, g_val)], x, dm, n);
                     if let Some((shortcut, ref mut r_logits, ref mut latent_in)) = moe_overlap {
                         let t_gate = self.w.layer(lu, "ffn_gate_inp.weight")?;
@@ -3468,7 +5330,6 @@ impl Nemo {
                         if t_gate.t.ty != 0 {
                             let mut g0 = [(mg, &mut gate_buf[..])];
                             let mut g1 = [(Mat::of(&t_gate), &mut r_logits[..]), (m_ldown, &mut latent_in[..])];
-                            // SAFETY: `gate_buf`, `r_logits`, `latent_in` stay live and untouched until `npu::finish()` below.
                             if unsafe { crate::npu::apply_begin_groups(&mut [(x, &mut g0), (shortcut, &mut g1)], n) } {
                                 gate_pending = true;
                                 moe_pending = true;
@@ -3476,128 +5337,57 @@ impl Nemo {
                         }
                     }
                     if !gate_pending {
-                        // SAFETY: `gate_buf` stays live and untouched until `npu::finish()` below.
                         if unsafe { crate::npu::apply_begin(&mut [(mg, gate_buf)], x, n) } {
                             gate_pending = true;
                         } else {
                             mm_group(&mut [(mg, gate_buf)], x, dm, n);
                         }
                     }
-                } else if mb.ty != 0 && ma.ty != 0 {
+                } else if has_npu_ba {
                     mm_group(&mut [(mq, q_buf), (mk, k_buf), (mv, v_buf), (mg, gate_buf), (mb, beta), (ma, g_val)], x, dm, n);
-                } else {
+                } else if sharded {
                     mm_group(&mut [(mq, q_buf), (mk, k_buf), (mv, v_buf), (mg, gate_buf)], x, dm, n);
                     mm_owned_mat(&mb, x, beta, n);
                     mm_owned_mat(&ma, x, g_val, n);
-                }
-            } else {
-                let dc = &self.dense_cache[l];
-                let (tq_r, tk_r, tv_r, tg_r);
-                let mq = if let Some(ref om) = dc.attn_q { om.as_mat() } else { tq_r = self.w.layer(lu, "attn_q.weight")?; Mat::of(&tq_r) };
-                let mk = if let Some(ref om) = dc.attn_k { om.as_mat() } else { tk_r = self.w.layer(lu, "attn_k.weight")?; Mat::of(&tk_r) };
-                let mv = if let Some(ref om) = dc.attn_v { om.as_mat() } else { tv_r = self.w.layer(lu, "attn_v.weight")?; Mat::of(&tv_r) };
-                let mg = if let Some(ref om) = dc.attn_gate { om.as_mat() } else { tg_r = self.w.layer(lu, "attn_gate.weight")?; Mat::of(&tg_r) };
-                let t_beta = self.w.layer(lu, "ssm_beta.weight")?;
-                let t_alpha = self.w.layer(lu, "ssm_alpha.weight")?;
-                if npu_overlap && t_beta.t.ty != 0 && t_alpha.t.ty != 0 {
-                    mm_group(
-                        &mut [(mq, q_buf), (mk, k_buf), (mv, v_buf), (Mat::of(&t_beta), beta), (Mat::of(&t_alpha), g_val)],
-                        x,
-                        dm,
-                        n,
-                    );
-                    if unsafe { crate::npu::apply_begin(&mut [(mg, gate_buf)], x, n) } {
-                        gate_pending = true;
-                    } else {
-                        mm_group(&mut [(mg, gate_buf)], x, dm, n);
-                    }
-                } else if t_beta.t.ty != 0 && t_alpha.t.ty != 0 {
-                    mm_group(
-                        &mut [
-                            (mq, q_buf),
-                            (mk, k_buf),
-                            (mv, v_buf),
-                            (mg, gate_buf),
-                            (Mat::of(&t_beta), beta),
-                            (Mat::of(&t_alpha), g_val),
-                        ],
-                        x,
-                        dm,
-                        n,
-                    );
                 } else {
                     mm_group(&mut [(mq, q_buf), (mk, k_buf), (mv, v_buf), (mg, gate_buf)], x, dm, n);
-                    mm_any(&t_beta, x, beta, n);
-                    mm_any(&t_alpha, x, g_val, n);
+                    mm_any(tbeta_r.as_ref().unwrap(), x, beta, n);
+                    mm_any(talpha_r.as_ref().unwrap(), x, g_val, n);
                 }
-            }
-            prof_add(1, t0);
+                prof_add(1, t0);
 
-            let t1 = std::time::Instant::now();
-            // Pack `[q | k | v]` per token into contiguous `qkv[n * ch]` across all 8 cores!
-            let qkv_p = SyncPtr::new(qkv);
-            let q_ref = &*q_buf;
-            let k_ref = &*k_buf;
-            let v_ref = &*v_buf;
-            if n >= 8 {
-                each(n, &|t| {
-                    // SAFETY: each token `t` owns disjoint `[t*ch .. (t+1)*ch]`.
-                    let row = unsafe { qkv_p.slice(t * ch, ch) };
-                    row[..d_q].copy_from_slice(&q_ref[t * d_q..(t + 1) * d_q]);
-                    row[d_q..d_q + d_k].copy_from_slice(&k_ref[t * d_k..(t + 1) * d_k]);
-                    row[d_q + d_k..].copy_from_slice(&v_ref[t * d_v..(t + 1) * d_v]);
-                });
-            } else {
-                for t in 0..n {
-                    let row = &mut qkv[t * ch..(t + 1) * ch];
-                    row[..d_q].copy_from_slice(&q_buf[t * d_q..(t + 1) * d_q]);
-                    row[d_q..d_q + d_k].copy_from_slice(&k_buf[t * d_k..(t + 1) * d_k]);
-                    row[d_q + d_k..].copy_from_slice(&v_buf[t * d_v..(t + 1) * d_v]);
+                let t1 = std::time::Instant::now();
+                let MixerWeights::Gdp { conv1d, a, dt_bias, ssm_norm: sn } = &self.layers[l].mixer else { unreachable!() };
+                ssm_norm_vec = sn;
+                let decay_min = self.h.ssm_decay_min;
+                prepare_gdp_range(q_buf, k_buf, v_buf, qkv, beta, g_val, a, dt_bias, decay_min, d_q, d_k, d_v, ng, r, ch, n);
+                let state = self.gdp[l].as_mut().expect("GDP state");
+                let save_ssm = state.verifying;
+                if save_ssm {
+                    state.base_conv.copy_from_slice(&state.conv);
+                    state.log_n = n;
+                    state.log_qkv = qkv.to_vec();
+                    state.log_beta = beta.to_vec();
+                    state.log_g = g_val.to_vec();
                 }
+                run_conv1d_silu(&mut state.conv, qkv, conv1d, ch, n, mixed);
+                run_gdp_rec(
+                    &mut state.ssm,
+                    if save_ssm { Some(&mut state.base_ssm) } else { None },
+                    mixed,
+                    beta,
+                    g_val,
+                    ng,
+                    d,
+                    v,
+                    r,
+                    ch,
+                    n,
+                    q_scale,
+                    rec_out,
+                );
+                prof_add(2, t1);
             }
-            for b in beta.iter_mut() {
-                *b = sigmoid(*b);
-            }
-            let MixerWeights::Gdp { conv1d, a, dt_bias, ssm_norm } = &self.layers[l].mixer else { unreachable!() };
-            let decay_min = self.h.ssm_decay_min;
-            for t in 0..n {
-                let gr = &mut g_val[t * ng..(t + 1) * ng];
-                for hi in 0..ng {
-                    let mut gv = softplus(gr[hi] + dt_bias[hi]) * a[hi];
-                    if decay_min < 0.0 {
-                        gv = gv.clamp(decay_min, 0.0);
-                    }
-                    gr[hi] = gv;
-                }
-            }
-            let state = self.gdp[l].as_mut().expect("GDP state");
-            let save_ssm = state.verifying;
-            if save_ssm {
-                state.base_conv.copy_from_slice(&state.conv);
-                state.log_n = n;
-                state.log_qkv = qkv.to_vec();
-                state.log_beta = beta.to_vec();
-                state.log_g = g_val.to_vec();
-            }
-            run_conv1d_silu(&mut state.conv, qkv, conv1d, ch, n, mixed);
-
-            let q_scale = 1.0f32 / (d as f32).sqrt();
-            run_gdp_rec(
-                &mut state.ssm,
-                if save_ssm { Some(&mut state.base_ssm) } else { None },
-                mixed,
-                beta,
-                g_val,
-                ng,
-                d,
-                v,
-                r,
-                ch,
-                n,
-                q_scale,
-                rec_out,
-            );
-            prof_add(2, t1);
 
             let mut moe_done = false;
             if gate_pending {
@@ -3608,15 +5398,7 @@ impl Nemo {
                     moe_done = moe_pending;
                 } else {
                     let t_fb = std::time::Instant::now();
-                    if sharded {
-                        let mg = self.tp.as_ref().unwrap().layers[l].attn_gate.as_ref().unwrap().as_mat();
-                        mm_group(&mut [(mg, gate_buf)], x, dm, n);
-                    } else if let Some(ref om) = self.dense_cache[l].attn_gate {
-                        mm_group(&mut [(om.as_mat(), gate_buf)], x, dm, n);
-                    } else {
-                        let tg = self.w.layer(lu, "attn_gate.weight")?;
-                        mm_group(&mut [(Mat::of(&tg), gate_buf)], x, dm, n);
-                    }
+                    mm_group(&mut [(mg, gate_buf)], x, dm, n);
                     prof_add(1, t_fb);
                 }
             }
@@ -3638,7 +5420,7 @@ impl Nemo {
                         ss += (val * val) as f64;
                     }
                     let inv = 1.0f32 / ((ss / v as f64) as f32 + eps).sqrt();
-                    let wn = &ssm_norm[hi * v..(hi + 1) * v];
+                    let wn = &ssm_norm_vec[hi * v..(hi + 1) * v];
                     for j in 0..v {
                         hr[j] = hr[j] * inv * wn[j];
                     }
@@ -3646,19 +5428,27 @@ impl Nemo {
             });
             prof_add(2, t1b);
 
-            let t2 = std::time::Instant::now();
-            if sharded {
-                let tp = self.tp.as_ref().unwrap();
-                let to = tp.layers[l].attn_output.as_ref().unwrap().as_mat();
-                mm_group(&mut [(to, out)], rec_out, d_g, n);
+            let to_r;
+            let to = if sharded {
+                self.tp.as_ref().unwrap().layers[l].attn_output.as_ref().unwrap().as_mat()
             } else if let Some(ref om) = self.dense_cache[l].attn_output {
-                mm_group(&mut [(om.as_mat(), out)], rec_out, d_g, n);
+                om.as_mat()
             } else {
-                let to = self.w.layer(lu, "attn_output.weight")?;
-                mm_group(&mut [(Mat::of(&to), out)], rec_out, d_g, n);
+                to_r = self.w.layer(lu, "attn_output.weight")?;
+                Mat::of(&to_r)
+            };
+            let out_pending = if defer_out_finish && n >= 32 && crate::npu::usable() {
+                // SAFETY: `rec_out` (`TL_GDP_SCRATCH`) and `out` remain live and untouched until `finish_deferred_attn_output()`.
+                unsafe { crate::npu::apply_begin(&mut [(to, out)], rec_out, n) }
+            } else {
+                false
+            };
+            if !out_pending {
+                let t2 = std::time::Instant::now();
+                mm_group(&mut [(to, out)], rec_out, d_g, n);
+                prof_add(1, t2);
             }
-            prof_add(1, t2);
-            Ok(moe_done)
+            Ok((moe_done, out_pending))
         })
     }
 
@@ -3673,7 +5463,7 @@ impl Nemo {
     }
 
     fn run_mqa_local(&mut self, l: usize, x: &[f32], pos0: u32, n: usize, out: &mut [f32]) -> Result<()> {
-        let _ = self.run_mqa_local_with_overlap(l, x, pos0, n, out, None)?;
+        let _ = self.run_mqa_local_with_overlap(l, x, pos0, n, out, None, false)?;
         Ok(())
     }
 
@@ -3685,7 +5475,8 @@ impl Nemo {
         n: usize,
         out: &mut [f32],
         moe_overlap: Option<(&[f32], &mut [f32], &mut [f32])>,
-    ) -> Result<bool> {
+        defer_out_finish: bool,
+    ) -> Result<(bool, bool)> {
         let lu = l as u32;
         let MixerWeights::Mqa { idx_q_norm, idx_q_norm_b, idx_k_norm, idx_k_norm_b } = &self.layers[l].mixer else {
             unreachable!()
@@ -3693,7 +5484,7 @@ impl Nemo {
         let (iqn, iqnb, ikn, iknb) = (idx_q_norm.clone(), idx_q_norm_b.clone(), idx_k_norm.clone(), idx_k_norm_b.clone());
         let mut mqa = self.mqa[l].take().expect("MQA state");
         let use_tp_mqa = self.tp_mixer_sharded(l);
-        let res = self.run_mqa_impl(lu, x, pos0, n, &iqn, &iqnb, &ikn, &iknb, &mut mqa, out, use_tp_mqa, moe_overlap);
+        let res = self.run_mqa_impl(lu, x, pos0, n, &iqn, &iqnb, &ikn, &iknb, &mut mqa, out, use_tp_mqa, moe_overlap, defer_out_finish);
         self.mqa[l] = Some(mqa);
         res
     }
@@ -3713,7 +5504,8 @@ impl Nemo {
         out: &mut [f32],
         use_tp_mqa: bool,
         mut moe_overlap: Option<(&[f32], &mut [f32], &mut [f32])>,
-    ) -> Result<bool> {
+        defer_out_finish: bool,
+    ) -> Result<(bool, bool)> {
         let dm = self.h.d_model;
         let nh = if use_tp_mqa { self.h.n_head / 2 } else { self.h.n_head };
         let hd = self.h.head_dim;
@@ -3735,7 +5527,7 @@ impl Nemo {
                 ensure_f32(&mut sc.iq, n * inh * idim);
             }
             ensure_f32(&mut sc.att, n * qd);
-            let MqaScratch { q, k, v, ik, iw, att, x_ln, iq } = &mut *sc;
+            let MqaScratch { q, k, v, ik, iw, att, x_ln, iq, sel_rows, sel_nv } = &mut *sc;
             let q = &mut q[..n * qd];
             let k = &mut k[..n * hd];
             let v = &mut v[..n * hd];
@@ -3794,10 +5586,28 @@ impl Nemo {
             if !fuse_ik {
                 mm_any(&t_ik, x, ik, n);
             }
-            let mut ik_n = vec![0.0f32; idim];
-            for t in 0..n {
-                layer_norm(&mut ik_n, &ik[t * idim..(t + 1) * idim], idx_k_norm, idx_k_norm_b, self.h.ln_eps);
-                mqa.put_idx_k(pos0 as usize + t, &ik_n);
+            if n >= 16 {
+                let ik_ref = &*ik;
+                let ik_dst = SyncPtr::new(&mut mqa.idx_k);
+                let iks_dst = SyncPtr::new(&mut mqa.idx_ks);
+                let ln_eps = self.h.ln_eps;
+                let p0 = pos0 as usize;
+                each(n, &|t| {
+                    let mut ik_n = [0.0f32; 256];
+                    let sl = &mut ik_n[..idim];
+                    layer_norm(sl, &ik_ref[t * idim..(t + 1) * idim], idx_k_norm, idx_k_norm_b, ln_eps);
+                    let pos = p0 + t;
+                    // SAFETY: each token `t` owns disjoint `pos * idim .. (pos + 1) * idim` and `idx_ks[pos]`.
+                    let sc = quant8(sl, unsafe { ik_dst.slice(pos * idim, idim) });
+                    unsafe { *iks_dst.at(pos) = sc };
+                });
+            } else {
+                let mut ik_n = [0.0f32; 256];
+                let sl = &mut ik_n[..idim];
+                for t in 0..n {
+                    layer_norm(sl, &ik[t * idim..(t + 1) * idim], idx_k_norm, idx_k_norm_b, self.h.ln_eps);
+                    mqa.put_idx_k(pos0 as usize + t, sl);
+                }
             }
 
             let fa = if use_tp_mqa { &self.fattn } else { &self.fattn_full };
@@ -3826,7 +5636,18 @@ impl Nemo {
                         };
                     }
                 }
-                fa.run_block(&mqa.kv, q, qd, n, pos0, att, None);
+                #[cfg(feature = "gpu")]
+                let gpu_hi = {
+                    mqa.kv.qsa = false;
+                    crate::gpu::run_block(&mqa.kv, fa, q, qd, n, pos0 as usize, att)
+                };
+                #[cfg(not(feature = "gpu"))]
+                let gpu_hi: Option<usize> = None;
+                if let Some(hi) = gpu_hi {
+                    mqa.kv.gpu_lo = hi;
+                } else {
+                    fa.run_block(&mqa.kv, q, qd, n, pos0, att, None);
+                }
             } else {
                 // Lightning Indexer: select top_k causal positions per token
                 let x_ln = &mut x_ln[..n * dm];
@@ -3872,16 +5693,26 @@ impl Nemo {
                     }
                 }
                 let stride = max_pos;
-                let mut sel_rows = vec![0u8; n * stride];
-                let mut sel_nv = vec![u32::MAX; n];
-                let srp = SyncPtr::new(&mut sel_rows);
-                let snp = SyncPtr::new(&mut sel_nv);
+                let need_sel = n * stride;
+                let grew = sel_rows.capacity() < need_sel;
+                sel_rows.resize(need_sel, 0);
+                sel_rows.fill(0);
+                if grew {
+                    advise_hugepage(sel_rows);
+                }
+                sel_nv.resize(n, u32::MAX);
+                sel_nv.fill(u32::MAX);
+                let srp = SyncPtr::new(sel_rows);
+                let snp = SyncPtr::new(sel_nv);
                 let idx_k = &mqa.idx_k;
                 let idx_ks = &mqa.idx_ks;
                 let iq_ref = &*iq;
                 let iw_ref = &*iw;
                 #[cfg(target_arch = "aarch64")]
                 let fast_idx = inh == 4 && idim == 128 && std::arch::is_aarch64_feature_detected!("dotprod");
+                thread_local! {
+                    static TL_IDX_SCORES: core::cell::RefCell<Vec<(f32, usize)>> = const { core::cell::RefCell::new(Vec::new()) };
+                }
                 each(n, &|t| {
                     let avail = pos0 as usize + t + 1;
                     if avail <= top_k {
@@ -3896,54 +5727,84 @@ impl Nemo {
                         );
                     }
                     let wr = &iw_ref[t * inh..(t + 1) * inh];
-                    let mut scores: Vec<(f32, usize)> = Vec::with_capacity(avail);
-                    #[cfg(target_arch = "aarch64")]
-                    if fast_idx {
-                        let ws = [qs[0] * wr[0], qs[1] * wr[1], qs[2] * wr[2], qs[3] * wr[3]];
-                        // SAFETY: `dotprod` checked, `inh == 4 && idim == 128`, slices cover `avail`.
-                        unsafe {
-                            score_indexer_4x128_neon(idx_k, idx_ks, &qi8[..512], ws, avail, &mut scores);
+                    TL_IDX_SCORES.with(|cell| {
+                        let mut scores = cell.borrow_mut();
+                        scores.clear();
+                        let cap = scores.capacity();
+                        if cap < avail {
+                            scores.reserve(avail - cap);
                         }
-                    } else {
-                        let mut dots = [0i32; 8];
-                        for j in 0..avail {
-                            ix8_dots(&idx_k[j * idim..(j + 1) * idim], &qi8[..inh * idim], idim, &mut dots[..inh]);
-                            let ks = idx_ks[j];
-                            let mut sc = 0.0f32;
-                            for hi in 0..inh {
-                                if dots[hi] > 0 {
-                                    sc += (dots[hi] as f32 * qs[hi] * wr[hi]) * ks;
-                                }
+                        #[cfg(target_arch = "aarch64")]
+                        if fast_idx {
+                            let ws = [qs[0] * wr[0], qs[1] * wr[1], qs[2] * wr[2], qs[3] * wr[3]];
+                            // SAFETY: `dotprod` checked, `inh == 4 && idim == 128`, slices cover `avail`.
+                            unsafe {
+                                score_indexer_4x128_neon(idx_k, idx_ks, &qi8[..512], ws, avail, &mut scores);
                             }
-                            scores.push((sc, j));
-                        }
-                    }
-                    #[cfg(not(target_arch = "aarch64"))]
-                    {
-                        let mut dots = [0i32; 8];
-                        for j in 0..avail {
-                            ix8_dots(&idx_k[j * idim..(j + 1) * idim], &qi8[..inh * idim], idim, &mut dots[..inh]);
-                            let ks = idx_ks[j];
-                            let mut sc = 0.0f32;
-                            for hi in 0..inh {
-                                if dots[hi] > 0 {
-                                    sc += (dots[hi] as f32 * qs[hi] * wr[hi]) * ks;
+                        } else {
+                            let mut dots = [0i32; 8];
+                            for j in 0..avail {
+                                ix8_dots(&idx_k[j * idim..(j + 1) * idim], &qi8[..inh * idim], idim, &mut dots[..inh]);
+                                let ks = idx_ks[j];
+                                let mut sc = 0.0f32;
+                                for hi in 0..inh {
+                                    if dots[hi] > 0 {
+                                        sc += (dots[hi] as f32 * qs[hi] * wr[hi]) * ks;
+                                    }
                                 }
+                                scores.push((sc, j));
                             }
-                            scores.push((sc, j));
                         }
-                    }
-                    let cmp = |a: &(f32, usize), b: &(f32, usize)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
-                    scores.select_nth_unstable_by(top_k - 1, cmp);
-                    // SAFETY: each token `t` owns row `t` in `sel_rows` and slot `t` in `sel_nv`
-                    let row = unsafe { srp.slice(t * stride, stride) };
-                    for &(_, pos) in &scores[..top_k] {
-                        row[pos] = 1;
-                    }
+                        #[cfg(not(target_arch = "aarch64"))]
+                        {
+                            let mut dots = [0i32; 8];
+                            for j in 0..avail {
+                                ix8_dots(&idx_k[j * idim..(j + 1) * idim], &qi8[..inh * idim], idim, &mut dots[..inh]);
+                                let ks = idx_ks[j];
+                                let mut sc = 0.0f32;
+                                for hi in 0..inh {
+                                    if dots[hi] > 0 {
+                                        sc += (dots[hi] as f32 * qs[hi] * wr[hi]) * ks;
+                                    }
+                                }
+                                scores.push((sc, j));
+                            }
+                        }
+                        let cmp = |a: &(f32, usize), b: &(f32, usize)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
+                        scores.select_nth_unstable_by(top_k - 1, cmp);
+                        // SAFETY: each token `t` owns row `t` in `sel_rows` and slot `t` in `sel_nv`
+                        let row = unsafe { srp.slice(t * stride, stride) };
+                        for &(_, pos) in &scores[..top_k] {
+                            row[pos] = 1;
+                        }
+                    });
                     unsafe { *snp.at(t) = avail as u32 };
                 });
-                let sel = Sel { rows: &sel_rows, nv: &sel_nv, stride, kp: 1 };
-                fa.run_block(&mqa.kv, q, qd, n, pos0, att, Some(&sel));
+                #[cfg(feature = "gpu")]
+                let gpu_hi = {
+                    mqa.kv.qsa = true;
+                    mqa.kv.ix_npool = stride;
+                    mqa.kv.ix_kp = 1;
+                    core::mem::swap(&mut mqa.kv.sel, sel_rows);
+                    core::mem::swap(&mut mqa.kv.nv, sel_nv);
+                    let hi = crate::gpu::run_block(&mqa.kv, fa, q, qd, n, pos0 as usize, att);
+                    if hi.is_none() {
+                        let sel = Sel { rows: &mqa.kv.sel, nv: &mqa.kv.nv, stride, kp: 1 };
+                        fa.run_block(&mqa.kv, q, qd, n, pos0, att, Some(&sel));
+                    }
+                    core::mem::swap(&mut mqa.kv.sel, sel_rows);
+                    core::mem::swap(&mut mqa.kv.nv, sel_nv);
+                    hi
+                };
+                #[cfg(not(feature = "gpu"))]
+                let gpu_hi: Option<usize> = {
+                    let sel = Sel { rows: sel_rows, nv: sel_nv, stride, kp: 1 };
+                    fa.run_block(&mqa.kv, q, qd, n, pos0, att, Some(&sel));
+                    None
+                };
+                if let Some(hi) = gpu_hi {
+                    mqa.kv.gpu_lo = hi;
+                }
             }
             prof_add(4, t1);
 
@@ -3956,18 +5817,27 @@ impl Nemo {
                 false
             };
 
-            let t2 = std::time::Instant::now();
-            if use_tp_mqa {
-                let to = self.tp.as_ref().unwrap().layers[lu as usize].attn_output.as_ref().unwrap().as_mat();
-                mm_group(&mut [(to, out)], att, qd, n);
+            let to_r;
+            let to = if use_tp_mqa {
+                self.tp.as_ref().unwrap().layers[lu as usize].attn_output.as_ref().unwrap().as_mat()
             } else if let Some(ref om) = self.dense_cache[lu as usize].attn_output.as_ref().or(self.dense_cache[lu as usize].mtp_output.as_ref()) {
-                mm_group(&mut [(om.as_mat(), out)], att, qd, n);
+                om.as_mat()
             } else {
-                let to = self.w.layer(lu, "attn_output.weight")?;
-                mm_group(&mut [(Mat::of(&to), out)], att, qd, n);
+                to_r = self.w.layer(lu, "attn_output.weight")?;
+                Mat::of(&to_r)
+            };
+            let out_pending = if defer_out_finish && n >= 32 && crate::npu::usable() {
+                // SAFETY: `att` (`TL_MQA_SCRATCH`) and `out` remain live and untouched until `finish_deferred_attn_output()`.
+                unsafe { crate::npu::apply_begin(&mut [(to, out)], att, n) }
+            } else {
+                false
+            };
+            if !out_pending {
+                let t2 = std::time::Instant::now();
+                mm_group(&mut [(to, out)], att, qd, n);
+                prof_add(3, t2);
             }
-            prof_add(3, t2);
-            Ok(moe_done)
+            Ok((moe_done, out_pending))
         })
     }
 
@@ -4051,7 +5921,7 @@ impl Nemo {
 
     /// Promotes any active routed experts that crossed `TORC_FITQ2_EXP_HITS` from `TY_FITQ2` into `Q4_K+KLAY`/`Q4X4`.
     #[inline]
-    fn maybe_promote_experts(&mut self, lu: u32, active: &[(u32, Vec<(usize, f32)>)]) {
+    fn maybe_promote_experts(&mut self, lu: u32, active: &[(u32, Vec<(usize, f32)>)], n: usize) {
         #[cfg(target_arch = "aarch64")]
         {
             let Some(cfg) = self.exp_cache else { return };
@@ -4064,6 +5934,9 @@ impl Nemo {
                 && l < tp.experts.len()
                 && !tp.experts[l].is_empty()
             {
+                if n < cfg.promote_min_n {
+                    return;
+                }
                 promote_eligible_slots(
                     &mut tp.experts[l],
                     active,
@@ -4092,26 +5965,19 @@ impl Nemo {
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
-        let _ = (lu, active);
+        let _ = (lu, active, n);
     }
 
-    /// Part 1b of Latent MoE: run routed experts over `(latent_in, active)` (runs on CPU while NPU runs `ffn_up_shexp`!).
-    #[inline(never)]
-    fn run_moe_experts_only(
-        &mut self,
+    /// Part 1b of Latent MoE: sort/quantize once, then run routed experts over one or more slices into `latent_out`.
+    fn prepare_moe_experts(
+        &self,
         lu: u32,
-        group: u32,
         latent_in: &[f32],
-        active: Vec<(u32, Vec<(usize, f32)>)>,
+        active: &mut [(u32, Vec<(usize, f32)>)],
         n: usize,
-    ) -> Result<Vec<f32>> {
+    ) -> MoeBatchPrep {
         let lat = self.h.moe_latent;
         let is_tp_layer = self.tp.as_ref().is_some_and(|t| (lu as usize) < t.experts.len() && !t.experts[lu as usize].is_empty());
-        let d_ff_exp_full = self.h.ff_exp_len[lu as usize];
-        let d_ff_exp = if is_tp_layer { d_ff_exp_full / 2 } else { d_ff_exp_full };
-        let t1 = std::time::Instant::now();
-        let mut latent_out = vec![0.0f32; n * lat];
-        let clamp = self.h.relu_clamp;
         let tp_exps: Option<&[ExpSlot]> = if is_tp_layer {
             Some(&self.tp.as_ref().unwrap().experts[lu as usize])
         } else if lu as usize == self.h.n_layer && !self.mtp_experts.is_empty() {
@@ -4119,12 +5985,21 @@ impl Nemo {
         } else {
             None
         };
+        if let Some(exps) = tp_exps
+            && active.len() > 1
+        {
+            active.sort_unstable_by(|a, b| {
+                let af = matches!(exps[a.0 as usize].w, ExpWeights::Fitq2(..));
+                let bf = matches!(exps[b.0 as usize].w, ExpWeights::Fitq2(..));
+                bf.cmp(&af).then(b.1.len().cmp(&a.1.len())).then(a.0.cmp(&b.0))
+            });
+        }
         let mut has_q4k = false;
         let mut has_q4x4 = false;
         let mut has_fitq2 = false;
         let mut first_fitq2: Option<usize> = None;
         if let Some(exps) = tp_exps {
-            for &(e, ref items) in &active {
+            for &(e, ref items) in active.iter() {
                 let slot = &exps[e as usize];
                 slot.hits.fetch_add(items.len() as u32, Ordering::Relaxed);
                 match &slot.w {
@@ -4182,7 +6057,7 @@ impl Nemo {
                 }
                 let v0 = kernels::fitq2::Fitq2View::parse(&u0.data)?;
                 let mut same_up_suh = true;
-                for &(e, _) in &active {
+                for &(e, _) in active.iter() {
                     let ExpWeights::Fitq2(ref u, ref d) = exps[e as usize].w else { continue };
                     if u.ty != kernels::TY_FITQ2 || d.ty != kernels::TY_FITQ2 {
                         return None;
@@ -4211,304 +6086,407 @@ impl Nemo {
             }
             _ => None,
         };
-        let mut expert_outs: Vec<Vec<f32>> = active.iter().map(|(_, items)| vec![0.0f32; items.len() * lat]).collect();
-        let ptrs: Vec<usize> = expert_outs.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
-        let w_ref = &self.w;
-        let a8_all_ref = shared_a8_all.as_ref();
-        let xq_all_ref = x_q8_all.as_ref();
-        let is_fitq2 = fitq2_meta.is_some();
-        crate::pool::par_for_dynamic(active.len(), &|ai| {
-            let (e, ref items) = active[ai];
-            let m = items.len();
-            let dst = unsafe { std::slice::from_raw_parts_mut(ptrs[ai] as *mut f32, m * lat) };
-            if let Some(exps) = tp_exps {
-                match &exps[e as usize].w {
-                    #[cfg(target_arch = "aarch64")]
-                    ExpWeights::Q4KLay { up, dn, d_ff, lat: e_lat } => {
-                        let d_ff = *d_ff;
-                        let e_lat = *e_lat;
-                        let nb_h = d_ff / QK;
-                        let xq_all = xq_all_ref.unwrap();
-                        thread_local! {
-                            static TL_Q8K_IN: core::cell::RefCell<Vec<kernels::BlockQ8K>> = const { core::cell::RefCell::new(Vec::new()) };
-                            static TL_Q8_H: core::cell::RefCell<Q8> = core::cell::RefCell::new(Q8::default());
-                            static TL_PKK: core::cell::RefCell<Vec<kernels::neon::PackedK>> = const { core::cell::RefCell::new(Vec::new()) };
-                            static TL_HB_K: core::cell::RefCell<Vec<f32>> = const { core::cell::RefCell::new(Vec::new()) };
-                        }
-                        TL_Q8K_IN.with(|c_in| {
-                            TL_Q8_H.with(|c_hq| {
-                                TL_PKK.with(|c_pk| {
-                                    TL_HB_K.with(|c_hb| {
-                                        let mut q_in = c_in.borrow_mut();
-                                        let mut hq = c_hq.borrow_mut();
-                                        let mut pkk = c_pk.borrow_mut();
-                                        let mut hb = c_hb.borrow_mut();
-                                        if q_in.len() < m * nb_in {
-                                            q_in.resize(m * nb_in, kernels::BlockQ8K::default());
-                                        }
-                                        for (j, &(tok, _)) in items.iter().enumerate() {
-                                            q_in[j * nb_in..(j + 1) * nb_in]
-                                                .copy_from_slice(&xq_all.k[tok * nb_in..(tok + 1) * nb_in]);
-                                        }
-                                        if hb.len() < m * d_ff {
-                                            hb.resize(m * d_ff, 0.0);
-                                        }
-                                        // SAFETY: ARMv8.6 i8mm/dotprod checked; dimensions exact multiples of 256/4.
-                                        unsafe {
-                                            if m >= 4 && has_i8mm() {
-                                                let plen = kernels::neon::pack_k_len(m, nb_in);
-                                                if pkk.len() < plen {
-                                                    pkk.resize(plen, kernels::neon::PackedK::default());
-                                                }
-                                                kernels::neon::pack_k(&q_in[..m * nb_in], m, &mut pkk[..plen]);
-                                                kernels::neon::gemm_q45k_lay(false, up, d_ff, &pkk[..plen], m, nb_in, hb.as_mut_ptr(), d_ff);
-                                            } else {
-                                                let mut off = 0usize;
-                                                while off < m {
-                                                    let take = (m - off).min(3);
-                                                    kernels::neon::q45k_lay_matmul(
-                                                        false,
-                                                        up,
-                                                        d_ff,
-                                                        &q_in[off * nb_in..(off + take) * nb_in],
-                                                        take,
-                                                        hb.as_mut_ptr().add(off * d_ff),
-                                                        d_ff,
-                                                    );
-                                                    off += take;
-                                                }
-                                            }
-                                        }
-                                        clamped_relu2_inplace(&mut hb[..m * d_ff], clamp);
-                                        if hq.k.len() < m * nb_h {
-                                            hq.k.resize(m * nb_h, kernels::BlockQ8K::default());
-                                            hq.g.resize(m * nb_h, kernels::Groups32::default());
-                                        }
-                                        for j in 0..m {
-                                            kops::q8k_quantize_one(
-                                                false,
-                                                false,
-                                                &hb[j * d_ff..(j + 1) * d_ff],
-                                                hq.sub_mut(j * nb_h..(j + 1) * nb_h),
-                                            );
-                                        }
-                                        unsafe {
-                                            if m >= 4 && has_i8mm() {
-                                                let plen = kernels::neon::pack_k_len(m, nb_h);
-                                                if pkk.len() < plen {
-                                                    pkk.resize(plen, kernels::neon::PackedK::default());
-                                                }
-                                                kernels::neon::pack_k(&hq.k[..m * nb_h], m, &mut pkk[..plen]);
-                                                kernels::neon::gemm_q45k_lay(false, dn, e_lat, &pkk[..plen], m, nb_h, dst.as_mut_ptr(), e_lat);
-                                            } else {
-                                                let mut off = 0usize;
-                                                while off < m {
-                                                    let take = (m - off).min(3);
-                                                    kernels::neon::q45k_lay_matmul(
-                                                        false,
-                                                        dn,
-                                                        e_lat,
-                                                        &hq.k[off * nb_h..(off + take) * nb_h],
-                                                        take,
-                                                        dst.as_mut_ptr().add(off * e_lat),
-                                                        e_lat,
-                                                    );
-                                                    off += take;
-                                                }
-                                            }
-                                        }
-                                    });
-                                });
-                            });
-                        });
-                        return;
-                    }
-                    #[cfg(target_arch = "aarch64")]
-                    ExpWeights::Q4X4 { up, dn, d_ff, lat: e_lat } => {
-                        let d_ff = *d_ff;
-                        let e_lat = *e_lat;
-                        let nb_h = d_ff / QK;
-                        let xq_all = xq_all_ref.unwrap();
-                        thread_local! {
-                            static TL_Q8G_IN: core::cell::RefCell<Vec<kernels::Groups32>> = const { core::cell::RefCell::new(Vec::new()) };
-                            static TL_Q8_HG: core::cell::RefCell<Q8> = core::cell::RefCell::new(Q8::default());
-                            static TL_PK: core::cell::RefCell<Vec<kernels::neon::Packed>> = const { core::cell::RefCell::new(Vec::new()) };
-                            static TL_HB_G: core::cell::RefCell<Vec<f32>> = const { core::cell::RefCell::new(Vec::new()) };
-                        }
-                        TL_Q8G_IN.with(|c_in| {
-                            TL_Q8_HG.with(|c_hq| {
-                                TL_PK.with(|c_pk| {
-                                    TL_HB_G.with(|c_hb| {
-                                        let mut q_in = c_in.borrow_mut();
-                                        let mut hq = c_hq.borrow_mut();
-                                        let mut pk = c_pk.borrow_mut();
-                                        let mut hb = c_hb.borrow_mut();
-                                        if q_in.len() < m * nb_in {
-                                            q_in.resize(m * nb_in, kernels::Groups32::default());
-                                        }
-                                        for (j, &(tok, _)) in items.iter().enumerate() {
-                                            q_in[j * nb_in..(j + 1) * nb_in]
-                                                .copy_from_slice(&xq_all.g[tok * nb_in..(tok + 1) * nb_in]);
-                                        }
-                                        if hb.len() < m * d_ff {
-                                            hb.resize(m * d_ff, 0.0);
-                                        }
-                                        unsafe {
-                                            if m >= 4 && has_i8mm() {
-                                                let plen = kernels::neon::pack_len(m, nb_in);
-                                                if pk.len() < plen {
-                                                    pk.resize(plen, kernels::neon::Packed::default());
-                                                }
-                                                kernels::neon::mmla_pack(&q_in[..m * nb_in], m, &mut pk[..plen]);
-                                                kernels::neon::gemm_q4x4(up, d_ff, &pk[..plen], m, nb_in, hb.as_mut_ptr(), d_ff);
-                                            } else {
-                                                let mut off = 0usize;
-                                                while off < m {
-                                                    let take = (m - off).min(3);
-                                                    kernels::neon::q4x4_matmul(
-                                                        up,
-                                                        d_ff,
-                                                        &q_in[off * nb_in..(off + take) * nb_in],
-                                                        take,
-                                                        hb.as_mut_ptr().add(off * d_ff),
-                                                        d_ff,
-                                                    );
-                                                    off += take;
-                                                }
-                                            }
-                                        }
-                                        clamped_relu2_inplace(&mut hb[..m * d_ff], clamp);
-                                        if hq.g.len() < m * nb_h {
-                                            hq.k.resize(m * nb_h, kernels::BlockQ8K::default());
-                                            hq.g.resize(m * nb_h, kernels::Groups32::default());
-                                        }
-                                        for j in 0..m {
-                                            kops::q8k_quantize_one(
-                                                false,
-                                                true,
-                                                &hb[j * d_ff..(j + 1) * d_ff],
-                                                hq.sub_mut(j * nb_h..(j + 1) * nb_h),
-                                            );
-                                        }
-                                        unsafe {
-                                            if m >= 4 && has_i8mm() {
-                                                let plen = kernels::neon::pack_len(m, nb_h);
-                                                if pk.len() < plen {
-                                                    pk.resize(plen, kernels::neon::Packed::default());
-                                                }
-                                                kernels::neon::mmla_pack(&hq.g[..m * nb_h], m, &mut pk[..plen]);
-                                                kernels::neon::gemm_q4x4(dn, e_lat, &pk[..plen], m, nb_h, dst.as_mut_ptr(), e_lat);
-                                            } else {
-                                                let mut off = 0usize;
-                                                while off < m {
-                                                    let take = (m - off).min(3);
-                                                    kernels::neon::q4x4_matmul(
-                                                        dn,
-                                                        e_lat,
-                                                        &hq.g[off * nb_h..(off + take) * nb_h],
-                                                        take,
-                                                        dst.as_mut_ptr().add(off * e_lat),
-                                                        e_lat,
-                                                    );
-                                                    off += take;
-                                                }
-                                            }
-                                        }
-                                    });
-                                });
-                            });
-                        });
-                        return;
-                    }
-                    ExpWeights::Fitq2(up_o, dn_o) if is_fitq2 => {
-                        let uv = kernels::fitq2::Fitq2View::parse(&up_o.data).expect("FTQ2 up");
-                        let dv = kernels::fitq2::Fitq2View::parse(&dn_o.data).expect("FTQ2 dn");
-                        thread_local! {
-                            static TL_GX2: core::cell::RefCell<Vec<f32>> = const { core::cell::RefCell::new(Vec::new()) };
-                            static TL_A8_IN2: core::cell::RefCell<kernels::fitq2::Fitq2A8> =
-                                core::cell::RefCell::new(kernels::fitq2::Fitq2A8::default());
-                            static TL_A8_H2: core::cell::RefCell<kernels::fitq2::Fitq2A8> =
-                                core::cell::RefCell::new(kernels::fitq2::Fitq2A8::default());
-                            static TL_H2: core::cell::RefCell<Vec<f32>> = const { core::cell::RefCell::new(Vec::new()) };
-                        }
-                        TL_GX2.with(|c_gx| {
-                            TL_A8_IN2.with(|c_in| {
-                                TL_A8_H2.with(|c_h| {
-                                    TL_H2.with(|c_hb| {
-                                        let mut gx = c_gx.borrow_mut();
-                                        let mut a8_in = c_in.borrow_mut();
-                                        let mut a8_h = c_h.borrow_mut();
-                                        let mut hb = c_hb.borrow_mut();
-                                        if let Some(a8_all) = a8_all_ref {
-                                            let n_blk = a8_all.blocks_per_row;
-                                            a8_in.prepare_space(m, lat, uv.rot_in, m > 1);
-                                            for (j, &(tok, _)) in items.iter().enumerate() {
-                                                a8_in.q8_linear[j * lat..(j + 1) * lat]
-                                                    .copy_from_slice(&a8_all.q8_linear[tok * lat..(tok + 1) * lat]);
-                                                a8_in.sx[j * n_blk..(j + 1) * n_blk]
-                                                    .copy_from_slice(&a8_all.sx[tok * n_blk..(tok + 1) * n_blk]);
-                                                a8_in.sum_a[j * n_blk..(j + 1) * n_blk]
-                                                    .copy_from_slice(&a8_all.sum_a[tok * n_blk..(tok + 1) * n_blk]);
-                                            }
-                                            if m > 1 {
-                                                a8_in.pack_mm2x8();
-                                            }
-                                        } else {
-                                            if gx.len() < m * lat {
-                                                gx.resize(m * lat, 0.0);
-                                            }
-                                            for (j, &(tok, _)) in items.iter().enumerate() {
-                                                gx[j * lat..(j + 1) * lat].copy_from_slice(&latent_in[tok * lat..(tok + 1) * lat]);
-                                            }
-                                            a8_in.prepare_from_f32(&gx[..m * lat], lat, m, uv.cols_k, uv.rot_in, uv.suh_bits, m > 1);
-                                        }
-                                        if hb.len() < m * d_ff_exp {
-                                            hb.resize(m * d_ff_exp, 0.0);
-                                        }
-                                        kernels::fitq2::fitq2_matmul_range(&uv, &a8_in, &mut hb[..m * d_ff_exp], d_ff_exp, 0, uv.rows_n / 16);
-                                        clamped_relu2_inplace(&mut hb[..m * d_ff_exp], clamp);
-                                        a8_h.prepare_from_f32(&hb[..m * d_ff_exp], d_ff_exp, m, dv.cols_k, dv.rot_in, dv.suh_bits, m > 1);
-                                        kernels::fitq2::fitq2_matmul_range(&dv, &a8_h, dst, lat, 0, dv.rows_n / 16);
-                                    });
-                                });
-                            });
-                        });
-                        return;
-                    }
-                    ExpWeights::Fitq2(up_o, dn_o) => {
-                        let mut gx = vec![0.0f32; m * lat];
-                        for (j, &(tok, _)) in items.iter().enumerate() {
-                            gx[j * lat..(j + 1) * lat].copy_from_slice(&latent_in[tok * lat..(tok + 1) * lat]);
-                        }
-                        let mut h = vec![0.0f32; m * d_ff_exp];
-                        run_expert_2mat(&up_o.as_mat(), &dn_o.as_mat(), &gx, lat, d_ff_exp, m, clamp, &mut h, dst);
-                        return;
-                    }
-                }
-            }
-            let mut gx = vec![0.0f32; m * lat];
-            for (j, &(tok, _)) in items.iter().enumerate() {
-                gx[j * lat..(j + 1) * lat].copy_from_slice(&latent_in[tok * lat..(tok + 1) * lat]);
-            }
-            let mut h = vec![0.0f32; m * d_ff_exp];
-            let (pack, shape) = w_ref.expert(group, e).expect("expert pack");
-            let up_m = Mat { ty: shape.up.ty, rows: shape.up.rows as usize, cols: shape.up.cols as usize, data: shape.up.of(pack) };
-            let dn_m = Mat { ty: shape.down.ty, rows: shape.down.rows as usize, cols: shape.down.cols as usize, data: shape.down.of(pack) };
-            run_expert_2mat(&up_m, &dn_m, &gx, lat, d_ff_exp, m, clamp, &mut h, dst);
-        });
-        for (ai, (_, items)) in active.iter().enumerate() {
-            let eo = &expert_outs[ai];
-            for (j, &(tok, wt)) in items.iter().enumerate() {
-                let src = &eo[j * lat..(j + 1) * lat];
-                let dst = &mut latent_out[tok * lat..(tok + 1) * lat];
-                for c in 0..lat {
-                    dst[c] += wt * src[c];
-                }
-            }
-        }
-        prof_add(7, t1);
-        self.maybe_promote_experts(lu, &active);
+        MoeBatchPrep { x_q8_all, shared_a8_all, is_fitq2: fitq2_meta.is_some() }
+    }
+
+    #[inline(never)]
+    fn run_moe_experts_only(
+        &mut self,
+        lu: u32,
+        group: u32,
+        latent_in: &[f32],
+        mut active: Vec<(u32, Vec<(usize, f32)>)>,
+        n: usize,
+    ) -> Result<Vec<f32>> {
+        let lat = self.h.moe_latent;
+        let prep = self.prepare_moe_experts(lu, latent_in, &mut active, n);
+        let mut latent_out = vec![0.0f32; n * lat];
+        self.run_moe_experts_slice(lu, group, latent_in, &active, n, &prep, &mut latent_out);
+        self.maybe_promote_experts(lu, &active, n);
         Ok(latent_out)
+    }
+
+    #[inline(never)]
+    fn run_moe_experts_slice(
+        &self,
+        lu: u32,
+        group: u32,
+        latent_in: &[f32],
+        active: &[(u32, Vec<(usize, f32)>)],
+        n: usize,
+        prep: &MoeBatchPrep,
+        latent_out: &mut [f32],
+    ) {
+        if active.is_empty() {
+            return;
+        }
+        let lat = self.h.moe_latent;
+        let is_tp_layer = self.tp.as_ref().is_some_and(|t| (lu as usize) < t.experts.len() && !t.experts[lu as usize].is_empty());
+        let d_ff_exp_full = self.h.ff_exp_len[lu as usize];
+        let d_ff_exp = if is_tp_layer { d_ff_exp_full / 2 } else { d_ff_exp_full };
+        let t1 = std::time::Instant::now();
+        let clamp = self.h.relu_clamp;
+        let nb_in = lat / QK;
+        let tp_exps: Option<&[ExpSlot]> = if is_tp_layer {
+            Some(&self.tp.as_ref().unwrap().experts[lu as usize])
+        } else if lu as usize == self.h.n_layer && !self.mtp_experts.is_empty() {
+            Some(&self.mtp_experts)
+        } else {
+            None
+        };
+        // Single reusable flat hugepage buffer for all active expert outputs (kills ~450K heap allocs on 18K prefill!).
+        let mut offs: Vec<usize> = Vec::with_capacity(active.len());
+        let mut total_rows = 0usize;
+        for (_, items) in active {
+            offs.push(total_rows * lat);
+            total_rows += items.len();
+        }
+        let w_ref = &self.w;
+        let a8_all_ref = prep.shared_a8_all.as_ref();
+        let xq_all_ref = prep.x_q8_all.as_ref();
+        let is_fitq2 = prep.is_fitq2;
+        let k_used = self.h.n_used;
+        TL_MOE_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            ensure_f32(&mut sc.exp_out, total_rows * lat);
+            let exp_base = sc.exp_out.as_mut_ptr() as usize;
+            let offs_ref = &offs;
+            crate::pool::par_for_dynamic(active.len(), &|ai| {
+                let (e, ref items) = active[ai];
+                let m = items.len();
+                // SAFETY: each `ai` owns disjoint `[offs_ref[ai] .. offs_ref[ai] + m * lat]` in `sc.exp_out`.
+                let dst = unsafe { std::slice::from_raw_parts_mut((exp_base as *mut f32).add(offs_ref[ai]), m * lat) };
+                if let Some(exps) = tp_exps {
+                    match &exps[e as usize].w {
+                        #[cfg(target_arch = "aarch64")]
+                        ExpWeights::Q4KLay { up, dn, d_ff, lat: e_lat } => {
+                            let d_ff = *d_ff;
+                            let e_lat = *e_lat;
+                            let nb_h = d_ff / QK;
+                            let xq_all = xq_all_ref.unwrap();
+                            thread_local! {
+                                static TL_Q8K_IN: core::cell::RefCell<Vec<kernels::BlockQ8K>> = const { core::cell::RefCell::new(Vec::new()) };
+                                static TL_Q8_H: core::cell::RefCell<Q8> = core::cell::RefCell::new(Q8::default());
+                                static TL_PKK: core::cell::RefCell<Vec<kernels::neon::PackedK>> = const { core::cell::RefCell::new(Vec::new()) };
+                                static TL_HB_K: core::cell::RefCell<Vec<f32>> = const { core::cell::RefCell::new(Vec::new()) };
+                            }
+                            TL_Q8K_IN.with(|c_in| {
+                                TL_Q8_H.with(|c_hq| {
+                                    TL_PKK.with(|c_pk| {
+                                        TL_HB_K.with(|c_hb| {
+                                            let mut q_in = c_in.borrow_mut();
+                                            let mut hq = c_hq.borrow_mut();
+                                            let mut pkk = c_pk.borrow_mut();
+                                            let mut hb = c_hb.borrow_mut();
+                                            if q_in.len() < m * nb_in {
+                                                q_in.resize(m * nb_in, kernels::BlockQ8K::default());
+                                            }
+                                            for (j, &(tok, _)) in items.iter().enumerate() {
+                                                q_in[j * nb_in..(j + 1) * nb_in]
+                                                    .copy_from_slice(&xq_all.k[tok * nb_in..(tok + 1) * nb_in]);
+                                            }
+                                            if hb.len() < m * d_ff {
+                                                hb.resize(m * d_ff, 0.0);
+                                            }
+                                            unsafe {
+                                                if m >= 4 && has_i8mm() {
+                                                    let plen = kernels::neon::pack_k_len(m, nb_in);
+                                                    if pkk.len() < plen {
+                                                        pkk.resize(plen, kernels::neon::PackedK::default());
+                                                    }
+                                                    kernels::neon::pack_k(&q_in[..m * nb_in], m, &mut pkk[..plen]);
+                                                    kernels::neon::gemm_q45k_lay(false, up, d_ff, &pkk[..plen], m, nb_in, hb.as_mut_ptr(), d_ff);
+                                                } else {
+                                                    let mut off = 0usize;
+                                                    while off < m {
+                                                        let take = (m - off).min(3);
+                                                        kernels::neon::q45k_lay_matmul(
+                                                            false,
+                                                            up,
+                                                            d_ff,
+                                                            &q_in[off * nb_in..(off + take) * nb_in],
+                                                            take,
+                                                            hb.as_mut_ptr().add(off * d_ff),
+                                                            d_ff,
+                                                        );
+                                                        off += take;
+                                                    }
+                                                }
+                                            }
+                                            clamped_relu2_inplace(&mut hb[..m * d_ff], clamp);
+                                            if hq.k.len() < m * nb_h {
+                                                hq.k.resize(m * nb_h, kernels::BlockQ8K::default());
+                                                hq.g.resize(m * nb_h, kernels::Groups32::default());
+                                            }
+                                            for j in 0..m {
+                                                kops::q8k_quantize_one(
+                                                    false,
+                                                    false,
+                                                    &hb[j * d_ff..(j + 1) * d_ff],
+                                                    hq.sub_mut(j * nb_h..(j + 1) * nb_h),
+                                                );
+                                            }
+                                            unsafe {
+                                                if m >= 4 && has_i8mm() {
+                                                    let plen = kernels::neon::pack_k_len(m, nb_h);
+                                                    if pkk.len() < plen {
+                                                        pkk.resize(plen, kernels::neon::PackedK::default());
+                                                    }
+                                                    kernels::neon::pack_k(&hq.k[..m * nb_h], m, &mut pkk[..plen]);
+                                                    kernels::neon::gemm_q45k_lay(false, dn, e_lat, &pkk[..plen], m, nb_h, dst.as_mut_ptr(), e_lat);
+                                                } else {
+                                                    let mut off = 0usize;
+                                                    while off < m {
+                                                        let take = (m - off).min(3);
+                                                        kernels::neon::q45k_lay_matmul(
+                                                            false,
+                                                            dn,
+                                                            e_lat,
+                                                            &hq.k[off * nb_h..(off + take) * nb_h],
+                                                            take,
+                                                            dst.as_mut_ptr().add(off * e_lat),
+                                                            e_lat,
+                                                        );
+                                                        off += take;
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    });
+                                });
+                            });
+                            return;
+                        }
+                        #[cfg(target_arch = "aarch64")]
+                        ExpWeights::Q4X4 { up, dn, d_ff, lat: e_lat } => {
+                            let d_ff = *d_ff;
+                            let e_lat = *e_lat;
+                            let nb_h = d_ff / QK;
+                            let xq_all = xq_all_ref.unwrap();
+                            thread_local! {
+                                static TL_Q8G_IN: core::cell::RefCell<Vec<kernels::Groups32>> = const { core::cell::RefCell::new(Vec::new()) };
+                                static TL_Q8_HG: core::cell::RefCell<Q8> = core::cell::RefCell::new(Q8::default());
+                                static TL_PK: core::cell::RefCell<Vec<kernels::neon::Packed>> = const { core::cell::RefCell::new(Vec::new()) };
+                                static TL_HB_G: core::cell::RefCell<Vec<f32>> = const { core::cell::RefCell::new(Vec::new()) };
+                            }
+                            TL_Q8G_IN.with(|c_in| {
+                                TL_Q8_HG.with(|c_hq| {
+                                    TL_PK.with(|c_pk| {
+                                        TL_HB_G.with(|c_hb| {
+                                            let mut q_in = c_in.borrow_mut();
+                                            let mut hq = c_hq.borrow_mut();
+                                            let mut pk = c_pk.borrow_mut();
+                                            let mut hb = c_hb.borrow_mut();
+                                            if q_in.len() < m * nb_in {
+                                                q_in.resize(m * nb_in, kernels::Groups32::default());
+                                            }
+                                            for (j, &(tok, _)) in items.iter().enumerate() {
+                                                q_in[j * nb_in..(j + 1) * nb_in]
+                                                    .copy_from_slice(&xq_all.g[tok * nb_in..(tok + 1) * nb_in]);
+                                            }
+                                            if hb.len() < m * d_ff {
+                                                hb.resize(m * d_ff, 0.0);
+                                            }
+                                            unsafe {
+                                                if m >= 4 && has_i8mm() {
+                                                    let plen = kernels::neon::pack_len(m, nb_in);
+                                                    if pk.len() < plen {
+                                                        pk.resize(plen, kernels::neon::Packed::default());
+                                                    }
+                                                    kernels::neon::mmla_pack(&q_in[..m * nb_in], m, &mut pk[..plen]);
+                                                    kernels::neon::gemm_q4x4(up, d_ff, &pk[..plen], m, nb_in, hb.as_mut_ptr(), d_ff);
+                                                } else {
+                                                    let mut off = 0usize;
+                                                    while off < m {
+                                                        let take = (m - off).min(3);
+                                                        kernels::neon::q4x4_matmul(
+                                                            up,
+                                                            d_ff,
+                                                            &q_in[off * nb_in..(off + take) * nb_in],
+                                                            take,
+                                                            hb.as_mut_ptr().add(off * d_ff),
+                                                            d_ff,
+                                                        );
+                                                        off += take;
+                                                    }
+                                                }
+                                            }
+                                            clamped_relu2_inplace(&mut hb[..m * d_ff], clamp);
+                                            if hq.g.len() < m * nb_h {
+                                                hq.k.resize(m * nb_h, kernels::BlockQ8K::default());
+                                                hq.g.resize(m * nb_h, kernels::Groups32::default());
+                                            }
+                                            for j in 0..m {
+                                                kops::q8k_quantize_one(
+                                                    false,
+                                                    true,
+                                                    &hb[j * d_ff..(j + 1) * d_ff],
+                                                    hq.sub_mut(j * nb_h..(j + 1) * nb_h),
+                                                );
+                                            }
+                                            unsafe {
+                                                if m >= 4 && has_i8mm() {
+                                                    let plen = kernels::neon::pack_len(m, nb_h);
+                                                    if pk.len() < plen {
+                                                        pk.resize(plen, kernels::neon::Packed::default());
+                                                    }
+                                                    kernels::neon::mmla_pack(&hq.g[..m * nb_h], m, &mut pk[..plen]);
+                                                    kernels::neon::gemm_q4x4(dn, e_lat, &pk[..plen], m, nb_h, dst.as_mut_ptr(), e_lat);
+                                                } else {
+                                                    let mut off = 0usize;
+                                                    while off < m {
+                                                        let take = (m - off).min(3);
+                                                        kernels::neon::q4x4_matmul(
+                                                            dn,
+                                                            e_lat,
+                                                            &hq.g[off * nb_h..(off + take) * nb_h],
+                                                            take,
+                                                            dst.as_mut_ptr().add(off * e_lat),
+                                                            e_lat,
+                                                        );
+                                                        off += take;
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    });
+                                });
+                            });
+                            return;
+                        }
+                        ExpWeights::Fitq2(up_o, dn_o) if is_fitq2 => {
+                            let uv = kernels::fitq2::Fitq2View::parse(&up_o.data).expect("FTQ2 up");
+                            let dv = kernels::fitq2::Fitq2View::parse(&dn_o.data).expect("FTQ2 dn");
+                            thread_local! {
+                                static TL_GX2: core::cell::RefCell<Vec<f32>> = const { core::cell::RefCell::new(Vec::new()) };
+                                static TL_A8_IN2: core::cell::RefCell<kernels::fitq2::Fitq2A8> =
+                                    core::cell::RefCell::new(kernels::fitq2::Fitq2A8::default());
+                                static TL_A8_H2: core::cell::RefCell<kernels::fitq2::Fitq2A8> =
+                                    core::cell::RefCell::new(kernels::fitq2::Fitq2A8::default());
+                                static TL_H2: core::cell::RefCell<Vec<f32>> = const { core::cell::RefCell::new(Vec::new()) };
+                            }
+                            TL_GX2.with(|c_gx| {
+                                TL_A8_IN2.with(|c_in| {
+                                    TL_A8_H2.with(|c_h| {
+                                        TL_H2.with(|c_hb| {
+                                            let mut gx = c_gx.borrow_mut();
+                                            let mut a8_in = c_in.borrow_mut();
+                                            let mut a8_h = c_h.borrow_mut();
+                                            let mut hb = c_hb.borrow_mut();
+                                            if let Some(a8_all) = a8_all_ref {
+                                                let n_blk = a8_all.blocks_per_row;
+                                                a8_in.prepare_space(m, lat, uv.rot_in, m > 1);
+                                                for (j, &(tok, _)) in items.iter().enumerate() {
+                                                    a8_in.q8_linear[j * lat..(j + 1) * lat]
+                                                        .copy_from_slice(&a8_all.q8_linear[tok * lat..(tok + 1) * lat]);
+                                                    a8_in.sx[j * n_blk..(j + 1) * n_blk]
+                                                        .copy_from_slice(&a8_all.sx[tok * n_blk..(tok + 1) * n_blk]);
+                                                    a8_in.sum_a[j * n_blk..(j + 1) * n_blk]
+                                                        .copy_from_slice(&a8_all.sum_a[tok * n_blk..(tok + 1) * n_blk]);
+                                                }
+                                                if m > 1 {
+                                                    a8_in.pack_mm2x8();
+                                                }
+                                            } else {
+                                                if gx.len() < m * lat {
+                                                    gx.resize(m * lat, 0.0);
+                                                }
+                                                for (j, &(tok, _)) in items.iter().enumerate() {
+                                                    gx[j * lat..(j + 1) * lat].copy_from_slice(&latent_in[tok * lat..(tok + 1) * lat]);
+                                                }
+                                                a8_in.prepare_from_f32(&gx[..m * lat], lat, m, uv.cols_k, uv.rot_in, uv.suh_bits, m > 1);
+                                            }
+                                            if hb.len() < m * d_ff_exp {
+                                                hb.resize(m * d_ff_exp, 0.0);
+                                            }
+                                            kernels::fitq2::fitq2_matmul_range(&uv, &a8_in, &mut hb[..m * d_ff_exp], d_ff_exp, 0, uv.rows_n / 16);
+                                            clamped_relu2_inplace(&mut hb[..m * d_ff_exp], clamp);
+                                            a8_h.prepare_from_f32(&hb[..m * d_ff_exp], d_ff_exp, m, dv.cols_k, dv.rot_in, dv.suh_bits, m > 1);
+                                            kernels::fitq2::fitq2_matmul_range(&dv, &a8_h, dst, lat, 0, dv.rows_n / 16);
+                                        });
+                                    });
+                                });
+                            });
+                            return;
+                        }
+                        ExpWeights::Fitq2(up_o, dn_o) => {
+                            let mut gx = vec![0.0f32; m * lat];
+                            for (j, &(tok, _)) in items.iter().enumerate() {
+                                gx[j * lat..(j + 1) * lat].copy_from_slice(&latent_in[tok * lat..(tok + 1) * lat]);
+                            }
+                            let mut h = vec![0.0f32; m * d_ff_exp];
+                            run_expert_2mat(&up_o.as_mat(), &dn_o.as_mat(), &gx, lat, d_ff_exp, m, clamp, &mut h, dst);
+                            return;
+                        }
+                    }
+                }
+                let mut gx = vec![0.0f32; m * lat];
+                for (j, &(tok, _)) in items.iter().enumerate() {
+                    gx[j * lat..(j + 1) * lat].copy_from_slice(&latent_in[tok * lat..(tok + 1) * lat]);
+                }
+                let mut h = vec![0.0f32; m * d_ff_exp];
+                let (pack, shape) = w_ref.expert(group, e).expect("expert pack");
+                let up_m = Mat { ty: shape.up.ty, rows: shape.up.rows as usize, cols: shape.up.cols as usize, data: shape.up.of(pack) };
+                let dn_m = Mat { ty: shape.down.ty, rows: shape.down.rows as usize, cols: shape.down.cols as usize, data: shape.down.of(pack) };
+                run_expert_2mat(&up_m, &dn_m, &gx, lat, d_ff_exp, m, clamp, &mut h, dst);
+            });
+
+            // Build per-token `(flat_offset, wt)` gather table, then accumulate in 8-core NEON parallel!
+            if sc.tok_srcs.len() < n * k_used {
+                sc.tok_srcs.resize(n * k_used, (0, 0.0));
+            }
+            if sc.tok_cnt.len() < n {
+                sc.tok_cnt.resize(n, 0);
+            }
+            sc.tok_cnt[..n].fill(0);
+            for (ai, (_, items)) in active.iter().enumerate() {
+                let base = offs[ai];
+                for (j, &(tok, wt)) in items.iter().enumerate() {
+                    let c = sc.tok_cnt[tok];
+                    if c < k_used {
+                        sc.tok_srcs[tok * k_used + c] = (base + j * lat, wt);
+                        sc.tok_cnt[tok] = c + 1;
+                    }
+                }
+            }
+            let exp_ro = &sc.exp_out;
+            let srcs = &sc.tok_srcs;
+            let cnts = &sc.tok_cnt;
+            let lop = SyncPtr::new(latent_out);
+            each(n, &|t| {
+                // SAFETY: each token `t` owns disjoint `[t * lat .. (t + 1) * lat]` in `latent_out`.
+                let dst = unsafe { lop.slice(t * lat, lat) };
+                let cnt = cnts[t];
+                let row = &srcs[t * k_used..t * k_used + cnt];
+                #[cfg(target_arch = "aarch64")]
+                if lat.is_multiple_of(8) {
+                    use core::arch::aarch64::*;
+                    let dp = dst.as_mut_ptr();
+                    for &(off, wt) in row {
+                        let sp = exp_ro[off..off + lat].as_ptr();
+                        unsafe {
+                            let vw = vdupq_n_f32(wt);
+                            let mut c = 0usize;
+                            while c < lat {
+                                let d0 = vfmaq_f32(vld1q_f32(dp.add(c)), vld1q_f32(sp.add(c)), vw);
+                                let d1 = vfmaq_f32(vld1q_f32(dp.add(c + 4)), vld1q_f32(sp.add(c + 4)), vw);
+                                vst1q_f32(dp.add(c), d0);
+                                vst1q_f32(dp.add(c + 4), d1);
+                                c += 8;
+                            }
+                        }
+                    }
+                    return;
+                }
+                for &(off, wt) in row {
+                    let src = &exp_ro[off..off + lat];
+                    for c in 0..lat {
+                        dst[c] += wt * src[c];
+                    }
+                }
+            });
+        });
+        prof_add(7, t1);
     }
 
     /// Finishes an in-flight async NPU `ffn_up_shexp` overlapped with `latent_out` RDMA all-reduce,
@@ -4557,28 +6535,49 @@ impl Nemo {
             self.tp.as_mut().unwrap().comm.all_reduce_finish(p, latent_out)?;
         }
         let lat = self.h.moe_latent;
-        for t in 0..n {
-            rms_norm_inplace(&mut latent_out[t * lat..(t + 1) * lat], routed_norm, self.h.rms_eps);
-        }
-        let dn_ok = if dn_npu { crate::npu::finish() } else { false };
-        if !dn_ok {
-            if let Some(ref om) = self.dense_cache[lu as usize].ffn_down_shexp {
-                mm_group(&mut [(om.as_mat(), out)], sh_h, d_ff_exp_full, n);
-            } else {
-                let t_sd = self.w.layer(lu, "ffn_down_shexp.weight")?;
-                mm_group(&mut [(Mat::of(&t_sd), out)], sh_h, d_ff_exp_full, n);
+        let eps = self.h.rms_eps;
+        if n >= 8 {
+            let lp = SyncPtr::new(latent_out);
+            each(n, &|t| {
+                // SAFETY: disjoint `[t * lat .. (t + 1) * lat]`.
+                rms_norm_inplace(unsafe { lp.slice(t * lat, lat) }, routed_norm, eps);
+            });
+        } else {
+            for t in 0..n {
+                rms_norm_inplace(&mut latent_out[t * lat..(t + 1) * lat], routed_norm, eps);
             }
         }
         let dm = self.h.d_model;
+        let overlap_lup = dn_npu && crate::switches::get("TORC_NPU_OVERLAP_LUP").is_none_or(|v| v != "0");
         TL_MOE_SCRATCH.with(|cell| -> Result<()> {
             let mut sc = cell.borrow_mut();
             ensure_f32(&mut sc.routed_up, n * dm);
             let routed_up = &mut sc.routed_up[..n * dm];
-            if let Some(ref om) = self.dense_cache[lu as usize].ffn_latent_up {
-                mm_group(&mut [(om.as_mat(), routed_up)], latent_out, lat, n);
-            } else {
-                let t_lup = self.w.layer(lu, "ffn_latent_up.weight")?;
-                mm_group(&mut [(Mat::of(&t_lup), routed_up)], latent_out, lat, n);
+            if overlap_lup {
+                // Overlap CPU Q4_K SMMLA `ffn_latent_up` (1.2 MiB) directly behind in-flight NPU `ffn_down_shexp` (6.8 MiB)!
+                if let Some(ref om) = self.dense_cache[lu as usize].ffn_latent_up {
+                    mm_group_cpu(&mut [(om.as_mat(), routed_up)], latent_out, lat, n);
+                } else {
+                    let t_lup = self.w.layer(lu, "ffn_latent_up.weight")?;
+                    mm_group_cpu(&mut [(Mat::of(&t_lup), routed_up)], latent_out, lat, n);
+                }
+            }
+            let dn_ok = if dn_npu { crate::npu::finish() } else { false };
+            if !dn_ok {
+                if let Some(ref om) = self.dense_cache[lu as usize].ffn_down_shexp {
+                    mm_group(&mut [(om.as_mat(), out)], sh_h, d_ff_exp_full, n);
+                } else {
+                    let t_sd = self.w.layer(lu, "ffn_down_shexp.weight")?;
+                    mm_group(&mut [(Mat::of(&t_sd), out)], sh_h, d_ff_exp_full, n);
+                }
+            }
+            if !overlap_lup {
+                if let Some(ref om) = self.dense_cache[lu as usize].ffn_latent_up {
+                    mm_group(&mut [(om.as_mat(), routed_up)], latent_out, lat, n);
+                } else {
+                    let t_lup = self.w.layer(lu, "ffn_latent_up.weight")?;
+                    mm_group(&mut [(Mat::of(&t_lup), routed_up)], latent_out, lat, n);
+                }
             }
             let op = SyncPtr::new(out);
             let rp = &*routed_up;
@@ -4661,7 +6660,7 @@ impl Nemo {
             }
         }
 
-        // Fast path A (ARM64): all active experts promoted to Q4_K+KLAY -> 40-task up + 40-task down across 8 cores!
+        // Fast path A (ARM64): all active experts promoted to Q4_K+KLAY -> 40-task up + 40-task down across 8 cores, zero alloc!
         #[cfg(target_arch = "aarch64")]
         if let Some(exps) = tp_exps
             && all_q4k
@@ -4670,68 +6669,74 @@ impl Nemo {
         {
             let nb_in = lat / QK;
             let nb_h = d_ff_exp / QK;
-            let mut x_q8 = Q8::new(nb_in);
-            kops::q8k_quantize_one(false, false, &latent_in, x_q8.view_mut());
             let up_quad = nb_in * kernels::neon::q45k_lay_bytes(false);
             let dn_quad = nb_h * kernels::neon::q45k_lay_bytes(false);
             let up_chunks = d_ff_exp / 512;
             let dn_chunks = lat / 192;
-            let mut h_q8k = vec![kernels::BlockQ8K::default(); n_act * nb_h];
-            let hkp = SyncPtr::new(&mut h_q8k);
-            let xk_ref = &x_q8.k;
-            crate::pool::par_for_token(n_act * up_chunks, &|ti| {
-                let ai = ti / up_chunks;
-                let ci = ti % up_chunks;
-                let (e, _) = active[ai];
-                let ExpWeights::Q4KLay { ref up, .. } = exps[e as usize].w else { unreachable!() };
-                let q0 = (ci * 512) / 4;
-                let q1 = ((ci + 1) * 512) / 4;
-                let mut hb = [0.0f32; 512];
-                // SAFETY: `up` slice covers exact 512 rows (128 quads), `xk_ref` has `nb_in` blocks.
-                unsafe {
-                    kernels::neon::q45k_lay_matmul(false, &up[q0 * up_quad..q1 * up_quad], 512, xk_ref, 1, hb.as_mut_ptr(), 512);
+            TL_MOE_SCRATCH.with(|cell| {
+                let mut sc = cell.borrow_mut();
+                if sc.dec_x_q8.k.len() < nb_in {
+                    sc.dec_x_q8 = Q8::new(nb_in);
                 }
-                clamped_relu2_inplace(&mut hb, clamp);
-                let mut dummy_g = [kernels::Groups32::default(); 2];
-                // SAFETY: disjoint `[ai*nb_h + ci*2 .. +2]` across tasks.
-                let k_dst = unsafe { hkp.slice(ai * nb_h + ci * 2, 2) };
-                kops::q8k_quantize_one(false, false, &hb, kernels::Q8m { k: k_dst, g: &mut dummy_g });
+                kops::q8k_quantize_one(false, false, &latent_in, sc.dec_x_q8.sub_mut(0..nb_in));
+                if sc.dec_h_q8k.len() < n_act * nb_h {
+                    sc.dec_h_q8k.resize(n_act * nb_h, kernels::BlockQ8K::default());
+                }
+                if sc.dec_partials.len() < n_act * lat {
+                    sc.dec_partials.resize(n_act * lat, 0.0);
+                }
+                let hkp = SyncPtr::new(&mut sc.dec_h_q8k[..n_act * nb_h]);
+                let xk_ref = &sc.dec_x_q8.k[..nb_in];
+                crate::pool::par_for_token(n_act * up_chunks, &|ti| {
+                    let ai = ti / up_chunks;
+                    let ci = ti % up_chunks;
+                    let (e, _) = active[ai];
+                    let ExpWeights::Q4KLay { ref up, .. } = exps[e as usize].w else { unreachable!() };
+                    let q0 = (ci * 512) / 4;
+                    let q1 = ((ci + 1) * 512) / 4;
+                    let mut hb = [0.0f32; 512];
+                    unsafe {
+                        kernels::neon::q45k_lay_matmul(false, &up[q0 * up_quad..q1 * up_quad], 512, xk_ref, 1, hb.as_mut_ptr(), 512);
+                    }
+                    clamped_relu2_inplace(&mut hb, clamp);
+                    let mut dummy_g = [kernels::Groups32::default(); 2];
+                    let k_dst = unsafe { hkp.slice(ai * nb_h + ci * 2, 2) };
+                    kops::q8k_quantize_one(false, false, &hb, kernels::Q8m { k: k_dst, g: &mut dummy_g });
+                });
+                let pp = SyncPtr::new(&mut sc.dec_partials[..n_act * lat]);
+                let hk_ref = &sc.dec_h_q8k[..n_act * nb_h];
+                crate::pool::par_for_token(n_act * dn_chunks, &|ti| {
+                    let ai = ti / dn_chunks;
+                    let ci = ti % dn_chunks;
+                    let (e, ref items) = active[ai];
+                    let wt = items[0].1;
+                    let ExpWeights::Q4KLay { ref dn, .. } = exps[e as usize].w else { unreachable!() };
+                    let r0 = ci * 192;
+                    let q0 = r0 / 4;
+                    let q1 = (r0 + 192) / 4;
+                    let dst = unsafe { pp.slice(ai * lat + r0, 192) };
+                    unsafe {
+                        kernels::neon::q45k_lay_matmul(
+                            false,
+                            &dn[q0 * dn_quad..q1 * dn_quad],
+                            192,
+                            &hk_ref[ai * nb_h..(ai + 1) * nb_h],
+                            1,
+                            dst.as_mut_ptr(),
+                            192,
+                        );
+                    }
+                    for v in dst.iter_mut() {
+                        *v *= wt;
+                    }
+                });
+                for ai in 0..n_act {
+                    let src = &sc.dec_partials[ai * lat..(ai + 1) * lat];
+                    for i in 0..lat {
+                        latent_out[i] += src[i];
+                    }
+                }
             });
-            let mut partials = vec![0.0f32; n_act * lat];
-            let pp = SyncPtr::new(&mut partials);
-            let hk_ref = &h_q8k;
-            crate::pool::par_for_token(n_act * dn_chunks, &|ti| {
-                let ai = ti / dn_chunks;
-                let ci = ti % dn_chunks;
-                let (e, ref items) = active[ai];
-                let wt = items[0].1;
-                let ExpWeights::Q4KLay { ref dn, .. } = exps[e as usize].w else { unreachable!() };
-                let r0 = ci * 192;
-                let q0 = r0 / 4;
-                let q1 = (r0 + 192) / 4;
-                // SAFETY: disjoint `[ai*lat + r0 .. +192]` across tasks.
-                let dst = unsafe { pp.slice(ai * lat + r0, 192) };
-                unsafe {
-                    kernels::neon::q45k_lay_matmul(
-                        false,
-                        &dn[q0 * dn_quad..q1 * dn_quad],
-                        192,
-                        &hk_ref[ai * nb_h..(ai + 1) * nb_h],
-                        1,
-                        dst.as_mut_ptr(),
-                        192,
-                    );
-                }
-                for v in dst.iter_mut() {
-                    *v *= wt;
-                }
-            });
-            for ai in 0..n_act {
-                let src = &partials[ai * lat..(ai + 1) * lat];
-                for i in 0..lat {
-                    latent_out[i] += src[i];
-                }
-            }
             prof_add(7, t1);
             return Ok(latent_out);
         }
@@ -4941,7 +6946,7 @@ impl Nemo {
                 }
             }
         } else {
-            // Unified 8-core mixed tile-split path (Q4KLay + Q4X4 + FITQ2 in the same 40-up + 60-down wave -> ZERO straggler tail!)
+            // Unified 8-core mixed tile-split path (Q4KLay + Q4X4 + FITQ2 in the same 40-up + 60-down wave -> ZERO straggler tail, zero alloc!)
             #[cfg(target_arch = "aarch64")]
             if let Some(exps) = tp_exps
                 && d_ff_exp.is_multiple_of(512)
@@ -4949,17 +6954,11 @@ impl Nemo {
             {
                 let nb_in = lat / QK;
                 let nb_h = d_ff_exp / QK;
-                let mut x_q8 = Q8::new(nb_in);
-                kops::q8k_quantize(&latent_in, x_q8.view_mut());
-                let xq_ref = &x_q8;
+                let has_q4k_mix = active.iter().any(|&(e, _)| matches!(exps[e as usize].w, ExpWeights::Q4KLay { .. }));
+                let has_q4x4_mix = active.iter().any(|&(e, _)| matches!(exps[e as usize].w, ExpWeights::Q4X4 { .. }));
                 let up_chunks = d_ff_exp / 512;
                 let dn_chunks = lat / 128;
                 let n_blk_h128 = d_ff_exp / 128;
-                let mut h_q8k = vec![kernels::BlockQ8K::default(); n_act * nb_h];
-                let mut h_q8g = vec![kernels::Groups32::default(); n_act * nb_h];
-                let mut h_fq8 = vec![0i8; n_act * d_ff_exp];
-                let mut h_fsx = vec![0.0f32; n_act * n_blk_h128];
-                let mut h_fsum = vec![0i32; n_act * n_blk_h128];
                 // Pre-prepare Fitq2A8 only for the FITQ2 subset
                 let mut a8_in_list: Vec<Option<kernels::fitq2::Fitq2A8>> = (0..n_act).map(|_| None).collect();
                 for (ai, &(e, _)) in active.iter().enumerate() {
@@ -4971,121 +6970,155 @@ impl Nemo {
                         a8_in_list[ai] = Some(a8);
                     }
                 }
-                let hkp = SyncPtr::new(&mut h_q8k);
-                let hgp = SyncPtr::new(&mut h_q8g);
-                let hqp = SyncPtr::new(&mut h_fq8);
-                let hsp = SyncPtr::new(&mut h_fsx);
-                let hmp = SyncPtr::new(&mut h_fsum);
                 let a8_in_ref = &a8_in_list;
                 let up_q4k_quad = nb_in * kernels::neon::q45k_lay_bytes(false);
                 let dn_q4k_quad = nb_h * kernels::neon::q45k_lay_bytes(false);
                 let up_q4x_quad = nb_in * 8 * kernels::neon::Q4X4_GROUP;
                 let dn_q4x_quad = nb_h * 8 * kernels::neon::Q4X4_GROUP;
-                crate::pool::par_for_token(n_act * up_chunks, &|ti| {
-                    let ai = ti / up_chunks;
-                    let ci = ti % up_chunks;
-                    let (e, _) = active[ai];
-                    let r0 = ci * 512;
-                    match &exps[e as usize].w {
-                        ExpWeights::Q4KLay { up, .. } => {
-                            let (q0, q1) = (r0 / 4, (r0 + 512) / 4);
-                            let mut hb = [0.0f32; 512];
-                            unsafe {
-                                kernels::neon::q45k_lay_matmul(false, &up[q0 * up_q4k_quad..q1 * up_q4k_quad], 512, &xq_ref.k, 1, hb.as_mut_ptr(), 512);
-                            }
-                            clamped_relu2_inplace(&mut hb, clamp);
-                            let mut dg = [kernels::Groups32::default(); 2];
-                            let kd = unsafe { hkp.slice(ai * nb_h + ci * 2, 2) };
-                            kops::q8k_quantize_one(false, false, &hb, kernels::Q8m { k: kd, g: &mut dg });
-                        }
-                        ExpWeights::Q4X4 { up, .. } => {
-                            let (q0, q1) = (r0 / 4, (r0 + 512) / 4);
-                            let mut hb = [0.0f32; 512];
-                            unsafe {
-                                kernels::neon::q4x4_matmul(&up[q0 * up_q4x_quad..q1 * up_q4x_quad], 512, &xq_ref.g, 1, hb.as_mut_ptr(), 512);
-                            }
-                            clamped_relu2_inplace(&mut hb, clamp);
-                            let mut dk = [kernels::BlockQ8K::default(); 2];
-                            let gd = unsafe { hgp.slice(ai * nb_h + ci * 2, 2) };
-                            kops::q8k_quantize_one(false, true, &hb, kernels::Q8m { k: &mut dk, g: gd });
-                        }
-                        ExpWeights::Fitq2(u, d) => {
-                            let uv = kernels::fitq2::Fitq2View::parse(&u.data).expect("FTQ2 up");
-                            let dv = kernels::fitq2::Fitq2View::parse(&d.data).expect("FTQ2 dn");
-                            let a8_in = a8_in_ref[ai].as_ref().unwrap();
-                            let dn_suh_chunk = dv.suh_bits.map(|sb| &sb[r0 / 32..(r0 + 512) / 32]);
-                            thread_local! {
-                                static MH_SCRATCH: core::cell::RefCell<Vec<f32>> = const { core::cell::RefCell::new(Vec::new()) };
-                            }
-                            MH_SCRATCH.with(|cell| {
-                                let mut hb = cell.borrow_mut();
-                                if hb.len() < d_ff_exp {
-                                    hb.resize(d_ff_exp, 0.0);
+                TL_MOE_SCRATCH.with(|cell| {
+                    let mut sc = cell.borrow_mut();
+                    if sc.dec_x_q8.k.len() < nb_in {
+                        sc.dec_x_q8 = Q8::new(nb_in);
+                    }
+                    if has_q4k_mix && has_q4x4_mix {
+                        kops::q8k_quantize(&latent_in, sc.dec_x_q8.sub_mut(0..nb_in));
+                    } else if has_q4k_mix {
+                        kops::q8k_quantize_one(false, false, &latent_in, sc.dec_x_q8.sub_mut(0..nb_in));
+                    } else if has_q4x4_mix {
+                        kops::q8k_quantize_one(false, true, &latent_in, sc.dec_x_q8.sub_mut(0..nb_in));
+                    }
+                    if has_q4k_mix && sc.dec_h_q8k.len() < n_act * nb_h {
+                        sc.dec_h_q8k.resize(n_act * nb_h, kernels::BlockQ8K::default());
+                    }
+                    if has_q4x4_mix && sc.dec_h_q8g.len() < n_act * nb_h {
+                        sc.dec_h_q8g.resize(n_act * nb_h, kernels::Groups32::default());
+                    }
+                    if sc.dec_h_fq8.len() < n_act * d_ff_exp {
+                        sc.dec_h_fq8.resize(n_act * d_ff_exp, 0);
+                    }
+                    if sc.dec_h_fsx.len() < n_act * n_blk_h128 {
+                        sc.dec_h_fsx.resize(n_act * n_blk_h128, 0.0);
+                    }
+                    if sc.dec_h_fsum.len() < n_act * n_blk_h128 {
+                        sc.dec_h_fsum.resize(n_act * n_blk_h128, 0);
+                    }
+                    if sc.dec_partials.len() < n_act * lat {
+                        sc.dec_partials.resize(n_act * lat, 0.0);
+                    }
+                    let MoeScratch { dec_x_q8, dec_h_q8k, dec_h_q8g, dec_h_fq8, dec_h_fsx, dec_h_fsum, dec_partials, .. } = &mut *sc;
+                    let xk_ref = &dec_x_q8.k[..nb_in];
+                    let xg_ref = &dec_x_q8.g[..nb_in];
+                    let hkp = SyncPtr::new(dec_h_q8k);
+                    let hgp = SyncPtr::new(dec_h_q8g);
+                    let hqp = SyncPtr::new(dec_h_fq8);
+                    let hsp = SyncPtr::new(dec_h_fsx);
+                    let hmp = SyncPtr::new(dec_h_fsum);
+                    crate::pool::par_for_token(n_act * up_chunks, &|ti| {
+                        let ai = ti / up_chunks;
+                        let ci = ti % up_chunks;
+                        let (e, _) = active[ai];
+                        let r0 = ci * 512;
+                        match &exps[e as usize].w {
+                            ExpWeights::Q4KLay { up, .. } => {
+                                let (q0, q1) = (r0 / 4, (r0 + 512) / 4);
+                                let mut hb = [0.0f32; 512];
+                                unsafe {
+                                    kernels::neon::q45k_lay_matmul(false, &up[q0 * up_q4k_quad..q1 * up_q4k_quad], 512, xk_ref, 1, hb.as_mut_ptr(), 512);
                                 }
-                                kernels::fitq2::fitq2_matmul_range(&uv, a8_in, &mut hb[..d_ff_exp], d_ff_exp, r0 / 16, (r0 + 512) / 16);
-                                let sub = &mut hb[r0..r0 + 512];
-                                clamped_relu2_inplace(sub, clamp);
-                                let q_dst = unsafe { hqp.slice(ai * d_ff_exp + r0, 512) };
-                                let sx_dst = unsafe { hsp.slice(ai * n_blk_h128 + ci * 4, 4) };
-                                let sum_dst = unsafe { hmp.slice(ai * n_blk_h128 + ci * 4, 4) };
-                                kernels::fitq2::Fitq2A8::finish_row_slice(sub, q_dst, sx_dst, sum_dst, 128, 128, dn_suh_chunk);
-                            });
+                                clamped_relu2_inplace(&mut hb, clamp);
+                                let mut dg = [kernels::Groups32::default(); 2];
+                                let kd = unsafe { hkp.slice(ai * nb_h + ci * 2, 2) };
+                                kops::q8k_quantize_one(false, false, &hb, kernels::Q8m { k: kd, g: &mut dg });
+                            }
+                            ExpWeights::Q4X4 { up, .. } => {
+                                let (q0, q1) = (r0 / 4, (r0 + 512) / 4);
+                                let mut hb = [0.0f32; 512];
+                                unsafe {
+                                    kernels::neon::q4x4_matmul(&up[q0 * up_q4x_quad..q1 * up_q4x_quad], 512, xg_ref, 1, hb.as_mut_ptr(), 512);
+                                }
+                                clamped_relu2_inplace(&mut hb, clamp);
+                                let mut dk = [kernels::BlockQ8K::default(); 2];
+                                let gd = unsafe { hgp.slice(ai * nb_h + ci * 2, 2) };
+                                kops::q8k_quantize_one(false, true, &hb, kernels::Q8m { k: &mut dk, g: gd });
+                            }
+                            ExpWeights::Fitq2(u, d) => {
+                                let uv = kernels::fitq2::Fitq2View::parse(&u.data).expect("FTQ2 up");
+                                let dv = kernels::fitq2::Fitq2View::parse(&d.data).expect("FTQ2 dn");
+                                let a8_in = a8_in_ref[ai].as_ref().unwrap();
+                                let dn_suh_chunk = dv.suh_bits.map(|sb| &sb[r0 / 32..(r0 + 512) / 32]);
+                                thread_local! {
+                                    static MH_SCRATCH: core::cell::RefCell<Vec<f32>> = const { core::cell::RefCell::new(Vec::new()) };
+                                }
+                                MH_SCRATCH.with(|cell| {
+                                    let mut hb = cell.borrow_mut();
+                                    if hb.len() < d_ff_exp {
+                                        hb.resize(d_ff_exp, 0.0);
+                                    }
+                                    kernels::fitq2::fitq2_matmul_range(&uv, a8_in, &mut hb[..d_ff_exp], d_ff_exp, r0 / 16, (r0 + 512) / 16);
+                                    let sub = &mut hb[r0..r0 + 512];
+                                    clamped_relu2_inplace(sub, clamp);
+                                    let q_dst = unsafe { hqp.slice(ai * d_ff_exp + r0, 512) };
+                                    let sx_dst = unsafe { hsp.slice(ai * n_blk_h128 + ci * 4, 4) };
+                                    let sum_dst = unsafe { hmp.slice(ai * n_blk_h128 + ci * 4, 4) };
+                                    kernels::fitq2::Fitq2A8::finish_row_slice(sub, q_dst, sx_dst, sum_dst, 128, 128, dn_suh_chunk);
+                                });
+                            }
+                        }
+                    });
+                    let pp = SyncPtr::new(&mut dec_partials[..n_act * lat]);
+                    let (hk_ref, hg_ref, hq_ref, hs_ref, hm_ref) =
+                        (&*dec_h_q8k, &*dec_h_q8g, &*dec_h_fq8, &*dec_h_fsx, &*dec_h_fsum);
+                    crate::pool::par_for_token(n_act * dn_chunks, &|ti| {
+                        let ai = ti / dn_chunks;
+                        let ci = ti % dn_chunks;
+                        let (e, ref items) = active[ai];
+                        let wt = items[0].1;
+                        let r0 = ci * 128;
+                        match &exps[e as usize].w {
+                            ExpWeights::Q4KLay { dn, .. } => {
+                                let (q0, q1) = (r0 / 4, (r0 + 128) / 4);
+                                let dst = unsafe { pp.slice(ai * lat + r0, 128) };
+                                unsafe {
+                                    kernels::neon::q45k_lay_matmul(false, &dn[q0 * dn_q4k_quad..q1 * dn_q4k_quad], 128, &hk_ref[ai * nb_h..(ai + 1) * nb_h], 1, dst.as_mut_ptr(), 128);
+                                }
+                                for v in dst.iter_mut() { *v *= wt; }
+                            }
+                            ExpWeights::Q4X4 { dn, .. } => {
+                                let (q0, q1) = (r0 / 4, (r0 + 128) / 4);
+                                let dst = unsafe { pp.slice(ai * lat + r0, 128) };
+                                unsafe {
+                                    kernels::neon::q4x4_matmul(&dn[q0 * dn_q4x_quad..q1 * dn_q4x_quad], 128, &hg_ref[ai * nb_h..(ai + 1) * nb_h], 1, dst.as_mut_ptr(), 128);
+                                }
+                                for v in dst.iter_mut() { *v *= wt; }
+                            }
+                            ExpWeights::Fitq2(_, d) => {
+                                let dv = kernels::fitq2::Fitq2View::parse(&d.data).expect("FTQ2 dn");
+                                thread_local! {
+                                    static MDN_A8_TL: core::cell::RefCell<kernels::fitq2::Fitq2A8> =
+                                        core::cell::RefCell::new(kernels::fitq2::Fitq2A8::default());
+                                }
+                                MDN_A8_TL.with(|cell| {
+                                    let mut a8_h = cell.borrow_mut();
+                                    a8_h.prepare_space(1, d_ff_exp, 128, false);
+                                    a8_h.q8_linear.copy_from_slice(&hq_ref[ai * d_ff_exp..(ai + 1) * d_ff_exp]);
+                                    a8_h.sx.copy_from_slice(&hs_ref[ai * n_blk_h128..(ai + 1) * n_blk_h128]);
+                                    a8_h.sum_a.copy_from_slice(&hm_ref[ai * n_blk_h128..(ai + 1) * n_blk_h128]);
+                                    let dst_full = unsafe { pp.slice(ai * lat, lat) };
+                                    kernels::fitq2::fitq2_matmul_range(&dv, &a8_h, dst_full, lat, r0 / 16, (r0 + 128) / 16);
+                                    for v in &mut dst_full[r0..r0 + 128] { *v *= wt; }
+                                });
+                            }
+                        }
+                    });
+                    for ai in 0..n_act {
+                        let src = &dec_partials[ai * lat..(ai + 1) * lat];
+                        for i in 0..lat {
+                            latent_out[i] += src[i];
                         }
                     }
                 });
-                let mut partials = vec![0.0f32; n_act * lat];
-                let pp = SyncPtr::new(&mut partials);
-                let (hk_ref, hg_ref, hq_ref, hs_ref, hm_ref) = (&h_q8k, &h_q8g, &h_fq8, &h_fsx, &h_fsum);
-                crate::pool::par_for_token(n_act * dn_chunks, &|ti| {
-                    let ai = ti / dn_chunks;
-                    let ci = ti % dn_chunks;
-                    let (e, ref items) = active[ai];
-                    let wt = items[0].1;
-                    let r0 = ci * 128;
-                    match &exps[e as usize].w {
-                        ExpWeights::Q4KLay { dn, .. } => {
-                            let (q0, q1) = (r0 / 4, (r0 + 128) / 4);
-                            let dst = unsafe { pp.slice(ai * lat + r0, 128) };
-                            unsafe {
-                                kernels::neon::q45k_lay_matmul(false, &dn[q0 * dn_q4k_quad..q1 * dn_q4k_quad], 128, &hk_ref[ai * nb_h..(ai + 1) * nb_h], 1, dst.as_mut_ptr(), 128);
-                            }
-                            for v in dst.iter_mut() { *v *= wt; }
-                        }
-                        ExpWeights::Q4X4 { dn, .. } => {
-                            let (q0, q1) = (r0 / 4, (r0 + 128) / 4);
-                            let dst = unsafe { pp.slice(ai * lat + r0, 128) };
-                            unsafe {
-                                kernels::neon::q4x4_matmul(&dn[q0 * dn_q4x_quad..q1 * dn_q4x_quad], 128, &hg_ref[ai * nb_h..(ai + 1) * nb_h], 1, dst.as_mut_ptr(), 128);
-                            }
-                            for v in dst.iter_mut() { *v *= wt; }
-                        }
-                        ExpWeights::Fitq2(_, d) => {
-                            let dv = kernels::fitq2::Fitq2View::parse(&d.data).expect("FTQ2 dn");
-                            thread_local! {
-                                static MDN_A8_TL: core::cell::RefCell<kernels::fitq2::Fitq2A8> =
-                                    core::cell::RefCell::new(kernels::fitq2::Fitq2A8::default());
-                            }
-                            MDN_A8_TL.with(|cell| {
-                                let mut a8_h = cell.borrow_mut();
-                                a8_h.prepare_space(1, d_ff_exp, 128, false);
-                                a8_h.q8_linear.copy_from_slice(&hq_ref[ai * d_ff_exp..(ai + 1) * d_ff_exp]);
-                                a8_h.sx.copy_from_slice(&hs_ref[ai * n_blk_h128..(ai + 1) * n_blk_h128]);
-                                a8_h.sum_a.copy_from_slice(&hm_ref[ai * n_blk_h128..(ai + 1) * n_blk_h128]);
-                                let dst_full = unsafe { pp.slice(ai * lat, lat) };
-                                kernels::fitq2::fitq2_matmul_range(&dv, &a8_h, dst_full, lat, r0 / 16, (r0 + 128) / 16);
-                                for v in &mut dst_full[r0..r0 + 128] { *v *= wt; }
-                            });
-                        }
-                    }
-                });
-                for ai in 0..n_act {
-                    let src = &partials[ai * lat..(ai + 1) * lat];
-                    for i in 0..lat {
-                        latent_out[i] += src[i];
-                    }
-                }
                 prof_add(7, t1);
-                self.maybe_promote_experts(lu, &active);
+                self.maybe_promote_experts(lu, &active, n);
                 return Ok(latent_out);
             }
             // Fallback non-TP / non-aarch64
@@ -5122,7 +7155,7 @@ impl Nemo {
             }
         }
         prof_add(7, t1);
-        self.maybe_promote_experts(lu, &active);
+        self.maybe_promote_experts(lu, &active, n);
         Ok(latent_out)
     }
 
@@ -5178,8 +7211,16 @@ impl Nemo {
             if let Some(p) = pending_ar {
                 self.tp.as_mut().unwrap().comm.all_reduce_finish(p, latent_out)?;
             }
-            for t in 0..n {
-                rms_norm_inplace(&mut latent_out[t * lat..(t + 1) * lat], routed_norm, self.h.rms_eps);
+            let eps = self.h.rms_eps;
+            if n >= 8 {
+                let lp = SyncPtr::new(latent_out);
+                each(n, &|t| {
+                    rms_norm_inplace(unsafe { lp.slice(t * lat, lat) }, routed_norm, eps);
+                });
+            } else {
+                for t in 0..n {
+                    rms_norm_inplace(&mut latent_out[t * lat..(t + 1) * lat], routed_norm, eps);
+                }
             }
             if let Some(ref om) = self.dense_cache[lu as usize].ffn_latent_up {
                 mm_group(&mut [(om.as_mat(), routed_up)], latent_out, lat, n);
@@ -5278,6 +7319,7 @@ impl Nemo {
             &mut attn_out,
             false,
             None,
+            false,
         )?;
         let mut residual = vec![0.0f32; dm];
         for i in 0..dm {
@@ -5301,19 +7343,19 @@ impl Nemo {
         }
         rms_norm(&mut h_out, &cur, &mtp.shared_head_norm, eps);
 
-        // 4. Head logits (fast Q4_0 FITQ2 draft head + dynamic noted tokens, cut draft vocab, or full vocab)
+        // 4. Head logits (fast Q4_K+KLAY FITQ2 draft head + dynamic noted tokens, cut draft vocab, or full vocab)
         let head = self.w.head()?;
         let (best_tok, conf) = if let Some(ref draft_q4) = mtp.fitq2_draft_q4 {
             let dv = mtp.fitq2_draft_v;
             let k_noted = mtp.noted.len();
             let mut xq = Q8::new(dm / QK);
-            kops::q8k_quantize(&h_out, xq.view_mut());
+            kops::q8k_quantize_one(false, false, &h_out, xq.view_mut());
             let mut scores = vec![0.0f32; dv + k_noted];
-            let head_m = Mat { ty: 2, rows: dv, cols: dm, data: draft_q4 };
+            let head_m = Mat { ty: 12, rows: dv, cols: dm, data: draft_q4 };
             if k_noted == 0 {
                 crate::moe::apply_group_multi(&mut [(head_m, &mut scores[..])], xq.view(), 1);
             } else {
-                let noted_m = Mat { ty: 2, rows: k_noted, cols: dm, data: &mtp.noted_q4 };
+                let noted_m = Mat { ty: 12, rows: k_noted, cols: dm, data: &mtp.noted_q4 };
                 let (lh, ln) = scores.split_at_mut(dv);
                 crate::moe::apply_group_multi(&mut [(head_m, lh), (noted_m, ln)], xq.view(), 1);
             }
@@ -5362,43 +7404,50 @@ impl Nemo {
         Ok((best_tok, conf, h_out))
     }
 
+    /// Records prompt/generated tokens into MTP's dynamic noted draft table without touching attention weights.
+    pub fn mtp_note_tokens(&mut self, tokens: &[u32]) -> Result<()> {
+        let Some(ref mut mtp) = self.mtp else { return Ok(()) };
+        if mtp.fitq2_draft_q4.is_some() && !tokens.is_empty() {
+            let head_t = self.w.head()?;
+            if let Some(view) = kernels::fitq2::Fitq2View::parse(head_t.data) {
+                let cols = view.cols_k;
+                let ob = (cols / 256) * 144;
+                let dv = mtp.fitq2_draft_v;
+                let mut gbuf = Vec::new();
+                let mut cached_g = usize::MAX;
+                let mut row_q4 = vec![0u8; ob];
+                for &t in tokens {
+                    let t = t as usize;
+                    if t < dv || t >= mtp.is_noted.len() || mtp.is_noted[t] || mtp.noted.len() >= 4096 {
+                        continue;
+                    }
+                    let g = t / 128;
+                    if g != cached_g {
+                        gbuf.resize(128 * cols, 0.0);
+                        if !kernels::fitq2::fitq2_dequant_group128_f32(&view, g, &mut gbuf) {
+                            continue;
+                        }
+                        cached_g = g;
+                    }
+                    quantize_row_q4_k(&gbuf[(t % 128) * cols..(t % 128 + 1) * cols], &mut row_q4);
+                    mtp.noted_q4.extend_from_slice(&row_q4);
+                    mtp.noted.push(t as u32);
+                    mtp.is_noted[t] = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Feeds committed prompt/accepted tokens into MTP's MQA cache (lightweight single-layer update).
     pub fn mtp_prefill_kv(&mut self, tokens: &[u32], h_rows: &[f32], pos0: u32) -> Result<()> {
+        if tokens.is_empty() || self.mtp.is_none() {
+            return Ok(());
+        }
+        self.mtp_note_tokens(tokens)?;
         let Some(mut mtp) = self.mtp.take() else { return Ok(()) };
         let res = (|| -> Result<()> {
             let n = tokens.len();
-            if n == 0 {
-                return Ok(());
-            }
-            if mtp.fitq2_draft_q4.is_some() {
-                let head_t = self.w.head()?;
-                if let Some(view) = kernels::fitq2::Fitq2View::parse(head_t.data) {
-                    let cols = view.cols_k;
-                    let ob = (cols / 32) * 18;
-                    let dv = mtp.fitq2_draft_v;
-                    let mut gbuf = Vec::new();
-                    let mut cached_g = usize::MAX;
-                    let mut row_q4 = vec![0u8; ob];
-                    for &t in tokens {
-                        let t = t as usize;
-                        if t < dv || t >= mtp.is_noted.len() || mtp.is_noted[t] || mtp.noted.len() >= 4096 {
-                            continue;
-                        }
-                        let g = t / 128;
-                        if g != cached_g {
-                            gbuf.resize(128 * cols, 0.0);
-                            if !kernels::fitq2::fitq2_dequant_group128_f32(&view, g, &mut gbuf) {
-                                continue;
-                            }
-                            cached_g = g;
-                        }
-                        quantize_row_q4_0(&gbuf[(t % 128) * cols..(t % 128 + 1) * cols], &mut row_q4);
-                        mtp.noted_q4.extend_from_slice(&row_q4);
-                        mtp.noted.push(t as u32);
-                        mtp.is_noted[t] = true;
-                    }
-                }
-            }
             let dm = self.h.d_model;
             let eps = self.h.rms_eps;
             let lu = mtp.l;
@@ -5458,6 +7507,186 @@ impl Nemo {
         self.mtp = Some(mtp);
         res
     }
+}
+
+const NMST_MAGIC: &[u8; 8] = b"NMST0001";
+
+struct ParsedMqaSlice<'a> {
+    kv_bytes: &'a [u8],
+    idx_k: &'a [u8],
+    idx_ks: &'a [u8],
+}
+
+struct ParsedStateBlob<'a> {
+    rec_bytes: &'a [u8],
+    mqa_slices: Vec<ParsedMqaSlice<'a>>,
+    mtp_slice: Option<ParsedMqaSlice<'a>>,
+    last_h: Option<&'a [u8]>,
+}
+
+fn append_mqa_slice(m: &MqaState, hd: usize, npos: usize, out: &mut Vec<u8>) {
+    let len_pos = out.len();
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let data_start = out.len();
+    m.kv.put_bytes(hd, npos, out);
+    let kv_len = (out.len() - data_start) as u32;
+    out[len_pos..data_start].copy_from_slice(&kv_len.to_le_bytes());
+    let ik_n = npos * m.idx_dim;
+    // SAFETY: `i8` and `u8` have identical size/alignment.
+    let ik_u8 = unsafe { core::slice::from_raw_parts(m.idx_k.as_ptr().cast::<u8>(), ik_n) };
+    out.extend_from_slice(ik_u8);
+    // SAFETY: `f32` little-endian slice of length `npos`.
+    let iks_u8 = unsafe { core::slice::from_raw_parts(m.idx_ks.as_ptr().cast::<u8>(), npos * 4) };
+    out.extend_from_slice(iks_u8);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_state_blob(
+    hd: usize,
+    idim: usize,
+    dm: usize,
+    npos: usize,
+    rec: &[f32],
+    mqa: &[Option<MqaState>],
+    mtp_mqa: Option<&MqaState>,
+    h_tail: Option<&[f32]>,
+) -> Vec<u8> {
+    let n_mqa = mqa.iter().flatten().count();
+    let has_mtp = mtp_mqa.is_some() && npos > 0 && h_tail.is_some_and(|h| h.len() >= dm);
+    let mut out = Vec::with_capacity(64 + rec.len() * 4 + n_mqa * (npos * (hd * 2 + idim + 8) + 64));
+    out.extend_from_slice(NMST_MAGIC);
+    out.extend_from_slice(&(npos as u32).to_le_bytes());
+    out.extend_from_slice(&(hd as u32).to_le_bytes());
+    out.extend_from_slice(&(idim as u32).to_le_bytes());
+    out.extend_from_slice(&(dm as u32).to_le_bytes());
+    out.extend_from_slice(&(n_mqa as u32).to_le_bytes());
+    out.push(u8::from(has_mtp));
+    out.extend_from_slice(&(rec.len() as u32).to_le_bytes());
+    // SAFETY: `rec` is `&[f32]`, byte view has length `rec.len() * 4`.
+    let rec_u8 = unsafe { core::slice::from_raw_parts(rec.as_ptr().cast::<u8>(), rec.len() * 4) };
+    out.extend_from_slice(rec_u8);
+    for m in mqa.iter().flatten() {
+        append_mqa_slice(m, hd, npos, &mut out);
+    }
+    if has_mtp {
+        let pm = mtp_mqa.unwrap();
+        let ht = h_tail.unwrap();
+        append_mqa_slice(pm, hd, npos - 1, &mut out);
+        let h_u8 = unsafe { core::slice::from_raw_parts(ht[..dm].as_ptr().cast::<u8>(), dm * 4) };
+        out.extend_from_slice(h_u8);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_state_blob<'a>(
+    b: &'a [u8],
+    npos: usize,
+    hd: usize,
+    idim: usize,
+    dm: usize,
+    expected_rec: usize,
+    mqa: &[Option<MqaState>],
+    mtp_mqa: Option<&MqaState>,
+) -> Result<ParsedStateBlob<'a>> {
+    if b.len() < 33 || &b[..8] != NMST_MAGIC {
+        return err("nemochonk state: bad magic or truncated header");
+    }
+    let u32_at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as usize;
+    if u32_at(8) != npos || u32_at(12) != hd || u32_at(16) != idim || u32_at(20) != dm {
+        return err("nemochonk state: geometry/npos mismatch");
+    }
+    let n_mqa = mqa.iter().flatten().count();
+    if u32_at(24) != n_mqa {
+        return err("nemochonk state: MQA layer count mismatch");
+    }
+    let has_mtp = b[28];
+    if has_mtp > 1 || (has_mtp == 1 && (mtp_mqa.is_none() || npos == 0)) {
+        return err("nemochonk state: MTP presence mismatch");
+    }
+    let rec_len = u32_at(29);
+    if rec_len != expected_rec {
+        return err("nemochonk state: recurrent length mismatch");
+    }
+    let mut cur = 33usize;
+    let rec_end = cur.checked_add(rec_len * 4).ok_or_else(|| format::Error("nemochonk state overflow".into()))?;
+    if rec_end > b.len() {
+        return err("nemochonk state: truncated recurrent state");
+    }
+    let rec_bytes = &b[cur..rec_end];
+    cur = rec_end;
+
+    let take_mqa = |cap: usize, m_npos: usize, c: &mut usize| -> Result<ParsedMqaSlice<'a>> {
+        if m_npos > cap {
+            return err(format!("nemochonk state: npos={m_npos} exceeds MQA cap={cap}"));
+        }
+        if *c + 4 > b.len() {
+            return err("nemochonk state: truncated MQA header");
+        }
+        let kv_len = u32::from_le_bytes(b[*c..*c + 4].try_into().unwrap()) as usize;
+        *c += 4;
+        let ik_len = m_npos * idim;
+        let iks_len = m_npos * 4;
+        let end = c
+            .checked_add(kv_len)
+            .and_then(|v| v.checked_add(ik_len))
+            .and_then(|v| v.checked_add(iks_len))
+            .ok_or_else(|| format::Error("nemochonk state overflow".into()))?;
+        if end > b.len() {
+            return err("nemochonk state: truncated MQA payload");
+        }
+        let kv_bytes = &b[*c..*c + kv_len];
+        let idx_k = &b[*c + kv_len..*c + kv_len + ik_len];
+        let idx_ks = &b[*c + kv_len + ik_len..end];
+        *c = end;
+        Ok(ParsedMqaSlice { kv_bytes, idx_k, idx_ks })
+    };
+
+    let mut mqa_slices = Vec::with_capacity(n_mqa);
+    for m in mqa.iter().flatten() {
+        mqa_slices.push(take_mqa(m.kv.cap, npos, &mut cur)?);
+    }
+    let (mtp_slice, last_h) = if has_mtp == 1 {
+        let pm = mtp_mqa.unwrap();
+        let ms = take_mqa(pm.kv.cap, npos - 1, &mut cur)?;
+        let h_end = cur.checked_add(dm * 4).ok_or_else(|| format::Error("nemochonk state overflow".into()))?;
+        if h_end > b.len() {
+            return err("nemochonk state: truncated last_hidden");
+        }
+        let lh = &b[cur..h_end];
+        cur = h_end;
+        (Some(ms), Some(lh))
+    } else {
+        (None, None)
+    };
+    if cur != b.len() {
+        return err("nemochonk state: trailing bytes in state blob");
+    }
+    Ok(ParsedStateBlob { rec_bytes, mqa_slices, mtp_slice, last_h })
+}
+
+fn restore_mqa_slice(m: &mut MqaState, hd: usize, npos: usize, sl: &ParsedMqaSlice<'_>) -> Result<()> {
+    let mut off = 0usize;
+    let mut take = |n: usize| -> Vec<u8> {
+        let hi = (off + n).min(sl.kv_bytes.len());
+        let out = sl.kv_bytes[off..hi].to_vec();
+        off = hi;
+        out
+    };
+    m.kv.set_bytes(hd, npos, &mut take)?;
+    if off != sl.kv_bytes.len() {
+        return err("nemochonk state: unconsumed KV bytes");
+    }
+    let ik_n = npos * m.idx_dim;
+    for (d, &v) in m.idx_k[..ik_n].iter_mut().zip(sl.idx_k.iter()) {
+        *d = v as i8;
+    }
+    for (d, c) in m.idx_ks[..npos].iter_mut().zip(sl.idx_ks.chunks_exact(4)) {
+        *d = f32::from_le_bytes(c.try_into().unwrap());
+    }
+    m.kv.gpu_lo = 0;
+    m.kv.q8.hi = 0;
+    Ok(())
 }
 
 fn load_draft_vocab(n_vocab: usize) -> Vec<u32> {
@@ -5559,6 +7788,84 @@ fn hc_write(streams: &mut [f32], mix: &[f32; 9], w: &[f32; 3], upd: &[f32], dm: 
 
 /// Causal depthwise conv1d (`k = 4`) + `SiLU` over `n` tokens, updating `conv_hist[3 * ch]`.
 /// Vectorized 4-channels-at-a-time on aarch64 using NEON `vsiluq_f32` (~5x faster on prefill!).
+struct MoeBatchPrep {
+    x_q8_all: Option<Q8>,
+    shared_a8_all: Option<kernels::fitq2::Fitq2A8>,
+    is_fitq2: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_gdp_range(
+    q_buf: &[f32],
+    k_buf: &[f32],
+    v_buf: &[f32],
+    qkv: &mut [f32],
+    beta: &mut [f32],
+    g_val: &mut [f32],
+    a: &[f32],
+    dt_bias: &[f32],
+    decay_min: f32,
+    d_q: usize,
+    d_k: usize,
+    d_v: usize,
+    ng: usize,
+    r: usize,
+    ch: usize,
+    n: usize,
+) {
+    let qkv_p = SyncPtr::new(qkv);
+    if n >= 8 {
+        each(n, &|t| {
+            // SAFETY: each token `t` owns disjoint `[t*ch .. (t+1)*ch]`.
+            let row = unsafe { qkv_p.slice(t * ch, ch) };
+            row[..d_q].copy_from_slice(&q_buf[t * d_q..(t + 1) * d_q]);
+            row[d_q..d_q + d_k].copy_from_slice(&k_buf[t * d_k..(t + 1) * d_k]);
+            row[d_q + d_k..].copy_from_slice(&v_buf[t * d_v..(t + 1) * d_v]);
+        });
+    } else {
+        for t in 0..n {
+            let row = &mut qkv[t * ch..(t + 1) * ch];
+            row[..d_q].copy_from_slice(&q_buf[t * d_q..(t + 1) * d_q]);
+            row[d_q..d_q + d_k].copy_from_slice(&k_buf[t * d_k..(t + 1) * d_k]);
+            row[d_q + d_k..].copy_from_slice(&v_buf[t * d_v..(t + 1) * d_v]);
+        }
+    }
+    if n >= 32 {
+        let bp = SyncPtr::new(beta);
+        let gp = SyncPtr::new(g_val);
+        let br = ng * r;
+        each(n, &|t| {
+            // SAFETY: each token `t` owns disjoint beta & g_val slices.
+            let bsl = unsafe { bp.slice(t * br, br) };
+            for b in bsl.iter_mut() {
+                *b = sigmoid(*b);
+            }
+            let gr = unsafe { gp.slice(t * ng, ng) };
+            for hi in 0..ng {
+                let mut gv = softplus(gr[hi] + dt_bias[hi]) * a[hi];
+                if decay_min < 0.0 {
+                    gv = gv.clamp(decay_min, 0.0);
+                }
+                gr[hi] = gv;
+            }
+        });
+    } else {
+        for b in beta.iter_mut() {
+            *b = sigmoid(*b);
+        }
+        for t in 0..n {
+            let gr = &mut g_val[t * ng..(t + 1) * ng];
+            for hi in 0..ng {
+                let mut gv = softplus(gr[hi] + dt_bias[hi]) * a[hi];
+                if decay_min < 0.0 {
+                    gv = gv.clamp(decay_min, 0.0);
+                }
+                gr[hi] = gv;
+            }
+        }
+    }
+}
+
 fn run_conv1d_silu(conv_hist: &mut [f32], qkv: &[f32], w: &[f32], ch: usize, n: usize, out: &mut [f32]) {
     let hp = SyncPtr::new(conv_hist);
     let op = SyncPtr::new(out);
@@ -5824,26 +8131,28 @@ mod tests {
         if !std::arch::is_aarch64_feature_detected!("dotprod") {
             return;
         }
-        let avail = 37usize;
-        let idx_k: Vec<i8> = (0..avail * 128).map(|i| (((i * 29 + 11) % 251) as i32 - 125) as i8).collect();
-        let idx_ks: Vec<f32> = (0..avail).map(|i| 0.01 + (i as f32) * 0.003).collect();
         let qi8: Vec<i8> = (0..4 * 128).map(|i| (((i * 17 + 3) % 239) as i32 - 119) as i8).collect();
         let qs = [0.02f32, 0.03, 0.015, 0.04];
         let wr = [0.7f32, -0.5, 1.2, -0.25];
         let ws = [qs[0] * wr[0], qs[1] * wr[1], qs[2] * wr[2], qs[3] * wr[3]];
-        let mut got = Vec::with_capacity(avail);
-        unsafe { score_indexer_4x128_neon(&idx_k, &idx_ks, &qi8, ws, avail, &mut got) };
-        for j in 0..avail {
-            let mut dots = [0i32; 4];
-            ix8_dots(&idx_k[j * 128..(j + 1) * 128], &qi8, 128, &mut dots);
-            let mut sc = 0.0f32;
-            for hi in 0..4 {
-                let qk = dots[hi] as f32 * qs[hi] * idx_ks[j];
-                if qk > 0.0 {
-                    sc += qk * wr[hi];
+        for avail in [17usize, 37, 64] {
+            let idx_k: Vec<i8> = (0..avail * 128).map(|i| (((i * 29 + 11) % 251) as i32 - 125) as i8).collect();
+            let idx_ks: Vec<f32> = (0..avail).map(|i| 0.01 + (i as f32) * 0.003).collect();
+            let mut got = Vec::with_capacity(avail);
+            unsafe { score_indexer_4x128_neon(&idx_k, &idx_ks, &qi8, ws, avail, &mut got) };
+            assert_eq!(got.len(), avail);
+            for j in 0..avail {
+                let mut dots = [0i32; 4];
+                ix8_dots(&idx_k[j * 128..(j + 1) * 128], &qi8, 128, &mut dots);
+                let mut sc = 0.0f32;
+                for hi in 0..4 {
+                    let qk = dots[hi] as f32 * qs[hi] * idx_ks[j];
+                    if qk > 0.0 {
+                        sc += qk * wr[hi];
+                    }
                 }
+                assert!((got[j].0 - sc).abs() < 1e-4 && got[j].1 == j, "avail={avail} j={j}: got={:?} exp={sc}", got[j]);
             }
-            assert!((got[j].0 - sc).abs() < 1e-4 && got[j].1 == j, "j={j}: got={:?} exp={sc}", got[j]);
         }
     }
 
@@ -5985,5 +8294,88 @@ mod tests {
             assert!(cos(&y4, &ref_y) > 0.995, "q4x4 nv=4 SMMLA cos={}", cos(&y4, &ref_y));
             assert!(cos(&y1, &y4[..rows]) > 0.999999, "q4x4 nv=1 vs nv=4 mismatch");
         }
+    }
+
+    #[test]
+    fn lm_head_2s_exact_matches_full_argmax() {
+        let _g = crate::pool::one_caller();
+        let (rows, dm, rank) = (1024usize, 512usize, 256usize);
+        let rb = (dm / 256) * 144;
+        let mut data = vec![0u8; rows * rb];
+        // Build a structured + noisy matrix (`W`) quantized as Q4_K
+        for r in 0..rows {
+            let mut row = vec![0.0f32; dm];
+            for c in 0..dm {
+                let low = ((r as f32 * 0.017 + (c % 32) as f32 * 0.13).sin()) * 0.6;
+                let hi = (((r * 31 + c * 17) % 97) as f32 / 97.0 - 0.5) * 0.15;
+                row[c] = low + hi;
+            }
+            quantize_row_q4_k(&row, &mut data[r * rb..(r + 1) * rb]);
+        }
+        let head = OwnedMat { ty: 12, rows, cols: dm, data };
+        let mut h2s = LmHead2S::build(&head, rank, None).expect("build LmHead2S");
+        for q in 0..12usize {
+            let mut x = vec![0.0f32; dm];
+            for c in 0..dm {
+                x[c] = ((q as f32 * 0.71 + (c % 32) as f32 * 0.13).sin()) * 1.1
+                    + (((q * 19 + c * 7) % 53) as f32 / 53.0 - 0.5) * 0.25;
+            }
+            let mut full_lg = vec![0.0f32; rows];
+            mm_group_cpu(&mut [(head.as_mat(), &mut full_lg)], &x, dm, 1);
+            let want = crate::ops::argmax(&full_lg) as u32;
+            let ((got, got_v), _nxp, _fb) = h2s.eval_local_row(&x, &head, 0, None);
+            assert_eq!(got, want, "q={q}: got={got} ({got_v}) vs want={want} ({})", full_lg[want as usize]);
+        }
+        let s = h2s.summary_and_reset().unwrap();
+        assert!(s.contains("calls=12"), "unexpected summary: {s}");
+    }
+
+    #[test]
+    fn mqa_and_state_bytes_roundtrip_and_corrupt_rejection() {
+        let (npos, hd, idim, dm, n_tok) = (16usize, 8usize, 4usize, 4usize, 5usize);
+        let rec: Vec<f32> = (0..12).map(|i| (i as f32 + 1.0) * 0.25).collect();
+        let mut mqa_src = vec![Some(MqaState::new(npos, hd, idim, KvFmt::I8))];
+        let mut mtp_src = MqaState::new(npos, hd, idim, KvFmt::I8);
+        for p in 0..n_tok {
+            let k: Vec<f32> = (0..hd).map(|j| ((p * hd + j) as f32) * 0.1).collect();
+            let v: Vec<f32> = (0..hd).map(|j| -((p * hd + j) as f32) * 0.05).collect();
+            let ik: Vec<f32> = (0..idim).map(|j| (p + j + 1) as f32 * 0.2).collect();
+            let ms = mqa_src[0].as_mut().unwrap();
+            ms.kv.put_row(0, p, hd, &k, &v);
+            ms.put_idx_k(p, &ik);
+            if p + 1 < n_tok {
+                mtp_src.kv.put_row(0, p, hd, &k, &v);
+                mtp_src.put_idx_k(p, &ik);
+            }
+        }
+        let h_tail = vec![1.5f32, -2.0, 0.25, 3.75];
+        let blob = encode_state_blob(hd, idim, dm, n_tok, &rec, &mqa_src, Some(&mtp_src), Some(&h_tail));
+
+        // Corrupt/truncated/wrong-npos blobs MUST fail parse BEFORE touching target state.
+        let mut mqa_dst = vec![Some(MqaState::new(npos, hd, idim, KvFmt::I8))];
+        let mut mtp_dst = MqaState::new(npos, hd, idim, KvFmt::I8);
+        let trunc = &blob[..blob.len() - 3];
+        assert!(parse_state_blob(trunc, n_tok, hd, idim, dm, rec.len(), &mqa_dst, Some(&mtp_dst)).is_err());
+        assert!(parse_state_blob(&blob, n_tok + 1, hd, idim, dm, rec.len(), &mqa_dst, Some(&mtp_dst)).is_err());
+        let mut bad_magic = blob.clone();
+        bad_magic[0] ^= 0xFF;
+        assert!(parse_state_blob(&bad_magic, n_tok, hd, idim, dm, rec.len(), &mqa_dst, Some(&mtp_dst)).is_err());
+        assert_eq!(mqa_dst[0].as_ref().unwrap().idx_ks[0], 0.0);
+
+        // Valid restore roundtrips identically and clears gpu_lo / q8.hi.
+        mqa_dst[0].as_mut().unwrap().kv.gpu_lo = 99;
+        let parsed = parse_state_blob(&blob, n_tok, hd, idim, dm, rec.len(), &mqa_dst, Some(&mtp_dst)).unwrap();
+        restore_mqa_slice(mqa_dst[0].as_mut().unwrap(), hd, n_tok, &parsed.mqa_slices[0]).unwrap();
+        restore_mqa_slice(&mut mtp_dst, hd, n_tok - 1, parsed.mtp_slice.as_ref().unwrap()).unwrap();
+        assert_eq!(mqa_dst[0].as_ref().unwrap().kv.gpu_lo, 0);
+        assert_eq!(
+            mqa_dst[0].as_ref().unwrap().idx_ks[..n_tok],
+            mqa_src[0].as_ref().unwrap().idx_ks[..n_tok]
+        );
+        assert_eq!(mtp_dst.idx_k[..(n_tok - 1) * idim], mtp_src.idx_k[..(n_tok - 1) * idim]);
+        assert_eq!(
+            parsed.last_h.unwrap().chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>(),
+            h_tail
+        );
     }
 }

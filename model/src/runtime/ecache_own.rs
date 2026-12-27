@@ -138,7 +138,33 @@ pub(crate) fn large_leak(bytes: usize) -> Option<&'static mut [u8]> {
             Some(std::slice::from_raw_parts_mut(p as *mut u8, size))
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        const PROT_READ: i32 = 1;
+        const PROT_WRITE: i32 = 2;
+        const MAP_PRIVATE: i32 = 0x02;
+        const MAP_ANONYMOUS: i32 = 0x20;
+        const MADV_HUGEPAGE: i32 = 14;
+        const HP: usize = 2 << 20;
+        unsafe extern "C" {
+            fn mmap(addr: *mut core::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut core::ffi::c_void;
+            fn madvise(addr: *mut core::ffi::c_void, len: usize, advice: i32) -> i32;
+        }
+        if bytes == 0 {
+            return None;
+        }
+        let size = bytes.div_ceil(HP) * HP;
+        // SAFETY: anonymous private mmap rounded to 2 MiB, hinted for Linux THP (`madvise` mode), leaked for process life.
+        unsafe {
+            let p = mmap(core::ptr::null_mut(), size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if p.is_null() || p as isize == -1 {
+                return None;
+            }
+            let _ = madvise(p, size, MADV_HUGEPAGE);
+            Some(core::slice::from_raw_parts_mut(p.cast::<u8>(), size))
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = bytes;
         None

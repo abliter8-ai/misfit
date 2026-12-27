@@ -16,6 +16,8 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <infiniband/verbs.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,6 +48,8 @@ typedef struct {
     TorcRdmaRailInfo rails[TORC_RDMA_MAX_RAILS];
 } TorcRdmaHandshake;
 
+struct TorcRdmaCtx;
+
 typedef struct {
     struct ibv_context *ctx;
     struct ibv_pd      *pd;
@@ -62,9 +66,24 @@ typedef struct {
     uint64_t            remote_rx_addr;
     uint32_t            tx_pending;
     char                dev_name[64];
+    /* Persistent async TX worker for parallel multi-rail prefill writes */
+    struct TorcRdmaCtx *parent;
+    int                 rail_idx;
+    pthread_t           tx_thr;
+    pthread_mutex_t     tx_mu;
+    pthread_cond_t      tx_cv;
+    int                 tx_thr_started;
+    int                 tx_was_async;
+    int                 tx_stop;
+    int                 tx_busy;
+    int                 tx_err;
+    uint32_t            tx_slot;
+    uint32_t            tx_start;
+    uint32_t            tx_end;
+    uint32_t            tx_imm;
 } TorcRdmaRail;
 
-typedef struct {
+typedef struct TorcRdmaCtx {
     int          n_rails;
     uint32_t     max_chunk;
     uint32_t     max_inline;
@@ -393,53 +412,132 @@ static int drain_scq(TorcRdmaRail *r, int wait_until_below) {
     }
 }
 
+static int post_rail_range(TorcRdmaCtx *c, TorcRdmaRail *r, uint32_t slot,
+                           uint32_t r_start, uint32_t r_end, uint32_t imm_data) {
+    size_t base_off = (size_t)(slot % TORC_RDMA_SLOTS) * TORC_RDMA_SLOT_SIZE;
+    uint32_t chunk = c->max_chunk;
+    if (r->tx_pending >= TORC_RDMA_SQ_DEPTH / 2) {
+        int dr = drain_scq(r, TORC_RDMA_SQ_DEPTH / 4);
+        if (dr < 0) return dr;
+    }
+    uint32_t off = r_start;
+    do {
+        uint32_t take = r_end - off;
+        if (take > chunk) take = chunk;
+        int is_last = (off + take >= r_end);
+
+        struct ibv_sge sge;
+        sge.addr = (uint64_t)(uintptr_t)(c->tx_buf + base_off + off);
+        sge.length = take;
+        sge.lkey = r->tx_mr->lkey;
+
+        struct ibv_send_wr wr;
+        struct ibv_send_wr *bad = NULL;
+        memset(&wr, 0, sizeof(wr));
+        wr.wr_id = (uint64_t)imm_data;
+        wr.sg_list = (take > 0) ? &sge : NULL;
+        wr.num_sge = (take > 0) ? 1 : 0;
+        wr.opcode = is_last ? IBV_WR_RDMA_WRITE_WITH_IMM : IBV_WR_RDMA_WRITE;
+        wr.send_flags = is_last ? IBV_SEND_SIGNALED : 0;
+        if (is_last) wr.imm_data = htonl(imm_data);
+        wr.wr.rdma.remote_addr = r->remote_rx_addr + base_off + off;
+        wr.wr.rdma.rkey = r->remote_rkey;
+
+        if (ibv_post_send(r->qp, &wr, &bad) != 0) return -(30 + r->rail_idx);
+        if (is_last) r->tx_pending++;
+        off += take;
+    } while (off < r_end);
+    return 0;
+}
+
+static void *rail_tx_worker(void *arg) {
+    TorcRdmaRail *r = (TorcRdmaRail *)arg;
+#ifdef __linux__
+    /* Unpin from CPU 0 when TORC_PIN=1 pinned the main thread before RDMA init */
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int c = 0; c < 64; c++) CPU_SET(c, &set);
+    (void)sched_setaffinity(0, sizeof(set), &set);
+#endif
+    pthread_mutex_lock(&r->tx_mu);
+    for (;;) {
+        while (!r->tx_busy && !r->tx_stop) {
+            pthread_cond_wait(&r->tx_cv, &r->tx_mu);
+        }
+        if (r->tx_stop) break;
+        uint32_t slot = r->tx_slot;
+        uint32_t r_start = r->tx_start;
+        uint32_t r_end = r->tx_end;
+        uint32_t imm = r->tx_imm;
+        pthread_mutex_unlock(&r->tx_mu);
+
+        int err = post_rail_range(r->parent, r, slot, r_start, r_end, imm);
+
+        pthread_mutex_lock(&r->tx_mu);
+        r->tx_err = err;
+        r->tx_busy = 0;
+        pthread_cond_signal(&r->tx_cv);
+    }
+    pthread_mutex_unlock(&r->tx_mu);
+    return NULL;
+}
+
+static int ensure_rail_worker(TorcRdmaCtx *c, int ri) {
+    TorcRdmaRail *r = &c->rails[ri];
+    if (r->tx_thr_started) return 0;
+    r->parent = c;
+    r->rail_idx = ri;
+    r->tx_stop = 0;
+    r->tx_busy = 0;
+    r->tx_err = 0;
+    pthread_mutex_init(&r->tx_mu, NULL);
+    pthread_cond_init(&r->tx_cv, NULL);
+    if (pthread_create(&r->tx_thr, NULL, rail_tx_worker, r) != 0) {
+        pthread_cond_destroy(&r->tx_cv);
+        pthread_mutex_destroy(&r->tx_mu);
+        return -1;
+    }
+    r->tx_thr_started = 1;
+    return 0;
+}
+
+static int wait_rail_tx_idle(TorcRdmaRail *r) {
+    if (!r->tx_was_async) return 0;
+    pthread_mutex_lock(&r->tx_mu);
+    while (r->tx_busy) {
+        pthread_cond_wait(&r->tx_cv, &r->tx_mu);
+    }
+    int err = r->tx_err;
+    r->tx_err = 0;
+    r->tx_was_async = 0;
+    pthread_mutex_unlock(&r->tx_mu);
+    return err;
+}
+
 /* Post RDMA WRITE_WITH_IMM of `bytes` from tx_buf[slot] -> remote rx_buf[slot].
  * Returns bitmask of rails that will deliver `imm_data` on peer (1 for small single-rail,
  * `(1 << used) - 1` for large multi-rail striped writes), or < 0 on error.
+ * Large writes (> chunk) dispatch asynchronously across dedicated per-rail TX threads so
+ * all rails post simultaneously AND caller returns immediately to overlap CPU/NPU compute!
  */
 int torc_rdma_post_write_imm(TorcRdmaCtx *c, uint32_t slot, uint32_t bytes, uint32_t imm_data) {
     if (!c || bytes > TORC_RDMA_SLOT_SIZE) return -1;
-    size_t base_off = (size_t)(slot % TORC_RDMA_SLOTS) * TORC_RDMA_SLOT_SIZE;
     uint32_t chunk = c->max_chunk;
 
-    /* Fast path: small message (<= max_chunk) -> single WR on rail 0 */
-    if (bytes <= chunk || c->n_rails == 1) {
+    /* Fast path: small message (<= max_chunk, all decode syncs) -> zero-overhead inline WR on rail 0 */
+    if (bytes <= chunk) {
         TorcRdmaRail *r = &c->rails[0];
-        if (r->tx_pending >= TORC_RDMA_SQ_DEPTH / 2) {
-            int dr = drain_scq(r, TORC_RDMA_SQ_DEPTH / 4);
-            if (dr < 0) return dr;
+        if (r->tx_was_async) {
+            int pe = wait_rail_tx_idle(r);
+            if (pe < 0) return pe;
         }
-        uint32_t off = 0;
-        do {
-            uint32_t take = bytes - off;
-            if (take > chunk) take = chunk;
-            int is_last = (off + take >= bytes);
-
-            struct ibv_sge sge;
-            sge.addr = (uint64_t)(uintptr_t)(c->tx_buf + base_off + off);
-            sge.length = take;
-            sge.lkey = r->tx_mr->lkey;
-
-            struct ibv_send_wr wr;
-            struct ibv_send_wr *bad = NULL;
-            memset(&wr, 0, sizeof(wr));
-            wr.wr_id = (uint64_t)imm_data;
-            wr.sg_list = (take > 0) ? &sge : NULL;
-            wr.num_sge = (take > 0) ? 1 : 0;
-            wr.opcode = is_last ? IBV_WR_RDMA_WRITE_WITH_IMM : IBV_WR_RDMA_WRITE;
-            wr.send_flags = is_last ? IBV_SEND_SIGNALED : 0;
-            if (is_last) wr.imm_data = htonl(imm_data);
-            wr.wr.rdma.remote_addr = r->remote_rx_addr + base_off + off;
-            wr.wr.rdma.rkey = r->remote_rkey;
-
-            if (ibv_post_send(r->qp, &wr, &bad) != 0) return -2;
-            if (is_last) r->tx_pending++;
-            off += take;
-        } while (off < bytes);
-        return 1;
+        r->parent = c;
+        r->rail_idx = 0;
+        int rc = post_rail_range(c, r, slot, 0, bytes, imm_data);
+        return rc < 0 ? rc : 1;
     }
 
-    /* Multi-rail striped path for large prefill buffers (> max_chunk) */
+    /* Async multi-rail striped path for large prefill buffers (> max_chunk) */
     int nr = c->n_rails;
     uint32_t per_rail = (bytes + (uint32_t)nr - 1u) / (uint32_t)nr;
     /* Align per_rail to 64 bytes */
@@ -453,43 +551,38 @@ int torc_rdma_post_write_imm(TorcRdmaCtx *c, uint32_t slot, uint32_t bytes, uint
         if (r_end > bytes) r_end = bytes;
 
         TorcRdmaRail *r = &c->rails[ri];
-        if (r->tx_pending >= TORC_RDMA_SQ_DEPTH / 2) {
-            int dr = drain_scq(r, TORC_RDMA_SQ_DEPTH / 4);
-            if (dr < 0) return dr;
-        }
-        uint32_t off = r_start;
-        while (off < r_end) {
-            uint32_t take = r_end - off;
-            if (take > chunk) take = chunk;
-            int is_last = (off + take >= r_end);
-
-            struct ibv_sge sge;
-            sge.addr = (uint64_t)(uintptr_t)(c->tx_buf + base_off + off);
-            sge.length = take;
-            sge.lkey = r->tx_mr->lkey;
-
-            struct ibv_send_wr wr;
-            struct ibv_send_wr *bad = NULL;
-            memset(&wr, 0, sizeof(wr));
-            wr.wr_id = (uint64_t)imm_data;
-            wr.sg_list = &sge;
-            wr.num_sge = 1;
-            wr.opcode = is_last ? IBV_WR_RDMA_WRITE_WITH_IMM : IBV_WR_RDMA_WRITE;
-            wr.send_flags = is_last ? IBV_SEND_SIGNALED : 0;
-            if (is_last) wr.imm_data = htonl(imm_data);
-            wr.wr.rdma.remote_addr = r->remote_rx_addr + base_off + off;
-            wr.wr.rdma.rkey = r->remote_rkey;
-
-            if (ibv_post_send(r->qp, &wr, &bad) != 0) return -(30 + ri);
-            if (is_last) r->tx_pending++;
-            off += take;
+        if (ensure_rail_worker(c, ri) == 0) {
+            pthread_mutex_lock(&r->tx_mu);
+            while (r->tx_busy) {
+                pthread_cond_wait(&r->tx_cv, &r->tx_mu);
+            }
+            int prev_err = r->tx_err;
+            r->tx_err = 0;
+            if (prev_err < 0) {
+                pthread_mutex_unlock(&r->tx_mu);
+                return prev_err;
+            }
+            r->tx_slot = slot;
+            r->tx_start = r_start;
+            r->tx_end = r_end;
+            r->tx_imm = imm_data;
+            r->tx_busy = 1;
+            r->tx_was_async = 1;
+            pthread_cond_signal(&r->tx_cv);
+            pthread_mutex_unlock(&r->tx_mu);
+        } else {
+            r->parent = c;
+            r->rail_idx = ri;
+            int rc = post_rail_range(c, r, slot, r_start, r_end, imm_data);
+            if (rc < 0) return rc;
         }
         mask |= (1 << ri);
     }
     return mask;
 }
 
-/* Tight-spin until peer's RDMA_WRITE_WITH_IMM arrives on all rails in `rail_mask`. */
+/* Tight-spin until peer's RDMA_WRITE_WITH_IMM arrives on all rails in `rail_mask`,
+ * and ensure any async TX workers for those rails have finished posting. */
 int torc_rdma_wait_imm(TorcRdmaCtx *c, int rail_mask, uint32_t expected_imm) {
     if (!c || rail_mask <= 0) return -1;
     int pending = rail_mask;
@@ -500,8 +593,8 @@ int torc_rdma_wait_imm(TorcRdmaCtx *c, int rail_mask, uint32_t expected_imm) {
             if (!(pending & (1 << ri))) continue;
             TorcRdmaRail *r = &c->rails[ri];
 
-            /* Opportunistically drain send completions */
-            if (r->tx_pending > 0) {
+            /* Opportunistically drain send completions only when TX worker is not active on this rail */
+            if (!r->tx_was_async && r->tx_pending > 0) {
                 struct ibv_wc swc[4];
                 int sn = ibv_poll_cq(r->scq, 4, swc);
                 if (sn < 0) return -40;
@@ -531,6 +624,24 @@ int torc_rdma_wait_imm(TorcRdmaCtx *c, int rail_mask, uint32_t expected_imm) {
             }
         }
     }
+    /* Ensure async TX workers have finished posting from tx_buf[slot] before slot reuse */
+    for (int ri = 0; ri < c->n_rails; ri++) {
+        if (!(rail_mask & (1 << ri))) continue;
+        TorcRdmaRail *r = &c->rails[ri];
+        if (r->tx_was_async) {
+            int te = wait_rail_tx_idle(r);
+            if (te < 0) return te;
+            if (r->tx_pending > 0) {
+                struct ibv_wc swc[4];
+                int sn = ibv_poll_cq(r->scq, 4, swc);
+                if (sn < 0) return -40;
+                for (int j = 0; j < sn; j++) {
+                    if (swc[j].status != IBV_WC_SUCCESS) return -(int)swc[j].status - 200;
+                    if (r->tx_pending > 0) r->tx_pending--;
+                }
+            }
+        }
+    }
     return 0;
 }
 
@@ -538,6 +649,16 @@ void torc_rdma_close(TorcRdmaCtx *c) {
     if (!c) return;
     for (int i = 0; i < c->n_rails; i++) {
         TorcRdmaRail *r = &c->rails[i];
+        if (r->tx_thr_started) {
+            pthread_mutex_lock(&r->tx_mu);
+            r->tx_stop = 1;
+            pthread_cond_signal(&r->tx_cv);
+            pthread_mutex_unlock(&r->tx_mu);
+            pthread_join(r->tx_thr, NULL);
+            pthread_cond_destroy(&r->tx_cv);
+            pthread_mutex_destroy(&r->tx_mu);
+            r->tx_thr_started = 0;
+        }
         if (r->qp) ibv_destroy_qp(r->qp);
         if (r->rx_mr) ibv_dereg_mr(r->rx_mr);
         if (r->tx_mr) ibv_dereg_mr(r->tx_mr);

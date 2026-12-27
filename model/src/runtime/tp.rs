@@ -22,6 +22,7 @@ use std::time::Instant;
 pub static TP_SYNCS: AtomicU64 = AtomicU64::new(0);
 pub static TP_WIRE_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static TP_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+pub static TP_POST_NS: AtomicU64 = AtomicU64::new(0);
 pub static TP_PACK_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Wire activation format for `all_reduce_sum`.
@@ -29,6 +30,17 @@ pub static TP_PACK_NS: AtomicU64 = AtomicU64::new(0);
 pub enum WireDtype {
     F32,
     Bf16,
+    Q8,
+}
+
+/// Returns the serialized byte length of `count` elements under `wire`.
+#[inline]
+pub const fn wire_bytes(wire: WireDtype, count: usize) -> usize {
+    match wire {
+        WireDtype::F32 => count * 4,
+        WireDtype::Bf16 => count * 2,
+        WireDtype::Q8 => count.div_ceil(32) * 36,
+    }
 }
 
 /// TP sharding mode (`TORC_TP_MODE=full|smart|moe`).
@@ -50,6 +62,7 @@ pub struct TpConfig {
     pub world: usize,
     pub addr: String,
     pub wire: WireDtype,
+    pub wire_prefill: WireDtype,
     pub mode: TpMode,
     pub overlap: bool,
     pub rdma_mode: String,
@@ -60,6 +73,21 @@ pub struct TpConfig {
 }
 
 impl TpConfig {
+    /// Selects `wire_prefill` for large 32-aligned chunked prefill all-reduces and `wire` otherwise.
+    #[inline]
+    pub fn wire_for(&self, count: usize) -> WireDtype {
+        let candidate = if count >= 32768 && count.is_multiple_of(32) {
+            self.wire_prefill
+        } else {
+            self.wire
+        };
+        if candidate == WireDtype::Q8 && !count.is_multiple_of(32) {
+            WireDtype::Bf16
+        } else {
+            candidate
+        }
+    }
+
     /// Returns `Some(TpConfig)` when `TORC_TP_WORLD=2` (or `> 1`) is configured.
     pub fn from_env() -> Option<Self> {
         let world: usize = crate::switches::get("TORC_TP_WORLD").and_then(|v| v.parse().ok()).unwrap_or(1);
@@ -70,7 +98,13 @@ impl TpConfig {
         let addr = crate::switches::get("TORC_TP_ADDR").unwrap_or_else(|| "127.0.0.1:19400".into());
         let wire = match crate::switches::get("TORC_TP_WIRE").as_deref() {
             Some("f32") | Some("fp32") => WireDtype::F32,
+            Some("q8") | Some("q8_0") => WireDtype::Q8,
             _ => WireDtype::Bf16,
+        };
+        let wire_prefill = match crate::switches::get("TORC_TP_WIRE_PREFILL").as_deref() {
+            Some("f32") | Some("fp32") => WireDtype::F32,
+            Some("bf16") => WireDtype::Bf16,
+            _ => WireDtype::Q8,
         };
         let mode = match crate::switches::get("TORC_TP_MODE").as_deref() {
             Some("moe") | Some("selective") => TpMode::MoeOnly,
@@ -83,7 +117,7 @@ impl TpConfig {
         let rdma_ip = crate::switches::get("TORC_RDMA_IP").unwrap_or_default();
         let rdma_chunk = crate::switches::get("TORC_RDMA_CHUNK").and_then(|v| v.parse().ok()).unwrap_or(256 * 1024);
         let rdma_rails = crate::switches::get("TORC_RDMA_RAILS").and_then(|v| v.parse().ok()).unwrap_or(4);
-        Some(TpConfig { rank, world, addr, wire, mode, overlap, rdma_mode, rdma_dev, rdma_ip, rdma_chunk, rdma_rails })
+        Some(TpConfig { rank, world, addr, wire, wire_prefill, mode, overlap, rdma_mode, rdma_dev, rdma_ip, rdma_chunk, rdma_rails })
     }
 }
 
@@ -93,6 +127,11 @@ pub const OP_RESET: u32 = 2;
 pub const OP_VERIFY_BEGIN: u32 = 3;
 pub const OP_VERIFY_COMMIT: u32 = 4;
 pub const OP_SHUTDOWN: u32 = 5;
+pub const OP_MARK_SAVE: u32 = 6;
+pub const OP_MARK_LOAD: u32 = 7;
+pub const OP_BATCH_FWD: u32 = 8;
+pub const OP_DISK_MARK_SAVE: u32 = 9;
+pub const OP_DISK_MARK_LOAD: u32 = 10;
 
 /// Control command exchanged between rank 0 and rank 1 before each pass.
 #[derive(Clone, Debug)]
@@ -421,11 +460,8 @@ impl TpComm {
     pub fn all_reduce_start(&mut self, buf: &[f32]) -> Result<PendingReduce> {
         let t0 = Instant::now();
         let count = buf.len();
-        let wire = self.cfg.wire;
-        let bytes = match wire {
-            WireDtype::F32 => count * 4,
-            WireDtype::Bf16 => count * 2,
-        };
+        let wire = self.cfg.wire_for(count);
+        let bytes = wire_bytes(wire, count);
         #[allow(unused_variables)]
         let (seq, slot) = self.next_seq();
         TP_SYNCS.fetch_add(1, Ordering::Relaxed);
@@ -438,7 +474,9 @@ impl TpComm {
                 let tx_slice = unsafe { core::slice::from_raw_parts_mut(ffi::torc_rdma_tx_slot(rdma.ctx, slot), bytes) };
                 pack_f32_to_wire(buf, tx_slice, wire);
                 TP_PACK_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                let tpost = Instant::now();
                 let mask = unsafe { ffi::torc_rdma_post_write_imm(rdma.ctx, slot, bytes as u32, seq) };
+                TP_POST_NS.fetch_add(tpost.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 if mask <= 0 {
                     return err(format!("tp rdma post_write_imm failed: {mask}"));
                 }
@@ -456,10 +494,7 @@ impl TpComm {
     /// Completes an in-flight `all_reduce_start` and accumulates peer's tensor into `buf`.
     pub fn all_reduce_finish(&mut self, p: PendingReduce, buf: &mut [f32]) -> Result<()> {
         debug_assert_eq!(buf.len(), p.count);
-        let bytes = match p.wire {
-            WireDtype::F32 => p.count * 4,
-            WireDtype::Bf16 => p.count * 2,
-        };
+        let bytes = wire_bytes(p.wire, p.count);
 
         #[cfg(torc_rdma)]
         if p.use_rdma {
@@ -511,9 +546,10 @@ impl TpComm {
         if buf.is_empty() {
             return Ok(());
         }
-        let max_elems = match self.cfg.wire {
+        let max_elems = match self.cfg.wire_for(buf.len()) {
             WireDtype::F32 => 2 * 1024 * 1024, // 8 MiB
             WireDtype::Bf16 => 4 * 1024 * 1024, // 8 MiB
+            WireDtype::Q8 => 7_456_512, // 8 MiB at 36 B / 32 floats
         };
         if buf.len() <= max_elems {
             let p = self.all_reduce_start(buf)?;
@@ -571,6 +607,14 @@ impl TpComm {
         }
         TP_WAIT_NS.fetch_add(tw.elapsed().as_nanos() as u64, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Exchanges one `u32` status word between ranks 0 and 1.
+    pub fn exchange_u32(&mut self, val: u32) -> Result<u32> {
+        let send = val.to_le_bytes();
+        let mut recv = [0u8; 4];
+        self.exchange_bytes(&send, &mut recv)?;
+        Ok(u32::from_le_bytes(recv))
     }
 
     /// Rank 0 sends a control command (e.g. `OP_FWD` + tokens) to rank 1; rank 1 receives it.
@@ -652,15 +696,23 @@ impl TpComm {
     /// Respects `self.cfg.wire` (`Bf16` cuts the 256 KiB per-token logit transfer in half!).
     pub fn gather_vocab_halves(&mut self, local_half: &[f32], full_out: &mut [f32], n_rows: usize, nv: usize) -> Result<()> {
         let half = nv / 2;
-        let elems = n_rows * half;
-        let wire = self.cfg.wire;
-        let bytes = match wire {
-            WireDtype::F32 => elems * 4,
-            WireDtype::Bf16 => elems * 2,
+        let wire = if self.cfg.wire == WireDtype::Q8 && !half.is_multiple_of(32) {
+            WireDtype::Bf16
+        } else {
+            self.cfg.wire
         };
+        let row_bytes = wire_bytes(wire, half);
+        let elems = n_rows * half;
+        let bytes = n_rows * row_bytes;
         let mut send_raw = vec![0u8; bytes];
         let mut peer_raw = vec![0u8; bytes];
-        pack_f32_to_wire(&local_half[..elems], &mut send_raw, wire);
+        if wire == WireDtype::Q8 {
+            for r in 0..n_rows {
+                pack_f32_to_wire(&local_half[r * half..(r + 1) * half], &mut send_raw[r * row_bytes..(r + 1) * row_bytes], wire);
+            }
+        } else {
+            pack_f32_to_wire(&local_half[..elems], &mut send_raw, wire);
+        }
         self.exchange_bytes(&send_raw, &mut peer_raw)?;
         if self.cfg.rank == 0 {
             for r in 0..n_rows {
@@ -676,6 +728,10 @@ impl TpComm {
                         for (d, &b) in dst.iter_mut().zip(&peer_u16[r * half..(r + 1) * half]) {
                             *d = f32::from_bits((b as u32) << 16);
                         }
+                    }
+                    WireDtype::Q8 => {
+                        dst.fill(0.0);
+                        unpack_wire_add_f32(&peer_raw[r * row_bytes..(r + 1) * row_bytes], dst, WireDtype::Q8);
                     }
                 }
             }
@@ -725,8 +781,200 @@ impl Drop for TpComm {
 }
 
 /// Packs `src` f32 values into wire buffer (`F32` raw copy or RNE-rounded `BF16`).
+#[derive(Clone, Copy)]
+struct SyncPtr<T>(*mut T);
+unsafe impl<T> Send for SyncPtr<T> {}
+unsafe impl<T> Sync for SyncPtr<T> {}
+
+impl<T> SyncPtr<T> {
+    #[inline]
+    unsafe fn as_ptr(self) -> *const T {
+        self.0
+    }
+    #[inline]
+    unsafe fn as_mut_ptr(self) -> *mut T {
+        self.0
+    }
+}
+
 #[inline]
+fn pack_q8_block(src: &[f32], dst: &mut [u8]) {
+    debug_assert!(src.len() <= 32 && dst.len() >= 36);
+    #[cfg(target_arch = "aarch64")]
+    if src.len() == 32 {
+        // SAFETY: `src` has 32 f32s and `dst` has 36 bytes; NEON is baseline on aarch64.
+        unsafe {
+            use core::arch::aarch64::*;
+            let sp = src.as_ptr();
+            let v0 = vld1q_f32(sp);
+            let v1 = vld1q_f32(sp.add(4));
+            let v2 = vld1q_f32(sp.add(8));
+            let v3 = vld1q_f32(sp.add(12));
+            let v4 = vld1q_f32(sp.add(16));
+            let v5 = vld1q_f32(sp.add(20));
+            let v6 = vld1q_f32(sp.add(24));
+            let v7 = vld1q_f32(sp.add(28));
+            let m01 = vmaxq_f32(vabsq_f32(v0), vabsq_f32(v1));
+            let m23 = vmaxq_f32(vabsq_f32(v2), vabsq_f32(v3));
+            let m45 = vmaxq_f32(vabsq_f32(v4), vabsq_f32(v5));
+            let m67 = vmaxq_f32(vabsq_f32(v6), vabsq_f32(v7));
+            let m = vmaxq_f32(vmaxq_f32(m01, m23), vmaxq_f32(m45, m67));
+            let max_abs = vmaxvq_f32(m);
+            let dp = dst.as_mut_ptr();
+            if max_abs == 0.0 || !max_abs.is_finite() {
+                core::ptr::write_bytes(dp, 0, 36);
+                return;
+            }
+            let scale = max_abs / 127.0_f32;
+            core::ptr::copy_nonoverlapping(scale.to_le_bytes().as_ptr(), dp, 4);
+            let inv = vdupq_n_f32(127.0_f32 / max_abs);
+            let lo_c = vdupq_n_s32(-127);
+            let hi_c = vdupq_n_s32(127);
+            let q0 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(v0, inv)), lo_c), hi_c);
+            let q1 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(v1, inv)), lo_c), hi_c);
+            let q2 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(v2, inv)), lo_c), hi_c);
+            let q3 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(v3, inv)), lo_c), hi_c);
+            let q4 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(v4, inv)), lo_c), hi_c);
+            let q5 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(v5, inv)), lo_c), hi_c);
+            let q6 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(v6, inv)), lo_c), hi_c);
+            let q7 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(v7, inv)), lo_c), hi_c);
+            let p0 = vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1));
+            let p1 = vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3));
+            let p2 = vcombine_s16(vqmovn_s32(q4), vqmovn_s32(q5));
+            let p3 = vcombine_s16(vqmovn_s32(q6), vqmovn_s32(q7));
+            let b0 = vcombine_s8(vqmovn_s16(p0), vqmovn_s16(p1));
+            let b1 = vcombine_s8(vqmovn_s16(p2), vqmovn_s16(p3));
+            vst1q_s8(dp.add(4).cast::<i8>(), b0);
+            vst1q_s8(dp.add(20).cast::<i8>(), b1);
+            return;
+        }
+    }
+    let mut max_abs = 0.0_f32;
+    for &v in src {
+        let av = v.abs();
+        if av > max_abs {
+            max_abs = av;
+        }
+    }
+    if max_abs == 0.0 || !max_abs.is_finite() {
+        dst[..36].fill(0);
+        return;
+    }
+    let scale = max_abs / 127.0_f32;
+    let inv = 127.0_f32 / max_abs;
+    dst[..4].copy_from_slice(&scale.to_le_bytes());
+    for (i, &v) in src.iter().enumerate() {
+        dst[4 + i] = ((v * inv).round().clamp(-127.0, 127.0) as i8) as u8;
+    }
+    for d in &mut dst[4 + src.len()..36] {
+        *d = 0;
+    }
+}
+
+#[inline]
+fn unpack_q8_add_block(src: &[u8], dst: &mut [f32]) {
+    debug_assert!(src.len() >= 36 && dst.len() <= 32);
+    let scale = f32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+    if scale == 0.0 {
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if dst.len() == 32 {
+        // SAFETY: `src` has 36 bytes and `dst` has 32 f32s; NEON is baseline on aarch64.
+        unsafe {
+            use core::arch::aarch64::*;
+            let vs = vdupq_n_f32(scale);
+            let sp = src.as_ptr().add(4).cast::<i8>();
+            let dp = dst.as_mut_ptr();
+            let q0 = vld1q_s8(sp);
+            let q1 = vld1q_s8(sp.add(16));
+            let h0 = vmovl_s8(vget_low_s8(q0));
+            let h1 = vmovl_high_s8(q0);
+            let h2 = vmovl_s8(vget_low_s8(q1));
+            let h3 = vmovl_high_s8(q1);
+            macro_rules! fma4 {
+                ($s16:expr, $lane_off:expr) => {{
+                    let w_lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16($s16)));
+                    let w_hi = vcvtq_f32_s32(vmovl_high_s16($s16));
+                    let p0 = dp.add($lane_off);
+                    let p1 = dp.add($lane_off + 4);
+                    vst1q_f32(p0, vfmaq_f32(vld1q_f32(p0), vs, w_lo));
+                    vst1q_f32(p1, vfmaq_f32(vld1q_f32(p1), vs, w_hi));
+                }};
+            }
+            fma4!(h0, 0);
+            fma4!(h1, 8);
+            fma4!(h2, 16);
+            fma4!(h3, 24);
+            return;
+        }
+    }
+    for (i, d) in dst.iter_mut().enumerate() {
+        *d += (src[4 + i] as i8 as f32) * scale;
+    }
+}
+
+#[inline]
+fn pack_bf16_slice(src: &[f32], dst: &mut [u8]) {
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: `i + 8 <= src.len()` and `dst` covers `2 * src.len()` bytes.
+        unsafe {
+            use core::arch::aarch64::*;
+            let r7fff = vdupq_n_u32(0x7FFF);
+            let one = vdupq_n_u32(1);
+            while i + 8 <= src.len() {
+                let sp = src.as_ptr().add(i).cast::<u32>();
+                let b0 = vld1q_u32(sp);
+                let b1 = vld1q_u32(sp.add(4));
+                let r0 = vaddq_u32(b0, vaddq_u32(r7fff, vandq_u32(vshrq_n_u32::<16>(b0), one)));
+                let r1 = vaddq_u32(b1, vaddq_u32(r7fff, vandq_u32(vshrq_n_u32::<16>(b1), one)));
+                let packed = vcombine_u16(vshrn_n_u32::<16>(r0), vshrn_n_u32::<16>(r1));
+                vst1q_u16(dst.as_mut_ptr().add(i * 2).cast::<u16>(), packed);
+                i += 8;
+            }
+        }
+    }
+    while i < src.len() {
+        let b = src[i].to_bits();
+        let round = 0x7FFFu32 + ((b >> 16) & 1);
+        let hw = ((b.wrapping_add(round) >> 16) as u16).to_le_bytes();
+        dst[i * 2] = hw[0];
+        dst[i * 2 + 1] = hw[1];
+        i += 1;
+    }
+}
+
+#[inline]
+fn unpack_bf16_add_slice(src: &[u8], dst: &mut [f32]) {
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: `i + 8 <= dst.len()` and `src` covers `2 * dst.len()` bytes.
+        unsafe {
+            use core::arch::aarch64::*;
+            while i + 8 <= dst.len() {
+                let u = vld1q_u16(src.as_ptr().add(i * 2).cast::<u16>());
+                let f0 = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vget_low_u16(u))));
+                let f1 = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_high_u16(u)));
+                let p0 = dst.as_mut_ptr().add(i);
+                let p1 = p0.add(4);
+                vst1q_f32(p0, vaddq_f32(vld1q_f32(p0), f0));
+                vst1q_f32(p1, vaddq_f32(vld1q_f32(p1), f1));
+                i += 8;
+            }
+        }
+    }
+    while i < dst.len() {
+        let b = u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]);
+        dst[i] += f32::from_bits((b as u32) << 16);
+        i += 1;
+    }
+}
+
 pub fn pack_f32_to_wire(src: &[f32], dst: &mut [u8], wire: WireDtype) {
+    debug_assert!(dst.len() >= wire_bytes(wire, src.len()));
     match wire {
         WireDtype::F32 => {
             // SAFETY: little-endian f32 bytes.
@@ -734,19 +982,73 @@ pub fn pack_f32_to_wire(src: &[f32], dst: &mut [u8], wire: WireDtype) {
             dst[..raw.len()].copy_from_slice(raw);
         }
         WireDtype::Bf16 => {
-            let out = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u16>(), src.len()) };
-            for (o, &v) in out.iter_mut().zip(src.iter()) {
-                let b = v.to_bits();
-                let round = 0x7FFFu32 + ((b >> 16) & 1);
-                *o = (b.wrapping_add(round) >> 16) as u16;
+            if src.len() >= 32768 && !crate::pool::in_job() {
+                let workers = 8usize;
+                let chunk = (src.len().div_ceil(workers).div_ceil(8).max(1)) * 8;
+                let sp = SyncPtr(src.as_ptr().cast_mut());
+                let dp = SyncPtr(dst.as_mut_ptr());
+                let len = src.len();
+                crate::pool::par_for(workers, &|t| {
+                    let lo = t * chunk;
+                    if lo >= len {
+                        return;
+                    }
+                    let hi = (lo + chunk).min(len);
+                    // SAFETY: disjoint `[lo..hi]` ranges across workers within `[0..len]`.
+                    let (s, d) = unsafe {
+                        (
+                            core::slice::from_raw_parts(sp.as_ptr().add(lo), hi - lo),
+                            core::slice::from_raw_parts_mut(dp.as_mut_ptr().add(lo * 2), (hi - lo) * 2),
+                        )
+                    };
+                    pack_bf16_slice(s, d);
+                });
+            } else {
+                pack_bf16_slice(src, dst);
+            }
+        }
+        WireDtype::Q8 => {
+            let blocks = src.len().div_ceil(32);
+            if src.len() >= 16384 && !crate::pool::in_job() {
+                let workers = 8usize;
+                let b_per = blocks.div_ceil(workers).max(1);
+                let sp = SyncPtr(src.as_ptr().cast_mut());
+                let dp = SyncPtr(dst.as_mut_ptr());
+                let len = src.len();
+                crate::pool::par_for(workers, &|t| {
+                    let b0 = t * b_per;
+                    if b0 >= blocks {
+                        return;
+                    }
+                    let b1 = (b0 + b_per).min(blocks);
+                    for b in b0..b1 {
+                        let lo = b * 32;
+                        let hi = (lo + 32).min(len);
+                        // SAFETY: disjoint 32-float / 36-byte blocks across workers.
+                        let (s, d) = unsafe {
+                            (
+                                core::slice::from_raw_parts(sp.as_ptr().add(lo), hi - lo),
+                                core::slice::from_raw_parts_mut(dp.as_mut_ptr().add(b * 36), 36),
+                            )
+                        };
+                        pack_q8_block(s, d);
+                    }
+                });
+            } else {
+                for b in 0..blocks {
+                    let lo = b * 32;
+                    let hi = (lo + 32).min(src.len());
+                    pack_q8_block(&src[lo..hi], &mut dst[b * 36..(b + 1) * 36]);
+                }
             }
         }
     }
 }
 
-/// Unpacks wire buffer (`F32` or `BF16`) and adds element-wise into `dst`.
+/// Unpacks wire buffer (`F32`, `BF16`, or `Q8`) and adds element-wise into `dst`.
 #[inline]
 pub fn unpack_wire_add_f32(src: &[u8], dst: &mut [f32], wire: WireDtype) {
+    debug_assert!(src.len() >= wire_bytes(wire, dst.len()));
     match wire {
         WireDtype::F32 => {
             // SAFETY: 4-byte aligned RDMA/Vec buffer of length dst.len() * 4.
@@ -756,9 +1058,64 @@ pub fn unpack_wire_add_f32(src: &[u8], dst: &mut [f32], wire: WireDtype) {
             }
         }
         WireDtype::Bf16 => {
-            let vals = unsafe { core::slice::from_raw_parts(src.as_ptr().cast::<u16>(), dst.len()) };
-            for (d, &b) in dst.iter_mut().zip(vals.iter()) {
-                *d += f32::from_bits((b as u32) << 16);
+            if dst.len() >= 32768 && !crate::pool::in_job() {
+                let workers = 8usize;
+                let chunk = (dst.len().div_ceil(workers).div_ceil(8).max(1)) * 8;
+                let sp = SyncPtr(src.as_ptr().cast_mut());
+                let dp = SyncPtr(dst.as_mut_ptr());
+                let len = dst.len();
+                crate::pool::par_for(workers, &|t| {
+                    let lo = t * chunk;
+                    if lo >= len {
+                        return;
+                    }
+                    let hi = (lo + chunk).min(len);
+                    // SAFETY: disjoint `[lo..hi]` ranges across workers within `[0..len]`.
+                    let (s, d) = unsafe {
+                        (
+                            core::slice::from_raw_parts(sp.as_ptr().add(lo * 2), (hi - lo) * 2),
+                            core::slice::from_raw_parts_mut(dp.as_mut_ptr().add(lo), hi - lo),
+                        )
+                    };
+                    unpack_bf16_add_slice(s, d);
+                });
+            } else {
+                unpack_bf16_add_slice(src, dst);
+            }
+        }
+        WireDtype::Q8 => {
+            let blocks = dst.len().div_ceil(32);
+            if dst.len() >= 16384 && !crate::pool::in_job() {
+                let workers = 8usize;
+                let b_per = blocks.div_ceil(workers).max(1);
+                let sp = SyncPtr(src.as_ptr().cast_mut());
+                let dp = SyncPtr(dst.as_mut_ptr());
+                let len = dst.len();
+                crate::pool::par_for(workers, &|t| {
+                    let b0 = t * b_per;
+                    if b0 >= blocks {
+                        return;
+                    }
+                    let b1 = (b0 + b_per).min(blocks);
+                    for b in b0..b1 {
+                        let lo = b * 32;
+                        let hi = (lo + 32).min(len);
+                        // SAFETY: disjoint 36-byte / 32-float blocks across workers.
+                        let (s, d) = unsafe {
+                            (
+                                core::slice::from_raw_parts(sp.as_ptr().add(b * 36), 36),
+                                core::slice::from_raw_parts_mut(dp.as_mut_ptr().add(lo), hi - lo),
+                            )
+                        };
+                        unpack_q8_add_block(s, d);
+                    }
+                });
+            } else {
+                for b in 0..blocks {
+                    let lo = b * 32;
+                    let hi = (lo + 32).min(dst.len());
+                    unpack_q8_add_block(&src[b * 36..(b + 1) * 36], &mut dst[lo..hi]);
+                }
             }
         }
     }
@@ -782,6 +1139,40 @@ mod tests {
     }
 
     #[test]
+    fn q8_pack_unpack_add_roundtrip() {
+        let _g = crate::pool::one_caller();
+        for n in [160usize, 65536] {
+            let a: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.19).sin()) * 2.5).collect();
+            let b: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.37).cos()) * 4.0).collect();
+            let mut wire = vec![0u8; wire_bytes(WireDtype::Q8, b.len())];
+            pack_f32_to_wire(&b, &mut wire, WireDtype::Q8);
+            let mut sum = a.clone();
+            unpack_wire_add_f32(&wire, &mut sum, WireDtype::Q8);
+            for i in 0..n {
+                assert!((sum[i] - (a[i] + b[i])).abs() < 0.05, "n={n} idx {i}: {} vs {}", sum[i], a[i] + b[i]);
+            }
+        }
+        let n = 65536usize;
+        let a: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.13).sin()) * 3.0).collect();
+        let b: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.29).cos()) * 5.0).collect();
+        let mut wire = vec![0u8; wire_bytes(WireDtype::Bf16, n)];
+        pack_f32_to_wire(&b, &mut wire, WireDtype::Bf16);
+        let mut sum = a.clone();
+        unpack_wire_add_f32(&wire, &mut sum, WireDtype::Bf16);
+        for i in 0..n {
+            assert!((sum[i] - (a[i] + b[i])).abs() < 0.05, "bf16 idx {i}: {} vs {}", sum[i], a[i] + b[i]);
+        }
+        let cfg = TpConfig {
+            rank: 0, world: 2, addr: String::new(), wire: WireDtype::Bf16, wire_prefill: WireDtype::Q8,
+            mode: TpMode::Smart, overlap: true, rdma_mode: "0".into(), rdma_dev: String::new(),
+            rdma_ip: String::new(), rdma_chunk: 262144, rdma_rails: 1,
+        };
+        assert_eq!(cfg.wire_for(3072), WireDtype::Bf16);
+        assert_eq!(cfg.wire_for(32768), WireDtype::Q8);
+        assert_eq!(cfg.wire_for(32770), WireDtype::Bf16);
+    }
+
+    #[test]
     fn tcp_loopback_all_reduce_and_cmd() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -790,7 +1181,7 @@ mod tests {
 
         let h0 = std::thread::spawn(move || {
             let cfg = TpConfig {
-                rank: 0, world: 2, addr, wire: WireDtype::F32, mode: TpMode::Full, overlap: true,
+                rank: 0, world: 2, addr, wire: WireDtype::F32, wire_prefill: WireDtype::Q8, mode: TpMode::Full, overlap: true,
                 rdma_mode: "0".into(), rdma_dev: String::new(), rdma_ip: String::new(), rdma_chunk: 262144, rdma_rails: 1,
             };
             let mut tp = TpComm::connect(cfg).unwrap();
@@ -802,7 +1193,7 @@ mod tests {
         });
         let h1 = std::thread::spawn(move || {
             let cfg = TpConfig {
-                rank: 1, world: 2, addr: addr_c, wire: WireDtype::F32, mode: TpMode::Full, overlap: true,
+                rank: 1, world: 2, addr: addr_c, wire: WireDtype::F32, wire_prefill: WireDtype::Q8, mode: TpMode::Full, overlap: true,
                 rdma_mode: "0".into(), rdma_dev: String::new(), rdma_ip: String::new(), rdma_chunk: 262144, rdma_rails: 1,
             };
             let mut tp = TpComm::connect(cfg).unwrap();

@@ -1,27 +1,11 @@
-//! neon_fitq2.rs - Vectorized ARMv8.6 FEAT_I8MM (`usdot` M=1 GEMV, `usmmla` M=2/4/8 register-only & M>=9 L1D
-//! `w_zipped` 4-token x 16-row GEMM) and ARMv8.4 FEAT_DotProd (`sdot` exact fallback) kernels for FITQ 2.0 `FTQ2` slabs
+//! neon_fitq2.rs - Vectorized ARMv8.6 FEAT_I8MM (`usmmla` M=1 8-acc zero-spill GEMV, M=2/4 register-only & M>=5 L1D
+//! `w_zipped` 6-token x 16-row GEMM) and ARMv8.4 FEAT_DotProd (`sdot` exact fallback) kernels for FITQ 2.0 `FTQ2` slabs
 //! across all 16 codes, using pure-NEON `vqtbl1q_u8` / `vqtbl2q_u8` SWAR decoders (zero GP-register crossings, zero
 //! lookup tables).
 
 use crate::fitq2::{Fitq2A8, Fitq2View, apply_output_epilogue};
 use core::arch::aarch64::*;
 use core::arch::asm;
-
-#[inline]
-#[target_feature(enable = "i8mm")]
-unsafe fn usdot(mut acc: int32x4_t, w: uint8x16_t, a: int8x16_t) -> int32x4_t {
-    // SAFETY: Caller guarantees FEAT_I8MM.
-    unsafe {
-        asm!(
-            "usdot {acc:v}.4s, {w:v}.16b, {a:v}.16b",
-            acc = inout(vreg) acc,
-            w = in(vreg) w,
-            a = in(vreg) a,
-            options(pure, nomem, nostack)
-        );
-    }
-    acc
-}
 
 #[inline]
 #[target_feature(enable = "i8mm")]
@@ -1209,10 +1193,10 @@ unsafe fn usdot_m1_code<const CODE_IDX: usize, const RAW: bool>(
 
     // SAFETY: bounds checked by Fitq2View::parse & Fitq2A8.
     unsafe {
+        let mut w_zipped = WZipped([[[[0u8; 16]; 8]; 2]; 8]);
         let vk0 = vld1q_u32(K_FITQ_K0_MUL.0.as_ptr());
         let vk1 = vld1q_u32(K_FITQ_K1_MUL.0.as_ptr());
         let v0f = vdupq_n_u8(0x0F);
-        let vhu = vdupq_n_f32(half_unit);
 
         for nt in nt_begin..nt_end {
             let nt_tiles = tiles_ptr.add(nt * kt_total * w_words);
@@ -1221,37 +1205,53 @@ unsafe fn usdot_m1_code<const CODE_IDX: usize, const RAW: bool>(
             let mut raw_s = [0i32; 16];
 
             for kb in 0..n_blk {
-                let mut acc = [vdupq_n_s32(0); 16];
                 let kt_base = kb * tiles_per_blk;
                 let hot_subs = if needs_tail_guard(CODE_IDX) && is_last_nt && kb + 1 == n_blk {
                     tiles_per_blk - 1
                 } else {
                     tiles_per_blk
                 };
+                // Phase 1: decode tiles into L1-hot zipped buffer with zero live accumulators.
                 for sub in 0..hot_subs {
                     let kt = kt_base + sub;
                     let tw = nt_tiles.add(kt * w_words);
                     prefetch_tile(tw, kt, kt_total, w_words);
-                    let vx = vld1q_s8(a_ptr.add(kt * 16));
                     decode_tile_pairs_neon::<CODE_IDX, false>(tw, vk0, vk1, v0f, |rp, r0, r1| {
-                        acc[2 * rp] = usdot(acc[2 * rp], r0, vx);
-                        acc[2 * rp + 1] = usdot(acc[2 * rp + 1], r1, vx);
+                        let q0 = vreinterpretq_u64_u8(r0);
+                        let q1 = vreinterpretq_u64_u8(r1);
+                        vst1q_u8(w_zipped.0[sub][0][rp].as_mut_ptr(), vreinterpretq_u8_u64(vzip1q_u64(q0, q1)));
+                        vst1q_u8(w_zipped.0[sub][1][rp].as_mut_ptr(), vreinterpretq_u8_u64(vzip2q_u64(q0, q1)));
                     });
                 }
                 if needs_tail_guard(CODE_IDX) && hot_subs < tiles_per_blk {
-                    let kt = kt_base + tiles_per_blk - 1;
-                    let tw = nt_tiles.add(kt * w_words);
-                    let vx = vld1q_s8(a_ptr.add(kt * 16));
+                    let sub = tiles_per_blk - 1;
+                    let tw = nt_tiles.add((kt_base + sub) * w_words);
                     decode_tile_pairs_neon::<CODE_IDX, true>(tw, vk0, vk1, v0f, |rp, r0, r1| {
-                        acc[2 * rp] = usdot(acc[2 * rp], r0, vx);
-                        acc[2 * rp + 1] = usdot(acc[2 * rp + 1], r1, vx);
+                        let q0 = vreinterpretq_u64_u8(r0);
+                        let q1 = vreinterpretq_u64_u8(r1);
+                        vst1q_u8(w_zipped.0[sub][0][rp].as_mut_ptr(), vreinterpretq_u8_u64(vzip1q_u64(q0, q1)));
+                        vst1q_u8(w_zipped.0[sub][1][rp].as_mut_ptr(), vreinterpretq_u8_u64(vzip2q_u64(q0, q1)));
                     });
+                }
+                // Phase 2: tight zero-spill USMMLA loop (11 vector regs live).
+                let mut acc = [vdupq_n_s32(0); 8];
+                let z8 = vdup_n_s8(0);
+                for sub in 0..tiles_per_blk {
+                    let vx = vld1q_s8(a_ptr.add((kt_base + sub) * 16));
+                    let vb_h0 = vcombine_s8(vget_low_s8(vx), z8);
+                    for rp in 0..8 {
+                        let va_h0 = vld1q_u8(w_zipped.0[sub][0][rp].as_ptr());
+                        acc[rp] = usmmla(acc[rp], va_h0, vb_h0);
+                    }
+                    let vb_h1 = vcombine_s8(vget_high_s8(vx), z8);
+                    for rp in 0..8 {
+                        let va_h1 = vld1q_u8(w_zipped.0[sub][1][rp].as_ptr());
+                        acc[rp] = usmmla(acc[rp], va_h1, vb_h1);
+                    }
                 }
 
                 for g in 0..4 {
-                    let p01 = vpaddq_s32(acc[4 * g], acc[4 * g + 1]);
-                    let p23 = vpaddq_s32(acc[4 * g + 2], acc[4 * g + 3]);
-                    let sum_v = vpaddq_s32(p01, p23);
+                    let sum_v = vuzp1q_s32(acc[2 * g], acc[2 * g + 1]);
                     if RAW {
                         let dstp = raw_s.as_mut_ptr().add(4 * g);
                         vst1q_s32(dstp, vaddq_s32(vld1q_s32(dstp), sum_v));
@@ -1268,6 +1268,7 @@ unsafe fn usdot_m1_code<const CODE_IDX: usize, const RAW: bool>(
             if RAW {
                 dst_raw[nt * 16..(nt + 1) * 16].copy_from_slice(&raw_s);
             } else {
+                let vhu = vdupq_n_f32(half_unit);
                 let out_ptr = dst_f32.as_mut_ptr().add(nt * 16);
                 let sr_ptr = view.srow_f32.as_ptr().add(nt * 16);
                 for g in 0..4 {
@@ -1303,10 +1304,10 @@ unsafe fn usmmla_m2_code<const CODE_IDX: usize, const RAW: bool>(
     let tiles_ptr = view.tiles_u32().as_ptr();
 
     unsafe {
+        let mut w_zipped = WZipped([[[[0u8; 16]; 8]; 2]; 8]);
         let vk0 = vld1q_u32(K_FITQ_K0_MUL.0.as_ptr());
         let vk1 = vld1q_u32(K_FITQ_K1_MUL.0.as_ptr());
         let v0f = vdupq_n_u8(0x0F);
-        let vhu = vdupq_n_f32(half_unit);
 
         for nt in nt_begin..nt_end {
             let nt_tiles = tiles_ptr.add(nt * kt_total * w_words);
@@ -1317,7 +1318,6 @@ unsafe fn usmmla_m2_code<const CODE_IDX: usize, const RAW: bool>(
             let mut raw_b = [0i32; 16];
 
             for kb in 0..n_blk {
-                let mut acc0 = [vdupq_n_s32(0); 8];
                 let kt_base = kb * tiles_per_blk;
                 let act0 = a8.q8_mm2x8.as_ptr().add(kb * blk_stride);
                 let hot_subs = if needs_tail_guard(CODE_IDX) && is_last_nt && kb + 1 == n_blk {
@@ -1325,35 +1325,41 @@ unsafe fn usmmla_m2_code<const CODE_IDX: usize, const RAW: bool>(
                 } else {
                     tiles_per_blk
                 };
+                // Phase 1: decode tiles into L1-hot zipped buffer with zero live accumulators.
                 for sub in 0..hot_subs {
                     let kt = kt_base + sub;
                     let tw = nt_tiles.add(kt * w_words);
                     prefetch_tile(tw, kt, kt_total, w_words);
-                    let vb_h0 = vld1q_s8(act0.add((2 * sub) * 16));
-                    let vb_h1 = vld1q_s8(act0.add((2 * sub + 1) * 16));
                     decode_tile_pairs_neon::<CODE_IDX, false>(tw, vk0, vk1, v0f, |rp, r0, r1| {
                         let q0 = vreinterpretq_u64_u8(r0);
                         let q1 = vreinterpretq_u64_u8(r1);
-                        let va_h0 = vreinterpretq_u8_u64(vzip1q_u64(q0, q1));
-                        let va_h1 = vreinterpretq_u8_u64(vzip2q_u64(q0, q1));
-                        acc0[rp] = usmmla(acc0[rp], va_h0, vb_h0);
-                        acc0[rp] = usmmla(acc0[rp], va_h1, vb_h1);
+                        vst1q_u8(w_zipped.0[sub][0][rp].as_mut_ptr(), vreinterpretq_u8_u64(vzip1q_u64(q0, q1)));
+                        vst1q_u8(w_zipped.0[sub][1][rp].as_mut_ptr(), vreinterpretq_u8_u64(vzip2q_u64(q0, q1)));
                     });
                 }
                 if needs_tail_guard(CODE_IDX) && hot_subs < tiles_per_blk {
-                    let kt = kt_base + tiles_per_blk - 1;
-                    let tw = nt_tiles.add(kt * w_words);
                     let sub = tiles_per_blk - 1;
-                    let vb_h0 = vld1q_s8(act0.add((2 * sub) * 16));
-                    let vb_h1 = vld1q_s8(act0.add((2 * sub + 1) * 16));
+                    let tw = nt_tiles.add((kt_base + sub) * w_words);
                     decode_tile_pairs_neon::<CODE_IDX, true>(tw, vk0, vk1, v0f, |rp, r0, r1| {
                         let q0 = vreinterpretq_u64_u8(r0);
                         let q1 = vreinterpretq_u64_u8(r1);
-                        let va_h0 = vreinterpretq_u8_u64(vzip1q_u64(q0, q1));
-                        let va_h1 = vreinterpretq_u8_u64(vzip2q_u64(q0, q1));
-                        acc0[rp] = usmmla(acc0[rp], va_h0, vb_h0);
-                        acc0[rp] = usmmla(acc0[rp], va_h1, vb_h1);
+                        vst1q_u8(w_zipped.0[sub][0][rp].as_mut_ptr(), vreinterpretq_u8_u64(vzip1q_u64(q0, q1)));
+                        vst1q_u8(w_zipped.0[sub][1][rp].as_mut_ptr(), vreinterpretq_u8_u64(vzip2q_u64(q0, q1)));
                     });
+                }
+                // Phase 2: tight zero-spill USMMLA loop (11 vector regs live).
+                let mut acc0 = [vdupq_n_s32(0); 8];
+                for sub in 0..tiles_per_blk {
+                    let vb_h0 = vld1q_s8(act0.add((2 * sub) * 16));
+                    for rp in 0..8 {
+                        let va_h0 = vld1q_u8(w_zipped.0[sub][0][rp].as_ptr());
+                        acc0[rp] = usmmla(acc0[rp], va_h0, vb_h0);
+                    }
+                    let vb_h1 = vld1q_s8(act0.add((2 * sub + 1) * 16));
+                    for rp in 0..8 {
+                        let va_h1 = vld1q_u8(w_zipped.0[sub][1][rp].as_ptr());
+                        acc0[rp] = usmmla(acc0[rp], va_h1, vb_h1);
+                    }
                 }
 
                 if RAW {
@@ -1385,6 +1391,7 @@ unsafe fn usmmla_m2_code<const CODE_IDX: usize, const RAW: bool>(
                 dst_raw[nt * 16..(nt + 1) * 16].copy_from_slice(&raw_a);
                 dst_raw[n + nt * 16..n + (nt + 1) * 16].copy_from_slice(&raw_b);
             } else {
+                let vhu = vdupq_n_f32(half_unit);
                 let sr_ptr = view.srow_f32.as_ptr().add(nt * 16);
                 let out_a = dst_f32.as_mut_ptr().add(nt * 16);
                 let out_b = dst_f32.as_mut_ptr().add(y_stride + nt * 16);
@@ -1425,10 +1432,10 @@ unsafe fn usmmla_m4_code<const CODE_IDX: usize, const RAW: bool>(
     let tiles_ptr = view.tiles_u32().as_ptr();
 
     unsafe {
+        let mut w_zipped = WZipped([[[[0u8; 16]; 8]; 2]; 8]);
         let vk0 = vld1q_u32(K_FITQ_K0_MUL.0.as_ptr());
         let vk1 = vld1q_u32(K_FITQ_K1_MUL.0.as_ptr());
         let v0f = vdupq_n_u8(0x0F);
-        let vhu = vdupq_n_f32(half_unit);
 
         for nt in nt_begin..nt_end {
             let nt_tiles = tiles_ptr.add(nt * kt_total * w_words);
@@ -1437,11 +1444,7 @@ unsafe fn usmmla_m4_code<const CODE_IDX: usize, const RAW: bool>(
             let mut raw_tot = [[0i32; 16]; 4];
 
             for kb in 0..n_blk {
-                let mut acc0 = [vdupq_n_s32(0); 8];
-                let mut acc1 = [vdupq_n_s32(0); 8];
                 let kt_base = kb * tiles_per_blk;
-                let act0 = a8.q8_mm2x8.as_ptr().add(kb * kb_stride);
-                let act1 = act0.add(blk_stride);
                 let hot_subs = if needs_tail_guard(CODE_IDX) && is_last_nt && kb + 1 == n_blk {
                     tiles_per_blk - 1
                 } else {
@@ -1451,39 +1454,44 @@ unsafe fn usmmla_m4_code<const CODE_IDX: usize, const RAW: bool>(
                     let kt = kt_base + sub;
                     let tw = nt_tiles.add(kt * w_words);
                     prefetch_tile(tw, kt, kt_total, w_words);
-                    let vb0_h0 = vld1q_s8(act0.add((2 * sub) * 16));
-                    let vb0_h1 = vld1q_s8(act0.add((2 * sub + 1) * 16));
-                    let vb1_h0 = vld1q_s8(act1.add((2 * sub) * 16));
-                    let vb1_h1 = vld1q_s8(act1.add((2 * sub + 1) * 16));
                     decode_tile_pairs_neon::<CODE_IDX, false>(tw, vk0, vk1, v0f, |rp, r0, r1| {
                         let q0 = vreinterpretq_u64_u8(r0);
                         let q1 = vreinterpretq_u64_u8(r1);
-                        let va_h0 = vreinterpretq_u8_u64(vzip1q_u64(q0, q1));
-                        let va_h1 = vreinterpretq_u8_u64(vzip2q_u64(q0, q1));
-                        acc0[rp] = usmmla(acc0[rp], va_h0, vb0_h0);
-                        acc0[rp] = usmmla(acc0[rp], va_h1, vb0_h1);
-                        acc1[rp] = usmmla(acc1[rp], va_h0, vb1_h0);
-                        acc1[rp] = usmmla(acc1[rp], va_h1, vb1_h1);
+                        vst1q_u8(w_zipped.0[sub][0][rp].as_mut_ptr(), vreinterpretq_u8_u64(vzip1q_u64(q0, q1)));
+                        vst1q_u8(w_zipped.0[sub][1][rp].as_mut_ptr(), vreinterpretq_u8_u64(vzip2q_u64(q0, q1)));
                     });
                 }
                 if needs_tail_guard(CODE_IDX) && hot_subs < tiles_per_blk {
                     let sub = tiles_per_blk - 1;
                     let kt = kt_base + sub;
                     let tw = nt_tiles.add(kt * w_words);
-                    let vb0_h0 = vld1q_s8(act0.add((2 * sub) * 16));
-                    let vb0_h1 = vld1q_s8(act0.add((2 * sub + 1) * 16));
-                    let vb1_h0 = vld1q_s8(act1.add((2 * sub) * 16));
-                    let vb1_h1 = vld1q_s8(act1.add((2 * sub + 1) * 16));
                     decode_tile_pairs_neon::<CODE_IDX, true>(tw, vk0, vk1, v0f, |rp, r0, r1| {
                         let q0 = vreinterpretq_u64_u8(r0);
                         let q1 = vreinterpretq_u64_u8(r1);
-                        let va_h0 = vreinterpretq_u8_u64(vzip1q_u64(q0, q1));
-                        let va_h1 = vreinterpretq_u8_u64(vzip2q_u64(q0, q1));
-                        acc0[rp] = usmmla(acc0[rp], va_h0, vb0_h0);
-                        acc0[rp] = usmmla(acc0[rp], va_h1, vb0_h1);
-                        acc1[rp] = usmmla(acc1[rp], va_h0, vb1_h0);
-                        acc1[rp] = usmmla(acc1[rp], va_h1, vb1_h1);
+                        vst1q_u8(w_zipped.0[sub][0][rp].as_mut_ptr(), vreinterpretq_u8_u64(vzip1q_u64(q0, q1)));
+                        vst1q_u8(w_zipped.0[sub][1][rp].as_mut_ptr(), vreinterpretq_u8_u64(vzip2q_u64(q0, q1)));
                     });
+                }
+
+                let mut acc0 = [vdupq_n_s32(0); 8];
+                let mut acc1 = [vdupq_n_s32(0); 8];
+                let act0 = a8.q8_mm2x8.as_ptr().add(kb * kb_stride);
+                let act1 = act0.add(blk_stride);
+                for sub in 0..tiles_per_blk {
+                    let vb0_h0 = vld1q_s8(act0.add((2 * sub) * 16));
+                    let vb1_h0 = vld1q_s8(act1.add((2 * sub) * 16));
+                    for rp in 0..8 {
+                        let va_h0 = vld1q_u8(w_zipped.0[sub][0][rp].as_ptr());
+                        acc0[rp] = usmmla(acc0[rp], va_h0, vb0_h0);
+                        acc1[rp] = usmmla(acc1[rp], va_h0, vb1_h0);
+                    }
+                    let vb0_h1 = vld1q_s8(act0.add((2 * sub + 1) * 16));
+                    let vb1_h1 = vld1q_s8(act1.add((2 * sub + 1) * 16));
+                    for rp in 0..8 {
+                        let va_h1 = vld1q_u8(w_zipped.0[sub][1][rp].as_ptr());
+                        acc0[rp] = usmmla(acc0[rp], va_h1, vb0_h1);
+                        acc1[rp] = usmmla(acc1[rp], va_h1, vb1_h1);
+                    }
                 }
 
                 if RAW {
@@ -1535,6 +1543,7 @@ unsafe fn usmmla_m4_code<const CODE_IDX: usize, const RAW: bool>(
                     dst_raw[m * n + nt * 16..m * n + (nt + 1) * 16].copy_from_slice(&raw_tot[m]);
                 }
             } else {
+                let vhu = vdupq_n_f32(half_unit);
                 let sr_ptr = view.srow_f32.as_ptr().add(nt * 16);
                 let s0 = vmulq_f32(vhu, vld1q_f32(sr_ptr));
                 let s1 = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(4)));
@@ -1608,16 +1617,10 @@ unsafe fn usmmla_general_code<const CODE_IDX: usize, const RAW: bool>(
                 let vk0 = vld1q_u32(K_FITQ_K0_MUL.0.as_ptr());
                 let vk1 = vld1q_u32(K_FITQ_K1_MUL.0.as_ptr());
                 let v0f = vdupq_n_u8(0x0F);
-                let vhu = vdupq_n_f32(half_unit);
 
                 for nt in nt_begin..nt_end {
                     let nt_tiles = tiles_ptr.add(nt * kt_total * w_words);
                     let is_last_nt = nt + 1 == nt_total;
-                    let sr_ptr = view.srow_f32.as_ptr().add(nt * 16);
-                    let s0 = vmulq_f32(vhu, vld1q_f32(sr_ptr));
-                    let s1 = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(4)));
-                    let s2 = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(8)));
-                    let s3 = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(12)));
 
                     let mut mp_blk = 0;
                     while mp_blk < m_pairs {
@@ -1670,6 +1673,7 @@ unsafe fn usmmla_general_code<const CODE_IDX: usize, const RAW: bool>(
                                 let act1 = act0.add(blk_stride);
                                 let act2 = act1.add(blk_stride);
 
+                                // Split h0/h1 passes to avoid LLVM coalescing vb*_h0/h1 via `ldp` across all 24 accumulators (would spill q14).
                                 for sub in 0..tiles_per_blk {
                                     let vb0_h0 = vld1q_s8(act0.add((2 * sub) * 16));
                                     let vb1_h0 = vld1q_s8(act1.add((2 * sub) * 16));
@@ -1680,6 +1684,8 @@ unsafe fn usmmla_general_code<const CODE_IDX: usize, const RAW: bool>(
                                         acc1[rp] = usmmla(acc1[rp], va_h0, vb1_h0);
                                         acc2[rp] = usmmla(acc2[rp], va_h0, vb2_h0);
                                     }
+                                }
+                                for sub in 0..tiles_per_blk {
                                     let vb0_h1 = vld1q_s8(act0.add((2 * sub + 1) * 16));
                                     let vb1_h1 = vld1q_s8(act1.add((2 * sub + 1) * 16));
                                     let vb2_h1 = vld1q_s8(act2.add((2 * sub + 1) * 16));
@@ -1816,11 +1822,20 @@ unsafe fn usmmla_general_code<const CODE_IDX: usize, const RAW: bool>(
                             }
                         }
 
-                        for lm in 0..m_len {
-                            let m = m_base + lm;
-                            if RAW {
+                        if RAW {
+                            for lm in 0..m_len {
+                                let m = m_base + lm;
                                 dst_raw[m * n + nt * 16..m * n + (nt + 1) * 16].copy_from_slice(&raw_vec[lm]);
-                            } else {
+                            }
+                        } else {
+                            let vhu = vdupq_n_f32(half_unit);
+                            let sr_ptr = view.srow_f32.as_ptr().add(nt * 16);
+                            let s0 = vmulq_f32(vhu, vld1q_f32(sr_ptr));
+                            let s1 = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(4)));
+                            let s2 = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(8)));
+                            let s3 = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(12)));
+                            for lm in 0..m_len {
+                                let m = m_base + lm;
                                 let out_row = dst_f32.as_mut_ptr().add(m * y_stride + nt * 16);
                                 let fp = facc_vec[lm].as_ptr();
                                 vst1q_f32(out_row, vmulq_f32(vld1q_f32(fp), s0));
