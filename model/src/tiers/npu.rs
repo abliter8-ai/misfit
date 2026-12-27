@@ -747,6 +747,9 @@ mod imp {
             };
             let mask = kernels::npu::NATIVE_EXT.iter().filter(|&&ty| npu.takes(ty)).fold(0u64, |m, &ty| m | (1 << ty));
             let _ = NATIVE.set(mask);
+            if crate::switches::get("TORC_NPU_PARCOPY").is_none_or(|v| v != "0") && !crate::switches::on("TORC_NPU_ASYNC") {
+                npu.set_par(par_copy);
+            }
             let mut pending: Vec<(usize, i32, usize, usize)> = Vec::new();
             let mut conv: Vec<Vec<u8>> = Vec::new();
             let mut queued_bytes: usize = 0;
@@ -1024,6 +1027,89 @@ mod imp {
         }];
         // SAFETY: x and every y live across the call (run waits), and each y holds n * rows
         unsafe { t.npu.run(&g) }
+    }
+
+    /// Starts `jobs` asynchronously on the NPU (`finish()` waits and writes outputs).
+    ///
+    /// # Safety
+    /// Every output slice `y` in `jobs` must stay valid and untouched until [`finish`] returns.
+    pub unsafe fn apply_begin(jobs: &mut [(Mat, &mut [f32])], x: &[f32], n: usize) -> bool {
+        let Some(t) = TIER.get() else { return false };
+        let mut t = t.lock().unwrap();
+        if n < t.min_tokens || jobs.is_empty() {
+            return false;
+        }
+        let cols = jobs[0].0.cols;
+        let mut mm = Vec::with_capacity(jobs.len());
+        for (m, y) in jobs.iter_mut() {
+            let Some(&id) = t.ids.get(&(m.data.as_ptr() as usize)) else { return false };
+            if m.cols != cols || y.len() < n * m.rows || x.len() < n * cols {
+                return false;
+            }
+            mm.push(NpuMm { w: id, y: y.as_mut_ptr(), y_stride: m.rows });
+        }
+        let g = [NpuGroup {
+            x: x.as_ptr(),
+            cols,
+            n,
+            mm: mm.as_ptr(),
+            n_mm: mm.len(),
+            ffn: [-1; 3],
+            ffn_y: std::ptr::null_mut(),
+        }];
+        // SAFETY: caller guarantees output pointers live until `finish()`.
+        unsafe { t.npu.begin(&g) }
+    }
+
+    /// Starts multiple `(x, jobs)` matrix groups in ONE async NPU graph (`finish()` waits and writes all outputs).
+    ///
+    /// # Safety
+    /// Every output slice `y` in every group must stay valid and untouched until [`finish`] returns.
+    pub unsafe fn apply_begin_groups(groups: &mut [(&[f32], &mut [(Mat, &mut [f32])])], n: usize) -> bool {
+        let Some(t) = TIER.get() else { return false };
+        let mut t = t.lock().unwrap();
+        if n < t.min_tokens || groups.is_empty() {
+            return false;
+        }
+        let mut mm_vecs: Vec<Vec<NpuMm>> = Vec::with_capacity(groups.len());
+        let mut x_meta: Vec<(*const f32, usize)> = Vec::with_capacity(groups.len());
+        for (x, jobs) in groups.iter_mut() {
+            if jobs.is_empty() {
+                continue;
+            }
+            let cols = jobs[0].0.cols;
+            if x.len() < n * cols {
+                return false;
+            }
+            let mut mm = Vec::with_capacity(jobs.len());
+            for (m, y) in jobs.iter_mut() {
+                let Some(&id) = t.ids.get(&(m.data.as_ptr() as usize)) else { return false };
+                if m.cols != cols || y.len() < n * m.rows {
+                    return false;
+                }
+                mm.push(NpuMm { w: id, y: y.as_mut_ptr(), y_stride: m.rows });
+            }
+            mm_vecs.push(mm);
+            x_meta.push((x.as_ptr(), cols));
+        }
+        if mm_vecs.is_empty() {
+            return false;
+        }
+        let g: Vec<NpuGroup> = mm_vecs
+            .iter()
+            .zip(&x_meta)
+            .map(|(mm, &(xp, cols))| NpuGroup {
+                x: xp,
+                cols,
+                n,
+                mm: mm.as_ptr(),
+                n_mm: mm.len(),
+                ffn: [-1; 3],
+                ffn_y: std::ptr::null_mut(),
+            })
+            .collect();
+        // SAFETY: `mm_vecs` lives across `begin(&g)`, and caller guarantees all output pointers live until `finish()`.
+        unsafe { t.npu.begin(&g) }
     }
 
     /// One DeltaNet layer on the NPU as one graph (TORC_NPU_LAYER=rec; see kernels::npu rec_layer): the weights are
@@ -1400,6 +1486,12 @@ mod imp {
     pub fn apply(_: &mut [(Mat, &mut [f32])], _: &[f32], _: usize) -> bool {
         false
     }
+    pub unsafe fn apply_begin(_: &mut [(Mat, &mut [f32])], _: &[f32], _: usize) -> bool {
+        false
+    }
+    pub unsafe fn apply_begin_groups(_: &mut [(&[f32], &mut [(Mat, &mut [f32])])], _: usize) -> bool {
+        false
+    }
     pub fn takes(_: &[usize], _: usize) -> bool {
         false
     }
@@ -1496,6 +1588,24 @@ pub fn load_mats(mats: &[Mat<'_>]) {
 /// nothing, otherwise, and the caller then runs its CPU path.
 pub fn apply(jobs: &mut [(Mat, &mut [f32])], x: &[f32], n: usize) -> bool {
     imp::apply(jobs, x, n)
+}
+
+/// Asynchronous version of [`apply`]: starts `jobs` on the NPU so the CPU can overlap work until [`finish`].
+///
+/// # Safety
+/// Every output slice `y` in `jobs` must stay valid and untouched until [`finish`] returns.
+pub unsafe fn apply_begin(jobs: &mut [(Mat, &mut [f32])], x: &[f32], n: usize) -> bool {
+    // SAFETY: caller's contract.
+    unsafe { imp::apply_begin(jobs, x, n) }
+}
+
+/// Asynchronous multi-group NPU dispatch: submits multiple `(x, jobs)` groups in one graph until [`finish`].
+///
+/// # Safety
+/// Every output slice `y` in every group must stay valid and untouched until [`finish`] returns.
+pub unsafe fn apply_begin_groups(groups: &mut [(&[f32], &mut [(Mat, &mut [f32])])], n: usize) -> bool {
+    // SAFETY: caller's contract.
+    unsafe { imp::apply_begin_groups(groups, n) }
 }
 
 /// Whether this machine's NPU gets the Snapdragon X2 Elite's settings (kernels::ggml::x2; TORC_NPU_X2).

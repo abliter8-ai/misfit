@@ -124,6 +124,7 @@ impl Serve for Engine {
         let ph0: [u64; 8] = std::array::from_fn(|i| super::nemochonk::PROF[i].load(std::sync::atomic::Ordering::Relaxed));
         let npu0 = crate::npu::stats();
         let npu_busy0 = crate::npu::busy_s().unwrap_or(0.0);
+        let npu_cp0 = crate::npu::copy_stats().unwrap_or((0.0, 0.0, 0.0));
 
         let df_on = self.df.is_some() && self.pipe.is_none();
         let mtp_on = !df_on && self.mtp_d > 0 && self.m.has_mtp() && self.pipe.is_none();
@@ -178,9 +179,18 @@ impl Serve for Engine {
                 .collect();
             let npu1 = crate::npu::stats();
             let npu_busy1 = crate::npu::busy_s().unwrap_or(0.0);
+            let npu_cp1 = crate::npu::copy_stats().unwrap_or((0.0, 0.0, 0.0));
             let npu_dt = match (npu0, npu1) {
                 (Some((s0, c0)), Some((s1, c1))) => {
-                    format!("npu_calls={} npu_wait={:.2}s npu_busy={:.2}s", c1 - c0, s1 - s0, npu_busy1 - npu_busy0)
+                    format!(
+                        "npu_calls={} npu_wait={:.2}s npu_busy={:.2}s npu_cp(b={:.2}s,in={:.2}s,out={:.2}s)",
+                        c1 - c0,
+                        s1 - s0,
+                        npu_busy1 - npu_busy0,
+                        npu_cp1.0 - npu_cp0.0,
+                        npu_cp1.1 - npu_cp0.1,
+                        npu_cp1.2 - npu_cp0.2,
+                    )
                 }
                 _ => "npu=off".to_string(),
             };
@@ -222,6 +232,7 @@ impl Serve for Engine {
         }
 
         let tg = std::time::Instant::now();
+        let dph0: [u64; 8] = std::array::from_fn(|i| super::nemochonk::PROF[i].load(std::sync::atomic::Ordering::Relaxed));
         let (mut pend, mut n_out, mut n_think) = (Vec::<u8>::new(), 0usize, 0usize);
         let mut finish = "length";
         let mut reader = Reader::new();
@@ -423,13 +434,30 @@ impl Serve for Engine {
         self.kept = keep;
         self.timed = (read, prompt_s, prompt_s, n_out, tg.elapsed().as_secs_f64());
         self.replies += 1;
-        if prof_on && self.m.is_tp() && n_out > 0 {
-            let (syncs, bytes, wms, pms) = crate::tp::TpComm::prof_summary_and_reset();
-            eprintln!(
-                "torc-prof nemo decode n_out={n_out} tp_syncs={syncs} wire={:.2}MB wait={wms:.2}ms({:.2}ms/tok) pack={pms:.2}ms",
-                bytes as f64 / 1048576.0,
-                wms / n_out as f64
-            );
+        if prof_on && n_out > 0 {
+            let d = n_out as f64;
+            let ph_s: Vec<String> = super::nemochonk::PHASES
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let ns = super::nemochonk::PROF[i]
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .saturating_sub(dph0[i]);
+                    format!("{name}={:.2}s({:.2}ms/tok)", ns as f64 / 1e9, ns as f64 / 1e6 / d)
+                })
+                .collect();
+            let tp_s = if self.m.is_tp() {
+                let (syncs, bytes, wms, pms) = crate::tp::TpComm::prof_summary_and_reset();
+                format!(
+                    " tp_syncs={syncs} wire={:.2}MB wait={wms:.2}ms({:.2}ms/tok) pack={pms:.2}ms",
+                    bytes as f64 / 1048576.0,
+                    wms / d
+                )
+            } else {
+                String::new()
+            };
+            eprintln!("torc-prof nemo decode n_out={n_out} wall={:.2}s{tp_s}", self.timed.4);
+            eprintln!("torc-prof nemo decode phases: {}", ph_s.join(" | "));
         }
         if (df_on || mtp_on) && sp_passes > 0 {
             let inv = 1e3 / sp_passes as f64;

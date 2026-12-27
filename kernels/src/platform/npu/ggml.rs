@@ -243,7 +243,8 @@ pub fn set_options() {
         ("GGML_HEXAGON_OPPOLL", "0"),
         // Linux FastRPC dspqueue requires async monitor (qualcomm/fastrpc#377) plus sustained clocks & 256 MB mbufs
         ("DSPQUEUE_QUEUE_MONITOR", "async:1"),
-        ("GGML_HEXAGON_POWER_MODE", "sustained_high_performance"),
+        // `burst` avoids Purwa CDSP sleep_statsi.c:537 SSR crash on session close while delivering peak HTP clocks
+        ("GGML_HEXAGON_POWER_MODE", "burst"),
         ("GGML_HEXAGON_MBUF", "256,256"),
     ];
     #[cfg(not(target_os = "linux"))]

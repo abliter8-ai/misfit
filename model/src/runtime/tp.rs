@@ -11,6 +11,7 @@
 //!   `all_reduce_start` / `all_reduce_finish` (for overlapping MoE latent reduces behind shared-expert compute),
 //!   tiny vocab-parallel `reduce_topk`, and low-latency control broadcast (`OP_FWD`, `OP_RESET`, `OP_VERIFY_*`).
 
+#[allow(unused_imports)]
 use format::{Result, err};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -30,12 +31,15 @@ pub enum WireDtype {
     Bf16,
 }
 
-/// TP sharding mode (`TORC_TP_MODE=full|moe`).
+/// TP sharding mode (`TORC_TP_MODE=full|smart|moe`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TpMode {
     /// Full TP=2: split 32 GDP + 8 MQA + 4 dense FFN + 28 latent MoE + vocab head (73 syncs/pass).
     Full,
-    /// Selective TP=2: replicate dense trunk, split only 28 latent MoE + vocab head (29 syncs/pass).
+    /// Smart TP=2: split ONLY the 28 MoE layers' mixers + 28 latent MoE + vocab head (57 syncs/pass, ZERO blocking
+    /// layer syncs — 12 non-MoE layers & 4 dense FFNs stay replicated in fast dense cache!).
+    Smart,
+    /// Selective TP=2: replicate dense trunk, split only 28 latent MoE + vocab head (29 syncs/pass, all overlapped).
     MoeOnly,
 }
 
@@ -70,6 +74,7 @@ impl TpConfig {
         };
         let mode = match crate::switches::get("TORC_TP_MODE").as_deref() {
             Some("moe") | Some("selective") => TpMode::MoeOnly,
+            Some("smart") | Some("hybrid") => TpMode::Smart,
             _ => TpMode::Full,
         };
         let overlap = crate::switches::get("TORC_TP_OVERLAP").is_none_or(|v| v != "0");
@@ -99,6 +104,7 @@ pub struct TpCmd {
 }
 
 /// Handle for an in-flight async `all_reduce_start` -> `all_reduce_finish`.
+#[cfg_attr(not(torc_rdma), allow(dead_code))]
 pub struct PendingReduce {
     slot: u32,
     seq: u32,

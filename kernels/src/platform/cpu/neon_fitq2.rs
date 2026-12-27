@@ -766,25 +766,23 @@ unsafe fn decode_tile_pairs_neon<const CODE_IDX: usize, const CHECK_LAST: bool>(
                 }
             }
             3 => {
-                // fq1p25 (10 words = 40 B)
+                // fq1p25 (10 words = 40 B) — load each 16B window on demand (zero register spill)
                 let shl = vld1q_s32(K_SHL2460.0.as_ptr());
                 let shr = vld1q_s32(K_SHR2460.0.as_ptr());
-                let c0 = vld1q_u8(cp);
-                let c1 = vld1q_u8(cp.add(16));
-                let c2 = vld1q_u8(cp.add(24));
-                let wins = [
-                    vextq_u8::<8>(c2, c0),
-                    c0,
-                    c0,
-                    vextq_u8::<4>(c0, c1),
-                    vextq_u8::<12>(c0, c1),
-                    c1,
-                    vld1q_u8(cp.add(20)),
-                    c2,
-                ];
-                for rp in 0..8 {
+                let (r0, r1) = decode_pair_v8_win(
+                    vextq_u8::<8>(vld1q_u8(cp.add(24)), vld1q_u8(cp)),
+                    &K_FQ1P25_WIN.hi[0],
+                    &K_FQ1P25_WIN.lo[0],
+                    shl,
+                    shr,
+                    vk0,
+                    vk1,
+                    v0f,
+                );
+                f(0, r0, r1);
+                for rp in 1..8 {
                     let (r0, r1) = decode_pair_v8_win(
-                        wins[rp],
+                        vld1q_u8(cp.add(K_FQ1P25_WIN_BASE[rp])),
                         &K_FQ1P25_WIN.hi[rp],
                         &K_FQ1P25_WIN.lo[rp],
                         shl,
@@ -797,25 +795,23 @@ unsafe fn decode_tile_pairs_neon<const CODE_IDX: usize, const CHECK_LAST: bool>(
                 }
             }
             4 => {
-                // fq1p5 (12 words = 48 B)
+                // fq1p5 (12 words = 48 B) — load each 16B window on demand (zero register spill)
                 let shl = vld1q_s32(K_SHL4040.0.as_ptr());
                 let shr = vld1q_s32(K_SHR4040.0.as_ptr());
-                let c0 = vld1q_u8(cp);
-                let c1 = vld1q_u8(cp.add(16));
-                let c2 = vld1q_u8(cp.add(32));
-                let wins = [
-                    vextq_u8::<8>(c2, c0),
-                    c0,
-                    vextq_u8::<4>(c0, c1),
-                    vextq_u8::<8>(c0, c1),
-                    c1,
-                    vextq_u8::<4>(c1, c2),
-                    vextq_u8::<12>(c1, c2),
-                    c2,
-                ];
-                for rp in 0..8 {
+                let (r0, r1) = decode_pair_v8_win(
+                    vextq_u8::<8>(vld1q_u8(cp.add(32)), vld1q_u8(cp)),
+                    &K_FQ1P5_WIN.hi[0],
+                    &K_FQ1P5_WIN.lo[0],
+                    shl,
+                    shr,
+                    vk0,
+                    vk1,
+                    v0f,
+                );
+                f(0, r0, r1);
+                for rp in 1..8 {
                     let (r0, r1) = decode_pair_v8_win(
-                        wins[rp],
+                        vld1q_u8(cp.add(K_FQ1P5_WIN_BASE[rp])),
                         &K_FQ1P5_WIN.hi[rp],
                         &K_FQ1P5_WIN.lo[rp],
                         shl,
@@ -828,39 +824,38 @@ unsafe fn decode_tile_pairs_neon<const CODE_IDX: usize, const CHECK_LAST: bool>(
                 }
             }
             5 => {
-                // fq1p75 (14 words = 56 B)
+                // fq1p75 (14 words = 56 B) — load each 16B window on demand (frees 16 Q-regs vs ev_wins/od_wins!)
                 let shl_ev = vld1q_s32(K_SHL7654.0.as_ptr());
                 let shr_ev = vld1q_s32(K_SHR7654.0.as_ptr());
                 let shl_od = vld1q_s32(K_SHL3210.0.as_ptr());
                 let shr_od = vld1q_s32(K_SHR3210.0.as_ptr());
-                let c0 = vld1q_u8(cp);
-                let c1 = vld1q_u8(cp.add(16));
-                let c2 = vld1q_u8(cp.add(32));
-                let c3 = vld1q_u8(cp.add(40));
-                let w01_12 = vextq_u8::<12>(c0, c1);
-                let ev_wins = [
-                    vextq_u8::<4>(c3, c0),
-                    c0,
-                    vextq_u8::<4>(c0, c1),
-                    w01_12,
-                    c1,
-                    vextq_u8::<8>(c1, c2),
-                    c2,
-                    c3,
-                ];
-                let od_wins = [
-                    c0,
-                    c0,
-                    vextq_u8::<8>(c0, c1),
-                    w01_12,
-                    vextq_u8::<4>(c1, c2),
-                    vextq_u8::<12>(c1, c2),
-                    vld1q_u8(cp.add(36)),
-                    c3,
-                ];
-                for rp in 0..8 {
-                    let r0 = decode_row_fq1p75_win(ev_wins[rp], 2 * rp, shl_ev, shr_ev, vk0, v0f);
-                    let r1 = decode_row_fq1p75_win(od_wins[rp], 2 * rp + 1, shl_od, shr_od, vk0, v0f);
+                let r0 = decode_row_fq1p75_win(
+                    vextq_u8::<4>(vld1q_u8(cp.add(40)), vld1q_u8(cp)),
+                    0,
+                    shl_ev,
+                    shr_ev,
+                    vk0,
+                    v0f,
+                );
+                let r1 = decode_row_fq1p75_win(vld1q_u8(cp), 1, shl_od, shr_od, vk0, v0f);
+                f(0, r0, r1);
+                for rp in 1..8 {
+                    let r0 = decode_row_fq1p75_win(
+                        vld1q_u8(cp.add(K_FQ1P75_WIN_BASE[2 * rp])),
+                        2 * rp,
+                        shl_ev,
+                        shr_ev,
+                        vk0,
+                        v0f,
+                    );
+                    let r1 = decode_row_fq1p75_win(
+                        vld1q_u8(cp.add(K_FQ1P75_WIN_BASE[2 * rp + 1])),
+                        2 * rp + 1,
+                        shl_od,
+                        shr_od,
+                        vk0,
+                        v0f,
+                    );
                     f(rp, r0, r1);
                 }
             }
@@ -875,54 +870,57 @@ unsafe fn decode_tile_pairs_neon<const CODE_IDX: usize, const CHECK_LAST: bool>(
                 }
             }
             7 => {
-                // fq2p5 (20 words = 80 B)
+                // fq2p5 (20 words = 80 B) — load each 16B window on demand (frees 6 Q-regs)
                 let shl = vld1q_s32(K_SHL2460.0.as_ptr());
                 let shr = vld1q_s32(K_SHR2460.0.as_ptr());
-                let c0 = vld1q_u8(cp);
-                let c1 = vld1q_u8(cp.add(16));
-                let c2 = vld1q_u8(cp.add(32));
-                let w40 = vld1q_u8(cp.add(40));
-                let w56 = vld1q_u8(cp.add(56));
-                let c4 = vld1q_u8(cp.add(64));
                 f(
                     0,
-                    decode_row_fq2p5_win(vextq_u8::<12>(c4, c0), 0, shl, shr, vk0, vk1, v0f),
-                    decode_row_fq2p5_win(c0, 1, shl, shr, vk0, vk1, v0f),
+                    decode_row_fq2p5_win(
+                        vextq_u8::<12>(vld1q_u8(cp.add(64)), vld1q_u8(cp)),
+                        0,
+                        shl,
+                        shr,
+                        vk0,
+                        vk1,
+                        v0f,
+                    ),
+                    decode_row_fq2p5_win(vld1q_u8(cp), 1, shl, shr, vk0, vk1, v0f),
                 );
-                f(
-                    1,
-                    decode_row_fq2p5_win(c0, 2, shl, shr, vk0, vk1, v0f),
-                    decode_row_fq2p5_win(vld1q_u8(cp.add(12)), 3, shl, shr, vk0, vk1, v0f),
-                );
-                f(
-                    2,
-                    decode_row_fq2p5_win(c1, 4, shl, shr, vk0, vk1, v0f),
-                    decode_row_fq2p5_win(c1, 5, shl, shr, vk0, vk1, v0f),
-                );
-                f(
-                    3,
-                    decode_row_fq2p5_win(vld1q_u8(cp.add(24)), 6, shl, shr, vk0, vk1, v0f),
-                    decode_row_fq2p5_win(c2, 7, shl, shr, vk0, vk1, v0f),
-                );
-                f(
-                    4,
-                    decode_row_fq2p5_win(c2, 8, shl, shr, vk0, vk1, v0f),
-                    decode_row_fq2p5_win(w40, 9, shl, shr, vk0, vk1, v0f),
-                );
-                f(
-                    5,
-                    decode_row_fq2p5_win(w40, 10, shl, shr, vk0, vk1, v0f),
-                    decode_row_fq2p5_win(vld1q_u8(cp.add(48)), 11, shl, shr, vk0, vk1, v0f),
-                );
-                f(
-                    6,
-                    decode_row_fq2p5_win(w56, 12, shl, shr, vk0, vk1, v0f),
-                    decode_row_fq2p5_win(w56, 13, shl, shr, vk0, vk1, v0f),
-                );
+                for rp in 1..7 {
+                    f(
+                        rp,
+                        decode_row_fq2p5_win(
+                            vld1q_u8(cp.add(K_FQ2P5_WIN_BASE[2 * rp])),
+                            2 * rp,
+                            shl,
+                            shr,
+                            vk0,
+                            vk1,
+                            v0f,
+                        ),
+                        decode_row_fq2p5_win(
+                            vld1q_u8(cp.add(K_FQ2P5_WIN_BASE[2 * rp + 1])),
+                            2 * rp + 1,
+                            shl,
+                            shr,
+                            vk0,
+                            vk1,
+                            v0f,
+                        ),
+                    );
+                }
                 f(
                     7,
-                    decode_row_fq2p5_win(c4, 14, shl, shr, vk0, vk1, v0f),
-                    decode_row_fq2p5_win(vextq_u8::<8>(c4, c0), 15, shl, shr, vk0, vk1, v0f),
+                    decode_row_fq2p5_win(vld1q_u8(cp.add(64)), 14, shl, shr, vk0, vk1, v0f),
+                    decode_row_fq2p5_win(
+                        vextq_u8::<8>(vld1q_u8(cp.add(64)), vld1q_u8(cp)),
+                        15,
+                        shl,
+                        shr,
+                        vk0,
+                        vk1,
+                        v0f,
+                    ),
                 );
             }
             8 => {
@@ -1021,58 +1019,74 @@ unsafe fn decode_tile_pairs_neon<const CODE_IDX: usize, const CHECK_LAST: bool>(
                 }
             }
             11 => {
-                // fq4p5 (36 words = 144 B)
+                // fq4p5 (36 words = 144 B) — load each 16B coarse window on demand (frees 6 Q-regs)
                 let shl = vld1q_s32(K_SHL2460.0.as_ptr());
                 let shr = vld1q_s32(K_SHR2460.0.as_ptr());
-                let c0 = vld1q_u8(cp);
-                let c1 = vld1q_u8(cp.add(16));
-                let c2 = vld1q_u8(cp.add(32));
-                let w40 = vld1q_u8(cp.add(40));
-                let w56 = vld1q_u8(cp.add(56));
-                let c4 = vld1q_u8(cp.add(64));
                 let fv = decode_fine2_quad_x4(vld1q_u8(cp.add(80)));
                 f(
                     0,
-                    vaddq_u8(decode_row_fq2p5_win(vextq_u8::<12>(c4, c0), 0, shl, shr, vk0, vk1, v0f), fv[0]),
-                    vaddq_u8(decode_row_fq2p5_win(c0, 1, shl, shr, vk0, vk1, v0f), fv[1]),
+                    vaddq_u8(
+                        decode_row_fq2p5_win(
+                            vextq_u8::<12>(vld1q_u8(cp.add(64)), vld1q_u8(cp)),
+                            0,
+                            shl,
+                            shr,
+                            vk0,
+                            vk1,
+                            v0f,
+                        ),
+                        fv[0],
+                    ),
+                    vaddq_u8(decode_row_fq2p5_win(vld1q_u8(cp), 1, shl, shr, vk0, vk1, v0f), fv[1]),
                 );
                 f(
                     1,
-                    vaddq_u8(decode_row_fq2p5_win(c0, 2, shl, shr, vk0, vk1, v0f), fv[2]),
+                    vaddq_u8(decode_row_fq2p5_win(vld1q_u8(cp), 2, shl, shr, vk0, vk1, v0f), fv[2]),
                     vaddq_u8(decode_row_fq2p5_win(vld1q_u8(cp.add(12)), 3, shl, shr, vk0, vk1, v0f), fv[3]),
                 );
                 let fv = decode_fine2_quad_x4(vld1q_u8(cp.add(96)));
                 f(
                     2,
-                    vaddq_u8(decode_row_fq2p5_win(c1, 4, shl, shr, vk0, vk1, v0f), fv[0]),
-                    vaddq_u8(decode_row_fq2p5_win(c1, 5, shl, shr, vk0, vk1, v0f), fv[1]),
+                    vaddq_u8(decode_row_fq2p5_win(vld1q_u8(cp.add(16)), 4, shl, shr, vk0, vk1, v0f), fv[0]),
+                    vaddq_u8(decode_row_fq2p5_win(vld1q_u8(cp.add(16)), 5, shl, shr, vk0, vk1, v0f), fv[1]),
                 );
                 f(
                     3,
                     vaddq_u8(decode_row_fq2p5_win(vld1q_u8(cp.add(24)), 6, shl, shr, vk0, vk1, v0f), fv[2]),
-                    vaddq_u8(decode_row_fq2p5_win(c2, 7, shl, shr, vk0, vk1, v0f), fv[3]),
+                    vaddq_u8(decode_row_fq2p5_win(vld1q_u8(cp.add(32)), 7, shl, shr, vk0, vk1, v0f), fv[3]),
                 );
                 let fv = decode_fine2_quad_x4(vld1q_u8(cp.add(112)));
                 f(
                     4,
-                    vaddq_u8(decode_row_fq2p5_win(c2, 8, shl, shr, vk0, vk1, v0f), fv[0]),
-                    vaddq_u8(decode_row_fq2p5_win(w40, 9, shl, shr, vk0, vk1, v0f), fv[1]),
+                    vaddq_u8(decode_row_fq2p5_win(vld1q_u8(cp.add(32)), 8, shl, shr, vk0, vk1, v0f), fv[0]),
+                    vaddq_u8(decode_row_fq2p5_win(vld1q_u8(cp.add(40)), 9, shl, shr, vk0, vk1, v0f), fv[1]),
                 );
                 f(
                     5,
-                    vaddq_u8(decode_row_fq2p5_win(w40, 10, shl, shr, vk0, vk1, v0f), fv[2]),
+                    vaddq_u8(decode_row_fq2p5_win(vld1q_u8(cp.add(40)), 10, shl, shr, vk0, vk1, v0f), fv[2]),
                     vaddq_u8(decode_row_fq2p5_win(vld1q_u8(cp.add(48)), 11, shl, shr, vk0, vk1, v0f), fv[3]),
                 );
                 let fv = decode_fine2_quad_x4(vld1q_u8(cp.add(128)));
                 f(
                     6,
-                    vaddq_u8(decode_row_fq2p5_win(w56, 12, shl, shr, vk0, vk1, v0f), fv[0]),
-                    vaddq_u8(decode_row_fq2p5_win(w56, 13, shl, shr, vk0, vk1, v0f), fv[1]),
+                    vaddq_u8(decode_row_fq2p5_win(vld1q_u8(cp.add(56)), 12, shl, shr, vk0, vk1, v0f), fv[0]),
+                    vaddq_u8(decode_row_fq2p5_win(vld1q_u8(cp.add(56)), 13, shl, shr, vk0, vk1, v0f), fv[1]),
                 );
                 f(
                     7,
-                    vaddq_u8(decode_row_fq2p5_win(c4, 14, shl, shr, vk0, vk1, v0f), fv[2]),
-                    vaddq_u8(decode_row_fq2p5_win(vextq_u8::<8>(c4, c0), 15, shl, shr, vk0, vk1, v0f), fv[3]),
+                    vaddq_u8(decode_row_fq2p5_win(vld1q_u8(cp.add(64)), 14, shl, shr, vk0, vk1, v0f), fv[2]),
+                    vaddq_u8(
+                        decode_row_fq2p5_win(
+                            vextq_u8::<8>(vld1q_u8(cp.add(64)), vld1q_u8(cp)),
+                            15,
+                            shl,
+                            shr,
+                            vk0,
+                            vk1,
+                            v0f,
+                        ),
+                        fv[3],
+                    ),
                 );
             }
             12 => {

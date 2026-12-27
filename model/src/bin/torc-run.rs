@@ -128,9 +128,13 @@ fn main() {
     let threads = model::pool::init(asked).threads as i32;
     eprintln!("threads: {threads}{}", if asked == 0 { " (auto: the fastest cores)" } else { "" });
     let t0 = Instant::now();
-    // ctx=N: the context (4096 by default). A pipeline worker needs the main machine's context, or longer prompts fail
-    // there
-    let n_ctx = args.iter().find_map(|a| a.strip_prefix("ctx=")).and_then(|v| v.parse::<u32>().ok()).unwrap_or(4096);
+    // ctx=N: the context (falls back to TORC_CTX, else 4096). A TP/pipeline worker needs the main machine's context.
+    let n_ctx = args
+        .iter()
+        .find_map(|a| a.strip_prefix("ctx="))
+        .and_then(|v| v.parse::<u32>().ok())
+        .or_else(|| model::switches::num::<u32>("TORC_CTX"))
+        .unwrap_or(4096);
     // serve-pipe=PORT on an Inkling 2 file: the worker runs Inkling's own forward pass over the same pipeline
     // (models/inkling/pipe.rs)
     if let Some(port) = args.iter().find_map(|a| a.strip_prefix("serve-pipe=")).and_then(|v| v.parse::<u16>().ok())
