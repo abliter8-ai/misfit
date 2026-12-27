@@ -2328,15 +2328,17 @@ impl Model {
     /// Layers l0..l1 for n tokens at positions pos0.., on the streams (hcm.res).
     fn hc_layers(&mut self, tokens: &[u32], pos0: u32, l0: usize, l1: usize) -> Result<()> {
         let blind = std::mem::take(&mut self.blind);
-        // the overlap: the NPU runs one half's layer while the CPU runs the other half's experts (hc_layers_pipe)
-        if tokens.len() >= 128 && crate::switches::get("TORC_TRACE").is_none() && Self::overlap_on() {
+        // the overlap: the NPU runs one half's layer while the CPU runs the other half's experts (hc_layers_pipe).
+        // When DFlash2 feature capture is active, run hc_layers so every tapped layer's mixed [n, d_model] state is captured.
+        if tokens.len() >= 128 && crate::switches::get("TORC_TRACE").is_none() && Self::overlap_on() && self.dcap.is_none()
+        {
             return self.hc_layers_pipe(tokens, pos0, l0, l1, blind);
         }
         let h = self.h.clone();
         let (dm, hc) = (h.d_model as usize, h.hc as usize);
         let (d, nb) = (hc * dm, dm / QK);
         let n = tokens.len();
-        let Model { w, layers, eng, scratch, hcm, prof, vision_rows, pos4, pos_shift, .. } = self;
+        let Model { w, layers, eng, scratch, hcm, prof, vision_rows, pos4, pos_shift, dcap, .. } = self;
         let hm = hcm.as_mut().unwrap();
         // the prompt's pictures: their rope planes, and what the n-gram layer hashes in their rows (nothing of either
         // for a prompt of words)
@@ -2389,6 +2391,16 @@ impl Model {
                 } else {
                     crate::hc::hc_mix(w, &h, &lh.mix[part], &hm.res, 0, n, &mut xn, &mut hm.bufs);
                     crate::hc::prep(dm, &mut xn, xq.view_mut(), n);
+                }
+                if part == 0
+                    && let Some((ls, bufs, cap)) = dcap.as_mut()
+                    && let Ok(i) = ls.binary_search(&(l as u32))
+                {
+                    let b = &mut bufs[i];
+                    b.extend_from_slice(&xn[..n * dm]);
+                    if *cap > 0 && b.len() > *cap * dm {
+                        b.drain(..b.len() - *cap * dm);
+                    }
                 }
                 x.fill(0.0);
                 lap(&mut p.norm, &mut tm);

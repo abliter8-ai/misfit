@@ -682,6 +682,57 @@ struct MtpLayer {
     mqa: MqaState,
     /// Optional cut draft vocabulary (subset of `output.weight` row indices for fast MTP logits).
     draft_vocab: Vec<u32>,
+    /// Pre-dequantized Q4_0 rows `0..fitq2_draft_v` for fast MTP drafting when `output.weight` is `TY_FITQ2`.
+    fitq2_draft_q4: Option<Vec<u8>>,
+    fitq2_draft_v: usize,
+    noted: Vec<u32>,
+    noted_q4: Vec<u8>,
+    is_noted: Vec<bool>,
+}
+
+fn quantize_row_q4_0(v_row: &[f32], o_row: &mut [u8]) {
+    for (b, o) in o_row.chunks_exact_mut(18).enumerate() {
+        let v = &v_row[b * 32..b * 32 + 32];
+        let mut amax = 0.0f32;
+        let mut vmax = 0.0f32;
+        for &x in v {
+            let ax = x.abs();
+            if ax > amax {
+                amax = ax;
+                vmax = x;
+            }
+        }
+        let d = vmax / -8.0;
+        let inv = if d != 0.0 { 1.0 / d } else { 0.0 };
+        o[..2].copy_from_slice(&kops::fp32_to_fp16(d).to_le_bytes());
+        for j in 0..16 {
+            let x0 = (v[j] * inv + 8.5).clamp(0.0, 15.0) as u8;
+            let x1 = (v[16 + j] * inv + 8.5).clamp(0.0, 15.0) as u8;
+            o[2 + j] = (x0 & 0x0F) | ((x1 & 0x0F) << 4);
+        }
+    }
+}
+
+fn build_fitq2_draft_q4(data: &[u8], rows: usize, cols: usize) -> Option<Vec<u8>> {
+    let view = kernels::fitq2::Fitq2View::parse(data)?;
+    if !rows.is_multiple_of(128) || !cols.is_multiple_of(32) || view.rows_n < rows || view.cols_k != cols {
+        return None;
+    }
+    let ob = (cols / 32) * 18;
+    let mut out = vec![0u8; rows * ob];
+    let ng = rows / 128;
+    let op = SyncPtr::new(&mut out);
+    crate::pool::par_for(ng, &|g| {
+        let mut gbuf = vec![0f32; 128 * cols];
+        if kernels::fitq2::fitq2_dequant_group128_f32(&view, g, &mut gbuf) {
+            // SAFETY: each group g owns disjoint [g*128*ob .. (g+1)*128*ob] bytes.
+            let dst = unsafe { op.slice(g * 128 * ob, 128 * ob) };
+            for rl in 0..128 {
+                quantize_row_q4_0(&gbuf[rl * cols..(rl + 1) * cols], &mut dst[rl * ob..(rl + 1) * ob]);
+            }
+        }
+    });
+    Some(out)
 }
 
 /// DFlash2 layer-input feature capture buffer.
@@ -808,6 +859,8 @@ pub struct Nemo {
     gdp: Vec<Option<GdpState>>,
     mqa: Vec<Option<MqaState>>,
     fattn: Fattn,
+    /// Full unsharded head count attention runner (used by rank-0 MTP `blk.40` even under `TpMode::Full`).
+    fattn_full: Fattn,
     mtp: Option<MtpLayer>,
     dcap: Option<DflashCap>,
     /// Last trunk final hidden state `out` (`[n * d_model]`) for native MTP seeding.
@@ -952,6 +1005,28 @@ impl Nemo {
                 .and_then(|b| b.experts)
                 .ok_or_else(|| format::Error(format!("nemochonk MTP layer {lu}: missing MoE record")))?;
             let draft_vocab = load_draft_vocab(h.n_vocab);
+            let mtp_enabled = crate::switches::num::<usize>("TORC_MTP").unwrap_or(0) > 0;
+            let is_rank0 = tp_cfg.as_ref().is_none_or(|c| c.rank == 0);
+            let want_dv = crate::switches::num::<usize>("TORC_MTP_DRAFT_V").unwrap_or(32768);
+            let head_t = w.head()?;
+            let (fitq2_draft_q4, fitq2_draft_v) =
+                if mtp_enabled && is_rank0 && want_dv > 0 && head_t.t.ty == kernels::TY_FITQ2 {
+                    let dv = (want_dv.min(h.n_vocab) / 128) * 128;
+                    let t0 = std::time::Instant::now();
+                    if let Some(q4) = build_fitq2_draft_q4(head_t.data, dv, h.d_model) {
+                        eprintln!(
+                            "nemochonk mtp: built FITQ2 Q4_0 draft head ({dv}x{}, {:.1} MiB in {:.2} s)",
+                            h.d_model,
+                            q4.len() as f64 / 1048576.0,
+                            t0.elapsed().as_secs_f64()
+                        );
+                        (Some(q4), dv)
+                    } else {
+                        (None, 0)
+                    }
+                } else {
+                    (None, 0)
+                };
             Some(MtpLayer {
                 l: lu,
                 enorm: f("nextn.enorm.weight")?,
@@ -969,6 +1044,11 @@ impl Nemo {
                 group: g,
                 mqa: MqaState::new(n_ctx as usize, h.head_dim, h.idx_head_dim, kvf),
                 draft_vocab,
+                fitq2_draft_q4,
+                fitq2_draft_v,
+                noted: Vec::new(),
+                noted_q4: Vec::new(),
+                is_noted: vec![false; h.n_vocab],
             })
         } else {
             None
@@ -1237,6 +1317,7 @@ impl Nemo {
             (None, fa, Vec::new())
         };
 
+        let fattn_full = Fattn::new(h.n_head, 1, h.head_dim, Some(1.0 / (h.head_dim as f32).sqrt()), 0);
         Ok(Nemo {
             h,
             w,
@@ -1247,6 +1328,7 @@ impl Nemo {
             gdp,
             mqa,
             fattn,
+            fattn_full,
             mtp,
             dcap: None,
             last_hidden: Vec::new(),
@@ -2007,9 +2089,10 @@ impl Nemo {
         let top_k = self.h.idx_top_k;
         let max_pos = pos0 as usize + n;
         let mut att = vec![0.0f32; n * qd];
+        let fa = if use_tp_mqa { &self.fattn } else { &self.fattn_full };
         if max_pos <= top_k {
             // Dense causal MQA (exact, zero indexer scoring overhead)
-            self.fattn.run_block(&mqa.kv, &q, qd, n, pos0, &mut att, None);
+            fa.run_block(&mqa.kv, &q, qd, n, pos0, &mut att, None);
         } else {
             // Lightning Indexer: select top_k causal positions per token
             let mut x_ln = vec![0.0f32; n * dm];
@@ -2073,7 +2156,7 @@ impl Nemo {
                 unsafe { *snp.at(t) = avail as u32 };
             });
             let sel = Sel { rows: &sel_rows, nv: &sel_nv, stride, kp: 1 };
-            self.fattn.run_block(&mqa.kv, &q, qd, n, pos0, &mut att, Some(&sel));
+            fa.run_block(&mqa.kv, &q, qd, n, pos0, &mut att, Some(&sel));
         }
         prof_add(4, t1);
 
@@ -2364,9 +2447,28 @@ impl Nemo {
         }
         rms_norm(&mut h_out, &cur, &mtp.shared_head_norm, eps);
 
-        // 4. Head logits (cut draft vocab if available, else full vocab)
+        // 4. Head logits (fast Q4_0 FITQ2 draft head + dynamic noted tokens, cut draft vocab, or full vocab)
         let head = self.w.head()?;
-        let (best_tok, conf) = if !mtp.draft_vocab.is_empty() && head.t.ty != kernels::TY_FITQ2 {
+        let (best_tok, conf) = if let Some(ref draft_q4) = mtp.fitq2_draft_q4 {
+            let dv = mtp.fitq2_draft_v;
+            let k_noted = mtp.noted.len();
+            let mut xq = Q8::new(dm / QK);
+            kops::q8k_quantize(&h_out, xq.view_mut());
+            let mut scores = vec![0.0f32; dv + k_noted];
+            let head_m = Mat { ty: 2, rows: dv, cols: dm, data: draft_q4 };
+            if k_noted == 0 {
+                crate::moe::apply_group_multi(&mut [(head_m, &mut scores[..])], xq.view(), 1);
+            } else {
+                let noted_m = Mat { ty: 2, rows: k_noted, cols: dm, data: &mtp.noted_q4 };
+                let (lh, ln) = scores.split_at_mut(dv);
+                crate::moe::apply_group_multi(&mut [(head_m, lh), (noted_m, ln)], xq.view(), 1);
+            }
+            let bi = crate::ops::argmax(&scores) as usize;
+            let mx = scores[bi];
+            let sum: f32 = scores.iter().map(|&v| (v - mx).exp()).sum();
+            let tok_id = if bi < dv { bi as u32 } else { mtp.noted[bi - dv] };
+            (tok_id, 1.0 / sum)
+        } else if !mtp.draft_vocab.is_empty() && head.t.ty != kernels::TY_FITQ2 {
             // Fast subset dot-product over cut draft vocab rows
             let rb = head.row_bytes();
             let ty = head.t.ty;
@@ -2413,6 +2515,35 @@ impl Nemo {
             let n = tokens.len();
             if n == 0 {
                 return Ok(());
+            }
+            if mtp.fitq2_draft_q4.is_some() {
+                let head_t = self.w.head()?;
+                if let Some(view) = kernels::fitq2::Fitq2View::parse(head_t.data) {
+                    let cols = view.cols_k;
+                    let ob = (cols / 32) * 18;
+                    let dv = mtp.fitq2_draft_v;
+                    let mut gbuf = Vec::new();
+                    let mut cached_g = usize::MAX;
+                    let mut row_q4 = vec![0u8; ob];
+                    for &t in tokens {
+                        let t = t as usize;
+                        if t < dv || t >= mtp.is_noted.len() || mtp.is_noted[t] || mtp.noted.len() >= 4096 {
+                            continue;
+                        }
+                        let g = t / 128;
+                        if g != cached_g {
+                            gbuf.resize(128 * cols, 0.0);
+                            if !kernels::fitq2::fitq2_dequant_group128_f32(&view, g, &mut gbuf) {
+                                continue;
+                            }
+                            cached_g = g;
+                        }
+                        quantize_row_q4_0(&gbuf[(t % 128) * cols..(t % 128 + 1) * cols], &mut row_q4);
+                        mtp.noted_q4.extend_from_slice(&row_q4);
+                        mtp.noted.push(t as u32);
+                        mtp.is_noted[t] = true;
+                    }
+                }
             }
             let dm = self.h.d_model;
             let eps = self.h.rms_eps;
