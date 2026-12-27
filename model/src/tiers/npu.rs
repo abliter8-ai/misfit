@@ -2076,7 +2076,7 @@ pub fn up() -> bool {
 
 /// Closes the tier's session for good, once the graph in hand has ended (stop.rs: the program is ending). Whatever asks
 /// for the tier after that waits for ever. The session of Gemma's whole-NPU engine is not the tier's and stays open.
-pub(crate) fn close() {
+pub fn close() {
     imp::close()
 }
 
