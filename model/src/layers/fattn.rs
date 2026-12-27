@@ -73,6 +73,84 @@ impl Extras<'_> {
         }
         s
     }
+
+    /// Adds the token's distance bias across `i in from..to` where `d = pos - (page_lo + i) < ext`.
+    /// On aarch64 with `nr == 16`, hoists `rel[(j * nh + h) * 16..]` into 4 NEON registers and walks `relb`
+    /// backward 4 distances at a time, preserving `fold8` summation order bit-for-bit.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn add_biases(
+        &self,
+        nh: usize,
+        j: usize,
+        h: usize,
+        pos: usize,
+        page_lo: usize,
+        from: usize,
+        to: usize,
+        row: &mut [f32],
+    ) {
+        if from >= to {
+            return;
+        }
+        let d_from = pos - (page_lo + from);
+        let i_lo = if d_from >= self.ext { from + (d_from - self.ext + 1) } else { from };
+        if i_lo >= to {
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if self.nr == 16 {
+            use core::arch::aarch64::*;
+            // SAFETY: `run_block_ex` asserts `rel.len() >= n * nh * 16` and `relb.len() >= ext * 16`; `i_lo..to`
+            // guarantees `0 <= pos - (page_lo + i) < ext`, and `row` covers `..to`.
+            unsafe {
+                let ap = self.rel.as_ptr().add((j * nh + h) * 16);
+                let a0 = vld1q_f32(ap);
+                let a1 = vld1q_f32(ap.add(4));
+                let a2 = vld1q_f32(ap.add(8));
+                let a3 = vld1q_f32(ap.add(12));
+                let mut i = i_lo;
+                while i + 4 <= to {
+                    let d0 = pos - (page_lo + i);
+                    let rp0 = self.relb.as_ptr().add(d0 * 16);
+                    let rp1 = rp0.sub(16);
+                    let rp2 = rp0.sub(32);
+                    let rp3 = rp0.sub(48);
+
+                    let lo0 = vfmaq_f32(vmulq_f32(a0, vld1q_f32(rp0)), a2, vld1q_f32(rp0.add(8)));
+                    let hi0 = vfmaq_f32(vmulq_f32(a1, vld1q_f32(rp0.add(4))), a3, vld1q_f32(rp0.add(12)));
+                    let p0 = vpaddq_f32(lo0, hi0);
+
+                    let lo1 = vfmaq_f32(vmulq_f32(a0, vld1q_f32(rp1)), a2, vld1q_f32(rp1.add(8)));
+                    let hi1 = vfmaq_f32(vmulq_f32(a1, vld1q_f32(rp1.add(4))), a3, vld1q_f32(rp1.add(12)));
+                    let p1 = vpaddq_f32(lo1, hi1);
+
+                    let lo2 = vfmaq_f32(vmulq_f32(a0, vld1q_f32(rp2)), a2, vld1q_f32(rp2.add(8)));
+                    let hi2 = vfmaq_f32(vmulq_f32(a1, vld1q_f32(rp2.add(4))), a3, vld1q_f32(rp2.add(12)));
+                    let p2 = vpaddq_f32(lo2, hi2);
+
+                    let lo3 = vfmaq_f32(vmulq_f32(a0, vld1q_f32(rp3)), a2, vld1q_f32(rp3.add(8)));
+                    let hi3 = vfmaq_f32(vmulq_f32(a1, vld1q_f32(rp3.add(4))), a3, vld1q_f32(rp3.add(12)));
+                    let p3 = vpaddq_f32(lo3, hi3);
+
+                    let sum4 = vpaddq_f32(vpaddq_f32(p0, p1), vpaddq_f32(p2, p3));
+                    let dst = row.as_mut_ptr().add(i);
+                    vst1q_f32(dst, vaddq_f32(vld1q_f32(dst), sum4));
+                    i += 4;
+                }
+                while i < to {
+                    let d = pos - (page_lo + i);
+                    row[i] += self.bias(nh, j, h, d);
+                    i += 1;
+                }
+            }
+            return;
+        }
+        for (i, x) in row.iter_mut().enumerate().take(to).skip(i_lo) {
+            let d = pos - (page_lo + i);
+            *x += self.bias(nh, j, h, d);
+        }
+    }
 }
 
 /// The first stage's results for one call: per (page, token, query head), with pages counted from the call's first
@@ -1508,12 +1586,7 @@ impl Fattn {
             // the token's bias by distance (Extras) on the positions it sees within ext of it
             if let Some(e) = ex {
                 let (pos, h) = (pos0 + j, kvh * group + g);
-                for (i, x) in row.iter_mut().enumerate().take(to).skip(from) {
-                    let d = pos - (page_lo + i);
-                    if d < e.ext {
-                        *x += e.bias(self.n_head, j, h, d);
-                    }
-                }
+                e.add_biases(self.n_head, j, h, pos, page_lo, from, to, row);
             }
             row[..from].fill(f32::NEG_INFINITY);
             // with a selection, the positions of the pools the token did not pick weigh nothing, and a page with none

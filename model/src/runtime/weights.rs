@@ -214,7 +214,7 @@ pub fn unsupported_weight(file: &File) -> Option<(String, u32)> {
         .iter()
         .map(|t| (&t.name, t.ty))
         .chain(pieces)
-        .find(|&(_, ty)| kernels::dequant::block_geometry(ty).is_none())
+        .find(|&(_, ty)| ty != kernels::TY_FITQ2 && kernels::dequant::block_geometry(ty).is_none())
         .map(|(name, ty)| (name.clone(), ty))
 }
 
@@ -233,6 +233,7 @@ fn type_name(ty: u32) -> String {
         2 => "Q4_0",
         3 => "Q4_1",
         6 => "Q5_0",
+        kernels::TY_FITQ2 => "FITQ2",
         7 => "Q5_1",
         8 => "Q8_0",
         10 => "Q2_K",

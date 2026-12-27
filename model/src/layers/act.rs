@@ -50,6 +50,34 @@ pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + expf(-x))
 }
 
+/// Hyperbolic tangent, using branchless `expf` on `|x|` clamped to `10.0` (exact to `< 5e-7`).
+#[inline]
+pub fn tanhf(x: f32) -> f32 {
+    let ax = x.abs().min(10.0);
+    let e = expf(-2.0 * ax);
+    let t = (1.0 - e) / (1.0 + e);
+    f32::from_bits(t.to_bits() | (x.to_bits() & 0x8000_0000))
+}
+
+/// Inkling's SITU activation over a row: `beta * tanh(gate / beta) * sigmoid(gate) * lb * tanh(up / lb)` (or `* up`
+/// when `lb <= 0`). Branches are hoisted outside the loops so LLVM auto-vectorises cleanly.
+pub fn situ_row(beta: f32, lb: f32, gate: &[f32], up: &[f32], h: &mut [f32]) {
+    assert!(gate.len() == h.len() && up.len() == h.len());
+    let inv_beta = if beta > 0.0 { 1.0 / beta } else { 0.0 };
+    if lb > 0.0 {
+        let inv_lb = 1.0 / lb;
+        for ((ho, &g), &u) in h.iter_mut().zip(gate).zip(up) {
+            let act = beta * tanhf(g * inv_beta) * sigmoid(g);
+            *ho = act * (lb * tanhf(u * inv_lb));
+        }
+    } else {
+        for ((ho, &g), &u) in h.iter_mut().zip(gate).zip(up) {
+            let act = beta * tanhf(g * inv_beta) * sigmoid(g);
+            *ho = act * u;
+        }
+    }
+}
+
 /// SiLU (also called swish): x sigmoid(x), as one division.
 pub fn silu(x: f32) -> f32 {
     x / (1.0 + expf(-x))
@@ -141,6 +169,38 @@ mod tests {
                 let mut h = vec![0.0f32; n];
                 glu_row(gelu, &g[..n], &u[..n], &mut h);
                 assert!((0..n).all(|i| h[i].to_bits() == glu(gelu, g[i], u[i]).to_bits()), "gelu {gelu}, {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn tanhf_matches_f64() {
+        for i in -400..=400 {
+            let x = i as f32 * 0.05;
+            let got = tanhf(x) as f64;
+            let want = (x as f64).tanh();
+            assert!((got - want).abs() < 5e-7, "x={x} got={got} want={want}");
+        }
+        for &x in &[0.0f32, -0.0, 1e-6, -1e-6, 1e4, -1e4] {
+            let got = tanhf(x) as f64;
+            let want = (x as f64).tanh();
+            assert!((got - want).abs() < 5e-7, "x={x} got={got} want={want}");
+        }
+        assert_eq!(tanhf(-0.0).to_bits(), (-0.0f32).to_bits());
+    }
+
+    #[test]
+    fn situ_row_matches_scalar() {
+        let g: Vec<f32> = (0..193).map(|i| (i as f32 - 96.0) * 0.23).collect();
+        let u: Vec<f32> = (0..193).map(|i| (i as f32 * 0.37).sin() * 12.0).collect();
+        for &(beta, lb) in &[(10.0f32, 30.0f32), (8.0, 0.0)] {
+            let mut h = vec![0.0f32; g.len()];
+            situ_row(beta, lb, &g, &u, &mut h);
+            for i in 0..g.len() {
+                let want = beta * (g[i] / beta).tanh() * (1.0 / (1.0 + (-g[i]).exp()))
+                    * if lb > 0.0 { lb * (u[i] / lb).tanh() } else { u[i] };
+                let scale = 1.0f32.max(want.abs());
+                assert!((h[i] - want).abs() < 2e-6 * scale, "beta={beta} lb={lb} i={i} got={} want={want}", h[i]);
             }
         }
     }

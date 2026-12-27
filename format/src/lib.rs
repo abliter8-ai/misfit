@@ -514,6 +514,9 @@ impl Directory {
     }
 }
 
+/// ToRc/internal type ID for FITQ 2.0 `FTQ2` matrix slabs (distinct from all ggml types 0..=42).
+pub const TY_FITQ2: u32 = 100;
+
 /// The block size of a ggml type, in weights and in bytes (ggml's type table), or None if the type is unknown here.
 pub fn block_size_of(ty: u32) -> Option<(u64, u64)> {
     Some(match ty {
@@ -533,6 +536,7 @@ pub fn block_size_of(ty: u32) -> Option<(u64, u64)> {
         16 => (256, 66),
         17 => (256, 74),
         18 => (256, 98),
+        19 => (256, 50),
         20 => (32, 18),
         21 => (256, 110),
         22 => (256, 82),

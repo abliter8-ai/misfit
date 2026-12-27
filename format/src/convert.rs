@@ -145,12 +145,69 @@ fn piece_from(
     Ok((p, src_bytes, src_cols))
 }
 
+const FTQ2_MAGIC: u32 = 0x3251_5446;
+const FTQG_MAGIC: u32 = 0x4751_5446;
+
+fn align64(n: u64) -> u64 {
+    n.div_ceil(64) * 64
+}
+
+/// Checks if GGUF tensor `t` holds an `FTQ2` v2 matrix slab; returns `(rows_n, cols_k, aligned_total_bytes)`.
+pub(crate) fn probe_ftq2(f: &mut File, off: u64, max_bytes: u64) -> Result<Option<(u32, u32, u64)>> {
+    if max_bytes < 64 {
+        return Ok(None);
+    }
+    let mut hdr = [0u8; 64];
+    fetch(f, off, &mut hdr)?;
+    let magic = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+    if magic != FTQ2_MAGIC {
+        return Ok(None);
+    }
+    let ver = u16::from_le_bytes(hdr[4..6].try_into().unwrap());
+    let swz = u16::from_le_bytes(hdr[6..8].try_into().unwrap());
+    if ver != 2 || swz != 1 {
+        return err(format!("unsupported FTQ2 header version={ver} swizzle={swz}"));
+    }
+    let rows_n = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+    let cols_k = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
+    let total = u32::from_le_bytes(hdr[52..56].try_into().unwrap()) as u64;
+    if total < 64 || total > max_bytes || !rows_n.is_multiple_of(16) || !cols_k.is_multiple_of(16) {
+        return err(format!("invalid FTQ2 header ({rows_n}x{cols_k}, total={total}, env={max_bytes})"));
+    }
+    Ok(Some((rows_n, cols_k, align64(total).min(max_bytes))))
+}
+
+/// Checks if GGUF 3D expert tensor holds an `FTQG` v1 group table; returns `(count, offsets[0..=count])`.
+pub(crate) fn probe_ftqg(f: &mut File, off: u64, max_bytes: u64) -> Result<Option<(u32, Vec<u32>)>> {
+    if max_bytes < 4096 {
+        return Ok(None);
+    }
+    let mut hdr = [0u8; 12];
+    fetch(f, off, &mut hdr)?;
+    let magic = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+    if magic != FTQG_MAGIC {
+        return Ok(None);
+    }
+    let ver = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+    let count = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+    if ver != 1 || count == 0 || 12 + (count as u64 + 1) * 4 > 4096 {
+        return err(format!("invalid FTQG header version={ver} count={count}"));
+    }
+    let mut raw = vec![0u8; (count as usize + 1) * 4];
+    fetch(f, off + 12, &mut raw)?;
+    let offs: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    if offs[0] != 4096 || offs[count as usize] as u64 > max_bytes {
+        return err(format!("invalid FTQG offsets[0]={} end={} env={max_bytes}", offs[0], offs[count as usize]));
+    }
+    Ok(Some((count, offs)))
+}
+
 /// A layer's experts record (its pieces placed in the pack) and, per piece, (source bytes per expert, source row
-/// length).
-type LayerExperts = (Experts, [(u64, u64); 3]);
+/// length), plus optional `FTQG` offset tables when the piece stores FITQ 2.0 slabs.
+type LayerExperts = (Experts, [(u64, u64); 3], [Option<Vec<u32>>; 3]);
 
 /// Layer l's routed experts, if it has any.
-fn experts_of(g: &Gguf, l: u32, n_used: u32) -> Result<Option<LayerExperts>> {
+fn experts_of(g: &Gguf, srcs: &mut [File], l: u32, n_used: u32) -> Result<Option<LayerExperts>> {
     let t = |s: &str| g.tensor(&format!("blk.{l}.{s}"));
     let down = t("ffn_down_exps.weight");
     let (gate, up, fused) = match (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_gate_up_exps.weight")) {
@@ -171,6 +228,63 @@ fn experts_of(g: &Gguf, l: u32, n_used: u32) -> Result<Option<LayerExperts>> {
         || (fused && gate.dims[1] % 2 != 0)
     {
         return err(format!("layer {l}: the expert tensors' shapes do not agree"));
+    }
+    if !fused {
+        let gq = probe_ftqg(&mut srcs[gate.file as usize], gate.offset, gate.bytes)?;
+        let uq = probe_ftqg(&mut srcs[up.file as usize], up.offset, up.bytes)?;
+        let dq = probe_ftqg(&mut srcs[down.file as usize], down.offset, down.bytes)?;
+        if let (Some((gc, go)), Some((uc, uo)), Some((dc, doff))) = (gq, uq, dq) {
+            if gc as u64 != n_expert || uc as u64 != n_expert || dc as u64 != n_expert {
+                return err(format!("layer {l}: FTQG count does not match n_expert={n_expert}"));
+            }
+            let mut mk_ftq = |gt: &GgufTensor, offs: &[u32], rows: u64, cols: u64| -> Result<(Piece, u64, u64)> {
+                let mut max_sz = 0u64;
+                for e in 0..offs.len() - 1 {
+                    let s = offs[e + 1] as u64 - offs[e] as u64;
+                    max_sz = max_sz.max(s);
+                }
+                // Check expert 0 shape against expected matrix dims.
+                let sf = &mut srcs[gt.file as usize];
+                let (rn, ck, _) = probe_ftq2(sf, gt.offset + offs[0] as u64, (offs[1] - offs[0]) as u64)?
+                    .ok_or_else(|| Error(format!("{}: FTQG entry 0 is not FTQ2", gt.name)))?;
+                if rn as u64 != rows || ck as u64 != cols {
+                    return err(format!("{}: FTQG entry 0 dims {rn}x{ck} != {rows}x{cols}", gt.name));
+                }
+                let p_bytes = align64(max_sz);
+                Ok((
+                    Piece {
+                        name: gt.name.clone(),
+                        ty: TY_FITQ2,
+                        rows: rows as u32,
+                        cols: cols as u32,
+                        at: 0,
+                        bytes: p_bytes,
+                        origin: Origin { file: gt.file, changes: 0, offset: gt.offset },
+                        stride: 0,
+                    },
+                    p_bytes,
+                    cols,
+                ))
+            };
+            let (mut pg, sg, cg) = mk_ftq(gate, &go, w, d_in)?;
+            let (mut pu, su, cu) = mk_ftq(up, &uo, w, d_in)?;
+            let (mut pd, sd, cd) = mk_ftq(down, &doff, d_in, w)?;
+            pg.at = 0;
+            pu.at = page_up(pg.bytes);
+            pd.at = page_up(pu.at + pu.bytes);
+            let pack = Pack { bytes: page_up(pd.at + pd.bytes), gate: pg, up: pu, down: pd };
+            let x = Experts {
+                layer: l,
+                n_expert: n_expert as u32,
+                n_used,
+                d_in: d_in as u32,
+                width: w as u32,
+                first: 0,
+                pack,
+                crcs: Vec::new(),
+            };
+            return Ok(Some((x, [(sg, cg), (su, cu), (sd, cd)], [Some(go), Some(uo), Some(doff)])));
+        }
     }
     let widen_rows = !pads_hidden_itself(&g.arch) && w % 256 != 0;
     let rows = if widen_rows { up256(w) } else { w };
@@ -201,7 +315,7 @@ fn experts_of(g: &Gguf, l: u32, n_used: u32) -> Result<Option<LayerExperts>> {
         pack,
         crcs: Vec::new(),
     };
-    Ok(Some((x, [(sg, cg), (su, cu), (sd, cd)])))
+    Ok(Some((x, [(sg, cg), (su, cu), (sd, cd)], [None, None, None])))
 }
 
 /// Whether the architecture's model code runs a dense feed-forward as its layer's one expert behind no router (the
@@ -224,7 +338,7 @@ fn is_dense_ffn_tensor(name: &str) -> bool {
 }
 
 /// Layer l's dense feed-forward as a one-expert record, like experts_of (None when the layer has none).
-fn dense_of(g: &Gguf, l: u32) -> Result<Option<LayerExperts>> {
+fn dense_of(g: &Gguf, srcs: &mut [File], l: u32) -> Result<Option<LayerExperts>> {
     let t = |s: &str| g.tensor(&format!("blk.{l}.{s}"));
     let (gate, up, down) = match (t(DENSE_SUFFIXES[0]), t(DENSE_SUFFIXES[1]), t(DENSE_SUFFIXES[2])) {
         (Some(a), Some(b), Some(c)) => (a, b, c),
@@ -241,10 +355,38 @@ fn dense_of(g: &Gguf, l: u32) -> Result<Option<LayerExperts>> {
     {
         return err(format!("layer {l}: the dense feed-forward's shapes do not agree"));
     }
-    let rows = if w % 256 != 0 { up256(w) } else { w };
-    let (mut pg, sg, cg) = piece_from(gate, rows, d_in, w, d_in, 0)?;
-    let (mut pu, su, cu) = piece_from(up, rows, d_in, w, d_in, 0)?;
-    let (mut pd, sd, cd) = piece_from(down, d_in, up256(w), d_in, w, 0)?;
+    let gf = probe_ftq2(&mut srcs[gate.file as usize], gate.offset, gate.bytes)?;
+    let uf = probe_ftq2(&mut srcs[up.file as usize], up.offset, up.bytes)?;
+    let df = probe_ftq2(&mut srcs[down.file as usize], down.offset, down.bytes)?;
+    let is_any_ftq = gf.is_some() || uf.is_some() || df.is_some();
+    let mk_piece = |gt: &GgufTensor, ftq: Option<(u32, u32, u64)>, rows: u64, cols: u64, sr: u64, sc: u64| -> Result<(Piece, u64, u64)> {
+        if let Some((rn, ck, b)) = ftq {
+            if rn as u64 != sr || ck as u64 != sc {
+                return err(format!("{}: FTQ2 dims {rn}x{ck} != {sr}x{sc}", gt.name));
+            }
+            Ok((
+                Piece {
+                    name: gt.name.clone(),
+                    ty: TY_FITQ2,
+                    rows: rn,
+                    cols: ck,
+                    at: 0,
+                    bytes: b,
+                    origin: Origin { file: gt.file, changes: 0, offset: gt.offset },
+                    stride: 0,
+                },
+                b,
+                sc,
+            ))
+        } else {
+            piece_from(gt, rows, cols, sr, sc, 0)
+        }
+    };
+    let rows = if is_any_ftq || w % 256 == 0 { w } else { up256(w) };
+    let d_cols = if is_any_ftq || w % 256 == 0 { w } else { up256(w) };
+    let (mut pg, sg, cg) = mk_piece(gate, gf, rows, d_in, w, d_in)?;
+    let (mut pu, su, cu) = mk_piece(up, uf, rows, d_in, w, d_in)?;
+    let (mut pd, sd, cd) = mk_piece(down, df, d_in, d_cols, d_in, w)?;
     pg.at = 0;
     pu.at = page_up(pg.bytes);
     pd.at = page_up(pu.at + pu.bytes);
@@ -259,7 +401,7 @@ fn dense_of(g: &Gguf, l: u32) -> Result<Option<LayerExperts>> {
         pack,
         crcs: Vec::new(),
     };
-    Ok(Some((x, [(sg, cg), (su, cu), (sd, cd)])))
+    Ok(Some((x, [(sg, cg), (su, cu), (sd, cd)], [None, None, None])))
 }
 
 fn fetch(f: &mut File, off: u64, buf: &mut [u8]) -> Result<()> {
@@ -292,6 +434,8 @@ struct Prepared {
     sources: Vec<(u64, u64)>,
     /// each MoE record's pieces' sources (bytes, columns), in the plan's order
     piece_src: Vec<[(u64, u64); 3]>,
+    /// optional `FTQG` offset tables per MoE record piece
+    ftqg_offs: Vec<[Option<Vec<u32>>; 3]>,
     n_tensors: usize,
     n_layers: usize,
 }
@@ -306,7 +450,7 @@ pub fn plan_gguf(src: &str) -> Result<crate::read::Model> {
 
 pub fn convert_gguf(src: &str, dst: &str, hash_source: bool) -> Result<Report> {
     let t0 = Instant::now();
-    let Prepared { g, plan, sources, piece_src, n_tensors, n_layers } = prepare(src, hash_source)?;
+    let Prepared { g, plan, sources, piece_src, ftqg_offs, n_tensors, n_layers } = prepare(src, hash_source)?;
 
     let mut srcs = g.files.iter().map(File::open).collect::<std::io::Result<Vec<_>>>()?;
     let tens: Vec<Tensor> = plan.dir.tensors.clone();
@@ -328,17 +472,18 @@ pub fn convert_gguf(src: &str, dst: &str, hash_source: bool) -> Result<Report> {
             let x = &xs[j];
             let mut s = srcs_cell.borrow_mut();
             for (k, pc) in x.pack.pieces().into_iter().enumerate() {
-                let (sb, sc) = piece_src[j][k];
-                let origin = Origin { offset: pc.origin.offset + e as u64 * pc.stride, ..pc.origin };
-                let m = SourceMatrix { origin, ty: pc.ty, src_bytes: sb, src_cols: sc, dst_cols: pc.cols as u64 };
                 let at = pc.at as usize;
-                source_range(
-                    &mut s[pc.origin.file as usize],
-                    &m,
-                    0,
-                    &mut buf[at..at + pc.bytes as usize],
-                    &mut tmp_cell.borrow_mut(),
-                )?;
+                let dst_slice = &mut buf[at..at + pc.bytes as usize];
+                if let Some(offs) = &ftqg_offs[j][k] {
+                    let eo = offs[e as usize] as u64;
+                    let len = (offs[e as usize + 1] - offs[e as usize]) as usize;
+                    fetch(&mut s[pc.origin.file as usize], pc.origin.offset + eo, &mut dst_slice[..len])?;
+                } else {
+                    let (sb, sc) = piece_src[j][k];
+                    let origin = Origin { offset: pc.origin.offset + e as u64 * pc.stride, ..pc.origin };
+                    let m = SourceMatrix { origin, ty: pc.ty, src_bytes: sb, src_cols: sc, dst_cols: pc.cols as u64 };
+                    source_range(&mut s[pc.origin.file as usize], &m, 0, dst_slice, &mut tmp_cell.borrow_mut())?;
+                }
             }
             Ok(())
         },
@@ -354,6 +499,7 @@ pub fn convert_gguf(src: &str, dst: &str, hash_source: bool) -> Result<Report> {
 /// Reads a GGUF and lays it out: everything convert_gguf does before it writes a byte.
 fn prepare(src: &str, hash_source: bool) -> Result<Prepared> {
     let g = Gguf::open(src)?;
+    let mut srcs = g.files.iter().map(File::open).collect::<std::io::Result<Vec<_>>>()?;
     let meta = meta::Meta::parse(&g.metadata)?;
     let n_used = meta.arch_u32("expert_used_count").unwrap_or(0);
     let layer_of = |name: &str| -> Option<u32> { name.strip_prefix("blk.")?.split('.').next()?.parse().ok() };
@@ -376,6 +522,25 @@ fn prepare(src: &str, hash_source: bool) -> Result<Prepared> {
     let mut tensors = Vec::new();
     let mut sources = Vec::new();
     for t in g.tensors.iter().filter(|t| !is_expert_tensor(&t.name) && !packed_dense(&t.name)) {
+        if t.n_dims == 2
+            && let Some((rn, ck, aligned_b)) = probe_ftq2(&mut srcs[t.file as usize], t.offset, t.bytes)?
+        {
+            if rn as u64 != t.dims[1] || ck as u64 != t.dims[0] {
+                return err(format!("{}: FTQ2 dims {rn}x{ck} != {}x{}", t.name, t.dims[1], t.dims[0]));
+            }
+            tensors.push(Tensor {
+                name: t.name.clone(),
+                ty: TY_FITQ2,
+                n_dims: t.n_dims,
+                dims: t.dims,
+                offset: 0,
+                bytes: aligned_b,
+                crc: 0,
+                origin: Origin { file: t.file, changes: 0, offset: t.offset },
+            });
+            sources.push((aligned_b, t.dims[0]));
+            continue;
+        }
         let (dims, changes) = widened_dense(&g.arch, t).unwrap_or((t.dims, 0));
         let bytes = matrix_bytes(t.ty, dims[1..t.n_dims as usize].iter().product(), dims[0])
             .ok_or_else(|| Error(format!("{}: bad type or shape", t.name)))?;
@@ -401,19 +566,22 @@ fn prepare(src: &str, hash_source: bool) -> Result<Prepared> {
     layers.dedup();
     let mut experts = Vec::new();
     let mut piece_src = Vec::new();
+    let mut ftqg_offs = Vec::new();
     for l in layers {
-        if let Some((x, s)) = experts_of(&g, l, n_used)? {
+        if let Some((x, s, o)) = experts_of(&g, &mut srcs, l, n_used)? {
             if n_used == 0 || n_used > x.n_expert {
                 return err(format!("{}.expert_used_count is missing or larger than the experts", g.arch));
             }
             experts.push(x);
             piece_src.push(s);
+            ftqg_offs.push(o);
         }
     }
     for &l in &dense {
-        if let Some((x, s)) = dense_of(&g, l)? {
+        if let Some((x, s, o)) = dense_of(&g, &mut srcs, l)? {
             experts.push(x);
             piece_src.push(s);
+            ftqg_offs.push(o);
         }
     }
     // the records in layer order
@@ -421,6 +589,7 @@ fn prepare(src: &str, hash_source: bool) -> Result<Prepared> {
     order.sort_by_key(|&i| experts[i].layer);
     let experts: Vec<Experts> = order.iter().map(|&i| experts[i].clone()).collect();
     let piece_src: Vec<[(u64, u64); 3]> = order.iter().map(|&i| piece_src[i]).collect();
+    let ftqg_offs: Vec<[Option<Vec<u32>>; 3]> = order.iter().map(|&i| ftqg_offs[i].clone()).collect();
     let mut files = Vec::new();
     for p in &g.files {
         let bytes = std::fs::metadata(p)?.len();
@@ -433,7 +602,7 @@ fn prepare(src: &str, hash_source: bool) -> Result<Prepared> {
     let n_tensors = dir.tensors.len();
     let n_layers = dir.experts.len();
     let plan = write::plan(dir, &g.arch)?;
-    Ok(Prepared { g, plan, sources, piece_src, n_tensors, n_layers })
+    Ok(Prepared { g, plan, sources, piece_src, ftqg_offs, n_tensors, n_layers })
 }
 
 #[cfg(test)]
@@ -593,6 +762,82 @@ mod tests {
             });
             assert!(ran.is_ok(), "damaged file {i} ({}) panicked", if *is_gguf { "GGUF" } else { ".torc" });
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Synthetic FITQ 2.0 `FTQ2` resident matrix + variable-size `FTQG` expert tensors (inside `IQ1_S` envelopes)
+    /// convert cleanly to `TY_FITQ2`, pass `check` and `check_against`, and preserve exact slab bytes.
+    #[test]
+    fn fitq2_ftq2_and_ftqg_convert_and_check() {
+        let mk_ftq2 = |code_id: i32, words_u32: u16, rows_n: usize, cols_k: usize, seed: u8| -> Vec<u8> {
+            let suh_b = cols_k.div_ceil(32) * 4;
+            let svh_b = rows_n.div_ceil(32) * 4;
+            let off_srow = 64 + suh_b + svh_b;
+            let off_tiles = (off_srow + rows_n * 4).div_ceil(64) * 64;
+            let tile_b = (rows_n / 16) * (cols_k / 16) * words_u32 as usize * 4;
+            let total = off_tiles + tile_b;
+            let mut b = vec![0u8; total.div_ceil(64) * 64];
+            b[0..4].copy_from_slice(&FTQ2_MAGIC.to_le_bytes());
+            b[4..6].copy_from_slice(&2u16.to_le_bytes());
+            b[6..8].copy_from_slice(&1u16.to_le_bytes());
+            b[8..12].copy_from_slice(&code_id.to_le_bytes());
+            b[12..16].copy_from_slice(&(rows_n as u32).to_le_bytes());
+            b[16..20].copy_from_slice(&(cols_k as u32).to_le_bytes());
+            b[20..22].copy_from_slice(&words_u32.to_le_bytes());
+            b[52..56].copy_from_slice(&(total as u32).to_le_bytes());
+            for (i, byte) in b[64..total].iter_mut().enumerate() {
+                *byte = (i as u8).wrapping_mul(13).wrapping_add(seed);
+            }
+            b
+        };
+        let mk_ftqg = |slabs: &[Vec<u8>], env_bytes: usize| -> Vec<u8> {
+            let mut out = vec![0u8; env_bytes];
+            out[0..4].copy_from_slice(&FTQG_MAGIC.to_le_bytes());
+            out[4..8].copy_from_slice(&1u32.to_le_bytes());
+            out[8..12].copy_from_slice(&(slabs.len() as u32).to_le_bytes());
+            let mut cur = 4096usize;
+            for (i, s) in slabs.iter().enumerate() {
+                out[12 + i * 4..16 + i * 4].copy_from_slice(&(cur as u32).to_le_bytes());
+                out[cur..cur + s.len()].copy_from_slice(s);
+                cur += s.len();
+            }
+            out[12 + slabs.len() * 4..16 + slabs.len() * 4].copy_from_slice(&(cur as u32).to_le_bytes());
+            assert!(cur <= env_bytes);
+            out
+        };
+
+        let dir = std::env::temp_dir().join(format!("torc-conv-fitq2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (rows, cols, n_exp) = (256usize, 256usize, 2usize);
+        let env_b = matrix_bytes(19, (rows * n_exp) as u64, cols as u64).unwrap() as usize; // IQ1_S = 25600 B
+        let mut res = mk_ftq2(2020, 16, rows, cols, 3);
+        res.resize(matrix_bytes(8, rows as u64, cols as u64).unwrap() as usize, 0xAA); // Q8_0 envelope > FTQ2 total
+        let gate_s = [mk_ftq2(20050, 4, rows, cols, 11), mk_ftq2(20075, 6, rows, cols, 23)];
+        let up_s = [mk_ftq2(20075, 6, rows, cols, 31), mk_ftq2(20050, 4, rows, cols, 47)];
+        let down_s = [mk_ftq2(20050, 4, cols, rows, 53), mk_ftq2(20075, 6, cols, rows, 71)];
+        let ts = [
+            ("blk.0.attn_q.weight", 8u32, vec![cols as u64, rows as u64], res),
+            ("blk.0.ffn_gate_exps.weight", 19, vec![cols as u64, rows as u64, n_exp as u64], mk_ftqg(&gate_s, env_b)),
+            ("blk.0.ffn_up_exps.weight", 19, vec![cols as u64, rows as u64, n_exp as u64], mk_ftqg(&up_s, env_b)),
+            ("blk.0.ffn_down_exps.weight", 19, vec![rows as u64, cols as u64, n_exp as u64], mk_ftqg(&down_s, env_b)),
+        ];
+        let img = image(
+            &[("general.architecture", 8, string("qwen3moe")), ("qwen3moe.expert_used_count", 4, 1u32.to_le_bytes().to_vec())],
+            &ts,
+        );
+        let src = dir.join("fitq2.gguf").to_str().unwrap().to_string();
+        let dst = dir.join("fitq2.torc").to_str().unwrap().to_string();
+        std::fs::write(&src, img).unwrap();
+        let rep = convert_gguf(&src, &dst, false).unwrap();
+        assert_eq!((rep.tensors, rep.moe_layers), (1, 1));
+        let m = read::Model::open(&dst).unwrap();
+        let t = m.tensor("blk.0.attn_q.weight").unwrap();
+        assert_eq!(t.ty, TY_FITQ2);
+        let x = &m.experts[0];
+        assert_eq!((x.pack.gate.ty, x.pack.up.ty, x.pack.down.ty), (TY_FITQ2, TY_FITQ2, TY_FITQ2));
+        check::check(&dst).unwrap();
+        let c = check::check_against(&dst, &src).unwrap();
+        assert_eq!((c.tensors, c.packs), (1, 2));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

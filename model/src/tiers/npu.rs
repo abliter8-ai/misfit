@@ -101,9 +101,28 @@ mod imp {
         *ON
     }
 
+    /// Target ggml type for `TY_FITQ2` dense projections uploaded to the NPU (default `Q8_0` = 8; `TORC_NPU_FITQ2_DENSE_TY=q4_0`).
+    fn fitq2_dense_ty() -> u32 {
+        match crate::switches::get("TORC_NPU_FITQ2_DENSE_TY").as_deref() {
+            Some("q4_0") | Some("2") => 2,
+            _ => 8,
+        }
+    }
+
+    /// Target ggml type for `TY_FITQ2` hot experts / FFNs uploaded to the NPU (default `Q4_0` = 2; `TORC_NPU_FITQ2_HOT_TY=q8_0`).
+    fn fitq2_hot_ty() -> u32 {
+        match crate::switches::get("TORC_NPU_FITQ2_HOT_TY").as_deref() {
+            Some("q8_0") | Some("8") => 8,
+            _ => 2,
+        }
+    }
+
     /// The type a matrix goes to the NPU in: its own when the NPU takes it (Q4_0, Q8_0, Q6_K, or TORC_NPU_NATIVE's)
-    /// and no copy is forced, Q6_K for an IQ3 matrix that converts exactly, else Q8_0.
+    /// and no copy is forced, Q6_K for an IQ3 matrix that converts exactly, else Q8_0 (or `fitq2_hot_ty()` for FITQ2).
     fn up_ty(m: &Mat, copy: bool) -> u32 {
+        if m.ty == kernels::TY_FITQ2 {
+            return fitq2_hot_ty();
+        }
         if (matches!(m.ty, 2 | 8 | 14) || native_ext(m.ty)) && !copy {
             m.ty
         } else if exact_on() && !copy && matches!(m.ty, 18 | 21) && m.cols.is_multiple_of(256) {
@@ -195,9 +214,49 @@ mod imp {
     /// This is lossy, so it is only for a type the NPU does not take (the 35B's Q4_1 downs); IQ4_NL (Flash Next's
     /// experts) converts exactly instead.
     fn to_q8_0(m: &Mat) -> Vec<u8> {
-        let rb = m.data.len() / m.rows;
         let ob = m.cols / 32 * 34;
         let mut out = vec![0u8; m.rows * ob];
+        if m.ty == kernels::TY_FITQ2 {
+            let Some(view) = kernels::fitq2::Fitq2View::parse(m.data) else {
+                return out;
+            };
+            let quant_row = |v_row: &[f32], o_row: &mut [u8]| {
+                for (b, o) in o_row.chunks_exact_mut(34).enumerate() {
+                    let v = &v_row[b * 32..b * 32 + 32];
+                    let amax = v.iter().fold(0f32, |a, &x| a.max(x.abs()));
+                    let d = amax / 127.0;
+                    let id = if d > 0.0 { 1.0 / d } else { 0.0 };
+                    o[..2].copy_from_slice(&kernels::ops::fp32_to_fp16(d).to_le_bytes());
+                    for i in 0..32 {
+                        o[2 + i] = (v[i] * id).round_ties_even() as i32 as i8 as u8;
+                    }
+                }
+            };
+            if view.rows_n.is_multiple_of(128) && view.rot_out <= 128 && 128usize.is_multiple_of(view.rot_out.max(1)) {
+                use rayon::prelude::*;
+                let k = view.cols_k;
+                out.par_chunks_mut(128 * ob).enumerate().for_each(|(g, chunk)| {
+                    let mut gbuf = vec![0f32; 128 * k];
+                    if kernels::fitq2::fitq2_dequant_group128_f32(&view, g, &mut gbuf) {
+                        for rl in 0..128 {
+                            quant_row(&gbuf[rl * k..(rl + 1) * k], &mut chunk[rl * ob..(rl + 1) * ob]);
+                        }
+                    }
+                });
+            } else {
+                let mut wf64 = vec![0f64; view.rows_n * view.cols_k];
+                kernels::fitq2::fitq2_dequantize_f64(&view, &mut wf64);
+                let mut row_f = vec![0f32; view.cols_k];
+                for r in 0..view.rows_n {
+                    for c in 0..view.cols_k {
+                        row_f[c] = wf64[r * view.cols_k + c] as f32;
+                    }
+                    quant_row(&row_f, &mut out[r * ob..(r + 1) * ob]);
+                }
+            }
+            return out;
+        }
+        let rb = m.data.len() / m.rows;
         if m.ty == kernels::mix::IQ4_NL {
             // exact: the block's fp16 scale as it is, and each code as its int8 value (the low nibble of qs[j] is
             // weight j and its high nibble weight j + 16, as ggml dequantises IQ4_NL)
@@ -246,6 +305,73 @@ mod imp {
                     o[2 + i] = (v[i] * id).round_ties_even() as i32 as i8 as u8;
                 }
             }
+        }
+        out
+    }
+
+    /// Converts a matrix's rows to `Q4_0` (`block_q4_0`: 2-byte fp16 `d` + 16 packed nibble bytes per 32 weights,
+    /// matching `dequant.rs` and `ggml_quantize_row_q4_0_ref`). Used for `TY_FITQ2` NPU upload to fit 1.89x more
+    /// hot experts/layers inside `TORC_NPU_MAX_MB` and halve HTP DDR bandwidth.
+    fn to_q4_0(m: &Mat) -> Vec<u8> {
+        let ob = m.cols / 32 * 18;
+        let mut out = vec![0u8; m.rows * ob];
+        let quant_row = |v_row: &[f32], o_row: &mut [u8]| {
+            for (b, o) in o_row.chunks_exact_mut(18).enumerate() {
+                let v = &v_row[b * 32..b * 32 + 32];
+                let mut amax = 0.0f32;
+                let mut max_s = 0.0f32;
+                for &x in v {
+                    let ax = x.abs();
+                    if ax > amax {
+                        amax = ax;
+                        max_s = x;
+                    }
+                }
+                let d = max_s / -8.0;
+                let dh = kernels::ops::fp32_to_fp16(d);
+                let dq = kernels::f16_to_f32(dh);
+                let id = if dq != 0.0 { 1.0 / dq } else { 0.0 };
+                o[..2].copy_from_slice(&dh.to_le_bytes());
+                for j in 0..16 {
+                    let xi0 = (v[j] * id + 8.5).clamp(0.0, 15.0) as u8;
+                    let xi1 = (v[j + 16] * id + 8.5).clamp(0.0, 15.0) as u8;
+                    o[2 + j] = xi0 | (xi1 << 4);
+                }
+            }
+        };
+        if m.ty == kernels::TY_FITQ2 {
+            let Some(view) = kernels::fitq2::Fitq2View::parse(m.data) else {
+                return out;
+            };
+            if view.rows_n.is_multiple_of(128) && view.rot_out <= 128 && 128usize.is_multiple_of(view.rot_out.max(1)) {
+                use rayon::prelude::*;
+                let k = view.cols_k;
+                out.par_chunks_mut(128 * ob).enumerate().for_each(|(g, chunk)| {
+                    let mut gbuf = vec![0f32; 128 * k];
+                    if kernels::fitq2::fitq2_dequant_group128_f32(&view, g, &mut gbuf) {
+                        for rl in 0..128 {
+                            quant_row(&gbuf[rl * k..(rl + 1) * k], &mut chunk[rl * ob..(rl + 1) * ob]);
+                        }
+                    }
+                });
+            } else {
+                let mut wf64 = vec![0f64; view.rows_n * view.cols_k];
+                kernels::fitq2::fitq2_dequantize_f64(&view, &mut wf64);
+                let mut row_f = vec![0f32; view.cols_k];
+                for r in 0..view.rows_n {
+                    for c in 0..view.cols_k {
+                        row_f[c] = wf64[r * view.cols_k + c] as f32;
+                    }
+                    quant_row(&row_f, &mut out[r * ob..(r + 1) * ob]);
+                }
+            }
+            return out;
+        }
+        let rb = m.data.len() / m.rows;
+        let mut f = vec![0f32; m.cols];
+        for r in 0..m.rows {
+            kernels::ops::dequantize(m.ty, &m.data[r * rb..(r + 1) * rb], &mut f);
+            quant_row(&f, &mut out[r * ob..(r + 1) * ob]);
         }
         out
     }
@@ -348,6 +474,10 @@ mod imp {
         let mut pending = Vec::new();
         // Q8_0 copies of matrices the NPU cannot take as they are, kept until the upload
         let mut conv: Vec<Vec<u8>> = Vec::new();
+        let max_dense_bytes: usize = crate::switches::num::<usize>("TORC_NPU_MAX_MB")
+            .filter(|&mb| mb > 0)
+            .map_or(usize::MAX, |mb| mb.saturating_mul(1 << 20));
+        let mut queued_bytes: usize = 0;
         for l in own.clone() {
             // qwen4exp's routers go up with the dense set (moe.rs asks for a prompt block's logits; see
             // moe::npu_router for TORC_NPU_ROUTER)
@@ -368,11 +498,28 @@ mod imp {
                     // (as the hot experts already are). Before 0.1.16 only Q5_0 was copied, so a GSQ Qwen4's
                     // delta-net, ssm_out and attention products (Q4_K/Q5_K/IQ4_XS/BF16) never reached the NPU
                     let native = matches!(t.t.ty, 0 | 1 | 2 | 8 | 14) || native_ext(t.t.ty);
-                    let copy_ok =
-                        !native && cols.is_multiple_of(32) && kernels::dequant::block_geometry(t.t.ty).is_some();
+                    let copy_ok = !native
+                        && cols.is_multiple_of(32)
+                        && (t.t.ty == kernels::TY_FITQ2 || kernels::dequant::block_geometry(t.t.ty).is_some());
+                    let target_ty = if t.t.ty == kernels::TY_FITQ2 { fitq2_dense_ty() } else { 8 };
+                    let add_bytes = if copy_ok {
+                        let bs = if target_ty == 2 { 18 } else { 34 };
+                        rows * (cols / 32) * bs
+                    } else {
+                        t.data.len()
+                    };
+                    if queued_bytes.saturating_add(add_bytes) > max_dense_bytes {
+                        continue;
+                    }
+                    queued_bytes += add_bytes;
                     let (ty, ptr) = if copy_ok {
-                        conv.push(to_q8_0(&Mat { ty: t.t.ty, rows, cols, data: t.data }));
-                        (8, conv.last().unwrap().as_ptr())
+                        let c = if target_ty == 2 {
+                            to_q4_0(&Mat { ty: t.t.ty, rows, cols, data: t.data })
+                        } else {
+                            to_q8_0(&Mat { ty: t.t.ty, rows, cols, data: t.data })
+                        };
+                        conv.push(c);
+                        (target_ty, conv.last().unwrap().as_ptr())
                     } else {
                         (t.t.ty, t.data.as_ptr())
                     };
@@ -406,17 +553,28 @@ mod imp {
                     }
                     dm.cols = gm.rows;
                 }
+                let exp_bytes: usize = [&gm, &um, &dm].iter().map(|mx| up_bytes(mx, up_ty(mx, narrowed && mx.data.as_ptr() == dm.data.as_ptr()))).sum();
+                if queued_bytes.saturating_add(exp_bytes) > max_dense_bytes {
+                    continue;
+                }
+                queued_bytes += exp_bytes;
                 // any of the three in a type the NPU cannot take goes up as a Q8_0 copy (the NPU refuses raw IQ4_NL;
                 // IQ4_NL to Q8_0 is exact, with the same scale and each code an int8)
-                // (an IQ3 matrix as an exact Q6_K copy: iq3_to_q6k)
+                // (an IQ3 matrix as an exact Q6_K copy: iq3_to_q6k; TY_FITQ2 as Q4_0 by default)
                 let mut put = |mx: &Mat, copy: bool| {
                     let t = up_ty(mx, copy);
                     if t == mx.ty {
                         return (mx.ty, mx.data.as_ptr());
                     }
-                    let (t, c) = match (t == 14).then(|| iq3_to_q6k(mx)).flatten() {
-                        Some(c) => (14, c),
-                        None => (8, to_q8_0(mx)),
+                    let (t, c) = if t == 14 {
+                        match iq3_to_q6k(mx) {
+                            Some(c) => (14, c),
+                            None => (8, to_q8_0(mx)),
+                        }
+                    } else if t == 2 {
+                        (2, to_q4_0(mx))
+                    } else {
+                        (8, to_q8_0(mx))
                     };
                     conv.push(c);
                     (t, conv.last().unwrap().as_ptr())
@@ -1023,6 +1181,28 @@ mod imp {
                 }
                 assert!(a.iter().any(|&x| x != 0.0));
             }
+        }
+
+        #[test]
+        fn fitq2_to_q4_0_roundtrip() {
+            let (rows, cols) = (128usize, 256usize);
+            let slab = kernels::fitq2::build_test_slab(kernels::fitq2::CODE_FQ3P5, rows, cols, 128, 128, 0x55AA, true);
+            let view = kernels::fitq2::Fitq2View::parse(&slab).expect("valid FTQ2 slab");
+            let mut ref_f = vec![0f32; rows * cols];
+            assert!(kernels::fitq2::fitq2_dequant_group128_f32(&view, 0, &mut ref_f));
+            let m = Mat { ty: kernels::TY_FITQ2, rows, cols, data: &slab };
+            let q4 = to_q4_0(&m);
+            assert_eq!(q4.len(), rows * (cols / 32) * 18);
+            let mut got = vec![0f32; rows * cols];
+            kernels::ops::dequantize(2, &q4, &mut got);
+            let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            for (&x, &y) in ref_f.iter().zip(&got) {
+                dot += x as f64 * y as f64;
+                na += x as f64 * x as f64;
+                nb += y as f64 * y as f64;
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-30);
+            assert!(cos > 0.995, "FITQ2 -> Q4_0 cosine too low: {cos}");
         }
     }
 }

@@ -113,6 +113,9 @@ impl MtpBlock {
     /// has room. Ids outside the vocabulary are skipped.
     pub fn note(&mut self, w: &Weights, ids: &[u32]) -> Result<()> {
         let out = w.head()?;
+        if out.t.ty == kernels::TY_FITQ2 {
+            return Ok(());
+        }
         let rb = out.row_bytes();
         for &t in ids {
             let t = t as usize;
@@ -270,17 +273,24 @@ impl MtpBlock {
         norm_all(&mut xn, xq.view_mut(), &x, &self.head_norm);
         if !logits.is_empty() {
             let out = w.head()?;
-            let orb = out.row_bytes();
-            let head = Mat { ty: out.t.ty, rows: DRAFT_V, cols: dm, data: &out.data[..DRAFT_V * orb] };
-            let k = self.noted.len();
             let last = xq.sub((n - 1) * nb..);
-            if k == 0 {
-                apply_group_multi(&mut [(head, logits)], last, 1);
+            if out.t.ty == kernels::TY_FITQ2 {
+                let m = Mat::of(&out);
+                let mut full = vec![0.0f32; m.rows];
+                m.apply(last, &mut full);
+                logits.copy_from_slice(&full[..logits.len()]);
             } else {
-                // both products in one sweep, straight into their parts of the row
-                let noted = Mat { ty: out.t.ty, rows: k, cols: dm, data: &self.noted_rows };
-                let (lh, ln) = logits.split_at_mut(DRAFT_V);
-                apply_group_multi(&mut [(head, lh), (noted, ln)], last, 1);
+                let orb = out.row_bytes();
+                let head = Mat { ty: out.t.ty, rows: DRAFT_V, cols: dm, data: &out.data[..DRAFT_V * orb] };
+                let k = self.noted.len();
+                if k == 0 {
+                    apply_group_multi(&mut [(head, logits)], last, 1);
+                } else {
+                    // both products in one sweep, straight into their parts of the row
+                    let noted = Mat { ty: out.t.ty, rows: k, cols: dm, data: &self.noted_rows };
+                    let (lh, ln) = logits.split_at_mut(DRAFT_V);
+                    apply_group_multi(&mut [(head, lh), (noted, ln)], last, 1);
+                }
             }
         }
         Ok(xn)

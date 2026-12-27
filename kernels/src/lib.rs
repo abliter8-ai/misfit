@@ -31,13 +31,14 @@ pub mod switches;
 // short paths for the model crate (kernels::neon, kernels::x86mm, kernels::q8k, ...)
 pub use platform::cpu::{fvec, mix};
 #[cfg(target_arch = "aarch64")]
-pub use platform::cpu::{neon, neon_mm};
+pub use platform::cpu::{neon, neon_fitq2, neon_mm};
 #[cfg(target_arch = "x86_64")]
 pub use platform::cpu::{x86, x86_gemm};
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
 pub use platform::cpu::{x86_512, x86_512hc, x86dot, x86mm};
 pub use quant::bf16::*;
 pub use quant::f16::*;
+pub use quant::fitq2::{self, TY_FITQ2};
 pub use quant::iq1_m::*;
 pub use quant::iq2_s::*;
 pub use quant::iq2_xs::*;

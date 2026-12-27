@@ -6,6 +6,8 @@ pub mod mix;
 #[cfg(target_arch = "aarch64")]
 pub mod neon;
 #[cfg(target_arch = "aarch64")]
+pub mod neon_fitq2;
+#[cfg(target_arch = "aarch64")]
 pub mod neon_mm;
 #[cfg(target_arch = "x86_64")]
 pub mod x86;

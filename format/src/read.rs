@@ -99,8 +99,12 @@ impl Model {
                 return err(format!("tensor {} listed twice", t.name));
             }
             let weights: u64 = t.dims[..t.n_dims as usize].iter().try_fold(1u64, |a, &x| a.checked_mul(x)).unwrap_or(0);
-            let want = matrix_bytes(t.ty, weights / t.dims[0].max(1), t.dims[0]);
-            if want != Some(t.bytes) || weights == 0 || t.offset % PAGE != 0 || !fits(t.offset, t.bytes, rr.bytes) {
+            let ok_size = if t.ty == TY_FITQ2 {
+                t.bytes >= 64 && t.bytes.is_multiple_of(64)
+            } else {
+                matrix_bytes(t.ty, weights / t.dims[0].max(1), t.dims[0]) == Some(t.bytes)
+            };
+            if !ok_size || weights == 0 || t.offset % PAGE != 0 || !fits(t.offset, t.bytes, rr.bytes) {
                 return err(format!("tensor {}: its type, shape, size or place do not hold", t.name));
             }
         }
@@ -122,7 +126,12 @@ impl Model {
                 return err(format!("layer {l}: packs outside the expert region"));
             }
             for (what, pc) in [("gate", &p.gate), ("up", &p.up), ("down", &p.down)] {
-                if matrix_bytes(pc.ty, pc.rows as u64, pc.cols as u64) != Some(pc.bytes)
+                let ok_pc = if pc.ty == TY_FITQ2 {
+                    pc.bytes >= 64 && pc.bytes.is_multiple_of(64)
+                } else {
+                    matrix_bytes(pc.ty, pc.rows as u64, pc.cols as u64) == Some(pc.bytes)
+                };
+                if !ok_pc
                     || pc.at % PAGE != 0
                     || !fits(pc.at, pc.bytes, p.bytes)
                 {

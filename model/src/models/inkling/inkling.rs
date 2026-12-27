@@ -379,6 +379,220 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     acc[0]
 }
 
+/// Fast local FP32 dot product (16-wide NEON FMA on aarch64; `kops::dot_f32` elsewhere).
+#[inline]
+fn dot_f32_fast(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        let n = a.len();
+        // SAFETY: slice lengths match and pointer offsets stay strictly `< n`.
+        unsafe {
+            let (ap, bp) = (a.as_ptr(), b.as_ptr());
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            let mut acc2 = vdupq_n_f32(0.0);
+            let mut acc3 = vdupq_n_f32(0.0);
+            let mut i = 0;
+            while i + 16 <= n {
+                acc0 = vfmaq_f32(acc0, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
+                acc1 = vfmaq_f32(acc1, vld1q_f32(ap.add(i + 4)), vld1q_f32(bp.add(i + 4)));
+                acc2 = vfmaq_f32(acc2, vld1q_f32(ap.add(i + 8)), vld1q_f32(bp.add(i + 8)));
+                acc3 = vfmaq_f32(acc3, vld1q_f32(ap.add(i + 12)), vld1q_f32(bp.add(i + 12)));
+                i += 16;
+            }
+            let mut acc = vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3));
+            while i + 4 <= n {
+                acc = vfmaq_f32(acc, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
+                i += 4;
+            }
+            let mut s = vaddvq_f32(acc);
+            while i < n {
+                s = (*ap.add(i)).mul_add(*bp.add(i), s);
+                i += 1;
+            }
+            s
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        kops::dot_f32(a, b)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn sgemm_nt_4x4_neon(
+    a0: *const f32,
+    a1: *const f32,
+    a2: *const f32,
+    a3: *const f32,
+    b0: *const f32,
+    b1: *const f32,
+    b2: *const f32,
+    b3: *const f32,
+    k: usize,
+    out: &mut [[f32; 4]; 4],
+) {
+    use core::arch::aarch64::*;
+    // SAFETY: caller guarantees each row pointer has at least `k` valid f32s.
+    unsafe {
+        let mut c00 = vdupq_n_f32(0.0);
+        let mut c01 = vdupq_n_f32(0.0);
+        let mut c02 = vdupq_n_f32(0.0);
+        let mut c03 = vdupq_n_f32(0.0);
+        let mut c10 = vdupq_n_f32(0.0);
+        let mut c11 = vdupq_n_f32(0.0);
+        let mut c12 = vdupq_n_f32(0.0);
+        let mut c13 = vdupq_n_f32(0.0);
+        let mut c20 = vdupq_n_f32(0.0);
+        let mut c21 = vdupq_n_f32(0.0);
+        let mut c22 = vdupq_n_f32(0.0);
+        let mut c23 = vdupq_n_f32(0.0);
+        let mut c30 = vdupq_n_f32(0.0);
+        let mut c31 = vdupq_n_f32(0.0);
+        let mut c32 = vdupq_n_f32(0.0);
+        let mut c33 = vdupq_n_f32(0.0);
+        let mut p = 0;
+        while p + 4 <= k {
+            let va0 = vld1q_f32(a0.add(p));
+            let va1 = vld1q_f32(a1.add(p));
+            let va2 = vld1q_f32(a2.add(p));
+            let va3 = vld1q_f32(a3.add(p));
+            let vb0 = vld1q_f32(b0.add(p));
+            let vb1 = vld1q_f32(b1.add(p));
+            let vb2 = vld1q_f32(b2.add(p));
+            let vb3 = vld1q_f32(b3.add(p));
+            c00 = vfmaq_f32(c00, va0, vb0);
+            c01 = vfmaq_f32(c01, va0, vb1);
+            c02 = vfmaq_f32(c02, va0, vb2);
+            c03 = vfmaq_f32(c03, va0, vb3);
+            c10 = vfmaq_f32(c10, va1, vb0);
+            c11 = vfmaq_f32(c11, va1, vb1);
+            c12 = vfmaq_f32(c12, va1, vb2);
+            c13 = vfmaq_f32(c13, va1, vb3);
+            c20 = vfmaq_f32(c20, va2, vb0);
+            c21 = vfmaq_f32(c21, va2, vb1);
+            c22 = vfmaq_f32(c22, va2, vb2);
+            c23 = vfmaq_f32(c23, va2, vb3);
+            c30 = vfmaq_f32(c30, va3, vb0);
+            c31 = vfmaq_f32(c31, va3, vb1);
+            c32 = vfmaq_f32(c32, va3, vb2);
+            c33 = vfmaq_f32(c33, va3, vb3);
+            p += 4;
+        }
+        let r0 = vpaddq_f32(vpaddq_f32(c00, c01), vpaddq_f32(c02, c03));
+        let r1 = vpaddq_f32(vpaddq_f32(c10, c11), vpaddq_f32(c12, c13));
+        let r2 = vpaddq_f32(vpaddq_f32(c20, c21), vpaddq_f32(c22, c23));
+        let r3 = vpaddq_f32(vpaddq_f32(c30, c31), vpaddq_f32(c32, c33));
+        vst1q_f32(out[0].as_mut_ptr(), r0);
+        vst1q_f32(out[1].as_mut_ptr(), r1);
+        vst1q_f32(out[2].as_mut_ptr(), r2);
+        vst1q_f32(out[3].as_mut_ptr(), r3);
+        while p < k {
+            let (av0, av1, av2, av3) = (*a0.add(p), *a1.add(p), *a2.add(p), *a3.add(p));
+            let (bv0, bv1, bv2, bv3) = (*b0.add(p), *b1.add(p), *b2.add(p), *b3.add(p));
+            out[0][0] = av0.mul_add(bv0, out[0][0]);
+            out[0][1] = av0.mul_add(bv1, out[0][1]);
+            out[0][2] = av0.mul_add(bv2, out[0][2]);
+            out[0][3] = av0.mul_add(bv3, out[0][3]);
+            out[1][0] = av1.mul_add(bv0, out[1][0]);
+            out[1][1] = av1.mul_add(bv1, out[1][1]);
+            out[1][2] = av1.mul_add(bv2, out[1][2]);
+            out[1][3] = av1.mul_add(bv3, out[1][3]);
+            out[2][0] = av2.mul_add(bv0, out[2][0]);
+            out[2][1] = av2.mul_add(bv1, out[2][1]);
+            out[2][2] = av2.mul_add(bv2, out[2][2]);
+            out[2][3] = av2.mul_add(bv3, out[2][3]);
+            out[3][0] = av3.mul_add(bv0, out[3][0]);
+            out[3][1] = av3.mul_add(bv1, out[3][1]);
+            out[3][2] = av3.mul_add(bv2, out[3][2]);
+            out[3][3] = av3.mul_add(bv3, out[3][3]);
+            p += 1;
+        }
+    }
+}
+
+/// Computes `C[m, n] = A[m, k] @ B[n, k]^T` on a single thread using token-major 4x4 NEON tiles.
+fn sgemm_nt_tile(
+    a: &[f32],
+    lda: usize,
+    b: &[f32],
+    ldb: usize,
+    c: &mut [f32],
+    ldc: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+) {
+    let mut i = 0;
+    #[cfg(target_arch = "aarch64")]
+    while i + 4 <= m {
+        let mut j = 0;
+        let mut block = [[0.0f32; 4]; 4];
+        while j + 4 <= n {
+            // SAFETY: loop bounds guarantee rows `i..i+4` of `a`, `j..j+4` of `b`, and length `k`.
+            unsafe {
+                sgemm_nt_4x4_neon(
+                    a.as_ptr().add(i * lda),
+                    a.as_ptr().add((i + 1) * lda),
+                    a.as_ptr().add((i + 2) * lda),
+                    a.as_ptr().add((i + 3) * lda),
+                    b.as_ptr().add(j * ldb),
+                    b.as_ptr().add((j + 1) * ldb),
+                    b.as_ptr().add((j + 2) * ldb),
+                    b.as_ptr().add((j + 3) * ldb),
+                    k,
+                    &mut block,
+                );
+            }
+            for r in 0..4 {
+                c[(i + r) * ldc + j..(i + r) * ldc + j + 4].copy_from_slice(&block[r]);
+            }
+            j += 4;
+        }
+        while j < n {
+            let bj = &b[j * ldb..j * ldb + k];
+            for r in 0..4 {
+                c[(i + r) * ldc + j] = dot_f32_fast(&a[(i + r) * lda..(i + r) * lda + k], bj);
+            }
+            j += 1;
+        }
+        i += 4;
+    }
+    while i < m {
+        let ai = &a[i * lda..i * lda + k];
+        for j in 0..n {
+            c[i * ldc + j] = dot_f32_fast(ai, &b[j * ldb..j * ldb + k]);
+        }
+        i += 1;
+    }
+}
+
+/// Parallel `C[m, n] = A[m, k] @ B[n, k]^T` split over 16-row token tiles.
+fn sgemm_nt_f32(
+    a: &[f32],
+    lda: usize,
+    b: &[f32],
+    ldb: usize,
+    c: &mut [f32],
+    ldc: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+) {
+    const MT: usize = 16;
+    let cp = SyncPtr::new(c);
+    each(m.div_ceil(MT), &|ti| {
+        let i0 = ti * MT;
+        let rows = (i0 + MT).min(m) - i0;
+        // SAFETY: each tile owns disjoint contiguous rows `i0..i0+rows` of `c`.
+        let ct = unsafe { cp.slice(i0 * ldc, rows * ldc) };
+        sgemm_nt_tile(&a[i0 * lda..], lda, b, ldb, ct, ldc, rows, n, k);
+    });
+}
+
 /// x scaled down to a length of at most `limit`, after an optional scale a number.
 fn clip(x: &mut [f32], scale: Option<&[f32]>, limit: f32) {
     if let Some(s) = scale {
@@ -401,26 +615,46 @@ fn mix(blocks: &[Vec<f32>], cur: &[f32], query: &[f32], n: usize, dm: usize) -> 
     let k = blocks.len() + 1;
     let mut out = vec![0.0f32; n * nq * dm];
     let op = SyncPtr::new(&mut out);
+    let scale = 1.0 / (dm as f32).sqrt();
     each(n, &|t| {
-        let mut st = vec![0.0f32; k * dm];
+        let mut st = crate::scratch::buf::<f32>("ink.mix_st", k * dm);
         for (i, b) in blocks.iter().enumerate() {
             rms(&mut st[i * dm..(i + 1) * dm], &b[t * dm..(t + 1) * dm], 1e-6);
         }
-        rms(&mut st[(k - 1) * dm..], &cur[t * dm..(t + 1) * dm], 1e-6);
+        rms(&mut st[(k - 1) * dm..k * dm], &cur[t * dm..(t + 1) * dm], 1e-6);
         // SAFETY: item t owns token t's rows of out
         let o = unsafe { op.slice(t * nq * dm, nq * dm) };
-        let scale = 1.0 / (dm as f32).sqrt();
+        let mut s_stack = [0.0f32; 32];
+        let mut s_vec = Vec::new();
+        let s: &mut [f32] = if k <= 32 {
+            &mut s_stack[..k]
+        } else {
+            s_vec.resize(k, 0.0);
+            &mut s_vec[..]
+        };
         for j in 0..nq {
             let q = &query[j * dm..(j + 1) * dm];
-            let s: Vec<f32> = (0..k).map(|i| dot(&st[i * dm..(i + 1) * dm], q) * scale).collect();
-            let mx = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let sum: f32 = s.iter().map(|v| (v - mx).exp()).sum();
-            let oj = &mut o[j * dm..(j + 1) * dm];
-            for (i, v) in s.iter().enumerate() {
-                let p = (v - mx).exp() / sum;
-                for (a, b) in oj.iter_mut().zip(&st[i * dm..(i + 1) * dm]) {
-                    *a = p.mul_add(*b, *a);
+            let mut mx = f32::NEG_INFINITY;
+            for (i, si) in s.iter_mut().enumerate() {
+                let row = &st[i * dm..(i + 1) * dm];
+                let d = if n > 1 { dot_f32_fast(row, q) } else { dot(row, q) };
+                let v = d * scale;
+                *si = v;
+                if v > mx {
+                    mx = v;
                 }
+            }
+            let mut sum = 0.0f32;
+            for si in s.iter_mut() {
+                let e = crate::act::expf(*si - mx);
+                *si = e;
+                sum += e;
+            }
+            let inv_sum = 1.0 / sum;
+            let oj = &mut o[j * dm..(j + 1) * dm];
+            for (i, &e) in s.iter().enumerate() {
+                let p = e * inv_sum;
+                kops::axpy_f32(oj, p, &st[i * dm..(i + 1) * dm]);
             }
         }
     });
@@ -429,21 +663,64 @@ fn mix(blocks: &[Vec<f32>], cur: &[f32], query: &[f32], n: usize, dm: usize) -> 
 
 /// A looped layer's input with the message of the pass before: (1 - forget) x + gain message, gain and forget each
 /// tanh of a rank-wide product of x and the message over their root mean squares. In place, n rows of dm.
-fn control(x: &mut [f32], msg: &[f32], c: &Ctrl, n: usize, dm: usize, rank: usize) {
-    // the rank-wide products first (each token's inputs over their root mean squares, then CTRL_SPLIT runs of the
-    // rank a token), then the gains and forgets in CTRL_SPLIT runs of the width a token: every number is the same dot
-    // as a token at a time, so the bits do not depend on n or on the split
+/// `msg` holds each token's message at `t * msg_stride + msg_off .. + dm`.
+fn control(
+    x: &mut [f32],
+    msg: &[f32],
+    msg_stride: usize,
+    msg_off: usize,
+    c: &Ctrl,
+    n: usize,
+    dm: usize,
+    rank: usize,
+) {
     let mut g = vec![0.0f32; n * 2 * dm];
     {
         let gp = SyncPtr::new(&mut g);
         each(n, &|t| {
             // SAFETY: item t owns token t's row of g
             let gt = unsafe { gp.slice(t * 2 * dm, 2 * dm) };
+            let mt = &msg[t * msg_stride + msg_off..t * msg_stride + msg_off + dm];
             rms(&mut gt[..dm], &x[t * dm..(t + 1) * dm], 1e-6);
-            rms(&mut gt[dm..], &msg[t * dm..(t + 1) * dm], 1e-6);
+            rms(&mut gt[dm..], mt, 1e-6);
         });
     }
     let mut low = vec![0.0f32; n * rank];
+    if n > 1 {
+        sgemm_nt_f32(&g, 2 * dm, &c.down, 2 * dm, &mut low, rank, n, rank, 2 * dm);
+        const MT: usize = 16;
+        const NC: usize = 64;
+        let xp = SyncPtr::new(x);
+        let low_ref = &low;
+        each(n.div_ceil(MT), &|ti| {
+            let t0 = ti * MT;
+            let rows = (t0 + MT).min(n) - t0;
+            let mut g_tile = [0.0f32; MT * NC];
+            let mut f_tile = [0.0f32; MT * NC];
+            let low_t = &low_ref[t0 * rank..];
+            let mut j0 = 0;
+            while j0 < dm {
+                let cols = (j0 + NC).min(dm) - j0;
+                sgemm_nt_tile(low_t, rank, &c.gain[j0 * rank..], rank, &mut g_tile, NC, rows, cols, rank);
+                sgemm_nt_tile(low_t, rank, &c.forget[j0 * rank..], rank, &mut f_tile, NC, rows, cols, rank);
+                for r in 0..rows {
+                    let t = t0 + r;
+                    let mt = &msg[t * msg_stride + msg_off + j0..t * msg_stride + msg_off + j0 + cols];
+                    // SAFETY: each tile owns disjoint token rows `t0..t0+rows` of `x`.
+                    let xt = unsafe { xp.slice(t * dm + j0, cols) };
+                    let gt = &g_tile[r * NC..r * NC + cols];
+                    let ft = &f_tile[r * NC..r * NC + cols];
+                    for ((xv, &mv), (&gv, &fv)) in xt.iter_mut().zip(mt).zip(gt.iter().zip(ft)) {
+                        let gain = crate::act::tanhf(gv);
+                        let forget = crate::act::tanhf(fv);
+                        *xv = (*xv - forget * *xv) + gain * mv;
+                    }
+                }
+                j0 += NC;
+            }
+        });
+        return;
+    }
     {
         let lp = SyncPtr::new(&mut low);
         let per = rank.div_ceil(CTRL_SPLIT);
@@ -465,7 +742,7 @@ fn control(x: &mut [f32], msg: &[f32], c: &Ctrl, n: usize, dm: usize, rank: usiz
         let (i0, i1) = ((s * per).min(dm), ((s + 1) * per).min(dm));
         // SAFETY: item i owns numbers i0..i1 of token t's row of x
         let xt = unsafe { xp.slice(t * dm + i0, i1 - i0) };
-        let mt = &msg[t * dm + i0..t * dm + i1];
+        let mt = &msg[t * msg_stride + msg_off + i0..t * msg_stride + msg_off + i1];
         let lt = &low[t * rank..(t + 1) * rank];
         for (j, (xv, mv)) in xt.iter_mut().zip(mt).enumerate() {
             let i = i0 + j;
@@ -485,6 +762,56 @@ const CTRL_SPLIT: usize = 16;
 /// the current input). The sum with the input is scaled by 1 / sqrt(taps + 1), the dynamic taps counted too.
 fn convolve(x: &mut [f32], n: usize, c: usize, taps: &[f32], dynamic: Option<(&[f32], usize)>, hist: &mut [f32]) {
     let scale = 1.0 / ((if dynamic.is_some() { 8.0f32 } else { 4.0 }) + 1.0).sqrt();
+    if n > 1 && c >= 256 {
+        const CHUNK: usize = 128;
+        let xp = SyncPtr::new(x);
+        let hp = SyncPtr::new(hist);
+        crate::pool::par_for(c.div_ceil(CHUNK), &|ci| {
+            let (i0, i1) = (ci * CHUNK, ((ci + 1) * CHUNK).min(c));
+            for i in i0..i1 {
+                let w = &taps[i * 4..i * 4 + 4];
+                // SAFETY: each chunk owns disjoint channel `i` across all `t` and all 3 `hist` slots.
+                let (mut h0, mut h1, mut h2) = unsafe { (*hp.at(i), *hp.at(c + i), *hp.at(2 * c + i)) };
+                if let Some((d, heads)) = dynamic {
+                    let hh = i / (c / heads);
+                    for t in 0..n {
+                        // SAFETY: disjoint channel `i`.
+                        unsafe {
+                            let xti = xp.at(t * c + i);
+                            let cur = *xti;
+                            let mut out = h0 * w[0] + h1 * w[1] + h2 * w[2] + cur * w[3];
+                            let tap = &d[(t * heads + hh) * 4..(t * heads + hh) * 4 + 4];
+                            out += cur * tap[0] + h2 * tap[1] + h1 * tap[2] + h0 * tap[3];
+                            h0 = h1;
+                            h1 = h2;
+                            h2 = cur;
+                            *xti = (cur + out) * scale;
+                        }
+                    }
+                } else {
+                    for t in 0..n {
+                        // SAFETY: disjoint channel `i`.
+                        unsafe {
+                            let xti = xp.at(t * c + i);
+                            let cur = *xti;
+                            let out = h0 * w[0] + h1 * w[1] + h2 * w[2] + cur * w[3];
+                            h0 = h1;
+                            h1 = h2;
+                            h2 = cur;
+                            *xti = (cur + out) * scale;
+                        }
+                    }
+                }
+                // SAFETY: disjoint channel `i`.
+                unsafe {
+                    *hp.at(i) = h0;
+                    *hp.at(c + i) = h1;
+                    *hp.at(2 * c + i) = h2;
+                }
+            }
+        });
+        return;
+    }
     for t in 0..n {
         let xt = &mut x[t * c..(t + 1) * c];
         for i in 0..c {
@@ -544,10 +871,11 @@ impl Ink {
                 .and_then(|b| b.experts)
                 .ok_or_else(|| format::Error(format!("layer {l}: no routed experts")))?;
             let x = w.layer_experts(group);
-            if x.n_expert as usize != h.n_expert || x.d_in as usize != dm || x.width as usize != h.d_ff_pad {
+            let want_w = if x.pack.gate.ty == kernels::TY_FITQ2 { h.d_ff } else { h.d_ff_pad };
+            if x.n_expert as usize != h.n_expert || x.d_in as usize != dm || x.width as usize != want_w {
                 return err(format!(
                     "layer {l}: experts of {} x {} x {}, expected {} x {} x {} (convert the GGUF again)",
-                    x.n_expert, x.d_in, x.width, h.n_expert, dm, h.d_ff_pad
+                    x.n_expert, x.d_in, x.width, h.n_expert, dm, want_w
                 ));
             }
             let f = |s: &str| -> Result<Vec<f32>> { w.layer(lw, s)?.f32s() };
@@ -957,15 +1285,6 @@ impl Ink {
         let ly = &self.layers[l];
         let st = &mut self.pass[s];
         let mut lap = crate::Laps::start(&PROF);
-        // message j of token t
-        let part = |j: usize| -> Vec<f32> {
-            let m = msg.unwrap();
-            let mut v = vec![0.0f32; n * dm];
-            for t in 0..n {
-                v[t * dm..(t + 1) * dm].copy_from_slice(&m[(t * 4 + j) * dm..(t * 4 + j + 1) * dm]);
-            }
-            v
-        };
         // 1. the attention's inputs: the mix of the earlier blocks (one, or one each for the query, the keys and the
         // values), the messages, the norms
         let mut ins: Vec<Vec<f32>> = if ly.attn_query.is_empty() {
@@ -983,13 +1302,13 @@ impl Ink {
                 })
                 .collect()
         };
-        if let (Some(_), Some(lp)) = (msg, &ly.looped) {
+        if let (Some(m), Some(lp)) = (msg, &ly.looped) {
             // the messages make the three inputs differ
             while ins.len() < 3 {
                 ins.push(ins[0].clone());
             }
             for (j, v) in ins.iter_mut().enumerate() {
-                control(v, &part(j), &lp.ctrl[j], n, dm, h.rank);
+                control(v, m, 4 * dm, j * dm, &lp.ctrl[j], n, dm, h.rank);
             }
         }
         for (j, v) in ins.iter_mut().enumerate() {
@@ -998,8 +1317,9 @@ impl Ink {
             each(n, &|t| {
                 // SAFETY: item t owns token t's row
                 let r = unsafe { vp.slice(t * dm, dm) };
-                let c = r.to_vec();
-                rms_norm(r, &c, wn, h.eps);
+                let mut tmp = crate::scratch::buf::<f32>("ink.norm_tmp", dm);
+                tmp.copy_from_slice(r);
+                rms_norm(r, &tmp, wn, h.eps);
             });
         }
         let qs: Vec<Q8> = ins.iter().map(|v| quant(v, n, dm)).collect();
@@ -1032,8 +1352,22 @@ impl Ink {
                 );
             }
             let (tk, tv) = (t_("attn_k.weight")?, t_("attn_v.weight")?);
-            let npu_k = crate::npu::apply(&mut [(Mat::of(&tk), &mut kk[..])], &ins[ki], n);
-            let npu_v = crate::npu::apply(&mut [(Mat::of(&tv), &mut vv[..])], &ins[vi], n);
+            let (npu_k, npu_v) = if ki == vi {
+                let both = crate::npu::apply(&mut [(Mat::of(&tk), &mut kk[..]), (Mat::of(&tv), &mut vv[..])], &ins[ki], n);
+                if both {
+                    (true, true)
+                } else {
+                    (
+                        crate::npu::apply(&mut [(Mat::of(&tk), &mut kk[..])], &ins[ki], n),
+                        crate::npu::apply(&mut [(Mat::of(&tv), &mut vv[..])], &ins[vi], n),
+                    )
+                }
+            } else {
+                (
+                    crate::npu::apply(&mut [(Mat::of(&tk), &mut kk[..])], &ins[ki], n),
+                    crate::npu::apply(&mut [(Mat::of(&tv), &mut vv[..])], &ins[vi], n),
+                )
+            };
             if swa {
                 if !npu_k {
                     apply_group_multi(&mut [(Mat::of(&tk), &mut kk[..])], qs[ki].view(), n);
@@ -1093,8 +1427,9 @@ impl Ink {
                 for g in 0..nkv {
                     clip(&mut kt[g * hd..(g + 1) * hd], None, h.qk_clip);
                     let vh = &mut vt[g * hd..(g + 1) * hd];
-                    let c = vh.to_vec();
-                    rms(vh, &c, h.eps);
+                    let mut tmp = crate::scratch::buf::<f32>("ink.vnorm_tmp", hd);
+                    tmp.copy_from_slice(vh);
+                    rms(vh, &tmp, h.eps);
                 }
             });
         }
@@ -1157,7 +1492,7 @@ impl Ink {
                 // SAFETY: item t owns token t's row of att
                 let o = unsafe { gp.slice(t * qd, qd) };
                 for (a, g) in o.iter_mut().zip(&gate[t * qd..(t + 1) * qd]) {
-                    *a *= 1.0 / (1.0 + (-g).exp());
+                    *a *= crate::act::sigmoid(*g);
                 }
             });
         }
@@ -1181,56 +1516,75 @@ impl Ink {
         lap.lap(5);
         // 4. the routed experts, on the mix of the blocks (with the pass before's message), normed
         let mut xn = mix(blocks, x, &ly.ffn_query, n, dm);
-        if let (Some(_), Some(lp)) = (msg, &ly.looped) {
-            control(&mut xn, &part(3), &lp.ctrl[3], n, dm, h.rank);
+        if let (Some(m), Some(lp)) = (msg, &ly.looped) {
+            control(&mut xn, m, 4 * dm, 3 * dm, &lp.ctrl[3], n, dm, h.rank);
         }
         {
             let vp = SyncPtr::new(&mut xn);
             each(n, &|t| {
                 // SAFETY: item t owns token t's row
                 let r = unsafe { vp.slice(t * dm, dm) };
-                let c = r.to_vec();
-                rms_norm(r, &c, &ly.ffn_norm, h.eps);
+                let mut tmp = crate::scratch::buf::<f32>("ink.norm_tmp", dm);
+                tmp.copy_from_slice(r);
+                rms_norm(r, &tmp, &ly.ffn_norm, h.eps);
             });
         }
         // the router: sigmoid scores, the top n_used by score plus bias (an equal one goes to the lower id), weighted
         // by the scores alone over their sum, times the scale
         let mut choice: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n];
         {
-            // every token's sigmoid scores, CTRL_SPLIT runs of the experts a token (the same dot per expert, so the
-            // same bits), then the picks a token
             let ne = h.n_expert;
-            let mut score = vec![0.0f32; n * ne];
-            {
-                let sp = SyncPtr::new(&mut score);
-                let per = ne.div_ceil(CTRL_SPLIT);
-                let xn = &xn;
-                each(n * CTRL_SPLIT, &|i| {
-                    let (t, s) = (i / CTRL_SPLIT, i % CTRL_SPLIT);
-                    let (e0, e1) = ((s * per).min(ne), ((s + 1) * per).min(ne));
-                    let xt = &xn[t * dm..(t + 1) * dm];
-                    // SAFETY: item i owns experts e0..e1 of token t's scores
-                    let st = unsafe { sp.slice(t * ne + e0, e1 - e0) };
-                    for (o, e) in st.iter_mut().zip(e0..e1) {
-                        *o = 1.0 / (1.0 + (-dot(&ly.router[e * dm..(e + 1) * dm], xt)).exp());
+            if n > 1 {
+                let mut score = vec![0.0f32; n * ne];
+                sgemm_nt_f32(&xn, dm, &ly.router, dm, &mut score, ne, n, ne, dm);
+                let cp = SyncPtr::new(&mut choice);
+                let score_ref = &score;
+                each(n, &|t| {
+                    let row = &score_ref[t * ne..(t + 1) * ne];
+                    let mut lg: Vec<(usize, f32, f32)> = (0..ne)
+                        .map(|e| {
+                            let p = crate::act::sigmoid(row[e]);
+                            (e, p + ly.pick_bias[e], p)
+                        })
+                        .collect();
+                    let k = h.n_used.min(ne);
+                    let cmp = |a: &(usize, f32, f32), b: &(usize, f32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+                    if k < ne && k > 0 {
+                        lg.select_nth_unstable_by(k - 1, cmp);
+                        lg.truncate(k);
                     }
+                    lg.sort_by(cmp);
+                    let sum: f32 = lg.iter().map(|c| c.2).sum::<f32>() + 1e-20;
+                    // SAFETY: item t owns choice[t]
+                    unsafe { cp.slice(t, 1)[0] = lg.iter().map(|&(e, _, p)| (e, p / sum * h.w_scale)).collect() };
                 });
-            }
-            let cp = SyncPtr::new(&mut choice);
-            let score = &score;
-            each(n, &|t| {
+            } else {
+                let mut score = vec![0.0f32; ne];
+                {
+                    let sp = SyncPtr::new(&mut score);
+                    let per = ne.div_ceil(CTRL_SPLIT);
+                    let xt = &xn[..dm];
+                    each(CTRL_SPLIT, &|s| {
+                        let (e0, e1) = ((s * per).min(ne), ((s + 1) * per).min(ne));
+                        // SAFETY: item s owns experts e0..e1
+                        let st = unsafe { sp.slice(e0, e1 - e0) };
+                        for (o, e) in st.iter_mut().zip(e0..e1) {
+                            let d = dot(&ly.router[e * dm..(e + 1) * dm], xt);
+                            *o = 1.0 / (1.0 + (-d).exp());
+                        }
+                    });
+                }
                 let mut lg: Vec<(usize, f32, f32)> = (0..ne)
                     .map(|e| {
-                        let p = score[t * ne + e];
+                        let p = score[e];
                         (e, p + ly.pick_bias[e], p)
                     })
                     .collect();
                 lg.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
                 lg.truncate(h.n_used);
                 let sum: f32 = lg.iter().map(|c| c.2).sum::<f32>() + 1e-20;
-                // SAFETY: item t owns choice[t]
-                unsafe { cp.slice(t, 1)[0] = lg.iter().map(|&(e, _, p)| (e, p / sum * h.w_scale)).collect() };
-            });
+                choice[0] = lg.iter().map(|&(e, _, p)| (e, p / sum * h.w_scale)).collect();
+            }
         }
         crate::npu::record(lw, &choice);
         lap.lap(6);
@@ -1240,7 +1594,9 @@ impl Ink {
                 users[e].push(t);
             }
         }
-        let mut ys: Vec<Vec<(usize, f32, Vec<f32>)>> = vec![Vec::new(); n];
+        let mut moe = vec![0.0f32; n * dm];
+        let mut picks: Vec<(u8, u32, f32)> = if n > 1 { vec![(0, 0, 0.0); n * h.n_used] } else { Vec::new() };
+        let mut dall: Vec<f32> = Vec::new();
         let (ff, ffp) = (h.d_ff, h.d_ff_pad);
         if n == 1 {
             // one token: its experts' gates and ups in one sweep over the same input, then each expert's SITU and
@@ -1263,11 +1619,13 @@ impl Ink {
                 for (i, part) in gu.chunks_mut(ffp).enumerate() {
                     let (pk, pack) = packs[i / 2];
                     let mut m = piece(pk, if i % 2 == 0 { &pack.gate } else { &pack.up });
-                    // only the expert's ff real rows: the converter pads gate and up to ffp rows of zeros, whose
-                    // outputs SITU never reads (each real row is the same dot product, so the same bits)
-                    let rb = m.data.len() / m.rows;
-                    m.data = &m.data[..ff * rb];
-                    m.rows = ff;
+                    if m.ty != kernels::TY_FITQ2 {
+                        // only the expert's ff real rows: the converter pads gate and up to ffp rows of zeros, whose
+                        // outputs SITU never reads (each real row is the same dot product, so the same bits)
+                        let rb = m.data.len() / m.rows;
+                        m.data = &m.data[..ff * rb];
+                        m.rows = ff;
+                    }
                     jobs.push((m, part));
                 }
                 crate::moe::apply_group(&mut jobs, xq.view());
@@ -1280,22 +1638,22 @@ impl Ink {
                 each(k, &|i| {
                     let (g, u) = (&gu[2 * i * ffp..(2 * i + 1) * ffp], &gu[(2 * i + 1) * ffp..(2 * i + 2) * ffp]);
                     let mut row = vec![0.0f32; ffp];
-                    for j in 0..ff {
-                        let act = beta * (g[j] / beta).tanh() * (1.0 / (1.0 + (-g[j]).exp()));
-                        row[j] = act * if lb > 0.0 { lb * (u[j] / lb).tanh() } else { u[j] };
-                    }
+                    crate::act::situ_row(beta, lb, &g[..ff], &u[..ff], &mut row[..ff]);
                     let mut hq = Q8::new(ffp / QK);
                     kops::q8k_quantize(&row, hq.view_mut());
                     let (pk, pack) = packs[i];
                     let d = piece(pk, &pack.down);
                     // SAFETY: item i owns expert i's row of y
-                    crate::moe::dot_rows(d.ty, d.data, d.data.len() / d.rows, hq.view(), unsafe {
-                        yp.slice(i * dm, dm)
-                    });
+                    let ys = unsafe { yp.slice(i * dm, dm) };
+                    if d.ty == kernels::TY_FITQ2 {
+                        crate::moe::fitq2_dot_rows(&d, hq.view(), ys);
+                    } else {
+                        crate::moe::dot_rows(d.ty, d.data, d.data.len() / d.rows, hq.view(), ys);
+                    }
                 });
             }
-            for (i, c) in choice[0].iter().enumerate() {
-                ys[0].push((c.0, c.1, y[i * dm..(i + 1) * dm].to_vec()));
+            for (i, &(_, wgt)) in choice[0].iter().enumerate() {
+                kops::axpy_f32(&mut moe, wgt, &y[i * dm..(i + 1) * dm]);
             }
         }
         // the layer's hot experts with enough tokens go to the NPU (its graph, SITU in f32), started before the CPU
@@ -1349,7 +1707,6 @@ impl Ink {
                 (0..h.n_expert).filter(|&e| !users[e].is_empty() && !skip[e]).map(|e| e as u32).collect();
             if !ids.is_empty() {
                 let packs = self.w.experts_of(lw, ly.group, &ids)?;
-                let xq = quant(&xn, n, dm);
                 let mut jobs = Vec::with_capacity(ids.len());
                 let mut g0 = 0;
                 for (i, &e) in ids.iter().enumerate() {
@@ -1359,20 +1716,23 @@ impl Ink {
                     jobs.push(crate::moe::EJob { mats: crate::moe::mats_of(pk, pack), toks, g0 });
                     g0 += k;
                 }
-                let mut dall = vec![0.0f32; g0 * dm];
+                dall.resize(g0 * dm, 0.0);
                 let (beta, lb) = (h.situ_beta, h.situ_lb);
                 let situ = |gate: &[f32], up: &[f32], h: &mut [f32]| {
-                    for ((h, &gt), &ut) in h.iter_mut().zip(gate).zip(up) {
-                        let act = beta * (gt / beta).tanh() * (1.0 / (1.0 + (-gt).exp()));
-                        *h = act * if lb > 0.0 { lb * (ut / lb).tanh() } else { ut };
-                    }
+                    crate::act::situ_row(beta, lb, gate, up, h);
                 };
-                crate::moe::run_ejobs_with(false, situ, &jobs, xq.view(), dm / QK, dm, &mut dall);
+                if jobs.iter().all(|j| j.mats.iter().all(|m| m.ty == kernels::TY_FITQ2)) {
+                    crate::moe::run_ejobs_fitq2_f32(situ, &jobs, &xn, dm, &mut dall);
+                } else {
+                    let xq = quant(&xn, n, dm);
+                    crate::moe::run_ejobs_with(false, situ, &jobs, xq.view(), dm / QK, dm, &mut dall);
+                }
                 for (j, &e) in jobs.iter().zip(&ids) {
                     let e = e as usize;
                     for (i, &t) in j.toks.iter().enumerate() {
-                        let wgt = choice[t].iter().find(|c| c.0 == e).map_or(0.0, |c| c.1);
-                        ys[t].push((e, wgt, dall[(j.g0 + i) * dm..(j.g0 + i + 1) * dm].to_vec()));
+                        if let Some((rank, &(_, wgt))) = choice[t].iter().enumerate().find(|(_, c)| c.0 == e) {
+                            picks[t * h.n_used + rank] = (1, (j.g0 + i) as u32, wgt);
+                        }
                     }
                 }
             }
@@ -1381,8 +1741,9 @@ impl Ink {
             if graph.finish() {
                 for &(e, _, r0, _) in &on_npu {
                     for (r, &t) in users[e].iter().enumerate() {
-                        let wgt = choice[t].iter().find(|c| c.0 == e).map_or(0.0, |c| c.1);
-                        ys[t].push((e, wgt, hot_y[(r0 + r) * dm..(r0 + r + 1) * dm].to_vec()));
+                        if let Some((rank, &(_, wgt))) = choice[t].iter().enumerate().find(|(_, c)| c.0 == e) {
+                            picks[t * h.n_used + rank] = (2, (r0 + r) as u32, wgt);
+                        }
                     }
                 }
             } else {
@@ -1390,16 +1751,23 @@ impl Ink {
             }
         }
         lap.lap(7);
-        let mut moe = vec![0.0f32; n * dm];
-        for (t, list) in ys.iter_mut().enumerate() {
-            // in the order the router ranked them, so a token's sum does not depend on the block
-            let order: Vec<usize> = choice[t].iter().map(|c| c.0).collect();
-            list.sort_by_key(|(e, _, _)| order.iter().position(|o| o == e));
-            for (_, wgt, yt) in list.iter() {
-                for i in 0..dm {
-                    moe[t * dm + i] = wgt.mul_add(yt[i], moe[t * dm + i]);
+        if n > 1 {
+            let nu = h.n_used;
+            let mp = SyncPtr::new(&mut moe);
+            let (picks, dall, hot_y) = (&picks, &dall, &hot_y);
+            each(n, &|t| {
+                // SAFETY: item t owns token t's row of moe.
+                let dst = unsafe { mp.slice(t * dm, dm) };
+                for rank in 0..nu {
+                    let (src, row, wgt) = picks[t * nu + rank];
+                    let ri = row as usize;
+                    if src == 1 {
+                        kops::axpy_f32(dst, wgt, &dall[ri * dm..(ri + 1) * dm]);
+                    } else if src == 2 {
+                        kops::axpy_f32(dst, wgt, &hot_y[ri * dm..(ri + 1) * dm]);
+                    }
                 }
-            }
+            });
         }
         convolve(&mut moe, n, dm, &ly.ffn_conv, None, hf);
         for (a, b) in x.iter_mut().zip(&moe) {
@@ -1407,5 +1775,42 @@ impl Ink {
         }
         lap.lap(8);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sgemm_nt_f32_matches_scalar() {
+        let _g = crate::pool::one_caller();
+        for &(m, n, k) in &[(35usize, 67usize, 131usize), (16, 64, 4608), (16, 128, 2304)] {
+            let mut s = 0x1234_5678_9abc_def0u64 ^ ((m * 13 + n * 7 + k) as u64);
+            let mut next = || {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                ((s & 0xffff) as f32 / 32768.0 - 1.0) * 0.25
+            };
+            let a: Vec<f32> = (0..m * k).map(|_| next()).collect();
+            let b: Vec<f32> = (0..n * k).map(|_| next()).collect();
+            let mut got = vec![0.0f32; m * n];
+            sgemm_nt_f32(&a, k, &b, k, &mut got, n, m, n, k);
+            let mut max_err = 0.0f32;
+            for i in 0..m {
+                for j in 0..n {
+                    let mut ref_v = 0.0f64;
+                    for p in 0..k {
+                        ref_v += a[i * k + p] as f64 * b[j * k + p] as f64;
+                    }
+                    let err = (got[i * n + j] as f64 - ref_v).abs() as f32;
+                    if err > max_err {
+                        max_err = err;
+                    }
+                }
+            }
+            assert!(max_err < 1e-4, "shape {m}x{n}x{k}: max_err={max_err}");
+        }
     }
 }

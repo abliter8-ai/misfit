@@ -143,6 +143,10 @@ impl Worker for InkWorker<'_> {
         self.slots = Default::default();
     }
 
+    fn usage_flush(&self) {
+        crate::npu::usage_flush(&self.m.w, self.m.h.n_layer as u32, self.m.h.n_expert as u32);
+    }
+
     fn worker_mark(&mut self, _op: u32, _key: u64, _l0: usize, _npos: usize) -> Result<bool> {
         // states saved on the worker's disk are not kept for Inkling: the main machine reads a prompt again instead
         Ok(false)

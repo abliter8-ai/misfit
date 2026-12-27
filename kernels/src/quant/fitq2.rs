@@ -1,0 +1,1267 @@
+//! fitq2.rs - FITQ 2.0 SWAR 16-code tile decoder, Hadamard-128 activation packer, zero-copy FTQ2 slab parser,
+//! scalar reference oracle, and FP32/FP64 dequantizers (for Hexagon NPU Q8_0 upload and parity verification).
+//!
+//! Layout matches Snapdragon `FTQ2` v2 (`[N/16, K/16, words_per_tile]` output-tile-major u32 stream) with zero
+//! lookup tables. Runtime dispatch routes to ARMv8.6 `i8mm+dotprod` (`usdot`/`usmmla`), ARMv8.4 `dotprod` (`sdot`),
+//! or portable scalar.
+
+use crate::Groups32;
+
+/// ToRc/internal type ID for FITQ 2.0 `FTQ2` matrix slabs (distinct from all ggml types 0..=42).
+pub const TY_FITQ2: u32 = 100;
+/// `"FTQ2"` little-endian magic at offset 0 of every matrix slab.
+pub const FITQ2_MAGIC: u32 = 0x3251_5446;
+/// `"FQ2P"` little-endian magic for paired expert slabs.
+pub const FITQ2_PAIR_MAGIC: u32 = 0x5032_5146;
+pub const FITQ2_VERSION: u16 = 2;
+pub const FITQ2_SWIZZLE_ORYON_NT_KT_V1: u16 = 1;
+/// Bit 0 in `flags`: permute `[24, 3, block]` -> `[3, 24, block]` on output rows.
+pub const FITQ2_FLAG_REORDER_DELTANET_24X3: u32 = 1;
+
+pub const CODE_FQ0P5: i32 = 20050;
+pub const CODE_FQ0P75: i32 = 20075;
+pub const CODE_FQ1: i32 = 20100;
+pub const CODE_FQ1P25: i32 = 20125;
+pub const CODE_FQ1P5: i32 = 20150;
+pub const CODE_FQ1P75: i32 = 20175;
+pub const CODE_FQ2: i32 = 2020;
+pub const CODE_FQ2P5: i32 = 10325;
+pub const CODE_FQ3: i32 = 2030;
+pub const CODE_FQ3P5: i32 = 10235;
+pub const CODE_FQ4: i32 = 4;
+pub const CODE_FQ4P5: i32 = 10345;
+pub const CODE_FQ5: i32 = 1035;
+pub const CODE_FQ5P5: i32 = 10355;
+pub const CODE_FQ6: i32 = 1046;
+pub const CODE_PLAIN8: i32 = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodeMeta {
+    pub code_id: i32,
+    pub k_x4: u16,
+    pub words_u32: u16,
+    pub centre_x2: i16,
+    pub unit_bits: u32,
+    pub name: &'static str,
+}
+
+pub const CODE_TABLE: [CodeMeta; 16] = [
+    CodeMeta { code_id: CODE_FQ0P5, k_x4: 2, words_u32: 4, centre_x2: 3, unit_bits: 0x3F40_BFF2, name: "fq0p5" },
+    CodeMeta { code_id: CODE_FQ0P75, k_x4: 3, words_u32: 6, centre_x2: 2, unit_bits: 0x3FA4_3882, name: "fq0p75" },
+    CodeMeta { code_id: CODE_FQ1, k_x4: 4, words_u32: 8, centre_x2: 15, unit_bits: 0x3E56_958A, name: "fq1" },
+    CodeMeta { code_id: CODE_FQ1P25, k_x4: 5, words_u32: 10, centre_x2: 30, unit_bits: 0x3E18_AD25, name: "fq1p25" },
+    CodeMeta { code_id: CODE_FQ1P5, k_x4: 6, words_u32: 12, centre_x2: 30, unit_bits: 0x3E19_EED5, name: "fq1p5" },
+    CodeMeta { code_id: CODE_FQ1P75, k_x4: 7, words_u32: 14, centre_x2: 30, unit_bits: 0x3E24_ED9B, name: "fq1p75" },
+    CodeMeta { code_id: CODE_FQ2, k_x4: 8, words_u32: 16, centre_x2: 45, unit_bits: 0x3E00_4030, name: "fq2" },
+    CodeMeta { code_id: CODE_FQ2P5, k_x4: 10, words_u32: 20, centre_x2: 45, unit_bits: 0x3E05_617A, name: "fq2p5" },
+    CodeMeta { code_id: CODE_FQ3, k_x4: 12, words_u32: 24, centre_x2: 38, unit_bits: 0x3E18_A01C, name: "fq3" },
+    CodeMeta { code_id: CODE_FQ3P5, k_x4: 14, words_u32: 28, centre_x2: 42, unit_bits: 0x3E14_F4B8, name: "fq3p5" },
+    CodeMeta { code_id: CODE_FQ4, k_x4: 16, words_u32: 32, centre_x2: 57, unit_bits: 0x3DF6_2ACF, name: "fq4" },
+    CodeMeta { code_id: CODE_FQ4P5, k_x4: 18, words_u32: 36, centre_x2: 57, unit_bits: 0x3DFC_E181, name: "fq4p5" },
+    CodeMeta { code_id: CODE_FQ5, k_x4: 20, words_u32: 40, centre_x2: 229, unit_bits: 0x3D07_3D59, name: "fq5" },
+    CodeMeta { code_id: CODE_FQ5P5, k_x4: 22, words_u32: 44, centre_x2: 195, unit_bits: 0x3D1D_DC2B, name: "fq5p5" },
+    CodeMeta { code_id: CODE_FQ6, k_x4: 24, words_u32: 48, centre_x2: 240, unit_bits: 0x3D11_6618, name: "fq6" },
+    CodeMeta { code_id: CODE_PLAIN8, k_x4: 32, words_u32: 64, centre_x2: 256, unit_bits: 0x3F80_0000, name: "plain8" },
+];
+
+#[inline(always)]
+pub const fn code_index(code_id: i32) -> Option<usize> {
+    Some(match code_id {
+        CODE_FQ0P5 => 0,
+        CODE_FQ0P75 => 1,
+        CODE_FQ1 => 2,
+        CODE_FQ1P25 => 3,
+        CODE_FQ1P5 => 4,
+        CODE_FQ1P75 => 5,
+        CODE_FQ2 => 6,
+        CODE_FQ2P5 => 7,
+        CODE_FQ3 => 8,
+        CODE_FQ3P5 => 9,
+        CODE_FQ4 => 10,
+        CODE_FQ4P5 => 11,
+        CODE_FQ5 => 12,
+        CODE_FQ5P5 => 13,
+        CODE_FQ6 => 14,
+        CODE_PLAIN8 => 15,
+        _ => return None,
+    })
+}
+
+pub const K0_MUL: [u32; 4] = [0xA4B0_A0D3, 0x56A3_8BFB, 0x67BC_822D, 0xED74_4423];
+pub const K1_MUL: [u32; 4] = [0xCA26_0199, 0xE0A3_BAE7, 0x3054_1CA5, 0x6764_AA37];
+
+#[inline(always)]
+const fn fshl32(hi: u32, lo: u32, r: usize) -> u32 {
+    if r == 0 { hi } else { (hi << r) | (lo >> (32 - r)) }
+}
+
+/// Decodes one output row `f` (0..16) of a V=4 split-trellis tile into 4 packed u32 words (16 u8 values).
+#[inline(always)]
+fn split_v4_row<
+    const L_BITS: usize,
+    const KS_C: usize,
+    const F_BITS: usize,
+    const N_NIBBLES: usize,
+    const SC: u32,
+    const DELTA: u32,
+>(
+    w: &[u32],
+    f: usize,
+) -> [u32; 4] {
+    let wc = 2 * KS_C;
+    let total_bits = 32 * wc;
+    let mut out = [0u32; 4];
+    for (i, dst) in out.iter_mut().enumerate() {
+        let t = 4 * f + i;
+        let b = (((t + 1) * KS_C) as isize - 32).rem_euclid(total_bits as isize) as usize;
+        let i0 = b >> 5;
+        let r = b & 31;
+        let mut x = fshl32(w[i0], w[(i0 + 1) % wc], r);
+        if L_BITS < 32 {
+            x &= (1u32 << L_BITS) - 1;
+        }
+        let a = x.wrapping_mul(K0_MUL[t & 3]);
+        let mut c = a.wrapping_sub(15u32.wrapping_mul((a >> 4) & 0x0F0F_0F0F));
+        if N_NIBBLES == 3 {
+            let b_w = x.wrapping_mul(K1_MUL[t & 3]);
+            c = c.wrapping_add(b_w & 0x0F0F_0F0F);
+        } else if N_NIBBLES == 4 {
+            let b_w = x.wrapping_mul(K1_MUL[t & 3]);
+            c = c.wrapping_add(b_w.wrapping_sub(15u32.wrapping_mul((b_w >> 4) & 0x0F0F_0F0F)));
+        }
+        if F_BITS == 0 {
+            *dst = if SC == 1 { c } else { SC.wrapping_mul(c) };
+        } else {
+            let fv = match F_BITS {
+                1 => {
+                    let wf = w[wc + (t >> 3)];
+                    (wf >> (t & 7)) & 0x0101_0101
+                }
+                2 => {
+                    let wf = w[wc + (t >> 2)];
+                    (wf >> (2 * (t & 3))) & 0x0303_0303
+                }
+                3 => {
+                    let g = t >> 3;
+                    let s = t & 7;
+                    let u0 = w[wc + 3 * g];
+                    let u1 = w[wc + 3 * g + 1];
+                    let u2 = w[wc + 3 * g + 2];
+                    match s {
+                        0 => u0 & 0x0707_0707,
+                        1 => (u0 >> 3) & 0x0707_0707,
+                        2 => u1 & 0x0707_0707,
+                        3 => (u1 >> 3) & 0x0707_0707,
+                        4 => u2 & 0x0707_0707,
+                        5 => (u2 >> 3) & 0x0707_0707,
+                        6 => ((u0 >> 6) & 0x0303_0303) | ((u1 >> 4) & 0x0404_0404),
+                        _ => ((u1 >> 7) & 0x0101_0101) | ((u2 >> 5) & 0x0606_0606),
+                    }
+                }
+                4 => {
+                    let wf = w[wc + (t >> 1)];
+                    if (t & 1) != 0 { (wf >> 4) & 0x0F0F_0F0F } else { wf & 0x0F0F_0F0F }
+                }
+                _ => 0,
+            };
+            *dst = if SC == 1 {
+                c.wrapping_add(DELTA.wrapping_mul(fv))
+            } else {
+                SC.wrapping_mul(c).wrapping_add(DELTA.wrapping_mul(fv))
+            };
+        }
+    }
+    out
+}
+
+#[inline(always)]
+fn trellis_v8_row<const KS: usize, const Q2: bool>(w: &[u32], f: usize) -> [u32; 4] {
+    let words = KS;
+    let total_bits = 32 * words;
+    let mut out = [0u32; 4];
+    for h in 0..2 {
+        let t = 2 * f + h;
+        let b = (((t + 1) * KS) as isize - 32).rem_euclid(total_bits as isize) as usize;
+        let i0 = b >> 5;
+        let r = b & 31;
+        let x = fshl32(w[i0], w[(i0 + 1) % words], r);
+        let a = x.wrapping_mul(K0_MUL[t & 3]);
+        if Q2 {
+            let b_w = x.wrapping_mul(K1_MUL[t & 3]);
+            out[2 * h] = a.wrapping_sub(15u32.wrapping_mul((a >> 4) & 0x0F0F_0F0F));
+            out[2 * h + 1] = b_w.wrapping_sub(15u32.wrapping_mul((b_w >> 4) & 0x0F0F_0F0F));
+        } else {
+            out[2 * h] = a & 0x0F0F_0F0F;
+            out[2 * h + 1] = (a >> 4) & 0x0F0F_0F0F;
+        }
+    }
+    out
+}
+
+#[inline(always)]
+fn trellis_v16_row<const KS: usize, const TERN: bool>(w: &[u32], f: usize) -> [u32; 4] {
+    let words = KS / 2;
+    let total_bits = 32 * words;
+    let b = (((f + 1) * KS) as isize - 32).rem_euclid(total_bits as isize) as usize;
+    let i0 = b >> 5;
+    let r = b & 31;
+    let x = fshl32(w[i0], w[(i0 + 1) % words], r);
+    let a = x.wrapping_mul(K0_MUL[f & 3]);
+    let s = if TERN { a.wrapping_sub((a >> 1) & 0x5555_5555) } else { a };
+    [s & 0x0303_0303, (s >> 2) & 0x0303_0303, (s >> 4) & 0x0303_0303, (s >> 6) & 0x0303_0303]
+}
+
+/// Decodes one output row `f` (0..16) of a 16x16 FITQ 2.0 tile by `code_idx` (0..16).
+#[inline(always)]
+pub fn decode_row_u32_idx<const CODE_IDX: usize>(tw: &[u32], f: usize) -> [u32; 4] {
+    match CODE_IDX {
+        0 => trellis_v16_row::<8, false>(tw, f),
+        1 => trellis_v16_row::<12, true>(tw, f),
+        2 => trellis_v8_row::<8, false>(tw, f),
+        3 => trellis_v8_row::<10, true>(tw, f),
+        4 => trellis_v8_row::<12, true>(tw, f),
+        5 => split_v4_row::<32, 7, 0, 2, 1, 0>(tw, f),
+        6 => split_v4_row::<32, 8, 0, 3, 1, 0>(tw, f),
+        7 => split_v4_row::<32, 10, 0, 3, 1, 0>(tw, f),
+        8 => split_v4_row::<32, 8, 1, 2, 1, 8>(tw, f),
+        9 => split_v4_row::<24, 6, 2, 2, 1, 4>(tw, f),
+        10 => split_v4_row::<32, 8, 2, 3, 1, 4>(tw, f),
+        11 => split_v4_row::<32, 10, 2, 3, 1, 4>(tw, f),
+        12 => split_v4_row::<32, 8, 3, 3, 4, 7>(tw, f),
+        13 => split_v4_row::<24, 6, 4, 3, 3, 4>(tw, f),
+        14 => split_v4_row::<32, 8, 4, 4, 3, 4>(tw, f),
+        15 => [tw[4 * f], tw[4 * f + 1], tw[4 * f + 2], tw[4 * f + 3]],
+        _ => [0; 4],
+    }
+}
+
+#[inline(always)]
+pub fn decode_row_u32(code_idx: usize, tw: &[u32], f: usize) -> [u32; 4] {
+    match code_idx {
+        0 => decode_row_u32_idx::<0>(tw, f),
+        1 => decode_row_u32_idx::<1>(tw, f),
+        2 => decode_row_u32_idx::<2>(tw, f),
+        3 => decode_row_u32_idx::<3>(tw, f),
+        4 => decode_row_u32_idx::<4>(tw, f),
+        5 => decode_row_u32_idx::<5>(tw, f),
+        6 => decode_row_u32_idx::<6>(tw, f),
+        7 => decode_row_u32_idx::<7>(tw, f),
+        8 => decode_row_u32_idx::<8>(tw, f),
+        9 => decode_row_u32_idx::<9>(tw, f),
+        10 => decode_row_u32_idx::<10>(tw, f),
+        11 => decode_row_u32_idx::<11>(tw, f),
+        12 => decode_row_u32_idx::<12>(tw, f),
+        13 => decode_row_u32_idx::<13>(tw, f),
+        14 => decode_row_u32_idx::<14>(tw, f),
+        15 => decode_row_u32_idx::<15>(tw, f),
+        _ => [0; 4],
+    }
+}
+
+/// Decodes a full 16x16 FITQ 2.0 tile into 256 u8 values in row-major `[16 out][16 in]` order.
+pub fn decode_tile_u8(code_idx: usize, tw: &[u32], out: &mut [u8; 256]) {
+    for f in 0..16 {
+        let a = decode_row_u32(code_idx, tw, f);
+        for (i, &v) in a.iter().enumerate() {
+            out[16 * f + 4 * i..16 * f + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+/// Validated zero-copy view over an `FTQ2` matrix slab.
+#[derive(Clone, Copy)]
+pub struct Fitq2View<'a> {
+    pub code_id: i32,
+    pub code_idx: usize,
+    pub rows_n: usize,
+    pub cols_k: usize,
+    pub words_per_tile: usize,
+    pub centre_x2: i32,
+    pub unit: f32,
+    pub rot_in: usize,
+    pub rot_out: usize,
+    pub flags: u32,
+    pub suh_bits: Option<&'a [u32]>,
+    pub svh_bits: Option<&'a [u32]>,
+    pub svh_zero: Option<&'a [u32]>,
+    pub srow_f32: &'a [f32],
+    pub tiles_bytes: &'a [u8],
+}
+
+#[inline(always)]
+fn rd_u16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+#[inline(always)]
+fn rd_i16(b: &[u8], off: usize) -> i16 {
+    i16::from_le_bytes([b[off], b[off + 1]])
+}
+#[inline(always)]
+fn rd_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+#[inline(always)]
+fn rd_i32(b: &[u8], off: usize) -> i32 {
+    i32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+#[inline(always)]
+pub fn read_bit_u32(bits: Option<&[u32]>, idx: usize) -> bool {
+    match bits {
+        Some(s) => ((s[idx >> 5] >> (idx & 31)) & 1) != 0,
+        None => false,
+    }
+}
+
+/// SAFETY helper for unaligned/aligned byte slices read as LE `u32`/`f32` (slabs are 64-byte aligned when packed,
+/// but we verify alignment before taking `&[u32]` / `&[f32]`).
+fn slice_u32(b: &[u8], off: usize, count: usize) -> Option<&[u32]> {
+    let bytes = count.checked_mul(4)?;
+    let end = off.checked_add(bytes)?;
+    let s = b.get(off..end)?;
+    if !(s.as_ptr() as usize).is_multiple_of(4) {
+        return None;
+    }
+    // SAFETY: length is count*4, pointer is 4-byte aligned, u32 accepts any bit pattern.
+    Some(unsafe { core::slice::from_raw_parts(s.as_ptr().cast::<u32>(), count) })
+}
+
+fn slice_f32(b: &[u8], off: usize, count: usize) -> Option<&[f32]> {
+    let bytes = count.checked_mul(4)?;
+    let end = off.checked_add(bytes)?;
+    let s = b.get(off..end)?;
+    if !(s.as_ptr() as usize).is_multiple_of(4) {
+        return None;
+    }
+    // SAFETY: length is count*4, pointer is 4-byte aligned, f32 accepts any bit pattern.
+    Some(unsafe { core::slice::from_raw_parts(s.as_ptr().cast::<f32>(), count) })
+}
+
+impl<'a> Fitq2View<'a> {
+    /// Validates a 64-byte `FTQ2` header and returns a zero-copy view into `slab`.
+    pub fn parse(slab: &'a [u8]) -> Option<Self> {
+        if slab.len() < 64 {
+            return None;
+        }
+        let magic = rd_u32(slab, 0);
+        let version = rd_u16(slab, 4);
+        let swizzle = rd_u16(slab, 6);
+        if magic != FITQ2_MAGIC || version != FITQ2_VERSION || swizzle != FITQ2_SWIZZLE_ORYON_NT_KT_V1 {
+            return None;
+        }
+        let code_id = rd_i32(slab, 8);
+        let code_idx = code_index(code_id)?;
+        let meta = CODE_TABLE[code_idx];
+        let rows_n = rd_u32(slab, 12) as usize;
+        let cols_k = rd_u32(slab, 16) as usize;
+        let words_per_tile = rd_u16(slab, 20) as usize;
+        let centre_x2 = rd_i16(slab, 22) as i32;
+        let unit = f32::from_bits(rd_u32(slab, 24));
+        let rot_in = rd_u16(slab, 28) as usize;
+        let rot_out = rd_u16(slab, 30) as usize;
+        let off_suh = rd_u32(slab, 32) as usize;
+        let off_svh = rd_u32(slab, 36) as usize;
+        let off_svh_zero = rd_u32(slab, 40) as usize;
+        let off_srow = rd_u32(slab, 44) as usize;
+        let off_tiles = rd_u32(slab, 48) as usize;
+        let total_bytes = rd_u32(slab, 52) as usize;
+        let flags = rd_u32(slab, 60);
+
+        if rows_n == 0 || cols_k == 0 || !rows_n.is_multiple_of(16) || !cols_k.is_multiple_of(16) {
+            return None;
+        }
+        if words_per_tile != meta.words_u32 as usize || total_bytes > slab.len() || total_bytes < 64 {
+            return None;
+        }
+        let bound = &slab[..total_bytes];
+        let suh_words = cols_k.div_ceil(32);
+        let svh_words = rows_n.div_ceil(32);
+        let suh_bits = if off_suh != 0 { Some(slice_u32(bound, off_suh, suh_words)?) } else { None };
+        let svh_bits = if off_svh != 0 { Some(slice_u32(bound, off_svh, svh_words)?) } else { None };
+        let svh_zero = if off_svh_zero != 0 { Some(slice_u32(bound, off_svh_zero, svh_words)?) } else { None };
+        let srow_f32 = slice_f32(bound, off_srow, rows_n)?;
+        let tile_u32_len = (rows_n / 16).checked_mul(cols_k / 16)?.checked_mul(words_per_tile)?;
+        let tile_byte_len = tile_u32_len.checked_mul(4)?;
+        let tiles_end = off_tiles.checked_add(tile_byte_len)?;
+        let tiles_bytes = bound.get(off_tiles..tiles_end)?;
+        if !(tiles_bytes.as_ptr() as usize).is_multiple_of(4) {
+            return None;
+        }
+        Some(Fitq2View {
+            code_id,
+            code_idx,
+            rows_n,
+            cols_k,
+            words_per_tile,
+            centre_x2,
+            unit,
+            rot_in,
+            rot_out,
+            flags,
+            suh_bits,
+            svh_bits,
+            svh_zero,
+            srow_f32,
+            tiles_bytes,
+        })
+    }
+
+    #[inline(always)]
+    pub fn tiles_u32(&self) -> &'a [u32] {
+        // SAFETY: parse() verified 4-byte alignment and length is a multiple of 4.
+        unsafe { core::slice::from_raw_parts(self.tiles_bytes.as_ptr().cast::<u32>(), self.tiles_bytes.len() / 4) }
+    }
+}
+
+/// Returns the block size used for dynamic A8 activation quantization (matches `choose_a8_block`).
+#[inline]
+pub fn choose_a8_block(k: usize, rot_in: usize) -> usize {
+    if (16..=128).contains(&rot_in) && k.is_multiple_of(rot_in) {
+        return rot_in;
+    }
+    if k.is_multiple_of(128) {
+        128
+    } else if k.is_multiple_of(64) {
+        64
+    } else if k.is_multiple_of(32) {
+        32
+    } else {
+        16
+    }
+}
+
+/// Normalized Sylvester Walsh-Hadamard transform in-place (`1 / sqrt(block_size)`).
+pub fn hadamard_f32_scalar(x: &mut [f32], block_size: usize) {
+    if block_size <= 1 {
+        return;
+    }
+    let mut h = 1;
+    while h < block_size {
+        let step = h << 1;
+        let mut i = 0;
+        while i < block_size {
+            for j in i..i + h {
+                let u = x[j];
+                let v = x[j + h];
+                x[j] = u + v;
+                x[j + h] = u - v;
+            }
+            i += step;
+        }
+        h = step;
+    }
+    let inv_sqrt = 1.0f32 / (block_size as f32).sqrt();
+    for v in &mut x[..block_size] {
+        *v *= inv_sqrt;
+    }
+}
+
+#[inline]
+pub fn hadamard_f32(x: &mut [f32], block_size: usize) {
+    #[cfg(target_arch = "aarch64")]
+    if block_size >= 4 && block_size.is_power_of_two() && std::arch::is_aarch64_feature_detected!("dotprod") {
+        // SAFETY: dotprod implies standard NEON; block_size is a power of two >= 4.
+        unsafe { crate::neon_fitq2::hadamard_neon_f32(x, block_size) };
+        return;
+    }
+    hadamard_f32_scalar(x, block_size);
+}
+
+pub fn hadamard_f64_inplace(x: &mut [f64], block_size: usize) {
+    if block_size <= 1 {
+        return;
+    }
+    let mut h = 1;
+    while h < block_size {
+        let step = h << 1;
+        let mut i = 0;
+        while i < block_size {
+            for j in i..i + h {
+                let u = x[j];
+                let v = x[j + h];
+                x[j] = u + v;
+                x[j + h] = u - v;
+            }
+            i += step;
+        }
+        h = step;
+    }
+    let inv_sqrt = 1.0f64 / (block_size as f64).sqrt();
+    for v in &mut x[..block_size] {
+        *v *= inv_sqrt;
+    }
+}
+
+fn quantize_block_a8_scalar(x_rot: &[f32], out_q8: &mut [i8]) -> (f32, i32) {
+    let mut amax = 0.0f32;
+    for &v in x_rot {
+        let a = v.abs();
+        if a > amax {
+            amax = a;
+        }
+    }
+    if amax == 0.0 {
+        out_q8.fill(0);
+        return (0.0, 0);
+    }
+    let sx = amax / 127.0;
+    let inv_sx = 127.0 / amax;
+    let mut sum = 0i32;
+    for (&v, q) in x_rot.iter().zip(out_q8.iter_mut()) {
+        let qi = (v * inv_sx).round_ties_even().clamp(-127.0, 127.0) as i32;
+        *q = qi as i8;
+        sum += qi;
+    }
+    (sx, sum)
+}
+
+/// Pre-rotated, block-quantized A8 activation buffer for FITQ 2.0 `USDOT` (`M=1`) and `USMMLA` (`M>=2`).
+#[derive(Clone, Debug, Default)]
+pub struct Fitq2A8 {
+    pub m: usize,
+    pub k: usize,
+    pub a8_block: usize,
+    pub blocks_per_row: usize,
+    pub m_pairs: usize,
+    pub q8_linear: Vec<i8>,
+    pub q8_mm2x8: Vec<i8>,
+    pub sx: Vec<f32>,
+    pub sum_a: Vec<i32>,
+    pub tmp_row: Vec<f32>,
+}
+
+impl Fitq2A8 {
+    pub fn prepare_space(&mut self, m: usize, k: usize, rot_in: usize, build_mm2x8: bool) {
+        let b = choose_a8_block(k, rot_in);
+        let n_blk = k / b;
+        let m_pairs = m.div_ceil(2);
+        self.m = m;
+        self.k = k;
+        self.a8_block = b;
+        self.blocks_per_row = n_blk;
+        self.m_pairs = m_pairs;
+        self.q8_linear.resize(m * k, 0);
+        self.sx.resize(m * n_blk, 0.0);
+        self.sum_a.resize(m * n_blk, 0);
+        if self.tmp_row.len() < k {
+            self.tmp_row.resize(k, 0.0);
+        }
+        if build_mm2x8 {
+            self.q8_mm2x8.resize(m_pairs * k * 2, 0);
+        }
+    }
+
+    /// Stateless per-pair 2x8 USMMLA packing helper (safe to run across threads over disjoint `mp` slices).
+    pub fn pack_mm2x8_pair(
+        q8_linear: &[i8],
+        dst_mp: &mut [i8],
+        mp: usize,
+        m: usize,
+        k: usize,
+        b: usize,
+        n_blk: usize,
+    ) {
+        let m0 = 2 * mp;
+        let m1 = 2 * mp + 1;
+        let k8_per_blk = b / 8;
+        #[cfg(target_arch = "aarch64")]
+        if k8_per_blk.is_multiple_of(2) && std::arch::is_aarch64_feature_detected!("dotprod") {
+            let src = if m1 < m { &q8_linear[m0 * k..(m1 + 1) * k] } else { &q8_linear[m0 * k..(m0 + 1) * k] };
+            let m_local = if m1 < m { 2 } else { 1 };
+            // SAFETY: dotprod implies NEON and k8_per_blk is even; src holds m_local*k bytes and dst_mp holds 2*k bytes.
+            unsafe {
+                crate::neon_fitq2::pack_mm2x8_neon(src, dst_mp, m_local, k, b, n_blk, 1);
+            }
+            return;
+        }
+        for blk in 0..n_blk {
+            let k_base = blk * b;
+            let dst_blk = &mut dst_mp[blk * b * 2..(blk + 1) * b * 2];
+            for sub in 0..k8_per_blk {
+                let ko = k_base + sub * 8;
+                dst_blk[sub * 16..sub * 16 + 8].copy_from_slice(&q8_linear[m0 * k + ko..m0 * k + ko + 8]);
+                if m1 < m {
+                    dst_blk[sub * 16 + 8..sub * 16 + 16].copy_from_slice(&q8_linear[m1 * k + ko..m1 * k + ko + 8]);
+                } else {
+                    dst_blk[sub * 16 + 8..sub * 16 + 16].fill(0);
+                }
+            }
+        }
+    }
+
+    /// Stateless per-row `suh` sign-flip + `H_{rot_in}` + A8 quantization (safe to run across threads).
+    pub fn finish_row_slice(
+        tmp_row: &mut [f32],
+        q8_out: &mut [i8],
+        sx_out: &mut [f32],
+        sum_out: &mut [i32],
+        rot_in: usize,
+        a8_block: usize,
+        suh_bits: Option<&[u32]>,
+    ) {
+        let k = q8_out.len();
+        if let Some(suh) = suh_bits {
+            for c in 0..k {
+                if ((suh[c >> 5] >> (c & 31)) & 1) != 0 {
+                    tmp_row[c] = -tmp_row[c];
+                }
+            }
+        }
+        if rot_in > 1 && rot_in <= k && k.is_multiple_of(rot_in) {
+            for c0 in (0..k).step_by(rot_in) {
+                hadamard_f32(&mut tmp_row[c0..c0 + rot_in], rot_in);
+            }
+        }
+        let n_blk = k / a8_block;
+        for blk in 0..n_blk {
+            let src = &tmp_row[blk * a8_block..(blk + 1) * a8_block];
+            let dst = &mut q8_out[blk * a8_block..(blk + 1) * a8_block];
+            let (sx, sa) = {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    if a8_block.is_multiple_of(16) && std::arch::is_aarch64_feature_detected!("dotprod") {
+                        // SAFETY: dotprod implies NEON; a8_block is a multiple of 16.
+                        unsafe { crate::neon_fitq2::quantize_block_neon_a8(src, dst) }
+                    } else {
+                        quantize_block_a8_scalar(src, dst)
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    quantize_block_a8_scalar(src, dst)
+                }
+            };
+            sx_out[blk] = sx;
+            sum_out[blk] = sa;
+        }
+    }
+
+    /// Reconstructs one row of FP32 activations from ToRc's `Groups32` slices.
+    pub fn unpack_q8g_row(vg: &[Groups32], k: usize, out_row: &mut [f32]) {
+        for (bi, blk) in vg.iter().enumerate() {
+            let base = bi * 256;
+            if base >= k {
+                break;
+            }
+            for sub in 0..8 {
+                let s0 = base + sub * 32;
+                if s0 >= k {
+                    break;
+                }
+                let d = blk.d[sub];
+                let take = (k - s0).min(32);
+                for j in 0..take {
+                    out_row[s0 + j] = d * blk.qs[sub * 32 + j] as f32;
+                }
+            }
+        }
+    }
+
+    pub fn pack_mm2x8(&mut self) {
+        let b = self.a8_block;
+        let k = self.k;
+        let m = self.m;
+        let n_blk = self.blocks_per_row;
+        let k8_per_blk = b / 8;
+        #[cfg(target_arch = "aarch64")]
+        if k8_per_blk.is_multiple_of(2) && std::arch::is_aarch64_feature_detected!("dotprod") {
+            // SAFETY: dotprod implies NEON and k8_per_blk is even.
+            unsafe {
+                crate::neon_fitq2::pack_mm2x8_neon(
+                    &self.q8_linear,
+                    &mut self.q8_mm2x8,
+                    m,
+                    k,
+                    b,
+                    n_blk,
+                    self.m_pairs,
+                );
+            }
+            return;
+        }
+        for mp in 0..self.m_pairs {
+            let dst_mp = &mut self.q8_mm2x8[mp * k * 2..(mp + 1) * k * 2];
+            Self::pack_mm2x8_pair(&self.q8_linear, dst_mp, mp, m, k, b, n_blk);
+        }
+    }
+
+    fn finish_row(&mut self, row_idx: usize, rot_in: usize, suh_bits: Option<&[u32]>) {
+        let k = self.k;
+        let b = self.a8_block;
+        let n_blk = self.blocks_per_row;
+        Self::finish_row_slice(
+            &mut self.tmp_row[..k],
+            &mut self.q8_linear[row_idx * k..(row_idx + 1) * k],
+            &mut self.sx[row_idx * n_blk..(row_idx + 1) * n_blk],
+            &mut self.sum_a[row_idx * n_blk..(row_idx + 1) * n_blk],
+            rot_in,
+            b,
+            suh_bits,
+        );
+    }
+
+    pub fn prepare_from_f32(
+        &mut self,
+        x: &[f32],
+        x_stride: usize,
+        m: usize,
+        k: usize,
+        rot_in: usize,
+        suh_bits: Option<&[u32]>,
+        build_mm2x8: bool,
+    ) {
+        self.prepare_space(m, k, rot_in, build_mm2x8);
+        for row_idx in 0..m {
+            self.tmp_row[..k].copy_from_slice(&x[row_idx * x_stride..row_idx * x_stride + k]);
+            self.finish_row(row_idx, rot_in, suh_bits);
+        }
+        if build_mm2x8 {
+            self.pack_mm2x8();
+        }
+    }
+
+    /// Reconstructs FP32 activations from ToRc's `Groups32` slices, then applies `suh`, `H_{rot_in}`, and A8 packing.
+    pub fn prepare_from_q8g(
+        &mut self,
+        g: &[Groups32],
+        nv: usize,
+        nb: usize,
+        k: usize,
+        rot_in: usize,
+        suh_bits: Option<&[u32]>,
+        build_mm2x8: bool,
+    ) {
+        debug_assert!(k <= nb * 256);
+        self.prepare_space(nv, k, rot_in, build_mm2x8);
+        for v in 0..nv {
+            Self::unpack_q8g_row(&g[v * nb..(v + 1) * nb], k, &mut self.tmp_row[..k]);
+            self.finish_row(v, rot_in, suh_bits);
+        }
+        if build_mm2x8 {
+            self.pack_mm2x8();
+        }
+    }
+
+    /// Packs already-quantized signed int8 activations (for exact integer MAC parity tests).
+    pub fn from_raw_int8(a_s8: &[i8], m: usize, k: usize, a8_block: usize) -> Self {
+        let n_blk = k / a8_block;
+        let mut out = Fitq2A8 {
+            m,
+            k,
+            a8_block,
+            blocks_per_row: n_blk,
+            m_pairs: m.div_ceil(2),
+            q8_linear: a_s8[..m * k].to_vec(),
+            q8_mm2x8: vec![0; m.div_ceil(2) * k * 2],
+            sx: vec![1.0; m * n_blk],
+            sum_a: vec![0; m * n_blk],
+            tmp_row: Vec::new(),
+        };
+        for row in 0..m {
+            for blk in 0..n_blk {
+                let s: i32 = a_s8[row * k + blk * a8_block..row * k + (blk + 1) * a8_block]
+                    .iter()
+                    .map(|&v| v as i32)
+                    .sum();
+                out.sum_a[row * n_blk + blk] = s;
+            }
+        }
+        out.pack_mm2x8();
+        out
+    }
+}
+
+/// Applies output Hadamard (`H_{rot_out}`), `svh`/`svh_zero` signs, and optional `24x3` DeltaNet reorder to rows `nt_begin..nt_end`.
+pub fn apply_output_epilogue(
+    view: &Fitq2View<'_>,
+    m_cnt: usize,
+    dst: &mut [f32],
+    y_stride: usize,
+    nt_begin: usize,
+    nt_end: usize,
+) {
+    let r0 = nt_begin * 16;
+    let r1 = nt_end * 16;
+    let rot_out = view.rot_out;
+    let has_rot = rot_out > 1 && (r1 - r0).is_multiple_of(rot_out);
+    let has_svh = view.svh_bits.is_some() || view.svh_zero.is_some();
+    if has_rot || has_svh {
+        for m in 0..m_cnt {
+            let row = &mut dst[m * y_stride..m * y_stride + view.rows_n];
+            if has_rot {
+                for g in (r0..r1).step_by(rot_out) {
+                    hadamard_f32(&mut row[g..g + rot_out], rot_out);
+                }
+            }
+            if has_svh {
+                for (r, v) in row[r0..r1].iter_mut().enumerate() {
+                    let idx = r0 + r;
+                    if read_bit_u32(view.svh_zero, idx) {
+                        *v = 0.0;
+                    } else if read_bit_u32(view.svh_bits, idx) {
+                        *v = -*v;
+                    }
+                }
+            }
+        }
+    }
+    if (view.flags & FITQ2_FLAG_REORDER_DELTANET_24X3) != 0 && view.rows_n.is_multiple_of(72) {
+        let block = view.rows_n / 72;
+        let mut scratch = vec![0.0f32; view.rows_n];
+        for m in 0..m_cnt {
+            let row = &mut dst[m * y_stride..m * y_stride + view.rows_n];
+            scratch.copy_from_slice(row);
+            for r in (r0..r1).step_by(block) {
+                let c_in = r / block;
+                let c_out = (c_in % 3) * 24 + (c_in / 3);
+                row[c_out * block..(c_out + 1) * block].copy_from_slice(&scratch[r..r + block]);
+            }
+        }
+    }
+}
+
+/// Exact integer `u8 * s8 -> s32` raw MAC oracle (all 16 codes).
+pub fn fitq2_raw_mac_scalar_s32(view: &Fitq2View<'_>, a8: &Fitq2A8, out_s32: &mut [i32]) {
+    let n = view.rows_n;
+    let k = view.cols_k;
+    let nt_total = n / 16;
+    let kt_total = k / 16;
+    let w_words = view.words_per_tile;
+    let tiles = view.tiles_u32();
+    let mut q256 = [0u8; 256];
+    out_s32[..a8.m * n].fill(0);
+    for nt in 0..nt_total {
+        for kt in 0..kt_total {
+            let tw = &tiles[(nt * kt_total + kt) * w_words..(nt * kt_total + kt + 1) * w_words];
+            decode_tile_u8(view.code_idx, tw, &mut q256);
+            for m in 0..a8.m {
+                let act = &a8.q8_linear[m * k + kt * 16..m * k + (kt + 1) * 16];
+                for f in 0..16 {
+                    let mut s = 0i32;
+                    for j in 0..16 {
+                        s += q256[16 * f + j] as i32 * act[j] as i32;
+                    }
+                    out_s32[m * n + nt * 16 + f] += s;
+                }
+            }
+        }
+    }
+}
+
+/// Portable scalar FITQ 2.0 matmul over tile range `nt_begin..nt_end` (writes unrotated or rotated+signed output).
+pub fn fitq2_matmul_range_scalar(
+    view: &Fitq2View<'_>,
+    a8: &Fitq2A8,
+    dst: &mut [f32],
+    y_stride: usize,
+    nt_begin: usize,
+    nt_end: usize,
+) {
+    let k = view.cols_k;
+    let kt_total = k / 16;
+    let tiles_per_blk = a8.a8_block / 16;
+    let n_blk = a8.blocks_per_row;
+    let w_words = view.words_per_tile;
+    let c2 = view.centre_x2;
+    let half_unit = 0.5f32 * view.unit;
+    let tiles = view.tiles_u32();
+    let mut q256 = [0u8; 256];
+
+    for nt in nt_begin..nt_end {
+        for m in 0..a8.m {
+            let mut facc = [0.0f32; 16];
+            for kb in 0..n_blk {
+                let mut raw = [0i32; 16];
+                let kt_base = kb * tiles_per_blk;
+                for sub in 0..tiles_per_blk {
+                    let kt = kt_base + sub;
+                    let tw = &tiles[(nt * kt_total + kt) * w_words..(nt * kt_total + kt + 1) * w_words];
+                    decode_tile_u8(view.code_idx, tw, &mut q256);
+                    let act = &a8.q8_linear[m * k + kt * 16..m * k + (kt + 1) * 16];
+                    for f in 0..16 {
+                        let mut s = 0i32;
+                        for j in 0..16 {
+                            s += q256[16 * f + j] as i32 * act[j] as i32;
+                        }
+                        raw[f] += s;
+                    }
+                }
+                let sa = a8.sum_a[m * n_blk + kb];
+                let sx = a8.sx[m * n_blk + kb];
+                for f in 0..16 {
+                    facc[f] = ((2 * raw[f] - c2 * sa) as f32).mul_add(sx, facc[f]);
+                }
+            }
+            let out_row = &mut dst[m * y_stride + nt * 16..m * y_stride + (nt + 1) * 16];
+            for f in 0..16 {
+                out_row[f] = facc[f] * (half_unit * view.srow_f32[nt * 16 + f]);
+            }
+        }
+    }
+    apply_output_epilogue(view, a8.m, dst, y_stride, nt_begin, nt_end);
+}
+
+/// Runtime-dispatched FITQ 2.0 matmul over tile range `nt_begin..nt_end` (`rot_out / 16` aligned!).
+pub fn fitq2_matmul_range(
+    view: &Fitq2View<'_>,
+    a8: &Fitq2A8,
+    dst: &mut [f32],
+    y_stride: usize,
+    nt_begin: usize,
+    nt_end: usize,
+) {
+    if nt_begin >= nt_end || a8.m == 0 {
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("i8mm") && std::arch::is_aarch64_feature_detected!("dotprod") {
+            // SAFETY: i8mm and dotprod were just detected.
+            unsafe {
+                crate::neon_fitq2::fitq2_i8mm_range(view, a8, dst, y_stride, nt_begin, nt_end);
+            }
+            return;
+        }
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            // SAFETY: dotprod was just detected.
+            unsafe {
+                crate::neon_fitq2::fitq2_dotprod_range(view, a8, dst, y_stride, nt_begin, nt_end);
+            }
+            return;
+        }
+    }
+    fitq2_matmul_range_scalar(view, a8, dst, y_stride, nt_begin, nt_end);
+}
+
+/// End-to-end FP32 matrix multiply `y[M, N] = x[M, K] * W^T` over a validated `Fitq2View`.
+pub fn fitq2_matmul_f32(view: &Fitq2View<'_>, x: &[f32], x_stride: usize, m: usize, dst: &mut [f32], y_stride: usize) {
+    let mut a8 = Fitq2A8::default();
+    a8.prepare_from_f32(x, x_stride, m, view.cols_k, view.rot_in, view.suh_bits, m >= 2);
+    fitq2_matmul_range(view, &a8, dst, y_stride, 0, view.rows_n / 16);
+}
+
+/// Dequantizes one `128`-row output group (`rows [group128*128 .. +128]`) into unrotated row-major FP32 `[128, K]`.
+pub fn fitq2_dequant_group128_f32(view: &Fitq2View<'_>, group128: usize, dst_128xk: &mut [f32]) -> bool {
+    if !view.rows_n.is_multiple_of(128) || group128 >= view.rows_n / 128 {
+        return false;
+    }
+    if view.rot_out > 128 || !128usize.is_multiple_of(view.rot_out.max(1)) {
+        return false;
+    }
+    let k = view.cols_k;
+    if dst_128xk.len() < 128 * k {
+        return false;
+    }
+    let kt_total = k / 16;
+    let w_words = view.words_per_tile;
+    let r_base = group128 * 128;
+    let nt_base = group128 * 8;
+    let centre = 0.5f32 * view.centre_x2 as f32;
+    let unit = view.unit;
+    let tiles = view.tiles_u32();
+    let mut q256 = [0u8; 256];
+    let tmp = &mut dst_128xk[..128 * k];
+
+    for ntl in 0..8 {
+        let nt = nt_base + ntl;
+        for kt in 0..kt_total {
+            let tw = &tiles[(nt * kt_total + kt) * w_words..(nt * kt_total + kt + 1) * w_words];
+            decode_tile_u8(view.code_idx, tw, &mut q256);
+            for f in 0..16 {
+                let rl = ntl * 16 + f;
+                let r = r_base + rl;
+                let row_scale = unit * view.srow_f32[r];
+                let row_dst = &mut tmp[rl * k + kt * 16..rl * k + (kt + 1) * 16];
+                for j in 0..16 {
+                    row_dst[j] = (q256[16 * f + j] as f32 - centre) * row_scale;
+                }
+            }
+        }
+    }
+
+    if view.rot_in > 1 || view.suh_bits.is_some() {
+        for rl in 0..128 {
+            let row = &mut tmp[rl * k..(rl + 1) * k];
+            if view.rot_in > 1 {
+                for c0 in (0..k).step_by(view.rot_in) {
+                    hadamard_f32(&mut row[c0..c0 + view.rot_in], view.rot_in);
+                }
+            }
+            if view.suh_bits.is_some() {
+                for (c, v) in row.iter_mut().enumerate() {
+                    if read_bit_u32(view.suh_bits, c) {
+                        *v = -*v;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut col = [0.0f32; 128];
+    for c in 0..k {
+        for rl in 0..128 {
+            col[rl] = tmp[rl * k + c];
+        }
+        if view.rot_out > 1 {
+            for r0 in (0..128).step_by(view.rot_out) {
+                hadamard_f32(&mut col[r0..r0 + view.rot_out], view.rot_out);
+            }
+        }
+        for rl in 0..128 {
+            let r = r_base + rl;
+            let mut v = col[rl];
+            if read_bit_u32(view.svh_zero, r) {
+                v = 0.0;
+            } else if read_bit_u32(view.svh_bits, r) {
+                v = -v;
+            }
+            tmp[rl * k + c] = v;
+        }
+    }
+    true
+}
+
+/// Reference double-precision dequantizer (`[rows_n, cols_k]` unrotated).
+pub fn fitq2_dequantize_f64(view: &Fitq2View<'_>, out_w_nk: &mut [f64]) {
+    let n = view.rows_n;
+    let k = view.cols_k;
+    let nt_total = n / 16;
+    let kt_total = k / 16;
+    let w_words = view.words_per_tile;
+    let centre = 0.5f64 * view.centre_x2 as f64;
+    let unit = view.unit as f64;
+    let tiles = view.tiles_u32();
+    let mut q256 = [0u8; 256];
+
+    for nt in 0..nt_total {
+        for kt in 0..kt_total {
+            let tw = &tiles[(nt * kt_total + kt) * w_words..(nt * kt_total + kt + 1) * w_words];
+            decode_tile_u8(view.code_idx, tw, &mut q256);
+            for f in 0..16 {
+                let r = nt * 16 + f;
+                let row_scale = unit * view.srow_f32[r] as f64;
+                for j in 0..16 {
+                    out_w_nk[r * k + kt * 16 + j] = (q256[16 * f + j] as f64 - centre) * row_scale;
+                }
+            }
+        }
+    }
+    if view.rot_in > 1 || view.suh_bits.is_some() {
+        for r in 0..n {
+            let row = &mut out_w_nk[r * k..(r + 1) * k];
+            if view.rot_in > 1 {
+                for c0 in (0..k).step_by(view.rot_in) {
+                    hadamard_f64_inplace(&mut row[c0..c0 + view.rot_in], view.rot_in);
+                }
+            }
+            if view.suh_bits.is_some() {
+                for (c, v) in row.iter_mut().enumerate() {
+                    if read_bit_u32(view.suh_bits, c) {
+                        *v = -*v;
+                    }
+                }
+            }
+        }
+    }
+    if view.rot_out > 1 || view.svh_bits.is_some() || view.svh_zero.is_some() {
+        let mut col = vec![0.0f64; n];
+        for c in 0..k {
+            for r in 0..n {
+                col[r] = out_w_nk[r * k + c];
+            }
+            if view.rot_out > 1 {
+                for r0 in (0..n).step_by(view.rot_out) {
+                    hadamard_f64_inplace(&mut col[r0..r0 + view.rot_out], view.rot_out);
+                }
+            }
+            for r in 0..n {
+                let mut v = col[r];
+                if read_bit_u32(view.svh_zero, r) {
+                    v = 0.0;
+                } else if read_bit_u32(view.svh_bits, r) {
+                    v = -v;
+                }
+                out_w_nk[r * k + c] = v;
+            }
+        }
+    }
+}
+
+/// Builds a synthetic 64-byte-aligned `FTQ2` slab (used by unit tests in `torc-kernels` and `torc-format`).
+pub fn build_test_slab(
+    code_id: i32,
+    rows_n: usize,
+    cols_k: usize,
+    rot_in: u16,
+    rot_out: u16,
+    seed: u64,
+    with_dead_row: bool,
+) -> Vec<u8> {
+    let idx = code_index(code_id).expect("valid code_id");
+    let meta = CODE_TABLE[idx];
+    let suh_words = cols_k.div_ceil(32);
+    let svh_words = rows_n.div_ceil(32);
+    let off_suh = 64;
+    let off_svh = off_suh + suh_words * 4;
+    let off_zero = if with_dead_row { off_svh + svh_words * 4 } else { 0 };
+    let off_srow = if with_dead_row { off_zero + svh_words * 4 } else { off_svh + svh_words * 4 };
+    let off_tiles = (off_srow + rows_n * 4).div_ceil(64) * 64;
+    let tile_words = (rows_n / 16) * (cols_k / 16) * meta.words_u32 as usize;
+    let total = off_tiles + tile_words * 4;
+    let mut buf = vec![0u8; total.div_ceil(64) * 64];
+
+    buf[0..4].copy_from_slice(&FITQ2_MAGIC.to_le_bytes());
+    buf[4..6].copy_from_slice(&FITQ2_VERSION.to_le_bytes());
+    buf[6..8].copy_from_slice(&FITQ2_SWIZZLE_ORYON_NT_KT_V1.to_le_bytes());
+    buf[8..12].copy_from_slice(&code_id.to_le_bytes());
+    buf[12..16].copy_from_slice(&(rows_n as u32).to_le_bytes());
+    buf[16..20].copy_from_slice(&(cols_k as u32).to_le_bytes());
+    buf[20..22].copy_from_slice(&meta.words_u32.to_le_bytes());
+    buf[22..24].copy_from_slice(&meta.centre_x2.to_le_bytes());
+    buf[24..28].copy_from_slice(&meta.unit_bits.to_le_bytes());
+    buf[28..30].copy_from_slice(&rot_in.to_le_bytes());
+    buf[30..32].copy_from_slice(&rot_out.to_le_bytes());
+    buf[32..36].copy_from_slice(&(off_suh as u32).to_le_bytes());
+    buf[36..40].copy_from_slice(&(off_svh as u32).to_le_bytes());
+    buf[40..44].copy_from_slice(&(off_zero as u32).to_le_bytes());
+    buf[44..48].copy_from_slice(&(off_srow as u32).to_le_bytes());
+    buf[48..52].copy_from_slice(&(off_tiles as u32).to_le_bytes());
+    buf[52..56].copy_from_slice(&(total as u32).to_le_bytes());
+
+    let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut next = || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
+    };
+    for i in 0..suh_words {
+        buf[off_suh + 4 * i..off_suh + 4 * i + 4].copy_from_slice(&(next() as u32).to_le_bytes());
+    }
+    for i in 0..svh_words {
+        buf[off_svh + 4 * i..off_svh + 4 * i + 4].copy_from_slice(&(next() as u32).to_le_bytes());
+    }
+    if with_dead_row {
+        buf[off_zero..off_zero + 4].copy_from_slice(&(1u32 << 3).to_le_bytes());
+    }
+    for i in 0..rows_n {
+        let f = 0.02 + ((next() % 1000) as f32) * 0.0001;
+        buf[off_srow + 4 * i..off_srow + 4 * i + 4].copy_from_slice(&f.to_le_bytes());
+    }
+    for i in 0..tile_words {
+        let w = if code_id == CODE_PLAIN8 {
+            // keep plain8 bytes inside [0..255] u8
+            next() as u32
+        } else {
+            next() as u32
+        };
+        buf[off_tiles + 4 * i..off_tiles + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cosine(a: &[f32], b: &[f32]) -> f64 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            dot += x as f64 * y as f64;
+            na += x as f64 * x as f64;
+            nb += y as f64 * y as f64;
+        }
+        dot / (na.sqrt() * nb.sqrt()).max(1e-30)
+    }
+
+    #[test]
+    fn all_16_codes_raw_mac_and_fp64_parity() {
+        let (n, k) = (128usize, 256usize);
+        for (ci, meta) in CODE_TABLE.iter().enumerate() {
+            let slab = build_test_slab(meta.code_id, n, k, 128, 128, 0x1234 + ci as u64 * 77, true);
+            let view = Fitq2View::parse(&slab).expect("valid slab");
+            let mut w_f64 = vec![0.0f64; n * k];
+            fitq2_dequantize_f64(&view, &mut w_f64);
+
+            // Check dequant_group128_f32 matches f64 oracle
+            let mut g0 = vec![0.0f32; 128 * k];
+            assert!(fitq2_dequant_group128_f32(&view, 0, &mut g0));
+            let max_dg = g0
+                .iter()
+                .zip(w_f64.iter())
+                .map(|(&a, &b)| (a as f64 - b).abs())
+                .fold(0.0f64, f64::max);
+            assert!(max_dg < 1e-4, "{}: group128 dequant diff {max_dg}", meta.name);
+
+            for m in [1usize, 2, 3, 4, 5, 8, 9, 17, 33, 65, 130] {
+                // 1. Exact 0-error integer MAC parity
+                let a_s8: Vec<i8> = (0..m * k).map(|i| (((i * 37 + ci * 13 + 7) % 251) as i32 - 125) as i8).collect();
+                let a8_raw = Fitq2A8::from_raw_int8(&a_s8, m, k, 128);
+                let mut ref_s32 = vec![0i32; m * n];
+                fitq2_raw_mac_scalar_s32(&view, &a8_raw, &mut ref_s32);
+
+                #[cfg(target_arch = "aarch64")]
+                {
+                    if std::arch::is_aarch64_feature_detected!("dotprod") {
+                        let mut got = vec![0i32; m * n];
+                        unsafe { crate::neon_fitq2::fitq2_raw_mac_dotprod_s32(&view, &a8_raw, &mut got) };
+                        assert_eq!(got, ref_s32, "{}: dotprod raw MAC mismatch m={m}", meta.name);
+                    }
+                    if std::arch::is_aarch64_feature_detected!("i8mm")
+                        && std::arch::is_aarch64_feature_detected!("dotprod")
+                    {
+                        let mut got = vec![0i32; m * n];
+                        unsafe { crate::neon_fitq2::fitq2_raw_mac_i8mm_s32(&view, &a8_raw, &mut got) };
+                        assert_eq!(got, ref_s32, "{}: i8mm raw MAC mismatch m={m}", meta.name);
+                    }
+                }
+
+                // 2. End-to-end FP32 vs FP64 reference (Hadamard-128 in/out + suh/svh/svh_zero)
+                let x: Vec<f32> = (0..m * k)
+                    .map(|i| (((i * 53 + ci * 19) % 1009) as f32 / 504.0) - 1.0)
+                    .collect();
+                let mut y_ref = vec![0.0f32; m * n];
+                for mi in 0..m {
+                    for r in 0..n {
+                        let mut acc = 0.0f64;
+                        for c in 0..k {
+                            acc += w_f64[r * k + c] * x[mi * k + c] as f64;
+                        }
+                        y_ref[mi * n + r] = acc as f32;
+                    }
+                }
+                // Dead row bit 3 must be exactly 0.0
+                for mi in 0..m {
+                    assert_eq!(y_ref[mi * n + 3], 0.0);
+                }
+
+                let mut a8 = Fitq2A8::default();
+                a8.prepare_from_f32(&x, k, m, k, view.rot_in, view.suh_bits, m >= 2);
+                let mut y_sc = vec![0.0f32; m * n];
+                fitq2_matmul_range_scalar(&view, &a8, &mut y_sc, n, 0, n / 16);
+                let mut y_rt = vec![0.0f32; m * n];
+                fitq2_matmul_range(&view, &a8, &mut y_rt, n, 0, n / 16);
+
+                let cs = cosine(&y_sc, &y_ref);
+                let cr = cosine(&y_rt, &y_ref);
+                assert!(cs > 0.9995, "{}: scalar cosine {cs} m={m}", meta.name);
+                assert!(cr > 0.9995, "{}: runtime cosine {cr} m={m}", meta.name);
+                let max_sr = y_sc.iter().zip(y_rt.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(max_sr < 1e-4, "{}: scalar vs runtime diff {max_sr} m={m}", meta.name);
+
+                // 3. Non-contiguous y_stride check on m = 1, 4, 8, 17
+                if matches!(m, 1 | 4 | 8 | 17) {
+                    let ys = n + 32;
+                    let mut y_str = vec![-999.0f32; m * ys];
+                    fitq2_matmul_range(&view, &a8, &mut y_str, ys, 0, n / 16);
+                    for mi in 0..m {
+                        assert_eq!(&y_str[mi * ys..mi * ys + n], &y_rt[mi * n..(mi + 1) * n], "{}: y_stride mismatch m={m}", meta.name);
+                        assert!(y_str[mi * ys + n..mi * ys + ys].iter().all(|&v| v == -999.0), "{}: y_stride clobbered guard band m={m}", meta.name);
+                    }
+                }
+            }
+        }
+    }
+}

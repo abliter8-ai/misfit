@@ -198,25 +198,31 @@ fn parts_of(path: &str) -> Vec<String> {
 /// pieces, each with its own byte range. Rows are contiguous and every cut lands on whole quantization blocks.
 /// The fused name gives the order: qkv then gate, beta then alpha, down then inject.
 fn split_fused(tensors: Vec<GgufTensor>, meta: &Meta) -> Result<Vec<GgufTensor>> {
-    if meta.str("general.architecture") != Some("qwen4exp") {
+    if !matches!(meta.str("general.architecture"), Some("qwen4exp" | "qwen35")) {
         return Ok(tensors);
     }
     // the metadata is only needed for a file that actually writes the fused names
-    if !tensors.iter().any(|t| {
-        t.name.ends_with("attn_qkv_gate.weight")
-            || t.name.ends_with("ssm_beta_alpha.weight")
-            || t.name.ends_with("down_inject.weight")
-    }) {
+    let has_qkv = tensors.iter().any(|t| t.name.ends_with("attn_qkv_gate.weight"));
+    let has_ba = tensors.iter().any(|t| t.name.ends_with("ssm_beta_alpha.weight"));
+    let has_hc = tensors.iter().any(|t| t.name.ends_with("down_inject.weight"));
+    if !has_qkv && !has_ba && !has_hc {
         return Ok(tensors);
     }
-    let inner =
-        meta.arch_u32("ssm.inner_size").ok_or_else(|| crate::Error("qwen4exp: ssm.inner_size missing".into()))? as u64;
-    let (rank, count) = (
-        meta.arch_u32("hyper_connection.low_rank")
-            .ok_or_else(|| crate::Error("qwen4exp: hyper_connection.low_rank missing".into()))? as u64,
-        meta.arch_u32("hyper_connection.count")
-            .ok_or_else(|| crate::Error("qwen4exp: hyper_connection.count missing".into()))? as u64,
-    );
+    let inner = if has_qkv {
+        meta.arch_u32("ssm.inner_size").ok_or_else(|| crate::Error("ssm.inner_size missing".into()))? as u64
+    } else {
+        0
+    };
+    let (rank, count) = if has_hc {
+        (
+            meta.arch_u32("hyper_connection.low_rank")
+                .ok_or_else(|| crate::Error("hyper_connection.low_rank missing".into()))? as u64,
+            meta.arch_u32("hyper_connection.count")
+                .ok_or_else(|| crate::Error("hyper_connection.count missing".into()))? as u64,
+        )
+    } else {
+        (0, 0)
+    };
     let cut = |t: &GgufTensor| -> Option<(&'static str, &'static str, u64)> {
         let stem = t.name.strip_prefix("blk.").and_then(|s| s.split_once('.')).map(|(_, r)| r)?;
         match stem {

@@ -125,8 +125,9 @@ pub fn check_against(path: &str, gguf: &str) -> Result<CheckReport> {
         if t.origin.file != gt.file || t.origin.offset != gt.offset {
             return err(format!("tensor {}: its origin is not the GGUF tensor's place", t.name));
         }
+        let src_bytes = if t.ty == TY_FITQ2 { t.bytes } else { gt.bytes };
         let sm =
-            SourceMatrix { origin: t.origin, ty: t.ty, src_bytes: gt.bytes, src_cols: gt.dims[0], dst_cols: t.dims[0] };
+            SourceMatrix { origin: t.origin, ty: t.ty, src_bytes, src_cols: gt.dims[0], dst_cols: t.dims[0] };
         for (at, n) in chunks(t) {
             ours.resize(n as usize, 0);
             fetch(&mut f, m.resident.offset + t.offset + at, &mut ours)?;
@@ -146,6 +147,29 @@ pub fn check_against(path: &str, gguf: &str) -> Result<CheckReport> {
             fetch(&mut f, m.expert_region.offset + x.pack_at(e), &mut pack)?;
             for pc in x.pack.pieces() {
                 let Some(gt) = g.tensor(&pc.name) else { return err(format!("{}: not in the GGUF", pc.name)) };
+                if pc.ty == TY_FITQ2 {
+                    let sf = &mut srcs[pc.origin.file as usize];
+                    let len = if let Some((_, offs)) = crate::convert::probe_ftqg(sf, gt.offset, gt.bytes)? {
+                        let eo = offs[e as usize] as u64;
+                        let slen = (offs[e as usize + 1] - offs[e as usize]) as usize;
+                        want.clear();
+                        want.resize(pc.bytes as usize, 0);
+                        fetch(sf, gt.offset + eo, &mut want[..slen])?;
+                        slen
+                    } else if let Some((_, _, ab)) = crate::convert::probe_ftq2(sf, gt.offset, gt.bytes)? {
+                        want.clear();
+                        want.resize(pc.bytes as usize, 0);
+                        let take = (ab as usize).min(pc.bytes as usize);
+                        fetch(sf, gt.offset, &mut want[..take])?;
+                        take
+                    } else {
+                        return err(format!("{}: expected FTQ2 or FTQG source", pc.name));
+                    };
+                    if pc.of(&pack)[..len] != want[..len] {
+                        return err(format!("layer {} expert {e}: {} differs from its FITQ2 source", x.layer, pc.name));
+                    }
+                    continue;
+                }
                 // one expert's source matrix: half the rows of a fused tensor
                 let fused = pc.origin.changes & (FUSED_FIRST_HALF | FUSED_SECOND_HALF) != 0;
                 let src_rows = if fused { gt.dims[1] / 2 } else { gt.dims[1] };

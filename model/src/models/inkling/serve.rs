@@ -164,6 +164,12 @@ impl Serve for Engine {
         }
         let max = c.max.min(self.ctx - ids.len());
         let tp = std::time::Instant::now();
+        let prof_on = crate::switches::get("TORC_PROF").is_some_and(|v| v != "0");
+        let ink0: [u64; 9] = std::array::from_fn(|i| super::inkling::PROF[i].load(std::sync::atomic::Ordering::Relaxed));
+        let run0: [u64; 6] = std::array::from_fn(|i| crate::moe::RUN_NS[i].load(std::sync::atomic::Ordering::Relaxed));
+        let attn0: Vec<u64> = crate::attn::ATTN_NS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        let npu0 = crate::npu::stats();
+        let npu_busy0 = crate::npu::busy_s().unwrap_or(0.0);
         // the longest prefix already read, kept one token short so the last prompt token runs for its logits
         let keep = self.seen.iter().zip(&ids).take_while(|(a, b)| a == b).count().min(ids.len() - 1);
         let mut last = vec![0.0f32; self.nv];
@@ -200,6 +206,43 @@ impl Serve for Engine {
         let keep = if recovered { 0 } else { keep };
         let read = ids.len() - keep;
         let prompt_s = tp.elapsed().as_secs_f64();
+        if prof_on && read > 0 {
+            let r = read as f64;
+            let ink_s: Vec<String> = super::inkling::PHASES
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let d = super::inkling::PROF[i].load(std::sync::atomic::Ordering::Relaxed).saturating_sub(ink0[i]);
+                    format!("{name}={:.2}s({:.2}ms/tok)", d as f64 / 1e9, d as f64 / 1e6 / r)
+                })
+                .collect();
+            let run_s: Vec<String> = crate::moe::RUN_PHASES
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let d = crate::moe::RUN_NS[i].load(std::sync::atomic::Ordering::Relaxed).saturating_sub(run0[i]);
+                    format!("{name}={:.2}s", d as f64 / 1e9)
+                })
+                .collect();
+            let attn_s: Vec<String> = crate::attn::ATTN_PHASES
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let d = crate::attn::ATTN_NS[i].load(std::sync::atomic::Ordering::Relaxed).saturating_sub(attn0[i]);
+                    format!("{name}={:.2}s", d as f64 / 1e9)
+                })
+                .collect();
+            let npu1 = crate::npu::stats();
+            let npu_busy1 = crate::npu::busy_s().unwrap_or(0.0);
+            let npu_dt = match (npu0, npu1) {
+                (Some((s0, c0)), Some((s1, c1))) => format!("npu_calls={} npu_wait={:.2}s npu_busy={:.2}s", c1 - c0, s1 - s0, npu_busy1 - npu_busy0),
+                _ => "npu=off".to_string(),
+            };
+            eprintln!("torc-prof ink prompt read={read} wall={prompt_s:.2}s {npu_dt}");
+            eprintln!("torc-prof ink phases: {}", ink_s.join(" | "));
+            eprintln!("torc-prof ink moe_run: {}", run_s.join(" | "));
+            eprintln!("torc-prof ink attn: {}", attn_s.join(" | "));
+        }
         self.seen = ids.clone();
         if self.marks.len() == MARKS {
             self.marks.remove(0);
@@ -261,6 +304,7 @@ impl Serve for Engine {
         self.kept = keep;
         self.timed = (read, prompt_s, prompt_s, n_out, tg.elapsed().as_secs_f64());
         self.replies += 1;
+        crate::npu::usage_flush(&self.m.w, self.m.h.n_layer as u32, self.m.h.n_expert as u32);
         reader.finish(emit);
         let calls: Vec<Call> = reader
             .calls
@@ -300,6 +344,7 @@ impl Serve for Engine {
 /// the name it is served under (the file's own when None).
 pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
     let t0 = std::time::Instant::now();
+    crate::npu::own_usage(true);
     let m = Ink::load(path, ctx as u32).unwrap_or_else(|e| {
         eprintln!("{path}: {}", e.0);
         std::process::exit(1)

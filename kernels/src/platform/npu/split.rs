@@ -73,8 +73,8 @@ pub type ParFor = fn(usize, &(dyn Fn(usize) + Sync));
 const PIECE: usize = 256 << 10;
 pub(super) const PAR_MIN: usize = 1 << 20;
 
-/// The nodes a graph may hold (per group: an input, its products, and four for a feed-forward).
-const GRAPH: usize = 400;
+/// The nodes a graph may hold (up to 64 SITU FFN groups at 15 nodes each, plus headroom).
+const GRAPH: usize = 1280;
 
 /// Whether TORC_NPU asks for the NPU (> 0).
 pub fn configure() -> bool {
