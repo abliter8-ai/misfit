@@ -1029,6 +1029,13 @@ unsafe fn native_multi(
         kernels::bf16_matmul_q8k(wr, row_bytes, rows, x.k, nv, ys, y_stride);
         return true;
     }
+    // F32 (e.g. Inkling-2 auxiliary projections): kernels::f32_matmul_q8k, the same bits on every CPU
+    if ty == 0 {
+        // SAFETY: as below
+        let ys = unsafe { std::slice::from_raw_parts_mut(y, (nv - 1) * y_stride + rows) };
+        kernels::f32_matmul_q8k(wr, row_bytes, rows, x.k, nv, ys, y_stride);
+        return true;
+    }
     if matches!(ty, 10 | 16 | 17 | 18 | 22 | 29 | 42) {
         // SAFETY: y[v * y_stride + r] is writable for v < nv and r < rows (this function's contract), so the slice
         // up to the last of them is

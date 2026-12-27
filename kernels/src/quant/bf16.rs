@@ -139,6 +139,83 @@ fn widened(
     }
 }
 
+/// The bytes of 256 F32 weights (one Q8_K block of columns).
+pub const F32_BLOCK: usize = 1024;
+
+/// One row of F32 weights (nb blocks of F32_BLOCK bytes) against one vector's nb Q8_K blocks.
+#[inline]
+pub fn f32_dot_q8k(w: &[u8], x: &[BlockQ8K]) -> f32 {
+    let mut acc = 0f32;
+    for (b, xb) in x.iter().enumerate() {
+        let wb = &w[b * F32_BLOCK..(b + 1) * F32_BLOCK];
+        let mut l = [0f32; 8];
+        for j in (0..256).step_by(8) {
+            for (k, lk) in l.iter_mut().enumerate() {
+                let i = j + k;
+                let wv = f32::from_le_bytes([wb[4 * i], wb[4 * i + 1], wb[4 * i + 2], wb[4 * i + 3]]);
+                *lk += wv * xb.qs[i] as f32;
+            }
+        }
+        let s = ((l[0] + l[4]) + (l[1] + l[5])) + ((l[2] + l[6]) + (l[3] + l[7]));
+        acc += xb.d * s;
+    }
+    acc
+}
+
+/// Rows of F32 weights against nv vectors (x is nv x nb blocks); vector v's outputs go to y[v * y_stride + r].
+/// Uses the same 8-lane accumulation order as bf16_matmul_q8k so nv=1 and nv>1 produce identical bits.
+pub fn f32_matmul_q8k(
+    w: &[u8],
+    row_bytes: usize,
+    rows: usize,
+    x: &[BlockQ8K],
+    nv: usize,
+    y: &mut [f32],
+    y_stride: usize,
+) {
+    let nb = x.len() / nv.max(1);
+    let cols = nb * 256;
+    assert!(nv >= 1 && x.len() == nv * nb && row_bytes >= nb * F32_BLOCK && w.len() >= rows * row_bytes);
+    assert!(y.len() > (nv - 1) * y_stride + rows - 1);
+    if nv == 1 {
+        for (r, yr) in y.iter_mut().take(rows).enumerate() {
+            *yr = f32_dot_q8k(&w[r * row_bytes..r * row_bytes + nb * F32_BLOCK], x);
+        }
+        return;
+    }
+    WIDE.with(|cell| {
+        let mut bufs = cell.borrow_mut();
+        let (wf, xf, d) = &mut *bufs;
+        at_least(wf, rows * cols);
+        at_least(xf, VB.min(nv) * cols);
+        at_least(d, VB.min(nv) * nb);
+        let wf = &mut wf[..rows * cols];
+        for (r, row) in wf.chunks_exact_mut(cols).enumerate() {
+            let wr = &w[r * row_bytes..r * row_bytes + nb * F32_BLOCK];
+            for (f, c) in row.iter_mut().zip(wr.chunks_exact(4)) {
+                *f = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+        }
+        for v0 in (0..nv).step_by(VB) {
+            let n = VB.min(nv - v0);
+            for j in 0..n {
+                for b in 0..nb {
+                    let xb = &x[(v0 + j) * nb + b];
+                    d[j * nb + b] = xb.d;
+                    for (f, &q) in xf[j * cols + b * 256..j * cols + (b + 1) * 256].iter_mut().zip(&xb.qs) {
+                        *f = q as f32;
+                    }
+                }
+            }
+            for (r, row) in wf.chunks_exact(cols).enumerate() {
+                for j in 0..n {
+                    y[(v0 + j) * y_stride + r] = f32_dot(row, &xf[j * cols..(j + 1) * cols], &d[j * nb..(j + 1) * nb]);
+                }
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,6 +229,47 @@ mod tests {
         }
         b.d = 0.0123 + seed as f32 * 1e-4;
         b
+    }
+
+    /// Within f32 rounding of an f64 reference, and one vector at a time gives the same bits as several at once.
+    #[test]
+    fn f32_rows_match_f64_and_vector_counts() {
+        let (rows, nb, nv) = (5usize, 3usize, 4usize);
+        let mut w = vec![0u8; rows * nb * F32_BLOCK];
+        let mut s = 13u32;
+        for c in w.chunks_exact_mut(4) {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let v = ((s >> 8) as f32 / 16_777_216.0 - 0.5) * 0.2;
+            c.copy_from_slice(&v.to_le_bytes());
+        }
+        let x: Vec<BlockQ8K> = (0..nv * nb).map(|i| block(i as u32 + 1)).collect();
+        let mut y = vec![0f32; nv * rows];
+        f32_matmul_q8k(&w, nb * F32_BLOCK, rows, &x, nv, &mut y, rows);
+        for v in 0..nv {
+            let mut y1 = vec![0f32; rows];
+            f32_matmul_q8k(&w, nb * F32_BLOCK, rows, &x[v * nb..(v + 1) * nb], 1, &mut y1, rows);
+            for r in 0..rows {
+                assert_eq!(y1[r].to_bits(), y[v * rows + r].to_bits());
+                let one = f32_dot_q8k(&w[r * nb * F32_BLOCK..(r + 1) * nb * F32_BLOCK], &x[v * nb..(v + 1) * nb]);
+                assert_eq!(one.to_bits(), y[v * rows + r].to_bits());
+                let mut want = 0f64;
+                for b in 0..nb {
+                    let mut sb = 0f64;
+                    for i in 0..256 {
+                        let o = (r * nb + b) * F32_BLOCK + 4 * i;
+                        let wv = f32::from_le_bytes([w[o], w[o + 1], w[o + 2], w[o + 3]]);
+                        sb += wv as f64 * x[v * nb + b].qs[i] as f64;
+                    }
+                    want += sb * x[v * nb + b].d as f64;
+                }
+                assert!(
+                    (y[v * rows + r] as f64 - want).abs() <= 1e-5 * want.abs().max(1.0),
+                    "{} v {}",
+                    y[v * rows + r],
+                    want
+                );
+            }
+        }
     }
 
     /// Within f32 rounding of an f64 reference, and one vector at a time gives the same bits as several at once.

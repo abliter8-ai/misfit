@@ -264,11 +264,12 @@ pub fn set_dsp_path() {
     let Ok(dir) = crate::switches::get("TORC_NPU_DIR").map_or_else(default_dir, Ok) else {
         return;
     };
+    let adsp = if cfg!(target_os = "linux") { format!("{dir};/usr/lib/dsp/cdsp") } else { dir };
     // SAFETY: called before the program starts a thread (open_dev's call finds it set and does nothing)
-    unsafe { std::env::set_var("ADSP_LIBRARY_PATH", &dir) };
+    unsafe { std::env::set_var("ADSP_LIBRARY_PATH", &adsp) };
     // Windows: the C runtime keeps its own copy of the environment, which getenv reads
     #[cfg(windows)]
-    if let Ok(v) = CString::new(dir) {
+    if let Ok(v) = CString::new(adsp) {
         let n = CString::new("ADSP_LIBRARY_PATH").unwrap();
         // SAFETY: two valid C strings, which the C runtime copies
         unsafe { _putenv_s(n.as_ptr(), v.as_ptr()) };
