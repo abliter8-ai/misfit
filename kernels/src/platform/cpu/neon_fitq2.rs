@@ -179,10 +179,55 @@ pub unsafe fn quantize_block_neon_a8(x_rot: &[f32], out_q8: &mut [i8]) -> (f32, 
     }
 }
 
-/// Packs linear `[m, k]` int8 activations into 2x8 USMMLA micro-tiles `[m_pairs, n_blk, b/8, 16]` via NEON zip.
+/// Packs one `kb` block of linear `[m, k]` int8 activations into contiguous 2x8 USMMLA micro-tiles
+/// `[n_blk, m_pairs, b/8, 16]` via NEON zip.
 ///
 /// # Safety
-/// Caller guarantees NEON/`dotprod`, `b % 16 == 0`, and slice dimensions match `m * k` / `m_pairs * k * 2`.
+/// Caller guarantees NEON/`dotprod`, `b % 16 == 0`, and slice dimensions match `m * k` / `m_pairs * b * 2`.
+#[target_feature(enable = "dotprod")]
+pub unsafe fn pack_mm2x8_block_neon(
+    q8_linear: &[i8],
+    dst_kb: &mut [i8],
+    kb: usize,
+    m: usize,
+    k: usize,
+    b: usize,
+    m_pairs: usize,
+) {
+    let k8_per_blk = b / 8;
+    let k_base = kb * b;
+    // SAFETY: bounds checked by caller.
+    unsafe {
+        let src_base = q8_linear.as_ptr();
+        let dst_base = dst_kb.as_mut_ptr();
+        let zero = vdupq_n_s64(0);
+        for mp in 0..m_pairs {
+            let m0 = 2 * mp;
+            let m1 = 2 * mp + 1;
+            let row0 = src_base.add(m0 * k + k_base);
+            let row1 = if m1 < m { src_base.add(m1 * k + k_base) } else { core::ptr::null() };
+            let dst_mp = dst_base.add(mp * b * 2);
+            let mut sub = 0;
+            while sub < k8_per_blk {
+                let k_off = sub * 8;
+                let v0 = vreinterpretq_s64_s8(vld1q_s8(row0.add(k_off)));
+                let v1 = if !row1.is_null() {
+                    vreinterpretq_s64_s8(vld1q_s8(row1.add(k_off)))
+                } else {
+                    zero
+                };
+                vst1q_s8(dst_mp.add(sub * 16), vreinterpretq_s8_s64(vzip1q_s64(v0, v1)));
+                vst1q_s8(dst_mp.add((sub + 1) * 16), vreinterpretq_s8_s64(vzip2q_s64(v0, v1)));
+                sub += 2;
+            }
+        }
+    }
+}
+
+/// Packs linear `[m, k]` int8 activations into contiguous 2x8 USMMLA micro-tiles `[n_blk, m_pairs, b/8, 16]` via NEON zip.
+///
+/// # Safety
+/// Caller guarantees NEON/`dotprod`, `b % 16 == 0`, and slice dimensions match `m * k` / `n_blk * m_pairs * b * 2`.
 #[target_feature(enable = "dotprod")]
 pub unsafe fn pack_mm2x8_neon(
     q8_linear: &[i8],
@@ -193,35 +238,11 @@ pub unsafe fn pack_mm2x8_neon(
     n_blk: usize,
     m_pairs: usize,
 ) {
-    let k8_per_blk = b / 8;
-    // SAFETY: bounds checked by caller.
-    unsafe {
-        let src_base = q8_linear.as_ptr();
-        let dst_base = q8_mm2x8.as_mut_ptr();
-        let zero = vdupq_n_s64(0);
-        for mp in 0..m_pairs {
-            let m0 = 2 * mp;
-            let m1 = 2 * mp + 1;
-            let row0 = src_base.add(m0 * k);
-            let row1 = if m1 < m { src_base.add(m1 * k) } else { core::ptr::null() };
-            let dst_mp = dst_base.add(mp * k * 2);
-            for blk in 0..n_blk {
-                let k_base = blk * b;
-                let dst_blk = dst_mp.add(blk * b * 2);
-                let mut sub = 0;
-                while sub < k8_per_blk {
-                    let k_off = k_base + sub * 8;
-                    let v0 = vreinterpretq_s64_s8(vld1q_s8(row0.add(k_off)));
-                    let v1 = if !row1.is_null() {
-                        vreinterpretq_s64_s8(vld1q_s8(row1.add(k_off)))
-                    } else {
-                        zero
-                    };
-                    vst1q_s8(dst_blk.add(sub * 16), vreinterpretq_s8_s64(vzip1q_s64(v0, v1)));
-                    vst1q_s8(dst_blk.add((sub + 1) * 16), vreinterpretq_s8_s64(vzip2q_s64(v0, v1)));
-                    sub += 2;
-                }
-            }
+    let kb_bytes = m_pairs * b * 2;
+    for kb in 0..n_blk {
+        // SAFETY: disjoint contiguous `kb` slice of size `m_pairs * b * 2`.
+        unsafe {
+            pack_mm2x8_block_neon(q8_linear, &mut q8_mm2x8[kb * kb_bytes..(kb + 1) * kb_bytes], kb, m, k, b, m_pairs);
         }
     }
 }
@@ -234,7 +255,7 @@ pub unsafe fn pack_mm2x8_neon(
 struct A16<T>(T);
 
 #[repr(align(16))]
-struct WZipped([[[[u8; 16]; 2]; 8]; 8]);
+struct WZipped([[[[u8; 16]; 8]; 2]; 8]);
 
 const K_FITQ_K0_MUL: A16<[u32; 4]> = A16([0xA4B0_A0D3, 0x56A3_8BFB, 0x67BC_822D, 0xED74_4423]);
 const K_FITQ_K1_MUL: A16<[u32; 4]> = A16([0xCA26_0199, 0xE0A3_BAE7, 0x3054_1CA5, 0x6764_AA37]);
@@ -1385,8 +1406,8 @@ unsafe fn usmmla_m4_code<const CODE_IDX: usize, const RAW: bool>(
     let n_blk = a8.blocks_per_row;
     let c2 = view.centre_x2;
     let half_unit = 0.5f32 * view.unit;
-    let mp_stride = k * 2;
     let blk_stride = a8.a8_block * 2;
+    let kb_stride = a8.m_pairs * blk_stride;
     let tiles_ptr = view.tiles_u32().as_ptr();
 
     unsafe {
@@ -1405,8 +1426,8 @@ unsafe fn usmmla_m4_code<const CODE_IDX: usize, const RAW: bool>(
                 let mut acc0 = [vdupq_n_s32(0); 8];
                 let mut acc1 = [vdupq_n_s32(0); 8];
                 let kt_base = kb * tiles_per_blk;
-                let act0 = a8.q8_mm2x8.as_ptr().add(kb * blk_stride);
-                let act1 = a8.q8_mm2x8.as_ptr().add(mp_stride + kb * blk_stride);
+                let act0 = a8.q8_mm2x8.as_ptr().add(kb * kb_stride);
+                let act1 = act0.add(blk_stride);
                 let hot_subs = if needs_tail_guard(CODE_IDX) && is_last_nt && kb + 1 == n_blk {
                     tiles_per_blk - 1
                 } else {
@@ -1539,8 +1560,8 @@ unsafe fn usmmla_m8_code<const CODE_IDX: usize, const RAW: bool>(
     let n_blk = a8.blocks_per_row;
     let c2 = view.centre_x2;
     let half_unit = 0.5f32 * view.unit;
-    let mp_stride = k * 2;
     let blk_stride = a8.a8_block * 2;
+    let kb_stride = m_pairs * blk_stride;
     let tiles_ptr = view.tiles_u32().as_ptr();
 
     unsafe {
@@ -1559,14 +1580,11 @@ unsafe fn usmmla_m8_code<const CODE_IDX: usize, const RAW: bool>(
                 for kb in 0..n_blk {
                     let mut acc = [[vdupq_n_s32(0); 4]; 4];
                     let kt_base = kb * tiles_per_blk;
-                    let act0 = a8.q8_mm2x8.as_ptr().add(kb * blk_stride);
-                    let act1 = a8.q8_mm2x8.as_ptr().add(mp_stride + kb * blk_stride);
-                    let act2 = a8.q8_mm2x8.as_ptr().add(2 * mp_stride + kb * blk_stride);
-                    let act3 = if m_pairs == 4 {
-                        a8.q8_mm2x8.as_ptr().add(3 * mp_stride + kb * blk_stride)
-                    } else {
-                        act0
-                    };
+                    let act_kb = a8.q8_mm2x8.as_ptr().add(kb * kb_stride);
+                    let act0 = act_kb;
+                    let act1 = act_kb.add(blk_stride);
+                    let act2 = act_kb.add(2 * blk_stride);
+                    let act3 = if m_pairs == 4 { act_kb.add(3 * blk_stride) } else { act0 };
                     let hot_subs = if needs_tail_guard(CODE_IDX) && is_last_nt && kb + 1 == n_blk {
                         tiles_per_blk - 1
                     } else {
@@ -1694,9 +1712,10 @@ unsafe fn usmmla_m8_code<const CODE_IDX: usize, const RAW: bool>(
     }
 }
 
-/// Prefill USMMLA kernel (`M >= 9`): tiles `M` into stack-resident `64`-token panels (`facc` = 4 KiB, `w_zipped` =
-/// 2 KiB, activations = 8 KiB -> 14 KiB total inside 64 KiB L1D). Each weight tile is unpacked ONCE per 64 tokens and
-/// `dst_f32` / `dst_raw` is written EXACTLY ONCE at the end of `kb in 0..n_blk` (zero fill pass, zero strided RMW).
+/// Prefill USMMLA kernel (`M >= 9`): tiles `M` into `512`-token panels (reusing thread-local accumulators so each
+/// weight tile is SWAR-decoded ONCE per 512 tokens instead of 8x), reads contiguous `[n_blk, m_pairs, b * 2]`
+/// activations, accumulates 3 token-pairs (6 tokens) per inner loop with split h0/h1 passes (29 vector regs, zero
+/// spills), and writes `dst_f32` / `dst_raw` EXACTLY ONCE per tile.
 #[inline(never)]
 #[target_feature(enable = "i8mm,dotprod")]
 unsafe fn usmmla_general_code<const CODE_IDX: usize, const RAW: bool>(
@@ -1708,7 +1727,7 @@ unsafe fn usmmla_general_code<const CODE_IDX: usize, const RAW: bool>(
     nt_begin: usize,
     nt_end: usize,
 ) {
-    const M_TILE_PAIRS: usize = 32; // 64 tokens per L1D panel
+    const M_TILE_PAIRS: usize = 256; // 512 tokens per panel -> 1x weight decode for b=512
     const M_TILE: usize = M_TILE_PAIRS * 2;
     let w_words = tile_words_of(CODE_IDX);
     let m_cnt = a8.m;
@@ -1722,162 +1741,259 @@ unsafe fn usmmla_general_code<const CODE_IDX: usize, const RAW: bool>(
     let n_blk = a8.blocks_per_row;
     let c2 = view.centre_x2;
     let half_unit = 0.5f32 * view.unit;
-    let mp_stride = k * 2;
     let blk_stride = a8.a8_block * 2;
+    let kb_stride = m_pairs * blk_stride;
     let tiles_ptr = view.tiles_u32().as_ptr();
 
-    let mut w_zipped = WZipped([[[[0u8; 16]; 2]; 8]; 8]);
+    let mut w_zipped = WZipped([[[[0u8; 16]; 8]; 2]; 8]); // indexed [sub][h][rp] for sequential h0/h1 streaming
 
-    unsafe {
-        let vk0 = vld1q_u32(K_FITQ_K0_MUL.0.as_ptr());
-        let vk1 = vld1q_u32(K_FITQ_K1_MUL.0.as_ptr());
-        let v0f = vdupq_n_u8(0x0F);
-        let vhu = vdupq_n_f32(half_unit);
-
-        for nt in nt_begin..nt_end {
-            let nt_tiles = tiles_ptr.add(nt * kt_total * w_words);
-            let is_last_nt = nt + 1 == nt_total;
-            let sr_ptr = view.srow_f32.as_ptr().add(nt * 16);
-            let s0 = vmulq_f32(vhu, vld1q_f32(sr_ptr));
-            let s1 = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(4)));
-            let s2 = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(8)));
-            let s3 = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(12)));
-
-            let mut mp_blk = 0;
-            while mp_blk < m_pairs {
-                let mp_end = (mp_blk + M_TILE_PAIRS).min(m_pairs);
-                let m_base = mp_blk * 2;
-                let m_len = (mp_end * 2).min(m_cnt) - m_base;
-                let mut facc = [[0.0f32; 16]; M_TILE];
-                let mut raw_tot = [[0i32; 16]; M_TILE];
-
-                for kb in 0..n_blk {
-                    let kt_base = kb * tiles_per_blk;
-                    let hot_subs = if needs_tail_guard(CODE_IDX) && is_last_nt && kb + 1 == n_blk {
-                        tiles_per_blk - 1
-                    } else {
-                        tiles_per_blk
-                    };
-                    for sub in 0..hot_subs {
-                        let kt = kt_base + sub;
-                        let tw = nt_tiles.add(kt * w_words);
-                        prefetch_tile(tw, kt, kt_total, w_words);
-                        decode_tile_pairs_neon::<CODE_IDX, false>(tw, vk0, vk1, v0f, |rp, r0, r1| {
-                            let q0 = vreinterpretq_u64_u8(r0);
-                            let q1 = vreinterpretq_u64_u8(r1);
-                            vst1q_u8(w_zipped.0[sub][rp][0].as_mut_ptr(), vreinterpretq_u8_u64(vzip1q_u64(q0, q1)));
-                            vst1q_u8(w_zipped.0[sub][rp][1].as_mut_ptr(), vreinterpretq_u8_u64(vzip2q_u64(q0, q1)));
-                        });
-                    }
-                    if needs_tail_guard(CODE_IDX) && hot_subs < tiles_per_blk {
-                        let sub = tiles_per_blk - 1;
-                        let kt = kt_base + sub;
-                        let tw = nt_tiles.add(kt * w_words);
-                        decode_tile_pairs_neon::<CODE_IDX, true>(tw, vk0, vk1, v0f, |rp, r0, r1| {
-                            let q0 = vreinterpretq_u64_u8(r0);
-                            let q1 = vreinterpretq_u64_u8(r1);
-                            vst1q_u8(w_zipped.0[sub][rp][0].as_mut_ptr(), vreinterpretq_u8_u64(vzip1q_u64(q0, q1)));
-                            vst1q_u8(w_zipped.0[sub][rp][1].as_mut_ptr(), vreinterpretq_u8_u64(vzip2q_u64(q0, q1)));
-                        });
-                    }
-
-                    let mut mp0 = mp_blk;
-                    while mp0 < mp_end {
-                        let has_mp1 = mp0 + 1 < mp_end;
-                        let mut acc0 = [vdupq_n_s32(0); 8];
-                        let mut acc1 = [vdupq_n_s32(0); 8];
-
-                        let act0 = a8.q8_mm2x8.as_ptr().add(mp0 * mp_stride + kb * blk_stride);
-                        let act1 = if has_mp1 {
-                            a8.q8_mm2x8.as_ptr().add((mp0 + 1) * mp_stride + kb * blk_stride)
-                        } else {
-                            act0
-                        };
-
-                        for sub in 0..tiles_per_blk {
-                            let vb0_h0 = vld1q_s8(act0.add((2 * sub) * 16));
-                            let vb0_h1 = vld1q_s8(act0.add((2 * sub + 1) * 16));
-                            let vb1_h0 = if has_mp1 { vld1q_s8(act1.add((2 * sub) * 16)) } else { vdupq_n_s8(0) };
-                            let vb1_h1 =
-                                if has_mp1 { vld1q_s8(act1.add((2 * sub + 1) * 16)) } else { vdupq_n_s8(0) };
-
-                            for rp in 0..8 {
-                                let va_h0 = vld1q_u8(w_zipped.0[sub][rp][0].as_ptr());
-                                let va_h1 = vld1q_u8(w_zipped.0[sub][rp][1].as_ptr());
-                                acc0[rp] = usmmla(acc0[rp], va_h0, vb0_h0);
-                                acc0[rp] = usmmla(acc0[rp], va_h1, vb0_h1);
-                                if has_mp1 {
-                                    acc1[rp] = usmmla(acc1[rp], va_h0, vb1_h0);
-                                    acc1[rp] = usmmla(acc1[rp], va_h1, vb1_h1);
-                                }
-                            }
-                        }
-
-                        let pairs_now = if has_mp1 { 2 } else { 1 };
-                        for pair_i in 0..pairs_now {
-                            let mp = mp0 + pair_i;
-                            let m_a = 2 * mp;
-                            let m_b = 2 * mp + 1;
-                            let la = m_a - m_base;
-                            let lb = m_b - m_base;
-                            let p_acc = if pair_i == 0 { &acc0 } else { &acc1 };
-                            let vbias_a = vdupq_n_s32(c2 * a8.sum_a[m_a * n_blk + kb]);
-                            let vsx_a = vdupq_n_f32(a8.sx[m_a * n_blk + kb]);
-                            let vbias_b = if m_b < m_cnt {
-                                vdupq_n_s32(c2 * a8.sum_a[m_b * n_blk + kb])
-                            } else {
-                                vdupq_n_s32(0)
-                            };
-                            let vsx_b =
-                                if m_b < m_cnt { vdupq_n_f32(a8.sx[m_b * n_blk + kb]) } else { vdupq_n_f32(0.0) };
-
-                            for q in 0..4 {
-                                let va = vuzp1q_s32(p_acc[2 * q], p_acc[2 * q + 1]);
-                                if RAW {
-                                    let dst_a = raw_tot[la].as_mut_ptr().add(4 * q);
-                                    vst1q_s32(dst_a, vaddq_s32(vld1q_s32(dst_a), va));
-                                    if m_b < m_cnt {
-                                        let vb = vuzp2q_s32(p_acc[2 * q], p_acc[2 * q + 1]);
-                                        let dst_b = raw_tot[lb].as_mut_ptr().add(4 * q);
-                                        vst1q_s32(dst_b, vaddq_s32(vld1q_s32(dst_b), vb));
-                                    }
-                                } else {
-                                    let dst_a = facc[la].as_mut_ptr().add(4 * q);
-                                    let diff_a = vsubq_s32(vshlq_n_s32::<1>(va), vbias_a);
-                                    vst1q_f32(dst_a, vfmaq_f32(vld1q_f32(dst_a), vcvtq_f32_s32(diff_a), vsx_a));
-                                    if m_b < m_cnt {
-                                        let vb = vuzp2q_s32(p_acc[2 * q], p_acc[2 * q + 1]);
-                                        let dst_b = facc[lb].as_mut_ptr().add(4 * q);
-                                        let diff_b = vsubq_s32(vshlq_n_s32::<1>(vb), vbias_b);
-                                        vst1q_f32(dst_b, vfmaq_f32(vld1q_f32(dst_b), vcvtq_f32_s32(diff_b), vsx_b));
-                                    }
-                                }
-                            }
-                        }
-
-                        mp0 += 2;
-                    }
-                }
-
-                // Single contiguous write-out per token, fusing `half_unit * srow_f32`.
-                for lm in 0..m_len {
-                    let m = m_base + lm;
-                    if RAW {
-                        dst_raw[m * n + nt * 16..m * n + (nt + 1) * 16].copy_from_slice(&raw_tot[lm]);
-                    } else {
-                        let out_row = dst_f32.as_mut_ptr().add(m * y_stride + nt * 16);
-                        let fp = facc[lm].as_ptr();
-                        vst1q_f32(out_row, vmulq_f32(vld1q_f32(fp), s0));
-                        vst1q_f32(out_row.add(4), vmulq_f32(vld1q_f32(fp.add(4)), s1));
-                        vst1q_f32(out_row.add(8), vmulq_f32(vld1q_f32(fp.add(8)), s2));
-                        vst1q_f32(out_row.add(12), vmulq_f32(vld1q_f32(fp.add(12)), s3));
-                    }
-                }
-
-                mp_blk = mp_end;
-            }
-        }
+    thread_local! {
+        static FACC_TLS: core::cell::RefCell<Vec<[f32; 16]>> = const { core::cell::RefCell::new(Vec::new()) };
+        static RAW_TLS: core::cell::RefCell<Vec<[i32; 16]>> = const { core::cell::RefCell::new(Vec::new()) };
     }
+
+    FACC_TLS.with(|fcell| {
+        RAW_TLS.with(|rcell| {
+            let mut facc_vec = fcell.borrow_mut();
+            let mut raw_vec = rcell.borrow_mut();
+            let panel_len = m_cnt.min(M_TILE);
+            if RAW {
+                raw_vec.resize(panel_len, [0i32; 16]);
+            } else {
+                facc_vec.resize(panel_len, [0.0f32; 16]);
+            }
+            unsafe {
+                let vk0 = vld1q_u32(K_FITQ_K0_MUL.0.as_ptr());
+                let vk1 = vld1q_u32(K_FITQ_K1_MUL.0.as_ptr());
+                let v0f = vdupq_n_u8(0x0F);
+                let vhu = vdupq_n_f32(half_unit);
+
+                for nt in nt_begin..nt_end {
+                    let nt_tiles = tiles_ptr.add(nt * kt_total * w_words);
+                    let is_last_nt = nt + 1 == nt_total;
+                    let sr_ptr = view.srow_f32.as_ptr().add(nt * 16);
+                    let s0 = vmulq_f32(vhu, vld1q_f32(sr_ptr));
+                    let s1 = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(4)));
+                    let s2 = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(8)));
+                    let s3 = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(12)));
+
+                    let mut mp_blk = 0;
+                    while mp_blk < m_pairs {
+                        let mp_end = (mp_blk + M_TILE_PAIRS).min(m_pairs);
+                        let m_base = mp_blk * 2;
+                        let m_len = (mp_end * 2).min(m_cnt) - m_base;
+                        if RAW {
+                            raw_vec[..m_len].fill([0i32; 16]);
+                        } else {
+                            facc_vec[..m_len].fill([0.0f32; 16]);
+                        }
+
+                        for kb in 0..n_blk {
+                            let kt_base = kb * tiles_per_blk;
+                            let hot_subs = if needs_tail_guard(CODE_IDX) && is_last_nt && kb + 1 == n_blk {
+                                tiles_per_blk - 1
+                            } else {
+                                tiles_per_blk
+                            };
+                            for sub in 0..hot_subs {
+                                let kt = kt_base + sub;
+                                let tw = nt_tiles.add(kt * w_words);
+                                prefetch_tile(tw, kt, kt_total, w_words);
+                                decode_tile_pairs_neon::<CODE_IDX, false>(tw, vk0, vk1, v0f, |rp, r0, r1| {
+                                    let q0 = vreinterpretq_u64_u8(r0);
+                                    let q1 = vreinterpretq_u64_u8(r1);
+                                    vst1q_u8(w_zipped.0[sub][0][rp].as_mut_ptr(), vreinterpretq_u8_u64(vzip1q_u64(q0, q1)));
+                                    vst1q_u8(w_zipped.0[sub][1][rp].as_mut_ptr(), vreinterpretq_u8_u64(vzip2q_u64(q0, q1)));
+                                });
+                            }
+                            if needs_tail_guard(CODE_IDX) && hot_subs < tiles_per_blk {
+                                let sub = tiles_per_blk - 1;
+                                let kt = kt_base + sub;
+                                let tw = nt_tiles.add(kt * w_words);
+                                decode_tile_pairs_neon::<CODE_IDX, true>(tw, vk0, vk1, v0f, |rp, r0, r1| {
+                                    let q0 = vreinterpretq_u64_u8(r0);
+                                    let q1 = vreinterpretq_u64_u8(r1);
+                                    vst1q_u8(w_zipped.0[sub][0][rp].as_mut_ptr(), vreinterpretq_u8_u64(vzip1q_u64(q0, q1)));
+                                    vst1q_u8(w_zipped.0[sub][1][rp].as_mut_ptr(), vreinterpretq_u8_u64(vzip2q_u64(q0, q1)));
+                                });
+                            }
+
+                            let act_kb = a8.q8_mm2x8.as_ptr().add(kb * kb_stride);
+                            let mut mp0 = mp_blk;
+                            while mp0 + 3 <= mp_end {
+                                let mut acc0 = [vdupq_n_s32(0); 8];
+                                let mut acc1 = [vdupq_n_s32(0); 8];
+                                let mut acc2 = [vdupq_n_s32(0); 8];
+                                let act0 = act_kb.add(mp0 * blk_stride);
+                                let act1 = act0.add(blk_stride);
+                                let act2 = act1.add(blk_stride);
+
+                                for sub in 0..tiles_per_blk {
+                                    let vb0_h0 = vld1q_s8(act0.add((2 * sub) * 16));
+                                    let vb1_h0 = vld1q_s8(act1.add((2 * sub) * 16));
+                                    let vb2_h0 = vld1q_s8(act2.add((2 * sub) * 16));
+                                    for rp in 0..8 {
+                                        let va_h0 = vld1q_u8(w_zipped.0[sub][0][rp].as_ptr());
+                                        acc0[rp] = usmmla(acc0[rp], va_h0, vb0_h0);
+                                        acc1[rp] = usmmla(acc1[rp], va_h0, vb1_h0);
+                                        acc2[rp] = usmmla(acc2[rp], va_h0, vb2_h0);
+                                    }
+                                    let vb0_h1 = vld1q_s8(act0.add((2 * sub + 1) * 16));
+                                    let vb1_h1 = vld1q_s8(act1.add((2 * sub + 1) * 16));
+                                    let vb2_h1 = vld1q_s8(act2.add((2 * sub + 1) * 16));
+                                    for rp in 0..8 {
+                                        let va_h1 = vld1q_u8(w_zipped.0[sub][1][rp].as_ptr());
+                                        acc0[rp] = usmmla(acc0[rp], va_h1, vb0_h1);
+                                        acc1[rp] = usmmla(acc1[rp], va_h1, vb1_h1);
+                                        acc2[rp] = usmmla(acc2[rp], va_h1, vb2_h1);
+                                    }
+                                }
+
+                                for pair_i in 0..3 {
+                                    let mp = mp0 + pair_i;
+                                    let m_a = 2 * mp;
+                                    let m_b = 2 * mp + 1;
+                                    let la = m_a - m_base;
+                                    let lb = m_b - m_base;
+                                    let p_acc = match pair_i {
+                                        0 => &acc0,
+                                        1 => &acc1,
+                                        _ => &acc2,
+                                    };
+                                    let vbias_a = vdupq_n_s32(c2 * a8.sum_a[m_a * n_blk + kb]);
+                                    let vsx_a = vdupq_n_f32(a8.sx[m_a * n_blk + kb]);
+                                    let vbias_b = if m_b < m_cnt {
+                                        vdupq_n_s32(c2 * a8.sum_a[m_b * n_blk + kb])
+                                    } else {
+                                        vdupq_n_s32(0)
+                                    };
+                                    let vsx_b = if m_b < m_cnt {
+                                        vdupq_n_f32(a8.sx[m_b * n_blk + kb])
+                                    } else {
+                                        vdupq_n_f32(0.0)
+                                    };
+                                    for q in 0..4 {
+                                        let va = vuzp1q_s32(p_acc[2 * q], p_acc[2 * q + 1]);
+                                        if RAW {
+                                            let dst_a = raw_vec[la].as_mut_ptr().add(4 * q);
+                                            vst1q_s32(dst_a, vaddq_s32(vld1q_s32(dst_a), va));
+                                            if m_b < m_cnt {
+                                                let vb = vuzp2q_s32(p_acc[2 * q], p_acc[2 * q + 1]);
+                                                let dst_b = raw_vec[lb].as_mut_ptr().add(4 * q);
+                                                vst1q_s32(dst_b, vaddq_s32(vld1q_s32(dst_b), vb));
+                                            }
+                                        } else {
+                                            let dst_a = facc_vec[la].as_mut_ptr().add(4 * q);
+                                            let diff_a = vsubq_s32(vshlq_n_s32::<1>(va), vbias_a);
+                                            vst1q_f32(dst_a, vfmaq_f32(vld1q_f32(dst_a), vcvtq_f32_s32(diff_a), vsx_a));
+                                            if m_b < m_cnt {
+                                                let vb = vuzp2q_s32(p_acc[2 * q], p_acc[2 * q + 1]);
+                                                let dst_b = facc_vec[lb].as_mut_ptr().add(4 * q);
+                                                let diff_b = vsubq_s32(vshlq_n_s32::<1>(vb), vbias_b);
+                                                vst1q_f32(dst_b, vfmaq_f32(vld1q_f32(dst_b), vcvtq_f32_s32(diff_b), vsx_b));
+                                            }
+                                        }
+                                    }
+                                }
+                                mp0 += 3;
+                            }
+                            while mp0 < mp_end {
+                                let has_mp1 = mp0 + 1 < mp_end;
+                                let mut acc0 = [vdupq_n_s32(0); 8];
+                                let mut acc1 = [vdupq_n_s32(0); 8];
+                                let act0 = act_kb.add(mp0 * blk_stride);
+                                let act1 = if has_mp1 { act0.add(blk_stride) } else { act0 };
+
+                                for sub in 0..tiles_per_blk {
+                                    let vb0_h0 = vld1q_s8(act0.add((2 * sub) * 16));
+                                    let vb1_h0 = if has_mp1 { vld1q_s8(act1.add((2 * sub) * 16)) } else { vdupq_n_s8(0) };
+                                    for rp in 0..8 {
+                                        let va_h0 = vld1q_u8(w_zipped.0[sub][0][rp].as_ptr());
+                                        acc0[rp] = usmmla(acc0[rp], va_h0, vb0_h0);
+                                        if has_mp1 {
+                                            acc1[rp] = usmmla(acc1[rp], va_h0, vb1_h0);
+                                        }
+                                    }
+                                    let vb0_h1 = vld1q_s8(act0.add((2 * sub + 1) * 16));
+                                    let vb1_h1 = if has_mp1 { vld1q_s8(act1.add((2 * sub + 1) * 16)) } else { vdupq_n_s8(0) };
+                                    for rp in 0..8 {
+                                        let va_h1 = vld1q_u8(w_zipped.0[sub][1][rp].as_ptr());
+                                        acc0[rp] = usmmla(acc0[rp], va_h1, vb0_h1);
+                                        if has_mp1 {
+                                            acc1[rp] = usmmla(acc1[rp], va_h1, vb1_h1);
+                                        }
+                                    }
+                                }
+
+                                let pairs_now = if has_mp1 { 2 } else { 1 };
+                                for pair_i in 0..pairs_now {
+                                    let mp = mp0 + pair_i;
+                                    let m_a = 2 * mp;
+                                    let m_b = 2 * mp + 1;
+                                    let la = m_a - m_base;
+                                    let lb = m_b - m_base;
+                                    let p_acc = if pair_i == 0 { &acc0 } else { &acc1 };
+                                    let vbias_a = vdupq_n_s32(c2 * a8.sum_a[m_a * n_blk + kb]);
+                                    let vsx_a = vdupq_n_f32(a8.sx[m_a * n_blk + kb]);
+                                    let vbias_b = if m_b < m_cnt {
+                                        vdupq_n_s32(c2 * a8.sum_a[m_b * n_blk + kb])
+                                    } else {
+                                        vdupq_n_s32(0)
+                                    };
+                                    let vsx_b = if m_b < m_cnt {
+                                        vdupq_n_f32(a8.sx[m_b * n_blk + kb])
+                                    } else {
+                                        vdupq_n_f32(0.0)
+                                    };
+
+                                    for q in 0..4 {
+                                        let va = vuzp1q_s32(p_acc[2 * q], p_acc[2 * q + 1]);
+                                        if RAW {
+                                            let dst_a = raw_vec[la].as_mut_ptr().add(4 * q);
+                                            vst1q_s32(dst_a, vaddq_s32(vld1q_s32(dst_a), va));
+                                            if m_b < m_cnt {
+                                                let vb = vuzp2q_s32(p_acc[2 * q], p_acc[2 * q + 1]);
+                                                let dst_b = raw_vec[lb].as_mut_ptr().add(4 * q);
+                                                vst1q_s32(dst_b, vaddq_s32(vld1q_s32(dst_b), vb));
+                                            }
+                                        } else {
+                                            let dst_a = facc_vec[la].as_mut_ptr().add(4 * q);
+                                            let diff_a = vsubq_s32(vshlq_n_s32::<1>(va), vbias_a);
+                                            vst1q_f32(dst_a, vfmaq_f32(vld1q_f32(dst_a), vcvtq_f32_s32(diff_a), vsx_a));
+                                            if m_b < m_cnt {
+                                                let vb = vuzp2q_s32(p_acc[2 * q], p_acc[2 * q + 1]);
+                                                let dst_b = facc_vec[lb].as_mut_ptr().add(4 * q);
+                                                let diff_b = vsubq_s32(vshlq_n_s32::<1>(vb), vbias_b);
+                                                vst1q_f32(dst_b, vfmaq_f32(vld1q_f32(dst_b), vcvtq_f32_s32(diff_b), vsx_b));
+                                            }
+                                        }
+                                    }
+                                }
+
+                                mp0 += 2;
+                            }
+                        }
+
+                        for lm in 0..m_len {
+                            let m = m_base + lm;
+                            if RAW {
+                                dst_raw[m * n + nt * 16..m * n + (nt + 1) * 16].copy_from_slice(&raw_vec[lm]);
+                            } else {
+                                let out_row = dst_f32.as_mut_ptr().add(m * y_stride + nt * 16);
+                                let fp = facc_vec[lm].as_ptr();
+                                vst1q_f32(out_row, vmulq_f32(vld1q_f32(fp), s0));
+                                vst1q_f32(out_row.add(4), vmulq_f32(vld1q_f32(fp.add(4)), s1));
+                                vst1q_f32(out_row.add(8), vmulq_f32(vld1q_f32(fp.add(8)), s2));
+                                vst1q_f32(out_row.add(12), vmulq_f32(vld1q_f32(fp.add(12)), s3));
+                            }
+                        }
+
+                        mp_blk = mp_end;
+                    }
+                }
+            }
+        });
+    });
 }
 
 #[inline]

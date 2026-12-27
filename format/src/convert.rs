@@ -345,11 +345,14 @@ fn dense_of(g: &Gguf, srcs: &mut [File], l: u32) -> Result<Option<LayerExperts>>
         (None, None, None) => return Ok(None),
         _ => return err(format!("layer {l}: an incomplete dense feed-forward")),
     };
+    let is_2d = |gt: &GgufTensor| {
+        gt.n_dims >= 2 && gt.dims[2..gt.n_dims as usize].iter().all(|&d| d == 1)
+    };
     let (d_in, w) = (gate.dims[0], gate.dims[1]);
-    if gate.n_dims != 2
-        || up.n_dims != 2
-        || down.n_dims != 2
-        || up.dims != gate.dims
+    if !is_2d(gate)
+        || !is_2d(up)
+        || !is_2d(down)
+        || up.dims[..2] != gate.dims[..2]
         || down.dims[0] != w
         || down.dims[1] != d_in
     {
@@ -838,6 +841,29 @@ mod tests {
         check::check(&dst).unwrap();
         let c = check::check_against(&dst, &src).unwrap();
         assert_eq!((c.tensors, c.packs), (1, 2));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dflash_4d_trailing_ones_dense_ffn_converts() {
+        let dir = std::env::temp_dir().join(format!("torc-conv-dflash4d-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (dm, ff) = (256usize, 512usize);
+        let q4k = |rows: usize, cols: usize| vec![0u8; matrix_bytes(12, rows as u64, cols as u64).unwrap() as usize];
+        let f32s = |n: usize| vec![0u8; n * 4];
+        let ts = [
+            ("blk.0.attn_conv_base", 0u32, vec![dm as u64, 2, 2, 1], f32s(dm * 4)),
+            ("blk.0.ffn_gate.weight", 12, vec![dm as u64, ff as u64, 1, 1], q4k(ff, dm)),
+            ("blk.0.ffn_up.weight", 12, vec![dm as u64, ff as u64, 1, 1], q4k(ff, dm)),
+            ("blk.0.ffn_down.weight", 12, vec![ff as u64, dm as u64, 1, 1], q4k(dm, ff)),
+        ];
+        let img = image(&[("general.architecture", 8, string("dflash"))], &ts);
+        let src = dir.join("df4d.gguf").to_str().unwrap().to_string();
+        let dst = dir.join("df4d.torc").to_str().unwrap().to_string();
+        std::fs::write(&src, img).unwrap();
+        let rep = convert_gguf(&src, &dst, false).unwrap();
+        assert_eq!((rep.tensors, rep.moe_layers), (1, 1));
+        check::check(&dst).unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 }

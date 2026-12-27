@@ -551,32 +551,30 @@ impl Fitq2A8 {
         }
     }
 
-    /// Stateless per-pair 2x8 USMMLA packing helper (safe to run across threads over disjoint `mp` slices).
-    pub fn pack_mm2x8_pair(
+    /// Stateless per-`kb` block 2x8 USMMLA packing helper (`[n_blk, m_pairs, b * 2]` contiguous layout).
+    pub fn pack_mm2x8_block(
         q8_linear: &[i8],
-        dst_mp: &mut [i8],
-        mp: usize,
+        dst_kb: &mut [i8],
+        kb: usize,
         m: usize,
         k: usize,
         b: usize,
-        n_blk: usize,
+        m_pairs: usize,
     ) {
-        let m0 = 2 * mp;
-        let m1 = 2 * mp + 1;
+        let k_base = kb * b;
         let k8_per_blk = b / 8;
         #[cfg(target_arch = "aarch64")]
         if k8_per_blk.is_multiple_of(2) && std::arch::is_aarch64_feature_detected!("dotprod") {
-            let src = if m1 < m { &q8_linear[m0 * k..(m1 + 1) * k] } else { &q8_linear[m0 * k..(m0 + 1) * k] };
-            let m_local = if m1 < m { 2 } else { 1 };
-            // SAFETY: dotprod implies NEON and k8_per_blk is even; src holds m_local*k bytes and dst_mp holds 2*k bytes.
+            // SAFETY: dotprod implies NEON, k8_per_blk is even, dst_kb holds m_pairs * b * 2 bytes.
             unsafe {
-                crate::neon_fitq2::pack_mm2x8_neon(src, dst_mp, m_local, k, b, n_blk, 1);
+                crate::neon_fitq2::pack_mm2x8_block_neon(q8_linear, dst_kb, kb, m, k, b, m_pairs);
             }
             return;
         }
-        for blk in 0..n_blk {
-            let k_base = blk * b;
-            let dst_blk = &mut dst_mp[blk * b * 2..(blk + 1) * b * 2];
+        for mp in 0..m_pairs {
+            let m0 = 2 * mp;
+            let m1 = 2 * mp + 1;
+            let dst_blk = &mut dst_kb[mp * b * 2..(mp + 1) * b * 2];
             for sub in 0..k8_per_blk {
                 let ko = k_base + sub * 8;
                 dst_blk[sub * 16..sub * 16 + 8].copy_from_slice(&q8_linear[m0 * k + ko..m0 * k + ko + 8]);
@@ -679,9 +677,10 @@ impl Fitq2A8 {
             }
             return;
         }
-        for mp in 0..self.m_pairs {
-            let dst_mp = &mut self.q8_mm2x8[mp * k * 2..(mp + 1) * k * 2];
-            Self::pack_mm2x8_pair(&self.q8_linear, dst_mp, mp, m, k, b, n_blk);
+        let blk_bytes = self.m_pairs * b * 2;
+        for kb in 0..n_blk {
+            let dst_kb = &mut self.q8_mm2x8[kb * blk_bytes..(kb + 1) * blk_bytes];
+            Self::pack_mm2x8_block(&self.q8_linear, dst_kb, kb, m, k, b, self.m_pairs);
         }
     }
 
@@ -1195,7 +1194,12 @@ mod tests {
                 .fold(0.0f64, f64::max);
             assert!(max_dg < 1e-4, "{}: group128 dequant diff {max_dg}", meta.name);
 
-            for m in [1usize, 2, 3, 4, 5, 8, 9, 17, 33, 65, 130] {
+            let ms: &[usize] = if matches!(ci, 7 | 11) {
+                &[1, 2, 3, 4, 5, 8, 9, 17, 33, 65, 130, 515]
+            } else {
+                &[1, 2, 3, 4, 5, 8, 9, 17, 33, 65, 130]
+            };
+            for &m in ms {
                 // 1. Exact 0-error integer MAC parity
                 let a_s8: Vec<i8> = (0..m * k).map(|i| (((i * 37 + ci * 13 + 7) % 251) as i32 - 125) as i8).collect();
                 let a8_raw = Fitq2A8::from_raw_int8(&a_s8, m, k, 128);

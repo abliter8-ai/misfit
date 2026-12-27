@@ -477,122 +477,131 @@ mod imp {
         let max_dense_bytes: usize = crate::switches::num::<usize>("TORC_NPU_MAX_MB")
             .filter(|&mb| mb > 0)
             .map_or(usize::MAX, |mb| mb.saturating_mul(1 << 20));
-        let mut queued_bytes: usize = 0;
-        for l in own.clone() {
-            // qwen4exp's routers go up with the dense set (moe.rs asks for a prompt block's logits; see
-            // moe::npu_router for TORC_NPU_ROUTER)
-            let router = crate::moe::npu_router(crate::tune::arch() == "qwen4exp").then_some("ffn_gate_inp.weight");
-            // TORC_NPU_LAYER=rec: the DeltaNet layers' beta and alpha products go up too (their whole layer is one
-            // graph)
-            let rec = super::layer_on("rec").then_some(["ssm_beta.weight", "ssm_alpha.weight"]).into_iter().flatten();
-            // TORC_NPU_LAYER=ix: the QSA indexer's key and query products too (BF16, so as Q8_0 copies)
-            let ix = super::layer_on("ix")
-                .then_some(["indexer.k_proj.weight", "indexer.q_proj.weight"])
-                .into_iter()
-                .flatten();
-            for name in DENSE.into_iter().chain(router).chain(rec).chain(ix) {
-                if let Some(t) = w.tensor(&format!("blk.{l}.{name}")) {
-                    let (cols, rows) = t.shape();
-                    // a type the NPU does not take goes up as a Q8_0 copy, still found by the mapped matrix's address:
-                    // Q5_0 (a GGUF's shared experts) and IQ4_NL exactly, the K-quants, IQ4_XS and BF16 by requantising
-                    // (as the hot experts already are). Before 0.1.16 only Q5_0 was copied, so a GSQ Qwen4's
-                    // delta-net, ssm_out and attention products (Q4_K/Q5_K/IQ4_XS/BF16) never reached the NPU
-                    let native = matches!(t.t.ty, 0 | 1 | 2 | 8 | 14) || native_ext(t.t.ty);
-                    let copy_ok = !native
-                        && cols.is_multiple_of(32)
-                        && (t.t.ty == kernels::TY_FITQ2 || kernels::dequant::block_geometry(t.t.ty).is_some());
-                    let target_ty = if t.t.ty == kernels::TY_FITQ2 { fitq2_dense_ty() } else { 8 };
-                    let add_bytes = if copy_ok {
-                        let bs = if target_ty == 2 { 18 } else { 34 };
-                        rows * (cols / 32) * bs
-                    } else {
-                        t.data.len()
-                    };
-                    if queued_bytes.saturating_add(add_bytes) > max_dense_bytes {
-                        continue;
-                    }
-                    queued_bytes += add_bytes;
-                    let (ty, ptr) = if copy_ok {
-                        let c = if target_ty == 2 {
-                            to_q4_0(&Mat { ty: t.t.ty, rows, cols, data: t.data })
-                        } else {
-                            to_q8_0(&Mat { ty: t.t.ty, rows, cols, data: t.data })
-                        };
-                        conv.push(c);
-                        (target_ty, conv.last().unwrap().as_ptr())
-                    } else {
-                        (t.t.ty, t.data.as_ptr())
-                    };
-                    // SAFETY: the mmap and conv's buffers (growing conv does not move them) outlive the upload below
-                    if let Some(id) = unsafe { npu.weight(ty, ptr, rows, cols) } {
-                        pending.push((t.data.as_ptr() as usize, id, rows, cols));
-                    }
-                }
-            }
+        let ffn_first = crate::switches::on("TORC_NPU_FFN_FIRST");
+        if ffn_first {
+            eprintln!("npu: TORC_NPU_FFN_FIRST=1: uploading hot experts / FFNs before dense attention/DeltaNet weights");
         }
-        // Roadmap: one copy of the hot experts instead of two. The NPU is handed its own, and the mmap keeps the CPU's
-        // as well: about 1 GB on a 32 GB machine. the hot experts: gate and up go straight from the mmap, and down too
-        // unless the NPU cannot take its type (then a Q8_0 copy, kept in conv until the upload)
+        let mut queued_bytes: usize = 0;
         let mut hot: Vec<Vec<(usize, [i32; 3])>> = vec![Vec::new(); groups.len()];
         // an expert's input width and output rows (the same for every routed expert)
         let mut dims = (0, 0);
-        for (l, &g) in groups.iter().enumerate().filter(|&(l, _)| own.contains(&(l as u32))) {
-            for &e in pick.get(l).map_or(&[][..], |p| &p[..]) {
-                let (slot, lay) = w.expert(g, e as u32).map_err(|e| e.to_string())?;
-                let [gm, um, mut dm] = crate::moe::mats_of(slot, lay);
-                dims = (gm.cols, dm.rows);
-                // a padded expert (Flash Next's are 640 wide, stored as 768 so that a row is whole blocks, and the CPU
-                // path pads the hidden with zeros): the NPU's down takes only the real columns, or its product with the
-                // 640-wide hidden does not fit (ggml_can_mul_mat). This is exact, since the dropped columns only met
-                // zeros. It only works through to_q8_0's exact IQ4_NL copy, which reads a row's first blocks; other
-                // types get no hot experts
-                let narrowed = dm.cols != gm.rows;
-                if narrowed {
-                    if dm.ty != kernels::mix::IQ4_NL || dm.cols < gm.rows || gm.rows % 32 != 0 {
-                        return Err(format!("expert down {} x {} against a {}-wide hidden", dm.rows, dm.cols, gm.rows));
-                    }
-                    dm.cols = gm.rows;
-                }
-                let exp_bytes: usize = [&gm, &um, &dm].iter().map(|mx| up_bytes(mx, up_ty(mx, narrowed && mx.data.as_ptr() == dm.data.as_ptr()))).sum();
-                if queued_bytes.saturating_add(exp_bytes) > max_dense_bytes {
-                    continue;
-                }
-                queued_bytes += exp_bytes;
-                // any of the three in a type the NPU cannot take goes up as a Q8_0 copy (the NPU refuses raw IQ4_NL;
-                // IQ4_NL to Q8_0 is exact, with the same scale and each code an int8)
-                // (an IQ3 matrix as an exact Q6_K copy: iq3_to_q6k; TY_FITQ2 as Q4_0 by default)
-                let mut put = |mx: &Mat, copy: bool| {
-                    let t = up_ty(mx, copy);
-                    if t == mx.ty {
-                        return (mx.ty, mx.data.as_ptr());
-                    }
-                    let (t, c) = if t == 14 {
-                        match iq3_to_q6k(mx) {
-                            Some(c) => (14, c),
-                            None => (8, to_q8_0(mx)),
+        for phase in if ffn_first { [1u8, 0] } else { [0u8, 1] } {
+            if phase == 0 {
+                for l in own.clone() {
+                    // qwen4exp's routers go up with the dense set (moe.rs asks for a prompt block's logits; see
+                    // moe::npu_router for TORC_NPU_ROUTER)
+                    let router = crate::moe::npu_router(crate::tune::arch() == "qwen4exp").then_some("ffn_gate_inp.weight");
+                    // TORC_NPU_LAYER=rec: the DeltaNet layers' beta and alpha products go up too (their whole layer is one
+                    // graph)
+                    let rec = super::layer_on("rec").then_some(["ssm_beta.weight", "ssm_alpha.weight"]).into_iter().flatten();
+                    // TORC_NPU_LAYER=ix: the QSA indexer's key and query products too (BF16, so as Q8_0 copies)
+                    let ix = super::layer_on("ix")
+                        .then_some(["indexer.k_proj.weight", "indexer.q_proj.weight"])
+                        .into_iter()
+                        .flatten();
+                    for name in DENSE.into_iter().chain(router).chain(rec).chain(ix) {
+                        if let Some(t) = w.tensor(&format!("blk.{l}.{name}")) {
+                            let (cols, rows) = t.shape();
+                            // a type the NPU does not take goes up as a Q8_0 copy, still found by the mapped matrix's address:
+                            // Q5_0 (a GGUF's shared experts) and IQ4_NL exactly, the K-quants, IQ4_XS and BF16 by requantising
+                            // (as the hot experts already are). Before 0.1.16 only Q5_0 was copied, so a GSQ Qwen4's
+                            // delta-net, ssm_out and attention products (Q4_K/Q5_K/IQ4_XS/BF16) never reached the NPU
+                            let native = matches!(t.t.ty, 0 | 1 | 2 | 8 | 14) || native_ext(t.t.ty);
+                            let copy_ok = !native
+                                && cols.is_multiple_of(32)
+                                && (t.t.ty == kernels::TY_FITQ2 || kernels::dequant::block_geometry(t.t.ty).is_some());
+                            let target_ty = if t.t.ty == kernels::TY_FITQ2 { fitq2_dense_ty() } else { 8 };
+                            let add_bytes = if copy_ok {
+                                let bs = if target_ty == 2 { 18 } else { 34 };
+                                rows * (cols / 32) * bs
+                            } else {
+                                t.data.len()
+                            };
+                            if queued_bytes.saturating_add(add_bytes) > max_dense_bytes {
+                                continue;
+                            }
+                            queued_bytes += add_bytes;
+                            let (ty, ptr) = if copy_ok {
+                                let c = if target_ty == 2 {
+                                    to_q4_0(&Mat { ty: t.t.ty, rows, cols, data: t.data })
+                                } else {
+                                    to_q8_0(&Mat { ty: t.t.ty, rows, cols, data: t.data })
+                                };
+                                conv.push(c);
+                                (target_ty, conv.last().unwrap().as_ptr())
+                            } else {
+                                (t.t.ty, t.data.as_ptr())
+                            };
+                            // SAFETY: the mmap and conv's buffers (growing conv does not move them) outlive the upload below
+                            if let Some(id) = unsafe { npu.weight(ty, ptr, rows, cols) } {
+                                pending.push((t.data.as_ptr() as usize, id, rows, cols));
+                            }
                         }
-                    } else if t == 2 {
-                        (2, to_q4_0(mx))
-                    } else {
-                        (8, to_q8_0(mx))
-                    };
-                    conv.push(c);
-                    (t, conv.last().unwrap().as_ptr())
-                };
-                let ((gty, gptr), (uty, uptr), (dty, dptr)) = (put(&gm, false), put(&um, false), put(&dm, narrowed));
-                // SAFETY: the mmap and conv's buffers (growing conv does not move them) outlive the upload
-                let ids = unsafe {
-                    [
-                        npu.weight(gty, gptr, gm.rows, gm.cols),
-                        npu.weight(uty, uptr, um.rows, um.cols),
-                        npu.weight(dty, dptr, dm.rows, dm.cols),
-                    ]
-                };
-                if let [Some(a), Some(b), Some(c)] = ids {
-                    hot[l].push((e, [a, b, c]));
+                    }
+                }
+            } else {
+                // Roadmap: one copy of the hot experts instead of two. The NPU is handed its own, and the mmap keeps the CPU's
+                // as well: about 1 GB on a 32 GB machine. the hot experts: gate and up go straight from the mmap, and down too
+                // unless the NPU cannot take its type (then a Q8_0 copy, kept in conv until the upload)
+                for (l, &g) in groups.iter().enumerate().filter(|&(l, _)| own.contains(&(l as u32))) {
+                    for &e in pick.get(l).map_or(&[][..], |p| &p[..]) {
+                        let (slot, lay) = w.expert(g, e as u32).map_err(|e| e.to_string())?;
+                        let [gm, um, mut dm] = crate::moe::mats_of(slot, lay);
+                        dims = (gm.cols, dm.rows);
+                        // a padded expert (Flash Next's are 640 wide, stored as 768 so that a row is whole blocks, and the CPU
+                        // path pads the hidden with zeros): the NPU's down takes only the real columns, or its product with the
+                        // 640-wide hidden does not fit (ggml_can_mul_mat). This is exact, since the dropped columns only met
+                        // zeros. It only works through to_q8_0's exact IQ4_NL copy, which reads a row's first blocks; other
+                        // types get no hot experts
+                        let narrowed = dm.cols != gm.rows;
+                        if narrowed {
+                            if dm.ty != kernels::mix::IQ4_NL || dm.cols < gm.rows || gm.rows % 32 != 0 {
+                                return Err(format!("expert down {} x {} against a {}-wide hidden", dm.rows, dm.cols, gm.rows));
+                            }
+                            dm.cols = gm.rows;
+                        }
+                        let exp_bytes: usize = [&gm, &um, &dm].iter().map(|mx| up_bytes(mx, up_ty(mx, narrowed && mx.data.as_ptr() == dm.data.as_ptr()))).sum();
+                        if queued_bytes.saturating_add(exp_bytes) > max_dense_bytes {
+                            continue;
+                        }
+                        queued_bytes += exp_bytes;
+                        // any of the three in a type the NPU cannot take goes up as a Q8_0 copy (the NPU refuses raw IQ4_NL;
+                        // IQ4_NL to Q8_0 is exact, with the same scale and each code an int8)
+                        // (an IQ3 matrix as an exact Q6_K copy: iq3_to_q6k; TY_FITQ2 as Q4_0 by default)
+                        let mut put = |mx: &Mat, copy: bool| {
+                            let t = up_ty(mx, copy);
+                            if t == mx.ty {
+                                return (mx.ty, mx.data.as_ptr());
+                            }
+                            let (t, c) = if t == 14 {
+                                match iq3_to_q6k(mx) {
+                                    Some(c) => (14, c),
+                                    None => (8, to_q8_0(mx)),
+                                }
+                            } else if t == 2 {
+                                (2, to_q4_0(mx))
+                            } else {
+                                (8, to_q8_0(mx))
+                            };
+                            conv.push(c);
+                            (t, conv.last().unwrap().as_ptr())
+                        };
+                        let ((gty, gptr), (uty, uptr), (dty, dptr)) = (put(&gm, false), put(&um, false), put(&dm, narrowed));
+                        // SAFETY: the mmap and conv's buffers (growing conv does not move them) outlive the upload
+                        let ids = unsafe {
+                            [
+                                npu.weight(gty, gptr, gm.rows, gm.cols),
+                                npu.weight(uty, uptr, um.rows, um.cols),
+                                npu.weight(dty, dptr, dm.rows, dm.cols),
+                            ]
+                        };
+                        if let [Some(a), Some(b), Some(c)] = ids {
+                            hot[l].push((e, [a, b, c]));
+                        }
+                    }
+                    hot[l].sort_by_key(|h| h.0);
                 }
             }
-            hot[l].sort_by_key(|h| h.0);
         }
         let (bytes, secs) = npu.upload().map_err(|()| "upload failed".to_string())?;
         drop(conv);

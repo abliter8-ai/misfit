@@ -97,6 +97,10 @@ struct Engine {
     /// TORC_SLOTS: the turn on the model this slot shares with the others, and the slot's number (None: one slot, the
     /// model its own)
     slot: Option<(Arc<Turn>, usize)>,
+    /// optional DFlash/DFlash2 drafter (TORC_DFLASH=<draft.torc>, single-slot single-box)
+    df: Option<super::dflash::Dflash>,
+    df_k: usize,
+    df_conf: f32,
 }
 
 /// A reply's MTP state: the next pass's first draft and its confidence, and the block's last hidden row; the tokens of
@@ -664,19 +668,27 @@ impl Engine {
         // error leaves this machine's DeltaNet layers mid-prompt) and the system prompt's mark is taken
         // from here on the request changes the model's state, so an error after this point resets it (see run)
         self.touched = true;
-        let seen_ok = !self.seen.is_empty() && key.len() > self.seen.len() && key[..self.seen.len()] == self.seen[..];
-        let mark_ok = self.mark.as_ref().is_some_and(|(mt, _)| kt.len() >= mt.len() && kt[..mt.len()] == mt[..]);
+        let df_on = self.df.is_some() && !self.m.piped() && self.slot.is_none();
+        let seen_ok = !self.seen.is_empty()
+            && key.len() > self.seen.len()
+            && key[..self.seen.len()] == self.seen[..]
+            && (!df_on || self.df.as_ref().is_some_and(|d| d.total_rows() == self.seen.len()));
+        let mark_ok = !df_on && self.mark.as_ref().is_some_and(|(mt, _)| kt.len() >= mt.len() && kt[..mt.len()] == mt[..]);
         // the longest saved state this prompt begins with. It is preferred over the system prompt's mark in RAM when it
         // saves more than a second of reading (a chat coming back)
-        let best_disk =
-            self.saved.iter().filter(|t| t.len() < kt.len() && kt[..t.len()] == t[..]).map(|t| t.len()).max();
-        let sys_ok = self.sysmark.as_ref().is_some_and(|(smt, _)| {
-            kt.len() > smt.len()
-                && kt[..smt.len()] == smt[..]
-                && self.seen.len() >= smt.len()
-                && self.seen[..smt.len()] == smt[..]
-                && best_disk.is_none_or(|d| d <= smt.len() + 512)
-        });
+        let best_disk = if df_on {
+            None
+        } else {
+            self.saved.iter().filter(|t| t.len() < kt.len() && kt[..t.len()] == t[..]).map(|t| t.len()).max()
+        };
+        let sys_ok = !df_on
+            && self.sysmark.as_ref().is_some_and(|(smt, _)| {
+                kt.len() > smt.len()
+                    && kt[..smt.len()] == smt[..]
+                    && self.seen.len() >= smt.len()
+                    && self.seen[..smt.len()] == smt[..]
+                    && best_disk.is_none_or(|d| d <= smt.len() + 512)
+            });
         if !seen_ok && !mark_ok {
             // a conversation is being left; one-shot requests are not saved on the way out
             if self.turns >= 2 {
@@ -703,24 +715,35 @@ impl Engine {
             smt.len()
         } else {
             self.m.clear_states();
+            if df_on {
+                let _ = self.m.dflash_features();
+                if let Some(d) = self.df.as_mut() {
+                    d.reset();
+                }
+            }
             self.seen.clear();
             self.mark = None;
             self.sysmark = None;
             // the longest state saved on disk (markfile, on both machines) that the prompt begins with; otherwise the
             // prompt is read, and its system prompt's state is saved below
-            match self.load_saved(&kt) {
-                Some(c) => {
-                    if st.as_ref() == Some(&c) {
-                        self.sysmark = Some((c.clone(), self.m.try_save_mark(1)?));
+            if df_on {
+                sys_at = st.as_ref().map(|s| s.len());
+                0
+            } else {
+                match self.load_saved(&kt) {
+                    Some(c) => {
+                        if st.as_ref() == Some(&c) {
+                            self.sysmark = Some((c.clone(), self.m.try_save_mark(1)?));
+                        }
+                        eprintln!("torc-server: {} tokens loaded from disk", c.len());
+                        self.metric(json!({"event": "state_loaded", "tokens": c.len()}));
+                        self.seen = c;
+                        self.seen.len()
                     }
-                    eprintln!("torc-server: {} tokens loaded from disk", c.len());
-                    self.metric(json!({"event": "state_loaded", "tokens": c.len()}));
-                    self.seen = c;
-                    self.seen.len()
-                }
-                None => {
-                    sys_at = st.as_ref().map(|s| s.len());
-                    0
+                    None => {
+                        sys_at = st.as_ref().map(|s| s.len());
+                        0
+                    }
                 }
             }
         };
@@ -737,9 +760,9 @@ impl Engine {
                 Some(_) => true,
                 None => self.slot.is_some(),
             };
-        let drafting = self.mtp_d > 0 && (!self.m.piped() || self.pull || blockdraft);
+        let drafting = !df_on && self.mtp_d > 0 && (!self.m.piped() || self.pull || blockdraft);
         // two machines with qwen4exp's MTP block use pipelined speculation (TORC_PIPESPEC=0 turns it off)
-        let pipespec = self.m.can_pipespec() && !crate::switches::is("TORC_PIPESPEC", "0") && !blockdraft;
+        let pipespec = !df_on && self.m.can_pipespec() && !crate::switches::is("TORC_PIPESPEC", "0") && !blockdraft;
         if drafting || pipespec {
             self.m.log_hidden();
         }
@@ -967,13 +990,23 @@ impl Engine {
             }
         }
         let mut one = vec![0.0f32; self.nv];
-        if drafting {
-            // a block of one: the same bits as decode, with its hidden row logged
+        if drafting || df_on {
+            // a block of one: the same bits as decode, with its hidden / dflash row logged
             self.m.prefill(&ids[last..], last as u32, &mut one)?;
         } else {
             self.m.decode(ids[last], last as u32, &mut one)?;
         }
         self.seen.extend_from_slice(&key[self.seen.len()..]);
+        if df_on {
+            let dmd = self.m.h.d_model as usize;
+            let f = self.m.dflash_features();
+            if let Some(d) = self.df.as_mut() {
+                let nr = f.len() / (d.target_layers.len() * dmd);
+                if total >= nr {
+                    d.inject(&f, nr, total - nr)?;
+                }
+            }
+        }
         // the MTP block's keys and values over the prompt are part of reading it (pipelined speculation takes the
         // prompt's rows itself)
         let mut mtp_tail =
@@ -1008,6 +1041,10 @@ impl Engine {
         let mut text_calls = matches!(chat(), Chat::Ernie | Chat::Kimi).then(json_calls::TextCalls::default);
         // the reply's own timing starts as the first token goes out. The time to it includes the pipelined
         // speculation's start above, which the client waits for too; the prompt's reading time does not
+        let mut df_queue = VecDeque::<u32>::new();
+        let mut df_vl = Vec::<f32>::new();
+        let (mut df_passes, mut df_drafted, mut df_accepted) = (0usize, 0usize, 0usize);
+        let mut df_tm = [0.0f64; 3];
         let tg = std::time::Instant::now();
         let ttft_s = (tg - t0).as_secs_f64();
         while n < max {
@@ -1082,23 +1119,80 @@ impl Engine {
                 dr_due = false;
             }
             let seen0 = self.seen.len();
-            let r = match (dr.as_mut(), ps.as_mut()) {
-                (Some(d), _) => self.mtp_next(t, d, sp),
-                (None, Some(q)) => self.ps_next(t, q, sp),
-                (None, None) if halves => match self.half_step(t, &mut one) {
-                    Ok(()) => {
-                        self.seen.push(t);
-                        Ok(sp.pick(&one))
-                    }
-                    Err(e) => Err(e),
-                },
-                (None, None) => match self.m.decode(t, self.seen.len() as u32, &mut one) {
-                    Ok(()) => {
-                        self.seen.push(t);
-                        Ok(sp.pick(&one))
-                    }
-                    Err(e) => Err(e),
-                },
+            let r = if df_on {
+                if let Some(nx) = df_queue.pop_front() {
+                    Ok(nx)
+                } else {
+                    let p = self.seen.len();
+                    let dmd = self.m.h.d_model as usize;
+                    let nv = self.nv;
+                    let kmax = self.df_k.min(self.ctx.saturating_sub(p + 1));
+                    let tk0 = std::time::Instant::now();
+                    let res = self.df.as_mut().unwrap().propose(&self.m.w, t, p as u32, kmax, nv);
+                    res.and_then(|(mut drafts, confs)| {
+                        if self.df_conf > 0.0
+                            && let Some(j) = confs.iter().position(|c| *c < self.df_conf)
+                        {
+                            drafts.truncate(j);
+                        }
+                        let k = drafts.len();
+                        df_tm[0] += tk0.elapsed().as_secs_f64();
+                        let mut input = Vec::with_capacity(k + 1);
+                        input.push(t);
+                        input.extend_from_slice(&drafts);
+                        df_vl.resize(input.len() * nv, 0.0);
+                        let tk1 = std::time::Instant::now();
+                        self.m.verify(&input, p as u32, &mut df_vl)?;
+                        let mut acc = 0usize;
+                        let bonus = loop {
+                            let pick = sp.pick(&df_vl[acc * nv..(acc + 1) * nv]);
+                            if acc == k || pick != drafts[acc] {
+                                break pick;
+                            }
+                            acc += 1;
+                        };
+                        self.m.commit(acc + 1);
+                        df_tm[1] += tk1.elapsed().as_secs_f64();
+                        let tk2 = std::time::Instant::now();
+                        let f = self.m.dflash_features();
+                        let d = self.df.as_mut().unwrap();
+                        let nf = d.target_layers.len();
+                        let mut kept = Vec::with_capacity(nf * (acc + 1) * dmd);
+                        for i in 0..nf {
+                            for r in 0..acc + 1 {
+                                kept.extend_from_slice(&f[i * input.len() * dmd + r * dmd..][..dmd]);
+                            }
+                        }
+                        d.inject(&kept, acc + 1, 0)?;
+                        df_tm[2] += tk2.elapsed().as_secs_f64();
+                        self.seen.extend_from_slice(&input[..acc + 1]);
+                        df_queue.extend(drafts[..acc].iter().copied());
+                        df_queue.push_back(bonus);
+                        df_passes += 1;
+                        df_drafted += k;
+                        df_accepted += acc;
+                        Ok(df_queue.pop_front().unwrap())
+                    })
+                }
+            } else {
+                match (dr.as_mut(), ps.as_mut()) {
+                    (Some(d), _) => self.mtp_next(t, d, sp),
+                    (None, Some(q)) => self.ps_next(t, q, sp),
+                    (None, None) if halves => match self.half_step(t, &mut one) {
+                        Ok(()) => {
+                            self.seen.push(t);
+                            Ok(sp.pick(&one))
+                        }
+                        Err(e) => Err(e),
+                    },
+                    (None, None) => match self.m.decode(t, self.seen.len() as u32, &mut one) {
+                        Ok(()) => {
+                            self.seen.push(t);
+                            Ok(sp.pick(&one))
+                        }
+                        Err(e) => Err(e),
+                    },
+                }
             };
             t = match r {
                 Ok(nt) => nt,
@@ -1174,6 +1268,16 @@ impl Engine {
                 d.passes, d.accepted, d.drafted
             );
             eprintln!("torc-server: {}", self.pl.report(self.mtp_d + 1));
+        }
+        if df_on && df_passes > 0 {
+            let inv = 1e3 / df_passes as f64;
+            eprintln!(
+                "torc-server: reply {rn}: {n} tokens in {df_passes} passes, {df_accepted} of {df_drafted} drafts kept ({:.1}%); ms/pass draft={:.2} verify={:.2} inject={:.2}",
+                100.0 * df_accepted as f64 / df_drafted.max(1) as f64,
+                df_tm[0] * inv,
+                df_tm[1] * inv,
+                df_tm[2] * inv
+            );
         }
         self.metric(json!({"event": "reply", "reply": rn, "output_tokens": n}));
         prof_say(&format!("reply {rn}, {n} tokens"), prof_b, self.m.prof, &attn_b, n);
@@ -1733,6 +1837,9 @@ pub fn open_slots(path: &str, ctx: usize, name: Option<String>, n: usize) -> Vec
             timed: (0, 0.0, 0.0, 0, 0.0),
             one_call: false,
             slot: Some((turn.clone(), i)),
+            df: None,
+            df_k: 0,
+            df_conf: 0.0,
         }));
     }
     v.insert(0, Box::new(lead));
@@ -1856,10 +1963,42 @@ fn build(path: &str, ctx: usize, name: Option<String>) -> Engine {
         timed: (0, 0.0, 0.0, 0, 0.0),
         one_call: false,
         slot: None,
+        df: None,
+        df_k: 0,
+        df_conf: 0.0,
     };
+    if !e.m.piped()
+        && let Some(dp) = crate::switches::get("TORC_DFLASH").filter(|s| !s.is_empty())
+    {
+        let win = crate::switches::num::<usize>("TORC_DFLASH_WIN").unwrap_or(ctx);
+        let d = super::dflash::Dflash::load(&dp, ctx, win).unwrap_or_else(|er| {
+            eprintln!("{dp}: {}", er.0);
+            std::process::exit(1)
+        });
+        let k = crate::switches::num::<usize>("TORC_DFLASH_K")
+            .unwrap_or(d.block_size - 1)
+            .min(d.block_size - 1);
+        let conf = crate::switches::get("TORC_DFLASH_CONF")
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(0.0);
+        e.m.dflash_capture(&d.target_layers, d.window_cap());
+        eprintln!(
+            "torc-server: DFlash{} on ({} layers, block {}, k={k}, win={}, taps {:?})",
+            if d.is_dflash2() { "2" } else { "" },
+            d.h.n_layer,
+            d.block_size,
+            d.window_cap(),
+            d.target_layers
+        );
+        e.df = Some(d);
+        e.df_k = k;
+        e.df_conf = conf;
+    }
     // MTP drafts are on by default for the qwen35moe and qwen3next blocks and for a qwen4exp file's own block, and off
-    // for a qwen4exp block in a separate file (Flash Next)
-    e.mtp_d = if e.m.mtp_std() {
+    // for a qwen4exp block in a separate file (Flash Next); disabled when DFlash/DFlash2 is loaded
+    e.mtp_d = if e.df.is_some() {
+        0
+    } else if e.m.mtp_std() {
         crate::switches::num("TORC_MTP").unwrap_or(8).min(16)
     } else if e.m.has_mtp_hc() {
         // qwen4exp's block: from a separate file (TORC_MTP_FILE) off unless TORC_MTP names a width; the file's own

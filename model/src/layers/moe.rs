@@ -153,10 +153,11 @@ pub fn prepare_fitq2_a8_from_q8(
     if build_mm2x8 {
         let q_lin = &a8.q8_linear;
         let mp = SyncPtr::new(&mut a8.q8_mm2x8);
-        pool::par_for(m_pairs, &|i| {
-            // SAFETY: each thread owns pair slice `i * 2 * k .. (i + 1) * 2 * k`.
-            let dst = unsafe { mp.slice(i * k * 2, k * 2) };
-            Fitq2A8::pack_mm2x8_pair(q_lin, dst, i, nv, k, b, n_blk);
+        let kb_bytes = m_pairs * b * 2;
+        pool::par_for(n_blk, &|kb| {
+            // SAFETY: each thread owns contiguous block slice `kb * m_pairs * b * 2 .. (kb + 1) * m_pairs * b * 2`.
+            let dst = unsafe { mp.slice(kb * kb_bytes, kb_bytes) };
+            Fitq2A8::pack_mm2x8_block(q_lin, dst, kb, nv, k, b, m_pairs);
         });
     }
     a8

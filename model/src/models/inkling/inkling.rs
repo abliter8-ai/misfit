@@ -246,6 +246,8 @@ pub struct Ink {
     /// the sliding-window passes' cache length when they keep a ring of their last positions (None: every pass
     /// keeps the whole context)
     ring: Option<usize>,
+    /// optional DFlash/DFlash2 feature capture: ascending tap indices (`0..=n_calls()`), per-tap buffers, row cap.
+    dcap: Option<(Vec<u32>, Vec<Vec<f32>>, usize)>,
 }
 
 /// What a token block's passes carry from one layer pass to the next (forward_range): the stream, the earlier
@@ -354,30 +356,6 @@ fn rms(out: &mut [f32], x: &[f32], eps: f32) {
 
 /// Whether the NPU tier runs Inkling's SITU feed-forwards (set at load), so its hot experts may go there.
 static SITU_NPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The product of two rows, summed in 16 lanes in a fixed order (so the bits do not depend on the machine's vector
-/// width): lane i takes every 16th pair from i, then the lanes are added in pairs.
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let mut acc = [0.0f32; 16];
-    let (ca, cb) = (a.chunks_exact(16), b.chunks_exact(16));
-    let (ra, rb) = (ca.remainder(), cb.remainder());
-    for (x, y) in ca.zip(cb) {
-        for i in 0..16 {
-            acc[i] = x[i].mul_add(y[i], acc[i]);
-        }
-    }
-    for (i, (x, y)) in ra.iter().zip(rb).enumerate() {
-        acc[i] = x.mul_add(*y, acc[i]);
-    }
-    let mut w = 16;
-    while w > 1 {
-        w /= 2;
-        for i in 0..w {
-            acc[i] += acc[i + w];
-        }
-    }
-    acc[0]
-}
 
 /// Fast local FP32 dot product (16-wide NEON FMA on aarch64; `kops::dot_f32` elsewhere).
 #[inline]
@@ -637,7 +615,7 @@ fn mix(blocks: &[Vec<f32>], cur: &[f32], query: &[f32], n: usize, dm: usize) -> 
             let mut mx = f32::NEG_INFINITY;
             for (i, si) in s.iter_mut().enumerate() {
                 let row = &st[i * dm..(i + 1) * dm];
-                let d = if n > 1 { dot_f32_fast(row, q) } else { dot(row, q) };
+                let d = dot_f32_fast(row, q);
                 let v = d * scale;
                 *si = v;
                 if v > mx {
@@ -731,7 +709,7 @@ fn control(
             // SAFETY: item i owns ranks r0..r1 of token t
             let lt = unsafe { lp.slice(t * rank + r0, r1 - r0) };
             for (o, r) in lt.iter_mut().zip(r0..r1) {
-                *o = dot(&c.down[r * 2 * dm..(r + 1) * 2 * dm], gt);
+                *o = dot_f32_fast(&c.down[r * 2 * dm..(r + 1) * 2 * dm], gt);
             }
         });
     }
@@ -746,8 +724,8 @@ fn control(
         let lt = &low[t * rank..(t + 1) * rank];
         for (j, (xv, mv)) in xt.iter_mut().zip(mt).enumerate() {
             let i = i0 + j;
-            let gain = dot(&c.gain[i * rank..(i + 1) * rank], lt).tanh();
-            let forget = dot(&c.forget[i * rank..(i + 1) * rank], lt).tanh();
+            let gain = crate::act::tanhf(dot_f32_fast(&c.gain[i * rank..(i + 1) * rank], lt));
+            let forget = crate::act::tanhf(dot_f32_fast(&c.forget[i * rank..(i + 1) * rank], lt));
             *xv = (*xv - forget * *xv) + gain * mv;
         }
     });
@@ -760,8 +738,82 @@ const CTRL_SPLIT: usize = 16;
 /// number's last three inputs come from `hist` (3 x c, oldest first), which moves on. `taps` is c x 4, the last tap
 /// on the current input. `dynamic` adds taps that depend on the input (n rows of heads x 4, a head's first tap on
 /// the current input). The sum with the input is scaled by 1 / sqrt(taps + 1), the dynamic taps counted too.
-fn convolve(x: &mut [f32], n: usize, c: usize, taps: &[f32], dynamic: Option<(&[f32], usize)>, hist: &mut [f32]) {
+fn convolve_snap(
+    x: &mut [f32],
+    n: usize,
+    c: usize,
+    taps: &[f32],
+    dynamic: Option<(&[f32], usize)>,
+    hist: &mut [f32],
+    snap: Option<(&mut [f32], usize, usize)>,
+) {
     let scale = 1.0 / ((if dynamic.is_some() { 8.0f32 } else { 4.0 }) + 1.0).sqrt();
+    if let Some((snaps, stride, base)) = snap {
+        let sp = SyncPtr::new(snaps);
+        let xp = SyncPtr::new(x);
+        let hp = SyncPtr::new(hist);
+        let chunk = 128usize;
+        let run = |ci: usize| {
+            let (i0, i1) = (ci * chunk, ((ci + 1) * chunk).min(c));
+            for i in i0..i1 {
+                let w = &taps[i * 4..i * 4 + 4];
+                // SAFETY: each chunk owns disjoint channel `i` across all `t`, `hist`, and `snaps`.
+                let (mut h0, mut h1, mut h2) = unsafe { (*hp.at(i), *hp.at(c + i), *hp.at(2 * c + i)) };
+                if let Some((d, heads)) = dynamic {
+                    let hh = i / (c / heads);
+                    for t in 0..n {
+                        // SAFETY: disjoint channel `i` and disjoint `t`.
+                        unsafe {
+                            let xti = xp.at(t * c + i);
+                            let cur = *xti;
+                            let mut out = h0 * w[0] + h1 * w[1] + h2 * w[2] + cur * w[3];
+                            let tap = &d[(t * heads + hh) * 4..(t * heads + hh) * 4 + 4];
+                            out += cur * tap[0] + h2 * tap[1] + h1 * tap[2] + h0 * tap[3];
+                            h0 = h1;
+                            h1 = h2;
+                            h2 = cur;
+                            *xti = (cur + out) * scale;
+                            let dst = t * stride + base + i;
+                            *sp.at(dst) = h0;
+                            *sp.at(dst + c) = h1;
+                            *sp.at(dst + 2 * c) = h2;
+                        }
+                    }
+                } else {
+                    for t in 0..n {
+                        // SAFETY: disjoint channel `i` and disjoint `t`.
+                        unsafe {
+                            let xti = xp.at(t * c + i);
+                            let cur = *xti;
+                            let out = h0 * w[0] + h1 * w[1] + h2 * w[2] + cur * w[3];
+                            h0 = h1;
+                            h1 = h2;
+                            h2 = cur;
+                            *xti = (cur + out) * scale;
+                            let dst = t * stride + base + i;
+                            *sp.at(dst) = h0;
+                            *sp.at(dst + c) = h1;
+                            *sp.at(dst + 2 * c) = h2;
+                        }
+                    }
+                }
+                // SAFETY: disjoint channel `i`.
+                unsafe {
+                    *hp.at(i) = h0;
+                    *hp.at(c + i) = h1;
+                    *hp.at(2 * c + i) = h2;
+                }
+            }
+        };
+        if n > 1 && c >= 256 {
+            crate::pool::par_for(c.div_ceil(chunk), &run);
+        } else {
+            for ci in 0..c.div_ceil(chunk) {
+                run(ci);
+            }
+        }
+        return;
+    }
     if n > 1 && c >= 256 {
         const CHUNK: usize = 128;
         let xp = SyncPtr::new(x);
@@ -980,7 +1032,7 @@ impl Ink {
             SITU_NPU.store(ok, std::sync::atomic::Ordering::Relaxed);
             eprintln!("npu: SITU feed-forwards {}", if ok { "on" } else { "not available: no experts there" });
         }
-        Ok(Ink { h, w, layers, pass, tok_norm, out_norm, out_query, n_ctx, ring })
+        Ok(Ink { h, w, layers, pass, tok_norm, out_norm, out_query, n_ctx, ring, dcap: None })
     }
 
     /// Whether positions written up to `upto` have overwritten what going back to a mark after `p` tokens would read:
@@ -1011,6 +1063,59 @@ impl Ink {
             p.hist.copy_from_slice(&state[at..at + n]);
             at += n;
         }
+        Ok(())
+    }
+
+    pub fn conv_state_len(&self) -> usize {
+        self.pass.iter().map(|p| p.hist.len()).sum()
+    }
+
+    /// DFlash/DFlash2: capture rows entering `layers` (`0..n_calls()`) and final output norm at `n_calls()`.
+    pub fn dflash_capture(&mut self, layers: &[u32], cap: usize) {
+        if layers.is_empty() {
+            self.dcap = None;
+            return;
+        }
+        let mut ls = layers.to_vec();
+        ls.sort_unstable();
+        ls.dedup();
+        let n = ls.len();
+        self.dcap = Some((ls, vec![Vec::new(); n], cap));
+    }
+
+    pub fn dflash_features(&mut self) -> Vec<f32> {
+        self.dcap.as_mut().map_or_else(Vec::new, |(_, b, _)| {
+            let mut out = Vec::with_capacity(b.iter().map(|v| v.len()).sum());
+            for v in b.iter_mut() {
+                out.append(v);
+            }
+            out
+        })
+    }
+
+    pub fn dflash_clear(&mut self) {
+        if let Some((_, b, _)) = self.dcap.as_mut() {
+            for v in b.iter_mut() {
+                v.clear();
+            }
+        }
+    }
+
+    /// Runs a verification block of `tokens` at `pos0`, returning logits for all rows (`tokens.len() * n_vocab`) and
+    /// per-position full `conv_state` snapshots (`snaps[r]` = state after consuming `tokens[..=r]`).
+    pub fn verify_with_snaps(
+        &mut self,
+        tokens: &[u32],
+        pos0: u32,
+        logits: &mut [f32],
+        snaps: &mut [f32],
+    ) -> Result<()> {
+        let total = self.n_calls();
+        let stride = self.conv_state_len();
+        if snaps.len() < tokens.len() * stride {
+            return err("verify_with_snaps: snapshot buffer too small");
+        }
+        self.forward_range_snaps(tokens, pos0, None, 0, total, Some((logits, true)), Some((snaps, stride)))?;
         Ok(())
     }
 
@@ -1171,6 +1276,20 @@ impl Ink {
         to: usize,
         out: Option<(&mut [f32], bool)>,
     ) -> Result<Option<Carry>> {
+        self.forward_range_snaps(tokens, pos0, carry, from, to, out, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_range_snaps(
+        &mut self,
+        tokens: &[u32],
+        pos0: u32,
+        carry: Option<Carry>,
+        from: usize,
+        to: usize,
+        out: Option<(&mut [f32], bool)>,
+        mut snaps: Option<(&mut [f32], usize)>,
+    ) -> Result<Option<Carry>> {
         let h = self.h.clone();
         let n = tokens.len();
         let _w = (n <= 16).then(crate::pool::Width::decode);
@@ -1229,18 +1348,33 @@ impl Ink {
                 (Some(p), Some((b, o)), Some(lp)) if p > 0 => Some(mix(b, o, &lp.msg_query, n, dm)),
                 _ => None,
             };
-            self.layer(s, l, &mut c.x, &mut c.blocks, msg.as_deref(), pos0, n)?;
+            if let Some((ls, bufs, cap)) = self.dcap.as_mut()
+                && let Ok(i) = ls.binary_search(&(ci as u32))
+            {
+                let b = &mut bufs[i];
+                b.extend_from_slice(&c.x[..n * dm]);
+                if *cap > 0 && b.len() > *cap * dm {
+                    b.drain(..b.len() - *cap * dm);
+                }
+            }
+            let pass_off = s * self.pass[0].hist.len();
+            let snap_arg = snaps.as_mut().map(|(buf, stride)| (&mut **buf, *stride, pass_off));
+            self.layer(s, l, &mut c.x, &mut c.blocks, msg.as_deref(), pos0, n, snap_arg)?;
         }
         if to < total {
             return Ok(Some(c));
         }
-        let Some((logits, all)) = out else { return Ok(None) };
+        let want_final_tap = self.dcap.as_ref().is_some_and(|(ls, _, _)| ls.binary_search(&(total as u32)).is_ok());
+        if out.is_none() && !want_final_tap {
+            return Ok(None);
+        }
         // the output: the mix, the norm, the head, the soft cap
         let mut lap = crate::Laps::start(&PROF);
-        let first = if all { 0 } else { n - 1 };
-        let m = n - first;
+        let all = out.as_ref().is_some_and(|(_, a)| *a);
+        let first = if all || want_final_tap { 0 } else { n - 1 };
+        let m_all = n - first;
         let mixed = mix(&c.blocks, &c.x, &self.out_query, n, dm);
-        let mut xo = vec![0.0f32; m * dm];
+        let mut xo = vec![0.0f32; m_all * dm];
         for t in first..n {
             rms_norm(
                 &mut xo[(t - first) * dm..(t - first + 1) * dm],
@@ -1249,12 +1383,28 @@ impl Ink {
                 h.eps,
             );
         }
+        if want_final_tap
+            && let Some((ls, bufs, cap)) = self.dcap.as_mut()
+            && let Ok(i) = ls.binary_search(&(total as u32))
+        {
+            let b = &mut bufs[i];
+            b.extend_from_slice(&xo[..n * dm]);
+            if *cap > 0 && b.len() > *cap * dm {
+                b.drain(..b.len() - *cap * dm);
+            }
+        }
+        let Some((logits, all)) = out else {
+            lap.lap(0);
+            return Ok(None);
+        };
+        let xo_head = if all { &xo[..] } else { &xo[(m_all - 1) * dm..] };
+        let m = if all { n } else { 1 };
         if logits.len() < m * h.n_vocab {
             return err("logits buffer too small");
         }
         let head = self.w.need("output.weight")?;
         let mut full = vec![0.0f32; m * nv];
-        apply_group_multi(&mut [(Mat::of(&head), &mut full[..])], quant(&xo, m, dm).view(), m);
+        apply_group_multi(&mut [(Mat::of(&head), &mut full[..])], quant(xo_head, m, dm).view(), m);
         for t in 0..m {
             for (o, &v) in logits[t * h.n_vocab..(t + 1) * h.n_vocab].iter_mut().zip(&full[t * nv..]) {
                 *o = if h.softcap != 0.0 { (v / h.softcap).tanh() * h.softcap } else { v };
@@ -1276,6 +1426,7 @@ impl Ink {
         msg: Option<&[f32]>,
         pos0: u32,
         n: usize,
+        mut snap: Option<(&mut [f32], usize, usize)>,
     ) -> Result<()> {
         let h = &self.h;
         let lw = l as u32;
@@ -1401,8 +1552,24 @@ impl Ink {
         let (hk, rest) = st.hist.split_at_mut(3 * kvd);
         let (hv, rest) = rest.split_at_mut(3 * kvd);
         let (ha, hf) = rest.split_at_mut(3 * dm);
-        convolve(&mut kk, n, kvd, &ly.k_conv, (!swa).then_some((&ktap[..], nkv)), hk);
-        convolve(&mut vv, n, kvd, &ly.v_conv, (!swa).then_some((&vtap[..], nkv)), hv);
+        convolve_snap(
+            &mut kk,
+            n,
+            kvd,
+            &ly.k_conv,
+            (!swa).then_some((&ktap[..], nkv)),
+            hk,
+            snap.as_mut().map(|(b, st, po)| (&mut **b, *st, *po)),
+        );
+        convolve_snap(
+            &mut vv,
+            n,
+            kvd,
+            &ly.v_conv,
+            (!swa).then_some((&vtap[..], nkv)),
+            hv,
+            snap.as_mut().map(|(b, st, po)| (&mut **b, *st, *po + 3 * kvd)),
+        );
         // the clips and norms, the keys and values into the cache
         {
             let (qp, rp) = (SyncPtr::new(&mut q), SyncPtr::new(&mut rel));
@@ -1504,7 +1671,15 @@ impl Ink {
                 apply_group_multi(&mut [(Mat::of(&two), &mut out[..])], quant(&att, n, qd).view(), n);
             }
         }
-        convolve(&mut out, n, dm, &ly.attn_conv, None, ha);
+        convolve_snap(
+            &mut out,
+            n,
+            dm,
+            &ly.attn_conv,
+            None,
+            ha,
+            snap.as_mut().map(|(b, st, po)| (&mut **b, *st, *po + 6 * kvd)),
+        );
         // a block's first layer starts a new stream; the one it leaves joins the blocks
         if l.is_multiple_of(h.block) {
             blocks.push(std::mem::replace(x, out));
@@ -1569,8 +1744,8 @@ impl Ink {
                         // SAFETY: item s owns experts e0..e1
                         let st = unsafe { sp.slice(e0, e1 - e0) };
                         for (o, e) in st.iter_mut().zip(e0..e1) {
-                            let d = dot(&ly.router[e * dm..(e + 1) * dm], xt);
-                            *o = 1.0 / (1.0 + (-d).exp());
+                            let d = dot_f32_fast(&ly.router[e * dm..(e + 1) * dm], xt);
+                            *o = crate::act::sigmoid(d);
                         }
                     });
                 }
@@ -1599,61 +1774,85 @@ impl Ink {
         let mut dall: Vec<f32> = Vec::new();
         let (ff, ffp) = (h.d_ff, h.d_ff_pad);
         if n == 1 {
-            // one token: its experts' gates and ups in one sweep over the same input, then each expert's SITU and
-            // down on a thread of its own (the same products as a block makes, so the same bits)
+            // one token: FITQ2 uses the same direct FP32 expert wave as verify (no Q8 round-trip, matches n > 1 parity)
             let ids: Vec<u32> = choice[0].iter().map(|c| c.0 as u32).collect();
             let packs = self.w.experts_of(lw, ly.group, &ids)?;
             let k = ids.len();
-            fn piece<'a>(pk: &'a [u8], p: &format::Piece) -> Mat<'a> {
-                Mat {
-                    ty: p.ty,
-                    rows: p.rows as usize,
-                    cols: p.cols as usize,
-                    data: &pk[p.at as usize..][..p.bytes as usize],
+            if packs.iter().all(|(_, pack)| {
+                pack.gate.ty == kernels::TY_FITQ2
+                    && pack.up.ty == kernels::TY_FITQ2
+                    && pack.down.ty == kernels::TY_FITQ2
+            }) {
+                let mut jobs = Vec::with_capacity(k);
+                for (i, &(pk, pack)) in packs.iter().enumerate() {
+                    jobs.push(crate::moe::EJob {
+                        mats: crate::moe::mats_of(pk, pack),
+                        toks: vec![0],
+                        g0: i,
+                    });
                 }
-            }
-            let xq = quant(&xn, 1, dm);
-            let mut gu = vec![0.0f32; 2 * k * ffp];
-            {
-                let mut jobs: Vec<(Mat, &mut [f32])> = Vec::with_capacity(2 * k);
-                for (i, part) in gu.chunks_mut(ffp).enumerate() {
-                    let (pk, pack) = packs[i / 2];
-                    let mut m = piece(pk, if i % 2 == 0 { &pack.gate } else { &pack.up });
-                    if m.ty != kernels::TY_FITQ2 {
-                        // only the expert's ff real rows: the converter pads gate and up to ffp rows of zeros, whose
-                        // outputs SITU never reads (each real row is the same dot product, so the same bits)
-                        let rb = m.data.len() / m.rows;
-                        m.data = &m.data[..ff * rb];
-                        m.rows = ff;
-                    }
-                    jobs.push((m, part));
-                }
-                crate::moe::apply_group(&mut jobs, xq.view());
-            }
-            let mut y = vec![0.0f32; k * dm];
-            {
-                let yp = SyncPtr::new(&mut y);
-                let (gu, packs) = (&gu, &packs);
+                let mut y = vec![0.0f32; k * dm];
                 let (beta, lb) = (h.situ_beta, h.situ_lb);
-                each(k, &|i| {
-                    let (g, u) = (&gu[2 * i * ffp..(2 * i + 1) * ffp], &gu[(2 * i + 1) * ffp..(2 * i + 2) * ffp]);
-                    let mut row = vec![0.0f32; ffp];
-                    crate::act::situ_row(beta, lb, &g[..ff], &u[..ff], &mut row[..ff]);
-                    let mut hq = Q8::new(ffp / QK);
-                    kops::q8k_quantize(&row, hq.view_mut());
-                    let (pk, pack) = packs[i];
-                    let d = piece(pk, &pack.down);
-                    // SAFETY: item i owns expert i's row of y
-                    let ys = unsafe { yp.slice(i * dm, dm) };
-                    if d.ty == kernels::TY_FITQ2 {
-                        crate::moe::fitq2_dot_rows(&d, hq.view(), ys);
-                    } else {
-                        crate::moe::dot_rows(d.ty, d.data, d.data.len() / d.rows, hq.view(), ys);
+                let situ = |gate: &[f32], up: &[f32], h_out: &mut [f32]| {
+                    crate::act::situ_row(beta, lb, gate, up, h_out);
+                };
+                crate::moe::run_ejobs_fitq2_f32(situ, &jobs, &xn, dm, &mut y);
+                for (i, &(_, wgt)) in choice[0].iter().enumerate() {
+                    kops::axpy_f32(&mut moe, wgt, &y[i * dm..(i + 1) * dm]);
+                }
+            } else {
+                fn piece<'a>(pk: &'a [u8], p: &format::Piece) -> Mat<'a> {
+                    Mat {
+                        ty: p.ty,
+                        rows: p.rows as usize,
+                        cols: p.cols as usize,
+                        data: &pk[p.at as usize..][..p.bytes as usize],
                     }
-                });
-            }
-            for (i, &(_, wgt)) in choice[0].iter().enumerate() {
-                kops::axpy_f32(&mut moe, wgt, &y[i * dm..(i + 1) * dm]);
+                }
+                let xq = quant(&xn, 1, dm);
+                let mut gu = vec![0.0f32; 2 * k * ffp];
+                {
+                    let mut jobs: Vec<(Mat, &mut [f32])> = Vec::with_capacity(2 * k);
+                    for (i, part) in gu.chunks_mut(ffp).enumerate() {
+                        let (pk, pack) = packs[i / 2];
+                        let mut m = piece(pk, if i % 2 == 0 { &pack.gate } else { &pack.up });
+                        if m.ty != kernels::TY_FITQ2 {
+                            // only the expert's ff real rows: the converter pads gate and up to ffp rows of zeros, whose
+                            // outputs SITU never reads (each real row is the same dot product, so the same bits)
+                            let rb = m.data.len() / m.rows;
+                            m.data = &m.data[..ff * rb];
+                            m.rows = ff;
+                        }
+                        jobs.push((m, part));
+                    }
+                    crate::moe::apply_group(&mut jobs, xq.view());
+                }
+                let mut y = vec![0.0f32; k * dm];
+                {
+                    let yp = SyncPtr::new(&mut y);
+                    let (gu, packs) = (&gu, &packs);
+                    let (beta, lb) = (h.situ_beta, h.situ_lb);
+                    each(k, &|i| {
+                        let (g, u) =
+                            (&gu[2 * i * ffp..(2 * i + 1) * ffp], &gu[(2 * i + 1) * ffp..(2 * i + 2) * ffp]);
+                        let mut row = vec![0.0f32; ffp];
+                        crate::act::situ_row(beta, lb, &g[..ff], &u[..ff], &mut row[..ff]);
+                        let mut hq = Q8::new(ffp / QK);
+                        kops::q8k_quantize(&row, hq.view_mut());
+                        let (pk, pack) = packs[i];
+                        let d = piece(pk, &pack.down);
+                        // SAFETY: item i owns expert i's row of y
+                        let ys = unsafe { yp.slice(i * dm, dm) };
+                        if d.ty == kernels::TY_FITQ2 {
+                            crate::moe::fitq2_dot_rows(&d, hq.view(), ys);
+                        } else {
+                            crate::moe::dot_rows(d.ty, d.data, d.data.len() / d.rows, hq.view(), ys);
+                        }
+                    });
+                }
+                for (i, &(_, wgt)) in choice[0].iter().enumerate() {
+                    kops::axpy_f32(&mut moe, wgt, &y[i * dm..(i + 1) * dm]);
+                }
             }
         }
         // the layer's hot experts with enough tokens go to the NPU (its graph, SITU in f32), started before the CPU
@@ -1769,7 +1968,15 @@ impl Ink {
                 }
             });
         }
-        convolve(&mut moe, n, dm, &ly.ffn_conv, None, hf);
+        convolve_snap(
+            &mut moe,
+            n,
+            dm,
+            &ly.ffn_conv,
+            None,
+            hf,
+            snap.as_mut().map(|(b, st, po)| (&mut **b, *st, *po + 6 * kvd + 3 * dm)),
+        );
         for (a, b) in x.iter_mut().zip(&moe) {
             *a += b;
         }
@@ -1811,6 +2018,25 @@ mod tests {
                 }
             }
             assert!(max_err < 1e-4, "shape {m}x{n}x{k}: max_err={max_err}");
+        }
+    }
+
+    #[test]
+    fn convolve_snap_matches_sequential() {
+        let _g = crate::pool::one_caller();
+        let (n, c) = (6usize, 256usize);
+        let taps: Vec<f32> = (0..c * 4).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
+        let x0: Vec<f32> = (0..n * c).map(|i| ((i % 29) as f32 - 14.0) * 0.03).collect();
+        let mut x_block = x0.clone();
+        let mut h_block = vec![0.1f32; 3 * c];
+        let mut snaps = vec![0.0f32; n * 3 * c];
+        convolve_snap(&mut x_block, n, c, &taps, None, &mut h_block, Some((&mut snaps, 3 * c, 0)));
+        let mut h_seq = vec![0.1f32; 3 * c];
+        for t in 0..n {
+            let mut row = x0[t * c..(t + 1) * c].to_vec();
+            convolve_snap(&mut row, 1, c, &taps, None, &mut h_seq, None);
+            assert_eq!(row, x_block[t * c..(t + 1) * c], "output mismatch at t={t}");
+            assert_eq!(h_seq, snaps[t * 3 * c..(t + 1) * 3 * c], "snap mismatch at t={t}");
         }
     }
 }

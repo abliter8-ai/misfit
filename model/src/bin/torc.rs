@@ -80,9 +80,13 @@ fn run(args: &[String]) -> format::Result<()> {
         }
         ["convert-gguf", src, dst, rest @ ..] if rest.is_empty() || rest == ["--hash-source"] => {
             // the checks the load would make, before the time and the disk go on a file that couldn't run
-            model::preflight::check_path(src).map_err(|e| {
-                format::Error(format!("not converting {src}: it won't run in this build of ToRc: {}", e.0))
-            })?;
+            // (dflash drafters are allowed through convert-gguf even though preflight refuses them as standalone models)
+            let is_dflash = format::gguf::Gguf::open(src).is_ok_and(|g| g.arch == "dflash");
+            if !is_dflash {
+                model::preflight::check_path(src).map_err(|e| {
+                    format::Error(format!("not converting {src}: it won't run in this build of ToRc: {}", e.0))
+                })?;
+            }
             let r = format::convert::convert_gguf(src, dst, !rest.is_empty())?;
             println!(
                 "wrote {dst}: {:.2} GiB, {} tensors, {} MoE layers, {:.1} s",

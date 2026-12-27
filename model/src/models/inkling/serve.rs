@@ -41,6 +41,11 @@ struct Engine {
     replies: u64,
     /// chats saved on disk and loaded back (chat/saved.rs), on one machine without the GPU tier
     saved: crate::chat::saved::Saved,
+    /// optional DFlash/DFlash2 drafter (TORC_DFLASH=<draft.torc>)
+    df: Option<crate::models::qwen::dflash::Dflash>,
+    df_k: usize,
+    df_conf: f32,
+    df_snaps: Vec<f32>,
 }
 
 /// What saving a chat needs (chat/saved.rs): the model and the marks, since Inkling's state after a prompt is its
@@ -171,11 +176,33 @@ impl Serve for Engine {
         let npu0 = crate::npu::stats();
         let npu_busy0 = crate::npu::busy_s().unwrap_or(0.0);
         // the longest prefix already read, kept one token short so the last prompt token runs for its logits
-        let keep = self.seen.iter().zip(&ids).take_while(|(a, b)| a == b).count().min(ids.len() - 1);
+        let keep_raw = self.seen.iter().zip(&ids).take_while(|(a, b)| a == b).count().min(ids.len() - 1);
+        let df_on = self.df.is_some() && self.pipe.is_none();
+        let keep = if df_on {
+            let synced = self.df.as_ref().is_some_and(|d| d.total_rows() == self.seen.len())
+                && keep_raw == self.seen.len();
+            if synced {
+                keep_raw
+            } else {
+                self.m.reset();
+                self.m.dflash_clear();
+                self.marks.clear();
+                if let Some(d) = self.df.as_mut() {
+                    d.reset();
+                }
+                0
+            }
+        } else {
+            keep_raw
+        };
         let mut last = vec![0.0f32; self.nv];
         // a chat saved on disk that the prompt begins with, when that is further on (and the chat being left saved,
         // from its mark, before anything here moves the state)
-        let loaded = self.saved.begin(&mut Keep { m: &mut self.m, marks: &self.marks }, &ids, keep);
+        let loaded = if df_on {
+            0
+        } else {
+            self.saved.begin(&mut Keep { m: &mut self.m, marks: &self.marks }, &ids, keep)
+        };
         // a mark gone back to through a broken link: the whole prompt is read again from a new connection
         let (keep, mut recovered) = if loaded > keep {
             // the marks past what the prompt and this machine share were over rows the load has written
@@ -244,6 +271,16 @@ impl Serve for Engine {
             eprintln!("torc-prof ink attn: {}", attn_s.join(" | "));
         }
         self.seen = ids.clone();
+        if df_on {
+            let dm = self.m.h.d_model;
+            let f = self.m.dflash_features();
+            if let Some(d) = self.df.as_mut() {
+                let nr = f.len() / (d.target_layers.len() * dm);
+                if read >= nr {
+                    d.inject(&f, nr, read - nr)?;
+                }
+            }
+        }
         if self.marks.len() == MARKS {
             self.marks.remove(0);
         }
@@ -267,9 +304,17 @@ impl Serve for Engine {
         let mut reader = Reader::new();
         let mut pos = ids.len();
         let mut sp = crate::chat::serve::sampling(c);
+        let mut df_queue = std::collections::VecDeque::<u32>::new();
+        let mut vl = Vec::<f32>::new();
+        let (mut df_passes, mut df_drafted, mut df_accepted) = (0usize, 0usize, 0usize);
+        let mut df_tm = [0.0f64; 3];
+        let mut t_cur = if max > 0 { Some(sp.pick(&last)) } else { None };
         // no token asked for (max_tokens 0): the prompt is read and nothing is written, as on the Qwen engine
         while n_out < max {
-            let t = sp.pick(&last);
+            let t = match t_cur.take() {
+                Some(x) => x,
+                None => sp.pick(&last),
+            };
             n_out += 1;
             if self.stops.contains(&t) {
                 finish = "stop";
@@ -292,6 +337,69 @@ impl Serve for Engine {
             if n_out == max || pos + 1 >= self.ctx {
                 break;
             }
+            if df_on {
+                if let Some(nx) = df_queue.pop_front() {
+                    t_cur = Some(nx);
+                    pos += 1;
+                    continue;
+                }
+                let dm = self.m.h.d_model;
+                let nv = self.nv;
+                let kmax = self.df_k.min(self.ctx.saturating_sub(pos + 1));
+                let tk0 = std::time::Instant::now();
+                let (mut drafts, confs) = self.df.as_mut().unwrap().propose(&self.m.w, t, pos as u32, kmax, nv)?;
+                if self.df_conf > 0.0
+                    && let Some(j) = confs.iter().position(|c| *c < self.df_conf)
+                {
+                    drafts.truncate(j);
+                }
+                let k = drafts.len();
+                df_tm[0] += tk0.elapsed().as_secs_f64();
+                let mut input = Vec::with_capacity(k + 1);
+                input.push(t);
+                input.extend_from_slice(&drafts);
+                vl.resize(input.len() * nv, 0.0);
+                let stride = self.m.conv_state_len();
+                let need_snaps = input.len() * stride;
+                if self.df_snaps.len() < need_snaps {
+                    self.df_snaps.resize(need_snaps, 0.0);
+                }
+                let tk1 = std::time::Instant::now();
+                self.m.verify_with_snaps(&input, pos as u32, &mut vl, &mut self.df_snaps[..need_snaps])?;
+                let mut acc = 0usize;
+                let bonus = loop {
+                    let pick = sp.pick(&vl[acc * nv..(acc + 1) * nv]);
+                    if acc == k || pick != drafts[acc] {
+                        break pick;
+                    }
+                    acc += 1;
+                };
+                if acc + 1 < input.len() {
+                    self.m.set_conv_state(&self.df_snaps[acc * stride..(acc + 1) * stride])?;
+                }
+                df_tm[1] += tk1.elapsed().as_secs_f64();
+                let tk2 = std::time::Instant::now();
+                let f = self.m.dflash_features();
+                let d = self.df.as_mut().unwrap();
+                let nf = d.target_layers.len();
+                let mut kept = Vec::with_capacity(nf * (acc + 1) * dm);
+                for i in 0..nf {
+                    for r in 0..acc + 1 {
+                        kept.extend_from_slice(&f[i * input.len() * dm + r * dm..][..dm]);
+                    }
+                }
+                d.inject(&kept, acc + 1, 0)?;
+                df_tm[2] += tk2.elapsed().as_secs_f64();
+                self.seen.extend_from_slice(&input[..acc + 1]);
+                df_queue.extend(drafts[..acc].iter().copied());
+                df_queue.push_back(bonus);
+                df_passes += 1;
+                df_drafted += k;
+                df_accepted += acc;
+                t_cur = df_queue.pop_front();
+                pos += 1;
+                continue;
+            }
             if let Err(e) = self.fwd(&[t], pos as u32, Some(&mut last)) {
                 // the reply so far and t read again from a new connection; the reply goes on from there
                 let mut toks = self.seen.clone();
@@ -304,6 +412,17 @@ impl Serve for Engine {
         self.kept = keep;
         self.timed = (read, prompt_s, prompt_s, n_out, tg.elapsed().as_secs_f64());
         self.replies += 1;
+        if df_on && df_passes > 0 {
+            let inv = 1e3 / df_passes as f64;
+            eprintln!(
+                "torc-server: reply {}: {n_out} tokens in {df_passes} passes, {df_accepted} of {df_drafted} drafts kept ({:.1}%); ms/pass draft={:.2} verify={:.2} inject={:.2}",
+                self.replies,
+                100.0 * df_accepted as f64 / df_drafted.max(1) as f64,
+                df_tm[0] * inv,
+                df_tm[1] * inv,
+                df_tm[2] * inv
+            );
+        }
         crate::npu::usage_flush(&self.m.w, self.m.h.n_layer as u32, self.m.h.n_expert as u32);
         reader.finish(emit);
         let calls: Vec<Call> = reader
@@ -382,6 +501,10 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         replies: 0,
         // switched on below once it is known whether the model runs on one machine
         saved: crate::chat::saved::Saved::new(false, &[0; 32], ""),
+        df: None,
+        df_k: 0,
+        df_conf: 0.0,
+        df_snaps: Vec::new(),
     };
     // a warm-up turn, so the first request does not pay the first-use costs
     {
@@ -395,6 +518,33 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         let _ = e.fwd(&[0u32; 16], 0, Some(&mut last));
         let _ = e.fwd(&[0], 16, Some(&mut last));
         e.m.reset();
+        if e.pipe.is_none()
+            && let Some(dp) = crate::switches::get("TORC_DFLASH").filter(|s| !s.is_empty())
+        {
+            let win = crate::switches::num::<usize>("TORC_DFLASH_WIN").unwrap_or(ctx);
+            let d = crate::models::qwen::dflash::Dflash::load(&dp, ctx, win).unwrap_or_else(|er| {
+                eprintln!("{dp}: {}", er.0);
+                std::process::exit(1)
+            });
+            let k = crate::switches::num::<usize>("TORC_DFLASH_K")
+                .unwrap_or(d.block_size - 1)
+                .min(d.block_size - 1);
+            let conf = crate::switches::get("TORC_DFLASH_CONF")
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or(0.0);
+            e.m.dflash_capture(&d.target_layers, d.window_cap());
+            eprintln!(
+                "torc-server: DFlash{} on ({} layers, block {}, k={k}, win={}, taps {:?})",
+                if d.is_dflash2() { "2" } else { "" },
+                d.h.n_layer,
+                d.block_size,
+                d.window_cap(),
+                d.target_layers
+            );
+            e.df = Some(d);
+            e.df_k = k;
+            e.df_conf = conf;
+        }
     }
     eprintln!("torc-server: Inkling 2, ctx {ctx}, loaded in {:.1} s (stops {:?})", t0.elapsed().as_secs_f64(), e.stops);
     Box::new(e)

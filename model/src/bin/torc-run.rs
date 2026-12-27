@@ -362,7 +362,7 @@ fn main() {
                 let mut k = kmax.min((n_ctx as usize).saturating_sub(p + 1));
                 passes += 1;
                 let tk = Instant::now();
-                let (mut drafts, confs) = df.propose(&m.w, t, p as u32, k).expect("dflash propose");
+                let (mut drafts, confs) = df.propose(&m.w, t, p as u32, k, nv).expect("dflash propose");
                 if dconf > 0.0 {
                     // the drafter's own softmax: from the first proposal it doubts onward, drop the tail - verifying
                     // a row the draft itself expects to miss is pure cost
