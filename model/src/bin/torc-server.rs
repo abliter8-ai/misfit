@@ -1343,7 +1343,7 @@ fn main() {
     let _ = CREATED.set(since);
     // TORC_SLOTS=n: n conversations held at once (the shared engine only; the others hold one)
     let n_slots = model::switches::num::<usize>("TORC_SLOTS").unwrap_or(1).max(1);
-    let shared = !matches!(arch.as_deref(), Some("gemma4" | "gpt-oss" | "inkling2_loop"));
+    let shared = !matches!(arch.as_deref(), Some("gemma4" | "gpt-oss" | "inkling2_loop" | "nemochonk"));
     if n_slots > 1 && !shared {
         eprintln!("torc-server: TORC_SLOTS={n_slots}: this model's engine holds one conversation; one slot");
     }
@@ -1351,6 +1351,7 @@ fn main() {
         Some("gemma4") => model::models::gemma::serve::open(path, ctx, name),
         Some("gpt-oss") => model::models::gptoss::serve::open(path, ctx, name),
         Some("inkling2_loop") => model::models::inkling::serve::open(path, ctx, name),
+        Some("nemochonk") => model::models::nemochonk::serve::open(path, ctx, name),
         // every other architecture is one of Model's (models/qwen), which refuses a file it can't run
         _ if n_slots > 1 => {
             let mut v = model::models::qwen::serve::open_slots(path, ctx, name, n_slots);

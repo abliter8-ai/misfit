@@ -17,5 +17,6 @@ pub mod repack;
 pub mod rows;
 pub mod scratch;
 pub mod stop;
+pub mod tp;
 pub mod tune;
 pub mod weights;

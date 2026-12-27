@@ -30,7 +30,7 @@ pub use models::gptoss::gptoss;
 pub use models::qwen::hparams::Hparams;
 pub use models::qwen::{forward, hc, hparams, mtp, mtp_hc, picture};
 pub use runtime::{
-    ecache, ecache_own, ep, markfile, pipe, plan, pool, preflight, profile, repack, scratch, stop, tune, weights,
+    ecache, ecache_own, ep, markfile, pipe, plan, pool, preflight, profile, repack, scratch, stop, tp, tune, weights,
 };
 #[cfg(feature = "gpu")]
 pub use tiers::gpu;

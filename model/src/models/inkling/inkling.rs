@@ -357,7 +357,7 @@ fn rms(out: &mut [f32], x: &[f32], eps: f32) {
 /// Whether the NPU tier runs Inkling's SITU feed-forwards (set at load), so its hot experts may go there.
 static SITU_NPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Fast local FP32 dot product (16-wide NEON FMA on aarch64; `kops::dot_f32` elsewhere).
+/// Fast local FP32 dot product matching `sgemm_nt_4x4_neon` bit-for-bit (4-lane NEON FMA + `vpaddq_f32`).
 #[inline]
 fn dot_f32_fast(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
@@ -368,27 +368,17 @@ fn dot_f32_fast(a: &[f32], b: &[f32]) -> f32 {
         // SAFETY: slice lengths match and pointer offsets stay strictly `< n`.
         unsafe {
             let (ap, bp) = (a.as_ptr(), b.as_ptr());
-            let mut acc0 = vdupq_n_f32(0.0);
-            let mut acc1 = vdupq_n_f32(0.0);
-            let mut acc2 = vdupq_n_f32(0.0);
-            let mut acc3 = vdupq_n_f32(0.0);
-            let mut i = 0;
-            while i + 16 <= n {
-                acc0 = vfmaq_f32(acc0, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
-                acc1 = vfmaq_f32(acc1, vld1q_f32(ap.add(i + 4)), vld1q_f32(bp.add(i + 4)));
-                acc2 = vfmaq_f32(acc2, vld1q_f32(ap.add(i + 8)), vld1q_f32(bp.add(i + 8)));
-                acc3 = vfmaq_f32(acc3, vld1q_f32(ap.add(i + 12)), vld1q_f32(bp.add(i + 12)));
-                i += 16;
+            let mut c = vdupq_n_f32(0.0);
+            let mut p = 0;
+            while p + 4 <= n {
+                c = vfmaq_f32(c, vld1q_f32(ap.add(p)), vld1q_f32(bp.add(p)));
+                p += 4;
             }
-            let mut acc = vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3));
-            while i + 4 <= n {
-                acc = vfmaq_f32(acc, vld1q_f32(ap.add(i)), vld1q_f32(bp.add(i)));
-                i += 4;
-            }
-            let mut s = vaddvq_f32(acc);
-            while i < n {
-                s = (*ap.add(i)).mul_add(*bp.add(i), s);
-                i += 1;
+            let r = vpaddq_f32(vpaddq_f32(c, c), vpaddq_f32(c, c));
+            let mut s = vgetq_lane_f32::<0>(r);
+            while p < n {
+                s = (*ap.add(p)).mul_add(*bp.add(p), s);
+                p += 1;
             }
             s
         }
@@ -396,6 +386,48 @@ fn dot_f32_fast(a: &[f32], b: &[f32]) -> f32 {
     #[cfg(not(target_arch = "aarch64"))]
     {
         kops::dot_f32(a, b)
+    }
+}
+
+/// Computes 4 FP32 dot products (`a . b0..b3`) in lockstep, bit-identical to `sgemm_nt_4x4_neon` and `dot_f32_fast`.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn dot_f32_1x4_neon(
+    a: *const f32,
+    b0: *const f32,
+    b1: *const f32,
+    b2: *const f32,
+    b3: *const f32,
+    k: usize,
+) -> [f32; 4] {
+    use core::arch::aarch64::*;
+    // SAFETY: caller guarantees each pointer has at least `k` valid f32s.
+    unsafe {
+        let mut c0 = vdupq_n_f32(0.0);
+        let mut c1 = vdupq_n_f32(0.0);
+        let mut c2 = vdupq_n_f32(0.0);
+        let mut c3 = vdupq_n_f32(0.0);
+        let mut p = 0;
+        while p + 4 <= k {
+            let va = vld1q_f32(a.add(p));
+            c0 = vfmaq_f32(c0, va, vld1q_f32(b0.add(p)));
+            c1 = vfmaq_f32(c1, va, vld1q_f32(b1.add(p)));
+            c2 = vfmaq_f32(c2, va, vld1q_f32(b2.add(p)));
+            c3 = vfmaq_f32(c3, va, vld1q_f32(b3.add(p)));
+            p += 4;
+        }
+        let r = vpaddq_f32(vpaddq_f32(c0, c1), vpaddq_f32(c2, c3));
+        let mut out = [0.0f32; 4];
+        vst1q_f32(out.as_mut_ptr(), r);
+        while p < k {
+            let av = *a.add(p);
+            out[0] = av.mul_add(*b0.add(p), out[0]);
+            out[1] = av.mul_add(*b1.add(p), out[1]);
+            out[2] = av.mul_add(*b2.add(p), out[2]);
+            out[3] = av.mul_add(*b3.add(p), out[3]);
+            p += 1;
+        }
+        out
     }
 }
 
@@ -541,8 +573,26 @@ fn sgemm_nt_tile(
     }
     while i < m {
         let ai = &a[i * lda..i * lda + k];
-        for j in 0..n {
+        let mut j = 0;
+        #[cfg(target_arch = "aarch64")]
+        while j + 4 <= n {
+            // SAFETY: loop bounds guarantee `ai` and rows `j..j+4` of `b` have length `k`.
+            let vals = unsafe {
+                dot_f32_1x4_neon(
+                    ai.as_ptr(),
+                    b.as_ptr().add(j * ldb),
+                    b.as_ptr().add((j + 1) * ldb),
+                    b.as_ptr().add((j + 2) * ldb),
+                    b.as_ptr().add((j + 3) * ldb),
+                    k,
+                )
+            };
+            c[i * ldc + j..i * ldc + j + 4].copy_from_slice(&vals);
+            j += 4;
+        }
+        while j < n {
             c[i * ldc + j] = dot_f32_fast(ai, &b[j * ldb..j * ldb + k]);
+            j += 1;
         }
         i += 1;
     }
@@ -708,8 +758,27 @@ fn control(
             let gt = &g[t * 2 * dm..(t + 1) * 2 * dm];
             // SAFETY: item i owns ranks r0..r1 of token t
             let lt = unsafe { lp.slice(t * rank + r0, r1 - r0) };
-            for (o, r) in lt.iter_mut().zip(r0..r1) {
-                *o = dot_f32_fast(&c.down[r * 2 * dm..(r + 1) * 2 * dm], gt);
+            let mut o_idx = 0;
+            #[cfg(target_arch = "aarch64")]
+            while o_idx + 4 <= lt.len() {
+                let r = r0 + o_idx;
+                let vals = unsafe {
+                    dot_f32_1x4_neon(
+                        gt.as_ptr(),
+                        c.down.as_ptr().add(r * 2 * dm),
+                        c.down.as_ptr().add((r + 1) * 2 * dm),
+                        c.down.as_ptr().add((r + 2) * 2 * dm),
+                        c.down.as_ptr().add((r + 3) * 2 * dm),
+                        2 * dm,
+                    )
+                };
+                lt[o_idx..o_idx + 4].copy_from_slice(&vals);
+                o_idx += 4;
+            }
+            while o_idx < lt.len() {
+                let r = r0 + o_idx;
+                lt[o_idx] = dot_f32_fast(&c.down[r * 2 * dm..(r + 1) * 2 * dm], gt);
+                o_idx += 1;
             }
         });
     }
@@ -722,11 +791,45 @@ fn control(
         let xt = unsafe { xp.slice(t * dm + i0, i1 - i0) };
         let mt = &msg[t * msg_stride + msg_off + i0..t * msg_stride + msg_off + i1];
         let lt = &low[t * rank..(t + 1) * rank];
-        for (j, (xv, mv)) in xt.iter_mut().zip(mt).enumerate() {
-            let i = i0 + j;
-            let gain = crate::act::tanhf(dot_f32_fast(&c.gain[i * rank..(i + 1) * rank], lt));
-            let forget = crate::act::tanhf(dot_f32_fast(&c.forget[i * rank..(i + 1) * rank], lt));
-            *xv = (*xv - forget * *xv) + gain * mv;
+        let mut j = 0;
+        #[cfg(target_arch = "aarch64")]
+        while j + 4 <= xt.len() {
+            let idx = i0 + j;
+            let gv = unsafe {
+                dot_f32_1x4_neon(
+                    lt.as_ptr(),
+                    c.gain.as_ptr().add(idx * rank),
+                    c.gain.as_ptr().add((idx + 1) * rank),
+                    c.gain.as_ptr().add((idx + 2) * rank),
+                    c.gain.as_ptr().add((idx + 3) * rank),
+                    rank,
+                )
+            };
+            let fv = unsafe {
+                dot_f32_1x4_neon(
+                    lt.as_ptr(),
+                    c.forget.as_ptr().add(idx * rank),
+                    c.forget.as_ptr().add((idx + 1) * rank),
+                    c.forget.as_ptr().add((idx + 2) * rank),
+                    c.forget.as_ptr().add((idx + 3) * rank),
+                    rank,
+                )
+            };
+            for k in 0..4 {
+                let gain = crate::act::tanhf(gv[k]);
+                let forget = crate::act::tanhf(fv[k]);
+                let xv = &mut xt[j + k];
+                *xv = (*xv - forget * *xv) + gain * mt[j + k];
+            }
+            j += 4;
+        }
+        while j < xt.len() {
+            let idx = i0 + j;
+            let gain = crate::act::tanhf(dot_f32_fast(&c.gain[idx * rank..(idx + 1) * rank], lt));
+            let forget = crate::act::tanhf(dot_f32_fast(&c.forget[idx * rank..(idx + 1) * rank], lt));
+            let xv = &mut xt[j];
+            *xv = (*xv - forget * *xv) + gain * mt[j];
+            j += 1;
         }
     });
 }
@@ -738,6 +841,15 @@ const CTRL_SPLIT: usize = 16;
 /// number's last three inputs come from `hist` (3 x c, oldest first), which moves on. `taps` is c x 4, the last tap
 /// on the current input. `dynamic` adds taps that depend on the input (n rows of heads x 4, a head's first tap on
 /// the current input). The sum with the input is scaled by 1 / sqrt(taps + 1), the dynamic taps counted too.
+#[inline(always)]
+fn conv_step(h0: f32, h1: f32, h2: f32, cur: f32, w: &[f32], tap: Option<&[f32]>, scale: f32) -> f32 {
+    let mut out = (((h0 * w[0]) + (h1 * w[1])) + (h2 * w[2])) + (cur * w[3]);
+    if let Some(t) = tap {
+        out = (((out + cur * t[0]) + h2 * t[1]) + h1 * t[2]) + h0 * t[3];
+    }
+    (cur + out) * scale
+}
+
 fn convolve_snap(
     x: &mut [f32],
     n: usize,
@@ -766,13 +878,11 @@ fn convolve_snap(
                         unsafe {
                             let xti = xp.at(t * c + i);
                             let cur = *xti;
-                            let mut out = h0 * w[0] + h1 * w[1] + h2 * w[2] + cur * w[3];
                             let tap = &d[(t * heads + hh) * 4..(t * heads + hh) * 4 + 4];
-                            out += cur * tap[0] + h2 * tap[1] + h1 * tap[2] + h0 * tap[3];
+                            *xti = conv_step(h0, h1, h2, cur, w, Some(tap), scale);
                             h0 = h1;
                             h1 = h2;
                             h2 = cur;
-                            *xti = (cur + out) * scale;
                             let dst = t * stride + base + i;
                             *sp.at(dst) = h0;
                             *sp.at(dst + c) = h1;
@@ -785,11 +895,10 @@ fn convolve_snap(
                         unsafe {
                             let xti = xp.at(t * c + i);
                             let cur = *xti;
-                            let out = h0 * w[0] + h1 * w[1] + h2 * w[2] + cur * w[3];
+                            *xti = conv_step(h0, h1, h2, cur, w, None, scale);
                             h0 = h1;
                             h1 = h2;
                             h2 = cur;
-                            *xti = (cur + out) * scale;
                             let dst = t * stride + base + i;
                             *sp.at(dst) = h0;
                             *sp.at(dst + c) = h1;
@@ -831,13 +940,11 @@ fn convolve_snap(
                         unsafe {
                             let xti = xp.at(t * c + i);
                             let cur = *xti;
-                            let mut out = h0 * w[0] + h1 * w[1] + h2 * w[2] + cur * w[3];
                             let tap = &d[(t * heads + hh) * 4..(t * heads + hh) * 4 + 4];
-                            out += cur * tap[0] + h2 * tap[1] + h1 * tap[2] + h0 * tap[3];
+                            *xti = conv_step(h0, h1, h2, cur, w, Some(tap), scale);
                             h0 = h1;
                             h1 = h2;
                             h2 = cur;
-                            *xti = (cur + out) * scale;
                         }
                     }
                 } else {
@@ -846,11 +953,10 @@ fn convolve_snap(
                         unsafe {
                             let xti = xp.at(t * c + i);
                             let cur = *xti;
-                            let out = h0 * w[0] + h1 * w[1] + h2 * w[2] + cur * w[3];
+                            *xti = conv_step(h0, h1, h2, cur, w, None, scale);
                             h0 = h1;
                             h1 = h2;
                             h2 = cur;
-                            *xti = (cur + out) * scale;
                         }
                     }
                 }
@@ -868,22 +974,15 @@ fn convolve_snap(
         let xt = &mut x[t * c..(t + 1) * c];
         for i in 0..c {
             let w = &taps[i * 4..i * 4 + 4];
-            let past = [hist[i], hist[c + i], hist[2 * c + i], xt[i]];
-            let mut out = 0.0f32;
-            for k in 0..4 {
-                out += past[k] * w[k];
-            }
-            if let Some((d, heads)) = dynamic {
+            let (h0, h1, h2, cur) = (hist[i], hist[c + i], hist[2 * c + i], xt[i]);
+            let tap = dynamic.map(|(d, heads)| {
                 let hh = i / (c / heads);
-                let tap = &d[(t * heads + hh) * 4..(t * heads + hh) * 4 + 4];
-                for lag in 0..4 {
-                    out += past[3 - lag] * tap[lag];
-                }
-            }
-            hist[i] = past[1];
-            hist[c + i] = past[2];
-            hist[2 * c + i] = past[3];
-            xt[i] = (past[3] + out) * scale;
+                &d[(t * heads + hh) * 4..(t * heads + hh) * 4 + 4]
+            });
+            xt[i] = conv_step(h0, h1, h2, cur, w, tap, scale);
+            hist[i] = h1;
+            hist[c + i] = h2;
+            hist[2 * c + i] = cur;
         }
     }
 }
@@ -1743,9 +1842,30 @@ impl Ink {
                         let (e0, e1) = ((s * per).min(ne), ((s + 1) * per).min(ne));
                         // SAFETY: item s owns experts e0..e1
                         let st = unsafe { sp.slice(e0, e1 - e0) };
-                        for (o, e) in st.iter_mut().zip(e0..e1) {
+                        let mut j = 0;
+                        #[cfg(target_arch = "aarch64")]
+                        while j + 4 <= st.len() {
+                            let e = e0 + j;
+                            let ds = unsafe {
+                                dot_f32_1x4_neon(
+                                    xt.as_ptr(),
+                                    ly.router.as_ptr().add(e * dm),
+                                    ly.router.as_ptr().add((e + 1) * dm),
+                                    ly.router.as_ptr().add((e + 2) * dm),
+                                    ly.router.as_ptr().add((e + 3) * dm),
+                                    dm,
+                                )
+                            };
+                            for k in 0..4 {
+                                st[j + k] = crate::act::sigmoid(ds[k]);
+                            }
+                            j += 4;
+                        }
+                        while j < st.len() {
+                            let e = e0 + j;
                             let d = dot_f32_fast(&ly.router[e * dm..(e + 1) * dm], xt);
-                            *o = crate::act::sigmoid(d);
+                            st[j] = crate::act::sigmoid(d);
+                            j += 1;
                         }
                     });
                 }
@@ -2022,21 +2142,70 @@ mod tests {
     }
 
     #[test]
+    fn sgemm_nt_f32_bit_exact_across_m() {
+        let _g = crate::pool::one_caller();
+        for &(n, k) in &[(64usize, 64usize), (67, 131), (256, 2304)] {
+            for &m in &[1usize, 2, 3, 4, 5, 6, 9, 17] {
+                let mut s = 0xdead_beef_cafe_babeu64 ^ ((m * 31 + n * 17 + k) as u64);
+                let mut next = || {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    ((s & 0xffff) as f32 / 32768.0 - 1.0) * 0.25
+                };
+                let a: Vec<f32> = (0..m * k).map(|_| next()).collect();
+                let b: Vec<f32> = (0..n * k).map(|_| next()).collect();
+                let mut got = vec![0.0f32; m * n];
+                sgemm_nt_f32(&a, k, &b, k, &mut got, n, m, n, k);
+                for i in 0..m {
+                    for j in 0..n {
+                        let ref_v = dot_f32_fast(&a[i * k..(i + 1) * k], &b[j * k..(j + 1) * k]);
+                        #[cfg(target_arch = "aarch64")]
+                        assert_eq!(
+                            got[i * n + j].to_bits(),
+                            ref_v.to_bits(),
+                            "shape {m}x{n}x{k} ({i},{j}): got={} ref={ref_v}",
+                            got[i * n + j]
+                        );
+                        #[cfg(not(target_arch = "aarch64"))]
+                        assert!(
+                            (got[i * n + j] - ref_v).abs() < 1e-6,
+                            "shape {m}x{n}x{k} ({i},{j}): got={} ref={ref_v}",
+                            got[i * n + j]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn convolve_snap_matches_sequential() {
         let _g = crate::pool::one_caller();
-        let (n, c) = (6usize, 256usize);
+        let (n, c, heads) = (6usize, 256usize, 8usize);
         let taps: Vec<f32> = (0..c * 4).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
+        let dyn_taps: Vec<f32> = (0..n * heads * 4).map(|i| ((i % 17) as f32 - 8.0) * 0.04).collect();
         let x0: Vec<f32> = (0..n * c).map(|i| ((i % 29) as f32 - 14.0) * 0.03).collect();
-        let mut x_block = x0.clone();
-        let mut h_block = vec![0.1f32; 3 * c];
-        let mut snaps = vec![0.0f32; n * 3 * c];
-        convolve_snap(&mut x_block, n, c, &taps, None, &mut h_block, Some((&mut snaps, 3 * c, 0)));
-        let mut h_seq = vec![0.1f32; 3 * c];
-        for t in 0..n {
-            let mut row = x0[t * c..(t + 1) * c].to_vec();
-            convolve_snap(&mut row, 1, c, &taps, None, &mut h_seq, None);
-            assert_eq!(row, x_block[t * c..(t + 1) * c], "output mismatch at t={t}");
-            assert_eq!(h_seq, snaps[t * 3 * c..(t + 1) * 3 * c], "snap mismatch at t={t}");
+        for with_dyn in [false, true] {
+            let mut x_block = x0.clone();
+            let mut h_block = vec![0.1f32; 3 * c];
+            let mut snaps = vec![0.0f32; n * 3 * c];
+            let dyn_arg = with_dyn.then_some((&dyn_taps[..], heads));
+            convolve_snap(&mut x_block, n, c, &taps, dyn_arg, &mut h_block, Some((&mut snaps, 3 * c, 0)));
+            let mut h_seq = vec![0.1f32; 3 * c];
+            for t in 0..n {
+                let mut row = x0[t * c..(t + 1) * c].to_vec();
+                let d_row = with_dyn.then_some((&dyn_taps[t * heads * 4..(t + 1) * heads * 4], heads));
+                convolve_snap(&mut row, 1, c, &taps, d_row, &mut h_seq, None);
+                assert!(
+                    row.iter().zip(&x_block[t * c..(t + 1) * c]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "output bit mismatch with_dyn={with_dyn} at t={t}"
+                );
+                assert!(
+                    h_seq.iter().zip(&snaps[t * 3 * c..(t + 1) * 3 * c]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "snap bit mismatch with_dyn={with_dyn} at t={t}"
+                );
+            }
         }
     }
 }

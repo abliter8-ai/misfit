@@ -1,0 +1,819 @@
+//! tp.rs - Zero-allocation 2-rank Tensor Parallel collective engine (native USB4 RDMA primary + tuned TCP fallback).
+//!
+//! Designed for NemoChonk-Nano 95B A7B TP=2 across two Snapdragon X nodes (`snap1 <-> snap2`) and reusable for all
+//! future multi-box models:
+//! - Primary transport: `libibverbs` RC `IBV_WR_RDMA_WRITE_WITH_IMM` over 1–4 USB4 RDMA rails (`thunderbolt_ibverbs`),
+//!   chunked at `<= 256 KiB` (avoiding the 1 MiB TX cliff) with pre-registered 4 KiB-aligned double-buffers and
+//!   tight-spin CQ polling.
+//! - Fallback transport: tuned TCP (`TCP_NODELAY`, `TCP_QUICKACK`, `SO_BUSY_POLL`) with pre-allocated buffers for
+//!   day-1 parity checks and non-RDMA hosts.
+//! - Supports `BF16` (default, 2x smaller wire payloads) and `F32` (exact control) wire formats, async split-phase
+//!   `all_reduce_start` / `all_reduce_finish` (for overlapping MoE latent reduces behind shared-expert compute),
+//!   tiny vocab-parallel `reduce_topk`, and low-latency control broadcast (`OP_FWD`, `OP_RESET`, `OP_VERIFY_*`).
+
+use format::{Result, err};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+/// Collective profiling counters (`TORC_PROF=1`).
+pub static TP_SYNCS: AtomicU64 = AtomicU64::new(0);
+pub static TP_WIRE_BYTES: AtomicU64 = AtomicU64::new(0);
+pub static TP_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+pub static TP_PACK_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Wire activation format for `all_reduce_sum`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireDtype {
+    F32,
+    Bf16,
+}
+
+/// TP sharding mode (`TORC_TP_MODE=full|moe`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TpMode {
+    /// Full TP=2: split 32 GDP + 8 MQA + 4 dense FFN + 28 latent MoE + vocab head (73 syncs/pass).
+    Full,
+    /// Selective TP=2: replicate dense trunk, split only 28 latent MoE + vocab head (29 syncs/pass).
+    MoeOnly,
+}
+
+/// Rank & topology config parsed from environment switches.
+#[derive(Clone, Debug)]
+pub struct TpConfig {
+    pub rank: usize,
+    pub world: usize,
+    pub addr: String,
+    pub wire: WireDtype,
+    pub mode: TpMode,
+    pub overlap: bool,
+    pub rdma_mode: String,
+    pub rdma_dev: String,
+    pub rdma_ip: String,
+    pub rdma_chunk: u32,
+    pub rdma_rails: i32,
+}
+
+impl TpConfig {
+    /// Returns `Some(TpConfig)` when `TORC_TP_WORLD=2` (or `> 1`) is configured.
+    pub fn from_env() -> Option<Self> {
+        let world: usize = crate::switches::get("TORC_TP_WORLD").and_then(|v| v.parse().ok()).unwrap_or(1);
+        if world <= 1 {
+            return None;
+        }
+        let rank: usize = crate::switches::get("TORC_TP_RANK").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let addr = crate::switches::get("TORC_TP_ADDR").unwrap_or_else(|| "127.0.0.1:19400".into());
+        let wire = match crate::switches::get("TORC_TP_WIRE").as_deref() {
+            Some("f32") | Some("fp32") => WireDtype::F32,
+            _ => WireDtype::Bf16,
+        };
+        let mode = match crate::switches::get("TORC_TP_MODE").as_deref() {
+            Some("moe") | Some("selective") => TpMode::MoeOnly,
+            _ => TpMode::Full,
+        };
+        let overlap = crate::switches::get("TORC_TP_OVERLAP").is_none_or(|v| v != "0");
+        let rdma_mode = crate::switches::get("TORC_TP_RDMA").unwrap_or_else(|| "auto".into());
+        let rdma_dev = crate::switches::get("TORC_RDMA_DEV").unwrap_or_default();
+        let rdma_ip = crate::switches::get("TORC_RDMA_IP").unwrap_or_default();
+        let rdma_chunk = crate::switches::get("TORC_RDMA_CHUNK").and_then(|v| v.parse().ok()).unwrap_or(256 * 1024);
+        let rdma_rails = crate::switches::get("TORC_RDMA_RAILS").and_then(|v| v.parse().ok()).unwrap_or(4);
+        Some(TpConfig { rank, world, addr, wire, mode, overlap, rdma_mode, rdma_dev, rdma_ip, rdma_chunk, rdma_rails })
+    }
+}
+
+/// Worker control opcodes sent from rank 0 -> rank 1.
+pub const OP_FWD: u32 = 1;
+pub const OP_RESET: u32 = 2;
+pub const OP_VERIFY_BEGIN: u32 = 3;
+pub const OP_VERIFY_COMMIT: u32 = 4;
+pub const OP_SHUTDOWN: u32 = 5;
+
+/// Control command exchanged between rank 0 and rank 1 before each pass.
+#[derive(Clone, Debug)]
+pub struct TpCmd {
+    pub op: u32,
+    pub pos0: u32,
+    pub flags: u32,
+    pub tokens: Vec<u32>,
+}
+
+/// Handle for an in-flight async `all_reduce_start` -> `all_reduce_finish`.
+pub struct PendingReduce {
+    slot: u32,
+    seq: u32,
+    rail_mask: i32,
+    count: usize,
+    wire: WireDtype,
+    use_rdma: bool,
+    t0: Instant,
+}
+
+#[cfg(torc_rdma)]
+mod ffi {
+    use core::ffi::{c_char, c_int};
+
+    pub const MAX_RAILS: usize = 4;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct RailInfo {
+        pub qpn: u32,
+        pub psn: u32,
+        pub lid: u16,
+        pub mtu: u16,
+        pub rkey: u32,
+        pub rx_addr: u64,
+        pub gid: [u8; 16],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct Handshake {
+        pub magic: u32,
+        pub n_rails: u32,
+        pub rails: [RailInfo; MAX_RAILS],
+    }
+
+    #[repr(C)]
+    pub struct RdmaCtx {
+        _opaque: [u8; 0],
+    }
+
+    unsafe extern "C" {
+        pub fn torc_rdma_open(
+            dev_filter: *const c_char,
+            local_ipv4: *const c_char,
+            max_rails: c_int,
+            max_chunk: u32,
+            local_hs: *mut Handshake,
+        ) -> *mut RdmaCtx;
+        pub fn torc_rdma_connect(ctx: *mut RdmaCtx, remote_hs: *const Handshake) -> c_int;
+        pub fn torc_rdma_tx_slot(ctx: *mut RdmaCtx, slot: u32) -> *mut u8;
+        pub fn torc_rdma_rx_slot(ctx: *mut RdmaCtx, slot: u32) -> *mut u8;
+        pub fn torc_rdma_slot_size() -> u32;
+        #[allow(dead_code)]
+        pub fn torc_rdma_num_rails(ctx: *const RdmaCtx) -> c_int;
+        pub fn torc_rdma_rail_name(ctx: *const RdmaCtx, rail: c_int) -> *const c_char;
+        pub fn torc_rdma_post_write_imm(ctx: *mut RdmaCtx, slot: u32, bytes: u32, imm_data: u32) -> c_int;
+        pub fn torc_rdma_wait_imm(ctx: *mut RdmaCtx, rail_mask: c_int, expected_imm: u32) -> c_int;
+        pub fn torc_rdma_close(ctx: *mut RdmaCtx);
+    }
+}
+
+#[cfg(torc_rdma)]
+struct RdmaTransport {
+    ctx: *mut ffi::RdmaCtx,
+    slot_bytes: usize,
+    n_rails: usize,
+    rail_names: String,
+}
+
+#[cfg(torc_rdma)]
+unsafe impl Send for RdmaTransport {}
+#[cfg(torc_rdma)]
+unsafe impl Sync for RdmaTransport {}
+
+#[cfg(torc_rdma)]
+impl Drop for RdmaTransport {
+    fn drop(&mut self) {
+        if !self.ctx.is_null() {
+            // SAFETY: ctx was returned by torc_rdma_open and dropped once.
+            unsafe { ffi::torc_rdma_close(self.ctx) };
+            self.ctx = core::ptr::null_mut();
+        }
+    }
+}
+
+/// Active 2-rank TP communicator (RDMA hot path when available, tuned TCP fallback).
+pub struct TpComm {
+    pub cfg: TpConfig,
+    tcp: TcpStream,
+    #[cfg(torc_rdma)]
+    rdma: Option<RdmaTransport>,
+    seq: u32,
+    tcp_tx: Vec<u8>,
+    tcp_rx: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+fn tune_tcp_socket(s: &TcpStream) {
+    use std::os::unix::io::AsRawFd;
+    const SOL_SOCKET: i32 = 1;
+    const IPPROTO_TCP: i32 = 6;
+    const SO_BUSY_POLL: i32 = 46;
+    const TCP_QUICKACK: i32 = 12;
+    unsafe extern "C" {
+        fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const i32, optlen: u32) -> i32;
+    }
+    let fd = s.as_raw_fd();
+    let one: i32 = 1;
+    let poll_us: i32 = 100;
+    // SAFETY: standard POSIX setsockopt calls on live fd.
+    unsafe {
+        let _ = setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &raw const one, 4);
+        let _ = setsockopt(fd, SOL_SOCKET, SO_BUSY_POLL, &raw const poll_us, 4);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tune_tcp_socket(_s: &TcpStream) {}
+
+#[cfg(target_os = "linux")]
+fn rearm_quickack(s: &TcpStream) {
+    use std::os::unix::io::AsRawFd;
+    const IPPROTO_TCP: i32 = 6;
+    const TCP_QUICKACK: i32 = 12;
+    unsafe extern "C" {
+        fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const i32, optlen: u32) -> i32;
+    }
+    let one: i32 = 1;
+    // SAFETY: valid live fd.
+    unsafe {
+        let _ = setsockopt(s.as_raw_fd(), IPPROTO_TCP, TCP_QUICKACK, &raw const one, 4);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn rearm_quickack(_s: &TcpStream) {}
+
+impl TpComm {
+    /// Connects rank 0 (listener) and rank 1 (connector) over TCP, then upgrades to native RDMA if enabled & available.
+    pub fn connect(cfg: TpConfig) -> Result<Self> {
+        #[allow(unused_mut)]
+        let mut tcp = if cfg.rank == 0 {
+            let bind_addr = if cfg.addr.starts_with(':') {
+                format!("0.0.0.0{}", cfg.addr)
+            } else {
+                cfg.addr.clone()
+            };
+            let listener = TcpListener::bind(&bind_addr)
+                .map_err(|e| format::Error(format!("tp rank 0 bind {bind_addr}: {e}")))?;
+            eprintln!("tp: rank 0 listening on {bind_addr} (waiting for rank 1)...");
+            let (stream, peer) = listener
+                .accept()
+                .map_err(|e| format::Error(format!("tp rank 0 accept: {e}")))?;
+            eprintln!("tp: rank 0 accepted rank 1 from {peer}");
+            stream
+        } else {
+            let mut last_err = String::new();
+            let mut conn = None;
+            for _ in 0..300 {
+                match TcpStream::connect(&cfg.addr) {
+                    Ok(s) => {
+                        conn = Some(s);
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = e.to_string();
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
+            }
+            conn.ok_or_else(|| format::Error(format!("tp rank 1 connect {}: {last_err}", cfg.addr)))?
+        };
+        let _ = tcp.set_nodelay(true);
+        tune_tcp_socket(&tcp);
+
+        // Exchange bootstrap banner & optional RDMA QP handshake
+        #[cfg(torc_rdma)]
+        let rdma = Self::negotiate_rdma(&cfg, &mut tcp)?;
+
+        let transport_desc = {
+            #[cfg(torc_rdma)]
+            {
+                if let Some(r) = &rdma {
+                    format!("RDMA ({} rail(s): {}, chunk {} KiB)", r.n_rails, r.rail_names, cfg.rdma_chunk / 1024)
+                } else {
+                    "TCP (SO_BUSY_POLL+QUICKACK)".to_string()
+                }
+            }
+            #[cfg(not(torc_rdma))]
+            {
+                "TCP (NODELAY)".to_string()
+            }
+        };
+        eprintln!(
+            "tp: rank {}/{} ready via {transport_desc}, wire={:?}, mode={:?}, overlap={}",
+            cfg.rank, cfg.world, cfg.wire, cfg.mode, cfg.overlap
+        );
+
+        Ok(TpComm {
+            cfg,
+            tcp,
+            #[cfg(torc_rdma)]
+            rdma,
+            seq: 1,
+            tcp_tx: Vec::with_capacity(64 * 1024),
+            tcp_rx: Vec::with_capacity(64 * 1024),
+        })
+    }
+
+    #[cfg(torc_rdma)]
+    fn negotiate_rdma(cfg: &TpConfig, tcp: &mut TcpStream) -> Result<Option<RdmaTransport>> {
+        let want_rdma = cfg.rdma_mode != "0" && cfg.rdma_mode != "off" && cfg.rdma_mode != "false";
+        let force_rdma = cfg.rdma_mode == "1" || cfg.rdma_mode == "on" || cfg.rdma_mode == "true";
+
+        let mut local_hs = ffi::Handshake::default();
+        let ctx = if want_rdma {
+            let dev_c = std::ffi::CString::new(cfg.rdma_dev.as_str()).unwrap();
+            let ip_c = std::ffi::CString::new(cfg.rdma_ip.as_str()).unwrap();
+            // SAFETY: valid C strings and output handshake struct.
+            unsafe {
+                ffi::torc_rdma_open(dev_c.as_ptr(), ip_c.as_ptr(), cfg.rdma_rails, cfg.rdma_chunk, &mut local_hs)
+            }
+        } else {
+            core::ptr::null_mut()
+        };
+
+        let hs_size = core::mem::size_of::<ffi::Handshake>();
+        let mut local_bytes = vec![0u8; hs_size];
+        // SAFETY: Handshake is repr(C) POD.
+        unsafe {
+            core::ptr::copy_nonoverlapping((&raw const local_hs).cast::<u8>(), local_bytes.as_mut_ptr(), hs_size);
+        }
+        let mut remote_bytes = vec![0u8; hs_size];
+        if cfg.rank == 0 {
+            tcp.write_all(&local_bytes).map_err(|e| format::Error(format!("tp rdma hs write: {e}")))?;
+            tcp.read_exact(&mut remote_bytes).map_err(|e| format::Error(format!("tp rdma hs read: {e}")))?;
+        } else {
+            tcp.read_exact(&mut remote_bytes).map_err(|e| format::Error(format!("tp rdma hs read: {e}")))?;
+            tcp.write_all(&local_bytes).map_err(|e| format::Error(format!("tp rdma hs write: {e}")))?;
+        }
+        let mut remote_hs = ffi::Handshake::default();
+        // SAFETY: Handshake is repr(C) POD.
+        unsafe {
+            core::ptr::copy_nonoverlapping(remote_bytes.as_ptr(), (&raw mut remote_hs).cast::<u8>(), hs_size);
+        }
+
+        if ctx.is_null() || remote_hs.n_rails == 0 {
+            if !ctx.is_null() {
+                // SAFETY: valid open context.
+                unsafe { ffi::torc_rdma_close(ctx) };
+            }
+            if force_rdma {
+                return err("TORC_TP_RDMA=1 requested, but RDMA device missing on local or remote rank");
+            }
+            return Ok(None);
+        }
+
+        // SAFETY: ctx valid, remote_hs populated.
+        let active = unsafe { ffi::torc_rdma_connect(ctx, &remote_hs) };
+        if active <= 0 {
+            unsafe { ffi::torc_rdma_close(ctx) };
+            if force_rdma {
+                return err(format!("torc_rdma_connect failed with code {active}"));
+            }
+            eprintln!("tp: RDMA connect failed ({active}), falling back to TCP");
+            return Ok(None);
+        }
+
+        // Barrier over TCP so both sides are guaranteed RTS before first RDMA write
+        let sync = [0xA5u8; 4];
+        let mut ack = [0u8; 4];
+        if cfg.rank == 0 {
+            tcp.write_all(&sync).map_err(|e| format::Error(format!("tp rts sync w: {e}")))?;
+            tcp.read_exact(&mut ack).map_err(|e| format::Error(format!("tp rts sync r: {e}")))?;
+        } else {
+            tcp.read_exact(&mut ack).map_err(|e| format::Error(format!("tp rts sync r: {e}")))?;
+            tcp.write_all(&sync).map_err(|e| format::Error(format!("tp rts sync w: {e}")))?;
+        }
+
+        let mut names = Vec::new();
+        for ri in 0..active {
+            // SAFETY: valid rail index.
+            let p = unsafe { ffi::torc_rdma_rail_name(ctx, ri) };
+            let s = unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned();
+            names.push(s);
+        }
+        let slot_bytes = unsafe { ffi::torc_rdma_slot_size() } as usize;
+        Ok(Some(RdmaTransport { ctx, slot_bytes, n_rails: active as usize, rail_names: names.join(",") }))
+    }
+
+    pub fn is_rdma(&self) -> bool {
+        #[cfg(torc_rdma)]
+        {
+            self.rdma.is_some()
+        }
+        #[cfg(not(torc_rdma))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn next_seq(&mut self) -> (u32, u32) {
+        let s = self.seq;
+        self.seq = self.seq.wrapping_add(1);
+        if self.seq == 0 {
+            self.seq = 1;
+        }
+        (s, s & 1)
+    }
+
+    /// Starts an asynchronous `all_reduce_sum` (RDMA WRITE flies immediately while caller does independent compute).
+    pub fn all_reduce_start(&mut self, buf: &[f32]) -> Result<PendingReduce> {
+        let t0 = Instant::now();
+        let count = buf.len();
+        let wire = self.cfg.wire;
+        let bytes = match wire {
+            WireDtype::F32 => count * 4,
+            WireDtype::Bf16 => count * 2,
+        };
+        #[allow(unused_variables)]
+        let (seq, slot) = self.next_seq();
+        TP_SYNCS.fetch_add(1, Ordering::Relaxed);
+        TP_WIRE_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+
+        #[cfg(torc_rdma)]
+        if let Some(rdma) = &self.rdma {
+            if bytes <= rdma.slot_bytes {
+                // SAFETY: tx_slot returns valid buffer of `slot_bytes >= bytes`.
+                let tx_slice = unsafe { core::slice::from_raw_parts_mut(ffi::torc_rdma_tx_slot(rdma.ctx, slot), bytes) };
+                pack_f32_to_wire(buf, tx_slice, wire);
+                TP_PACK_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                let mask = unsafe { ffi::torc_rdma_post_write_imm(rdma.ctx, slot, bytes as u32, seq) };
+                if mask <= 0 {
+                    return err(format!("tp rdma post_write_imm failed: {mask}"));
+                }
+                return Ok(PendingReduce { slot, seq, rail_mask: mask, count, wire, use_rdma: true, t0: Instant::now() });
+            }
+        }
+
+        // TCP path (or payload > 8 MiB RDMA slot): pack now, exchange in finish
+        self.tcp_tx.resize(bytes, 0);
+        pack_f32_to_wire(buf, &mut self.tcp_tx[..bytes], wire);
+        TP_PACK_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        Ok(PendingReduce { slot, seq, rail_mask: 0, count, wire, use_rdma: false, t0: Instant::now() })
+    }
+
+    /// Completes an in-flight `all_reduce_start` and accumulates peer's tensor into `buf`.
+    pub fn all_reduce_finish(&mut self, p: PendingReduce, buf: &mut [f32]) -> Result<()> {
+        debug_assert_eq!(buf.len(), p.count);
+        let bytes = match p.wire {
+            WireDtype::F32 => p.count * 4,
+            WireDtype::Bf16 => p.count * 2,
+        };
+
+        #[cfg(torc_rdma)]
+        if p.use_rdma {
+            let rdma = self.rdma.as_ref().expect("rdma active");
+            let tw = Instant::now();
+            // SAFETY: valid ctx & rail_mask from post_write_imm.
+            let rc = unsafe { ffi::torc_rdma_wait_imm(rdma.ctx, p.rail_mask, p.seq) };
+            TP_WAIT_NS.fetch_add(tw.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if rc != 0 {
+                return err(format!("tp rdma wait_imm failed: {rc}"));
+            }
+            let tp = Instant::now();
+            // SAFETY: rx_slot holds peer's `bytes` written before imm arrived.
+            let rx_slice = unsafe { core::slice::from_raw_parts(ffi::torc_rdma_rx_slot(rdma.ctx, p.slot), bytes) };
+            unpack_wire_add_f32(rx_slice, buf, p.wire);
+            TP_PACK_NS.fetch_add(tp.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            return Ok(());
+        }
+
+        // Tuned TCP symmetric exchange (rank 0 writes first, rank 1 reads first? No: small payloads fit in socket buf,
+        // so simultaneous write then read avoids 2x serialization for <= 64 KiB, chunked for larger!)
+        let tw = Instant::now();
+        self.tcp_rx.resize(bytes, 0);
+        const TCP_CHUNK: usize = 64 * 1024;
+        let mut off = 0;
+        while off < bytes {
+            let take = (bytes - off).min(TCP_CHUNK);
+            if self.cfg.rank == 0 {
+                self.tcp.write_all(&self.tcp_tx[off..off + take]).map_err(|e| format::Error(format!("tp tcp w: {e}")))?;
+                self.tcp.read_exact(&mut self.tcp_rx[off..off + take]).map_err(|e| format::Error(format!("tp tcp r: {e}")))?;
+                rearm_quickack(&self.tcp);
+            } else {
+                self.tcp.read_exact(&mut self.tcp_rx[off..off + take]).map_err(|e| format::Error(format!("tp tcp r: {e}")))?;
+                rearm_quickack(&self.tcp);
+                self.tcp.write_all(&self.tcp_tx[off..off + take]).map_err(|e| format::Error(format!("tp tcp w: {e}")))?;
+            }
+            off += take;
+        }
+        TP_WAIT_NS.fetch_add(tw.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let tp = Instant::now();
+        unpack_wire_add_f32(&self.tcp_rx[..bytes], buf, p.wire);
+        TP_PACK_NS.fetch_add(tp.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let _ = p.t0;
+        Ok(())
+    }
+
+    /// Blocking `all_reduce_sum` in place (handles arbitrarily large prefill buffers by chunking to RDMA slot size).
+    pub fn all_reduce_sum(&mut self, buf: &mut [f32]) -> Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let max_elems = match self.cfg.wire {
+            WireDtype::F32 => 2 * 1024 * 1024, // 8 MiB
+            WireDtype::Bf16 => 4 * 1024 * 1024, // 8 MiB
+        };
+        if buf.len() <= max_elems {
+            let p = self.all_reduce_start(buf)?;
+            return self.all_reduce_finish(p, buf);
+        }
+        for chunk in buf.chunks_mut(max_elems) {
+            let p = self.all_reduce_start(chunk)?;
+            self.all_reduce_finish(p, chunk)?;
+        }
+        Ok(())
+    }
+
+    /// Exchanges small raw byte buffers of identical length `n` (for `reduce_topk` or `all_gather`).
+    pub fn exchange_bytes(&mut self, send: &[u8], recv: &mut [u8]) -> Result<()> {
+        debug_assert_eq!(send.len(), recv.len());
+        let bytes = send.len();
+        #[allow(unused_variables)]
+        let (seq, slot) = self.next_seq();
+        TP_SYNCS.fetch_add(1, Ordering::Relaxed);
+        TP_WIRE_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+
+        #[cfg(torc_rdma)]
+        if let Some(rdma) = &self.rdma {
+            if bytes <= rdma.slot_bytes {
+                let tw = Instant::now();
+                // SAFETY: valid RDMA slot buffer.
+                unsafe {
+                    let tx = core::slice::from_raw_parts_mut(ffi::torc_rdma_tx_slot(rdma.ctx, slot), bytes);
+                    tx.copy_from_slice(send);
+                    let mask = ffi::torc_rdma_post_write_imm(rdma.ctx, slot, bytes as u32, seq);
+                    if mask <= 0 {
+                        return err(format!("tp rdma exchange post failed: {mask}"));
+                    }
+                    let rc = ffi::torc_rdma_wait_imm(rdma.ctx, mask, seq);
+                    if rc != 0 {
+                        return err(format!("tp rdma exchange wait failed: {rc}"));
+                    }
+                    let rx = core::slice::from_raw_parts(ffi::torc_rdma_rx_slot(rdma.ctx, slot), bytes);
+                    recv.copy_from_slice(rx);
+                }
+                TP_WAIT_NS.fetch_add(tw.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+
+        let tw = Instant::now();
+        if self.cfg.rank == 0 {
+            self.tcp.write_all(send).map_err(|e| format::Error(format!("tp ex w: {e}")))?;
+            self.tcp.read_exact(recv).map_err(|e| format::Error(format!("tp ex r: {e}")))?;
+            rearm_quickack(&self.tcp);
+        } else {
+            self.tcp.read_exact(recv).map_err(|e| format::Error(format!("tp ex r: {e}")))?;
+            rearm_quickack(&self.tcp);
+            self.tcp.write_all(send).map_err(|e| format::Error(format!("tp ex w: {e}")))?;
+        }
+        TP_WAIT_NS.fetch_add(tw.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Rank 0 sends a control command (e.g. `OP_FWD` + tokens) to rank 1; rank 1 receives it.
+    /// Uses RDMA when available (fast ~10 us wakeup!) with fixed-size header or TCP for > slot.
+    pub fn send_cmd(&mut self, cmd: &TpCmd) -> Result<()> {
+        debug_assert_eq!(self.cfg.rank, 0);
+        let n = cmd.tokens.len();
+        let total = 16 + n * 4;
+        self.tcp_tx.resize(total, 0);
+        self.tcp_tx[0..4].copy_from_slice(&cmd.op.to_le_bytes());
+        self.tcp_tx[4..8].copy_from_slice(&cmd.pos0.to_le_bytes());
+        self.tcp_tx[8..12].copy_from_slice(&cmd.flags.to_le_bytes());
+        self.tcp_tx[12..16].copy_from_slice(&(n as u32).to_le_bytes());
+        for (i, &t) in cmd.tokens.iter().enumerate() {
+            self.tcp_tx[16 + i * 4..20 + i * 4].copy_from_slice(&t.to_le_bytes());
+        }
+
+        #[cfg(torc_rdma)]
+        if self.rdma.as_ref().is_some_and(|r| total <= r.slot_bytes) {
+            let (seq, slot) = self.next_seq();
+            let rdma = self.rdma.as_ref().unwrap();
+            unsafe {
+                let tx = core::slice::from_raw_parts_mut(ffi::torc_rdma_tx_slot(rdma.ctx, slot), total);
+                tx.copy_from_slice(&self.tcp_tx[..total]);
+                let mask = ffi::torc_rdma_post_write_imm(rdma.ctx, slot, total as u32, seq);
+                if mask <= 0 {
+                    return err(format!("tp rdma send_cmd failed: {mask}"));
+                }
+            }
+            return Ok(());
+        }
+        self.tcp.write_all(&self.tcp_tx[..total]).map_err(|e| format::Error(format!("tp cmd w: {e}")))?;
+        Ok(())
+    }
+
+    /// Rank 1 receives the next control command from rank 0.
+    pub fn recv_cmd(&mut self) -> Result<TpCmd> {
+        debug_assert_eq!(self.cfg.rank, 1);
+        #[cfg(torc_rdma)]
+        if self.rdma.is_some() {
+            let (seq, slot) = self.next_seq();
+            let rdma = self.rdma.as_ref().unwrap();
+            // SAFETY: rank 0 sent matching `(seq, slot)` on rail 0 (or striped if > chunk, always <= 256 KiB for cmds).
+            let rc = unsafe { ffi::torc_rdma_wait_imm(rdma.ctx, 1, seq) };
+            if rc != 0 {
+                return err(format!("tp rdma recv_cmd failed: {rc}"));
+            }
+            let rx = unsafe { core::slice::from_raw_parts(ffi::torc_rdma_rx_slot(rdma.ctx, slot), rdma.slot_bytes) };
+            let op = u32::from_le_bytes(rx[0..4].try_into().unwrap());
+            let pos0 = u32::from_le_bytes(rx[4..8].try_into().unwrap());
+            let flags = u32::from_le_bytes(rx[8..12].try_into().unwrap());
+            let n = u32::from_le_bytes(rx[12..16].try_into().unwrap()) as usize;
+            let mut tokens = Vec::with_capacity(n);
+            for i in 0..n {
+                tokens.push(u32::from_le_bytes(rx[16 + i * 4..20 + i * 4].try_into().unwrap()));
+            }
+            return Ok(TpCmd { op, pos0, flags, tokens });
+        }
+
+        let mut hdr = [0u8; 16];
+        self.tcp.read_exact(&mut hdr).map_err(|e| format::Error(format!("tp cmd r hdr: {e}")))?;
+        let op = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+        let pos0 = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+        let flags = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+        let n = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+        let mut raw = vec![0u8; n * 4];
+        if n > 0 {
+            self.tcp.read_exact(&mut raw).map_err(|e| format::Error(format!("tp cmd r toks: {e}")))?;
+        }
+        rearm_quickack(&self.tcp);
+        let mut tokens = Vec::with_capacity(n);
+        for i in 0..n {
+            tokens.push(u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()));
+        }
+        Ok(TpCmd { op, pos0, flags, tokens })
+    }
+
+    /// Gathers vocab-parallel full logits `[n * nv]` (each rank owns `nv/2` rows) into rank 0's `full_logits`.
+    /// Respects `self.cfg.wire` (`Bf16` cuts the 256 KiB per-token logit transfer in half!).
+    pub fn gather_vocab_halves(&mut self, local_half: &[f32], full_out: &mut [f32], n_rows: usize, nv: usize) -> Result<()> {
+        let half = nv / 2;
+        let elems = n_rows * half;
+        let wire = self.cfg.wire;
+        let bytes = match wire {
+            WireDtype::F32 => elems * 4,
+            WireDtype::Bf16 => elems * 2,
+        };
+        let mut send_raw = vec![0u8; bytes];
+        let mut peer_raw = vec![0u8; bytes];
+        pack_f32_to_wire(&local_half[..elems], &mut send_raw, wire);
+        self.exchange_bytes(&send_raw, &mut peer_raw)?;
+        if self.cfg.rank == 0 {
+            for r in 0..n_rows {
+                full_out[r * nv..r * nv + half].copy_from_slice(&local_half[r * half..(r + 1) * half]);
+                let dst = &mut full_out[r * nv + half..(r + 1) * nv];
+                match wire {
+                    WireDtype::F32 => {
+                        let peer_f32 = unsafe { core::slice::from_raw_parts(peer_raw.as_ptr().cast::<f32>(), elems) };
+                        dst.copy_from_slice(&peer_f32[r * half..(r + 1) * half]);
+                    }
+                    WireDtype::Bf16 => {
+                        let peer_u16 = unsafe { core::slice::from_raw_parts(peer_raw.as_ptr().cast::<u16>(), elems) };
+                        for (d, &b) in dst.iter_mut().zip(&peer_u16[r * half..(r + 1) * half]) {
+                            *d = f32::from_bits((b as u32) << 16);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fast 8-byte argmax reduction across vocab-parallel halves (`(best_id, best_val)` per row).
+    pub fn reduce_argmax_rows(&mut self, local_best: &[(u32, f32)]) -> Result<Vec<(u32, f32)>> {
+        let n = local_best.len();
+        let mut tx = vec![0u8; n * 8];
+        for (i, &(id, val)) in local_best.iter().enumerate() {
+            tx[i * 8..i * 8 + 4].copy_from_slice(&id.to_le_bytes());
+            tx[i * 8 + 4..i * 8 + 8].copy_from_slice(&val.to_le_bytes());
+        }
+        let mut rx = vec![0u8; n * 8];
+        self.exchange_bytes(&tx, &mut rx)?;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let (lid, lv) = local_best[i];
+            let rid = u32::from_le_bytes(rx[i * 8..i * 8 + 4].try_into().unwrap());
+            let rv = f32::from_le_bytes(rx[i * 8 + 4..i * 8 + 8].try_into().unwrap());
+            if rv > lv || (rv == lv && rid < lid) {
+                out.push((rid, rv));
+            } else {
+                out.push((lid, lv));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn prof_summary_and_reset() -> (u64, u64, f64, f64) {
+        let syncs = TP_SYNCS.swap(0, Ordering::Relaxed);
+        let bytes = TP_WIRE_BYTES.swap(0, Ordering::Relaxed);
+        let wait_ms = TP_WAIT_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
+        let pack_ms = TP_PACK_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
+        (syncs, bytes, wait_ms, pack_ms)
+    }
+}
+
+impl Drop for TpComm {
+    fn drop(&mut self) {
+        if self.cfg.rank == 0 {
+            let _ = self.send_cmd(&TpCmd { op: OP_SHUTDOWN, pos0: 0, flags: 0, tokens: Vec::new() });
+        }
+    }
+}
+
+/// Packs `src` f32 values into wire buffer (`F32` raw copy or RNE-rounded `BF16`).
+#[inline]
+pub fn pack_f32_to_wire(src: &[f32], dst: &mut [u8], wire: WireDtype) {
+    match wire {
+        WireDtype::F32 => {
+            // SAFETY: little-endian f32 bytes.
+            let raw = unsafe { core::slice::from_raw_parts(src.as_ptr().cast::<u8>(), src.len() * 4) };
+            dst[..raw.len()].copy_from_slice(raw);
+        }
+        WireDtype::Bf16 => {
+            let out = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u16>(), src.len()) };
+            for (o, &v) in out.iter_mut().zip(src.iter()) {
+                let b = v.to_bits();
+                let round = 0x7FFFu32 + ((b >> 16) & 1);
+                *o = (b.wrapping_add(round) >> 16) as u16;
+            }
+        }
+    }
+}
+
+/// Unpacks wire buffer (`F32` or `BF16`) and adds element-wise into `dst`.
+#[inline]
+pub fn unpack_wire_add_f32(src: &[u8], dst: &mut [f32], wire: WireDtype) {
+    match wire {
+        WireDtype::F32 => {
+            // SAFETY: 4-byte aligned RDMA/Vec buffer of length dst.len() * 4.
+            let vals = unsafe { core::slice::from_raw_parts(src.as_ptr().cast::<f32>(), dst.len()) };
+            for (d, &v) in dst.iter_mut().zip(vals.iter()) {
+                *d += v;
+            }
+        }
+        WireDtype::Bf16 => {
+            let vals = unsafe { core::slice::from_raw_parts(src.as_ptr().cast::<u16>(), dst.len()) };
+            for (d, &b) in dst.iter_mut().zip(vals.iter()) {
+                *d += f32::from_bits((b as u32) << 16);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bf16_pack_unpack_add_roundtrip() {
+        let a = vec![1.25f32, -3.5, 0.0, 42.125, -0.0078125];
+        let b = vec![2.5f32, 1.5, -0.5, 0.25, 0.0078125];
+        let mut wire = vec![0u8; b.len() * 2];
+        pack_f32_to_wire(&b, &mut wire, WireDtype::Bf16);
+        let mut sum = a.clone();
+        unpack_wire_add_f32(&wire, &mut sum, WireDtype::Bf16);
+        for i in 0..a.len() {
+            assert!((sum[i] - (a[i] + b[i])).abs() < 1e-2, "idx {i}: {} vs {}", sum[i], a[i] + b[i]);
+        }
+    }
+
+    #[test]
+    fn tcp_loopback_all_reduce_and_cmd() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        let addr_c = addr.clone();
+
+        let h0 = std::thread::spawn(move || {
+            let cfg = TpConfig {
+                rank: 0, world: 2, addr, wire: WireDtype::F32, mode: TpMode::Full, overlap: true,
+                rdma_mode: "0".into(), rdma_dev: String::new(), rdma_ip: String::new(), rdma_chunk: 262144, rdma_rails: 1,
+            };
+            let mut tp = TpComm::connect(cfg).unwrap();
+            tp.send_cmd(&TpCmd { op: OP_FWD, pos0: 12, flags: 1, tokens: vec![7, 8, 9] }).unwrap();
+            let mut v = vec![1.0f32, 2.0, 3.0, 4.0];
+            tp.all_reduce_sum(&mut v).unwrap();
+            let top = tp.reduce_argmax_rows(&[(10, 2.5)]).unwrap();
+            (v, top)
+        });
+        let h1 = std::thread::spawn(move || {
+            let cfg = TpConfig {
+                rank: 1, world: 2, addr: addr_c, wire: WireDtype::F32, mode: TpMode::Full, overlap: true,
+                rdma_mode: "0".into(), rdma_dev: String::new(), rdma_ip: String::new(), rdma_chunk: 262144, rdma_rails: 1,
+            };
+            let mut tp = TpComm::connect(cfg).unwrap();
+            let cmd = tp.recv_cmd().unwrap();
+            assert_eq!(cmd.op, OP_FWD);
+            assert_eq!(cmd.pos0, 12);
+            assert_eq!(cmd.tokens, vec![7, 8, 9]);
+            let mut v = vec![10.0f32, 20.0, 30.0, 40.0];
+            tp.all_reduce_sum(&mut v).unwrap();
+            let top = tp.reduce_argmax_rows(&[(99, 5.25)]).unwrap();
+            (v, top)
+        });
+        let (v0, t0) = h0.join().unwrap();
+        let (v1, t1) = h1.join().unwrap();
+        assert_eq!(v0, vec![11.0, 22.0, 33.0, 44.0]);
+        assert_eq!(v1, vec![11.0, 22.0, 33.0, 44.0]);
+        assert_eq!(t0, vec![(99, 5.25)]);
+        assert_eq!(t1, vec![(99, 5.25)]);
+    }
+}

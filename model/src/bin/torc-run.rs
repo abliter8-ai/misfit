@@ -82,18 +82,20 @@ fn main() {
         "dconf=",
         "dflash-dump=",
     ];
-    const FLAGS: [&str; 5] = ["nologits", "warmup", "pipespec", "lastlogits", "klayall"];
+    const FLAGS: [&str; 6] = ["nologits", "warmup", "pipespec", "lastlogits", "klayall", "serve-tp"];
     let pos: Vec<&String> =
         args.iter().filter(|a| !OPTIONS.iter().any(|o| a.starts_with(o)) && !FLAGS.contains(&a.as_str())).collect();
-    // a pipeline or expert worker reads no tokens, so the tokens file may be left out
-    let serving = args.iter().any(|a| a.starts_with("serve-pipe=") || a.starts_with("serve-ep="));
+    // a pipeline, TP, or expert worker reads no tokens, so the tokens file may be left out
+    let serving = args.iter().any(|a| a.starts_with("serve-pipe=") || a.starts_with("serve-ep=") || a == "serve-tp");
     // an Inkling 2 file: a pipeline worker runs Inkling's own forward pass (below)
-    let inkling = pos.first().is_some_and(|p| {
+    let arch_name = pos.first().and_then(|p| {
         format::read::Model::open(p)
             .ok()
             .and_then(|f| format::meta::Meta::parse(&f.metadata).ok())
-            .is_some_and(|mm| mm.str("general.architecture") == Some("inkling2_loop"))
+            .and_then(|mm| mm.str("general.architecture").map(str::to_string))
     });
+    let inkling = arch_name.as_deref() == Some("inkling2_loop");
+    let nemochonk = arch_name.as_deref() == Some("nemochonk");
     if serving {
         // Ctrl+C and the like: the main machine's connection and the NPU are let go (stop.rs)
         model::stop::install(|| true);
@@ -101,7 +103,7 @@ fn main() {
     // a pipeline worker loads ahead only its own layers (pipe::own_layers), so it says so before the model loads.
     // Not Inkling's: own_layers counts layers by the qwen engine's split, and Inkling's split counts layer passes
     // (its machines take TORC_CACHE_LAYERS when they need a share, as one machine does)
-    if args.iter().any(|a| a.starts_with("serve-pipe=")) && !inkling {
+    if args.iter().any(|a| a.starts_with("serve-pipe=")) && !inkling && !nemochonk {
         model::pipe::set_worker();
         // its NPU's hot experts come from this machine's usage of its own layers, as torc-server's do
         model::npu::own_usage(true);
@@ -139,6 +141,31 @@ fn main() {
             std::process::exit(1)
         });
         if let Err(e) = model::models::inkling::pipe::serve(&mut m, port) {
+            eprintln!("torc-run: {e}");
+        }
+        return;
+    }
+    if let Some(port) = args.iter().find_map(|a| a.strip_prefix("serve-pipe=")).and_then(|v| v.parse::<u16>().ok())
+        && nemochonk
+    {
+        let mut m = model::models::nemochonk::nemochonk::Nemo::load(pos[0], n_ctx).unwrap_or_else(|e| {
+            eprintln!("torc-run: {e}");
+            std::process::exit(1)
+        });
+        if let Err(e) = model::models::nemochonk::pipe::serve(&mut m, port) {
+            eprintln!("torc-run: {e}");
+        }
+        return;
+    }
+    if nemochonk && args.iter().any(|a| a == "serve-tp") {
+        let mut m = match model::models::nemochonk::nemochonk::Nemo::load(pos[0], n_ctx) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("torc-run: {e}");
+                std::process::exit(1);
+            }
+        };
+        if let Err(e) = m.serve_tp_worker() {
             eprintln!("torc-run: {e}");
         }
         return;

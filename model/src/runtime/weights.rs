@@ -209,7 +209,10 @@ pub(crate) fn total_phys() -> Option<u64> {
 /// the common ones).
 /// The first weight of `file` (a tensor or an expert piece) whose type ToRc has no kernel for, with that type.
 pub fn unsupported_weight(file: &File) -> Option<(String, u32)> {
-    let pieces = file.experts.iter().flat_map(|x| x.pack.pieces().map(|p| (&p.name, p.ty)));
+    let pieces = file
+        .experts
+        .iter()
+        .flat_map(|x| x.pack.pieces().into_iter().filter(|p| p.bytes > 0).map(|p| (&p.name, p.ty)));
     file.tensors
         .iter()
         .map(|t| (&t.name, t.ty))
@@ -879,7 +882,7 @@ impl Weights {
                     for e in 0..w.layer_experts(g).n_expert {
                         let (pack, shape) = w.expert(g, e)?;
                         for m in shape.pieces() {
-                            if m.ty == kernels::GGML_Q4_0 && m.rows % 4 == 0 {
+                            if m.bytes > 0 && m.ty == kernels::GGML_Q4_0 && m.rows % 4 == 0 {
                                 mats.push((m.of(pack), m.rows as usize, m.cols as usize));
                             }
                         }
@@ -1192,7 +1195,7 @@ impl Weights {
         for e in 0..self.layer_experts(g).n_expert {
             let (pack, shape) = self.expert(g, e)?;
             for m in shape.pieces() {
-                if crate::repack::klay_type_on(m.ty) && m.rows % 4 == 0 {
+                if m.bytes > 0 && crate::repack::klay_type_on(m.ty) && m.rows % 4 == 0 {
                     mats.push((m.of(pack), m.rows as usize, m.cols as usize, m.ty));
                 }
             }

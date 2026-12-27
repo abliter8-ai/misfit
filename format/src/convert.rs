@@ -190,12 +190,23 @@ pub(crate) fn probe_ftqg(f: &mut File, off: u64, max_bytes: u64) -> Result<Optio
     }
     let ver = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
     let count = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
-    if ver != 1 || count == 0 || 12 + (count as u64 + 1) * 4 > 4096 {
+    let offs: Vec<u32> = if ver == 1 {
+        if count == 0 || 12 + (count as u64 + 1) * 4 > 4096 {
+            return err(format!("invalid FTQG v1 header version={ver} count={count}"));
+        }
+        let mut raw = vec![0u8; (count as usize + 1) * 4];
+        fetch(f, off + 12, &mut raw)?;
+        raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    } else if ver == 2 {
+        if count == 0 || 32 + (count as u64 + 1) * 8 > 4096 {
+            return err(format!("invalid FTQG v2 header version={ver} count={count}"));
+        }
+        let mut raw = vec![0u8; (count as usize + 1) * 8];
+        fetch(f, off + 32, &mut raw)?;
+        raw.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap()) as u32).collect()
+    } else {
         return err(format!("invalid FTQG header version={ver} count={count}"));
-    }
-    let mut raw = vec![0u8; (count as usize + 1) * 4];
-    fetch(f, off + 12, &mut raw)?;
-    let offs: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    };
     if offs[0] != 4096 || offs[count as usize] as u64 > max_bytes {
         return err(format!("invalid FTQG offsets[0]={} end={} env={max_bytes}", offs[0], offs[count as usize]));
     }
@@ -211,30 +222,49 @@ fn experts_of(g: &Gguf, srcs: &mut [File], l: u32, n_used: u32) -> Result<Option
     let t = |s: &str| g.tensor(&format!("blk.{l}.{s}"));
     let down = t("ffn_down_exps.weight");
     let (gate, up, fused) = match (t("ffn_gate_exps.weight"), t("ffn_up_exps.weight"), t("ffn_gate_up_exps.weight")) {
-        (Some(a), Some(b), None) => (a, b, false),
-        (None, None, Some(f)) => (f, f, true),
+        (Some(a), Some(b), None) => (Some(a), b, false),
+        (None, Some(b), None) => (None, b, false),
+        (None, None, Some(f)) => (Some(f), f, true),
         (None, None, None) => return Ok(None),
         _ => return err(format!("layer {l}: an unexpected set of expert tensors")),
     };
-    let Some(down) = down else { return err(format!("layer {l}: expert gate and up without down")) };
-    let (d_in, n_expert) = (gate.dims[0], gate.dims[2]);
-    let w = if fused { gate.dims[1] / 2 } else { gate.dims[1] };
-    if gate.n_dims != 3
+    let Some(down) = down else { return err(format!("layer {l}: expert up without down")) };
+    let (d_in, n_expert) = (up.dims[0], up.dims[2]);
+    let w = if fused { up.dims[1] / 2 } else { up.dims[1] };
+    if up.n_dims != 3
         || down.n_dims != 3
         || down.dims[2] != n_expert
         || down.dims[1] != d_in
         || down.dims[0] != w
-        || (!fused && (up.dims != gate.dims))
-        || (fused && gate.dims[1] % 2 != 0)
+        || gate.is_some_and(|g| !fused && g.dims != up.dims)
+        || (fused && up.dims[1] % 2 != 0)
     {
         return err(format!("layer {l}: the expert tensors' shapes do not agree"));
     }
+    let empty_gate = Piece {
+        name: String::new(),
+        ty: 0,
+        rows: 0,
+        cols: 0,
+        at: 0,
+        bytes: 0,
+        origin: Origin { file: NO_SOURCE, changes: 0, offset: 0 },
+        stride: 0,
+    };
     if !fused {
-        let gq = probe_ftqg(&mut srcs[gate.file as usize], gate.offset, gate.bytes)?;
+        let gq = match gate {
+            Some(gt) => probe_ftqg(&mut srcs[gt.file as usize], gt.offset, gt.bytes)?,
+            None => None,
+        };
         let uq = probe_ftqg(&mut srcs[up.file as usize], up.offset, up.bytes)?;
         let dq = probe_ftqg(&mut srcs[down.file as usize], down.offset, down.bytes)?;
-        if let (Some((gc, go)), Some((uc, uo)), Some((dc, doff))) = (gq, uq, dq) {
-            if gc as u64 != n_expert || uc as u64 != n_expert || dc as u64 != n_expert {
+        if let (Some((uc, uo)), Some((dc, doff))) = (uq, dq)
+            && (gate.is_none() || gq.is_some())
+        {
+            if uc as u64 != n_expert
+                || dc as u64 != n_expert
+                || gq.as_ref().is_some_and(|(gc, _)| *gc as u64 != n_expert)
+            {
                 return err(format!("layer {l}: FTQG count does not match n_expert={n_expert}"));
             }
             let mut mk_ftq = |gt: &GgufTensor, offs: &[u32], rows: u64, cols: u64| -> Result<(Piece, u64, u64)> {
@@ -266,7 +296,13 @@ fn experts_of(g: &Gguf, srcs: &mut [File], l: u32, n_used: u32) -> Result<Option
                     cols,
                 ))
             };
-            let (mut pg, sg, cg) = mk_ftq(gate, &go, w, d_in)?;
+            let (mut pg, sg, cg, go_opt) = match (gate, gq) {
+                (Some(gt), Some((_, go))) => {
+                    let (p, s, c) = mk_ftq(gt, &go, w, d_in)?;
+                    (p, s, c, Some(go))
+                }
+                _ => (empty_gate, 0, 0, None),
+            };
             let (mut pu, su, cu) = mk_ftq(up, &uo, w, d_in)?;
             let (mut pd, sd, cd) = mk_ftq(down, &doff, d_in, w)?;
             pg.at = 0;
@@ -283,7 +319,7 @@ fn experts_of(g: &Gguf, srcs: &mut [File], l: u32, n_used: u32) -> Result<Option
                 pack,
                 crcs: Vec::new(),
             };
-            return Ok(Some((x, [(sg, cg), (su, cu), (sd, cd)], [Some(go), Some(uo), Some(doff)])));
+            return Ok(Some((x, [(sg, cg), (su, cu), (sd, cd)], [go_opt, Some(uo), Some(doff)])));
         }
     }
     let widen_rows = !pads_hidden_itself(&g.arch) && w % 256 != 0;
@@ -291,13 +327,16 @@ fn experts_of(g: &Gguf, srcs: &mut [File], l: u32, n_used: u32) -> Result<Option
     let (h1, h2) = if fused { (FUSED_FIRST_HALF, FUSED_SECOND_HALF) } else { (0, 0) };
     // gate and up read the embedding: padded with it (pads_input)
     let cols_in = if pads_input(&g.arch) { up256(d_in) } else { d_in };
-    let (mut pg, sg, cg) = piece_from(gate, rows, cols_in, w, d_in, h1)?;
+    let (mut pg, sg, cg) = match gate {
+        Some(gt) => piece_from(gt, rows, cols_in, w, d_in, h1)?,
+        None => (empty_gate, 0, 0),
+    };
     let (mut pu, su, cu) = piece_from(up, rows, cols_in, w, d_in, h2)?;
     let (mut pd, sd, cd) = piece_from(down, d_in, up256(w), d_in, w, 0)?;
     if fused {
         // each half's stride is the whole fused matrix's
-        let full = matrix_bytes(gate.ty, gate.dims[1], d_in)
-            .ok_or_else(|| Error(format!("{}: bad type or shape", gate.name)))?;
+        let full = matrix_bytes(up.ty, up.dims[1], d_in)
+            .ok_or_else(|| Error(format!("{}: bad type or shape", up.name)))?;
         pg.stride = full;
         pu.stride = full;
     }
@@ -475,6 +514,9 @@ pub fn convert_gguf(src: &str, dst: &str, hash_source: bool) -> Result<Report> {
             let x = &xs[j];
             let mut s = srcs_cell.borrow_mut();
             for (k, pc) in x.pack.pieces().into_iter().enumerate() {
+                if pc.bytes == 0 {
+                    continue;
+                }
                 let at = pc.at as usize;
                 let dst_slice = &mut buf[at..at + pc.bytes as usize];
                 if let Some(offs) = &ftqg_offs[j][k] {

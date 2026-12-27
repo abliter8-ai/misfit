@@ -126,6 +126,9 @@ impl Model {
                 return err(format!("layer {l}: packs outside the expert region"));
             }
             for (what, pc) in [("gate", &p.gate), ("up", &p.up), ("down", &p.down)] {
+                if what == "gate" && pc.bytes == 0 && pc.name.is_empty() {
+                    continue;
+                }
                 let ok_pc = if pc.ty == TY_FITQ2 {
                     pc.bytes >= 64 && pc.bytes.is_multiple_of(64)
                 } else {
@@ -143,9 +146,10 @@ impl Model {
             // down's rows are the embedding width, which d_in is rounded up to 256 when the converter padded the
             // embedding (gpt-oss)
             let rows_ok = p.down.rows == x.d_in || x.d_in as u64 == (p.down.rows as u64).div_ceil(256) * 256;
-            if p.gate.rows != x.width
+            let gate_ok = (p.gate.bytes == 0 && p.gate.name.is_empty())
+                || (p.gate.rows == x.width && p.gate.cols == x.d_in);
+            if !gate_ok
                 || p.up.rows != x.width
-                || p.gate.cols != x.d_in
                 || p.up.cols != x.d_in
                 || !rows_ok
                 || !down_ok

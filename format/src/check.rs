@@ -146,6 +146,9 @@ pub fn check_against(path: &str, gguf: &str) -> Result<CheckReport> {
         for e in 0..x.n_expert {
             fetch(&mut f, m.expert_region.offset + x.pack_at(e), &mut pack)?;
             for pc in x.pack.pieces() {
+                if pc.bytes == 0 && pc.name.is_empty() {
+                    continue;
+                }
                 let Some(gt) = g.tensor(&pc.name) else { return err(format!("{}: not in the GGUF", pc.name)) };
                 if pc.ty == TY_FITQ2 {
                     let sf = &mut srcs[pc.origin.file as usize];

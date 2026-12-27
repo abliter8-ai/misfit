@@ -1538,184 +1538,10 @@ unsafe fn usmmla_m4_code<const CODE_IDX: usize, const RAW: bool>(
     }
 }
 
-#[inline(never)]
-#[target_feature(enable = "i8mm,dotprod")]
-unsafe fn usmmla_m8_code<const CODE_IDX: usize, const RAW: bool>(
-    view: &Fitq2View<'_>,
-    a8: &Fitq2A8,
-    dst_f32: &mut [f32],
-    y_stride: usize,
-    dst_raw: &mut [i32],
-    nt_begin: usize,
-    nt_end: usize,
-) {
-    let w_words = tile_words_of(CODE_IDX);
-    let m_cnt = a8.m; // 5..=8
-    let m_pairs = a8.m_pairs; // 3 or 4
-    let n = view.rows_n;
-    let k = view.cols_k;
-    let nt_total = n / 16;
-    let kt_total = k / 16;
-    let tiles_per_blk = a8.a8_block / 16;
-    let n_blk = a8.blocks_per_row;
-    let c2 = view.centre_x2;
-    let half_unit = 0.5f32 * view.unit;
-    let blk_stride = a8.a8_block * 2;
-    let kb_stride = m_pairs * blk_stride;
-    let tiles_ptr = view.tiles_u32().as_ptr();
-
-    unsafe {
-        let vk0 = vld1q_u32(K_FITQ_K0_MUL.0.as_ptr());
-        let vk1 = vld1q_u32(K_FITQ_K1_MUL.0.as_ptr());
-        let v0f = vdupq_n_u8(0x0F);
-        let vhu = vdupq_n_f32(half_unit);
-
-        for nt in nt_begin..nt_end {
-            let nt_tiles = tiles_ptr.add(nt * kt_total * w_words);
-            let is_last_nt = nt + 1 == nt_total;
-            for o in 0..2 {
-                let mut facc = [[0.0f32; 8]; 8];
-                let mut raw_tot = [[0i32; 8]; 8];
-
-                for kb in 0..n_blk {
-                    let mut acc = [[vdupq_n_s32(0); 4]; 4];
-                    let kt_base = kb * tiles_per_blk;
-                    let act_kb = a8.q8_mm2x8.as_ptr().add(kb * kb_stride);
-                    let act0 = act_kb;
-                    let act1 = act_kb.add(blk_stride);
-                    let act2 = act_kb.add(2 * blk_stride);
-                    let act3 = if m_pairs == 4 { act_kb.add(3 * blk_stride) } else { act0 };
-                    let hot_subs = if needs_tail_guard(CODE_IDX) && is_last_nt && kb + 1 == n_blk {
-                        tiles_per_blk - 1
-                    } else {
-                        tiles_per_blk
-                    };
-                    for sub in 0..hot_subs {
-                        let kt = kt_base + sub;
-                        let tw = nt_tiles.add(kt * w_words);
-                        if o == 0 {
-                            prefetch_tile(tw, kt, kt_total, w_words);
-                        }
-                        let vb0_h0 = vld1q_s8(act0.add((2 * sub) * 16));
-                        let vb0_h1 = vld1q_s8(act0.add((2 * sub + 1) * 16));
-                        let vb1_h0 = vld1q_s8(act1.add((2 * sub) * 16));
-                        let vb1_h1 = vld1q_s8(act1.add((2 * sub + 1) * 16));
-                        let vb2_h0 = vld1q_s8(act2.add((2 * sub) * 16));
-                        let vb2_h1 = vld1q_s8(act2.add((2 * sub + 1) * 16));
-                        let vb3_h0 = if m_pairs == 4 { vld1q_s8(act3.add((2 * sub) * 16)) } else { vdupq_n_s8(0) };
-                        let vb3_h1 =
-                            if m_pairs == 4 { vld1q_s8(act3.add((2 * sub + 1) * 16)) } else { vdupq_n_s8(0) };
-                        decode_tile_pairs_neon::<CODE_IDX, false>(tw, vk0, vk1, v0f, |rp, r0, r1| {
-                            if (o == 0 && rp < 4) || (o == 1 && rp >= 4) {
-                                let rpl = rp & 3;
-                                let q0 = vreinterpretq_u64_u8(r0);
-                                let q1 = vreinterpretq_u64_u8(r1);
-                                let va_h0 = vreinterpretq_u8_u64(vzip1q_u64(q0, q1));
-                                let va_h1 = vreinterpretq_u8_u64(vzip2q_u64(q0, q1));
-                                acc[0][rpl] = usmmla(acc[0][rpl], va_h0, vb0_h0);
-                                acc[0][rpl] = usmmla(acc[0][rpl], va_h1, vb0_h1);
-                                acc[1][rpl] = usmmla(acc[1][rpl], va_h0, vb1_h0);
-                                acc[1][rpl] = usmmla(acc[1][rpl], va_h1, vb1_h1);
-                                acc[2][rpl] = usmmla(acc[2][rpl], va_h0, vb2_h0);
-                                acc[2][rpl] = usmmla(acc[2][rpl], va_h1, vb2_h1);
-                                if m_pairs == 4 {
-                                    acc[3][rpl] = usmmla(acc[3][rpl], va_h0, vb3_h0);
-                                    acc[3][rpl] = usmmla(acc[3][rpl], va_h1, vb3_h1);
-                                }
-                            }
-                        });
-                    }
-                    if needs_tail_guard(CODE_IDX) && hot_subs < tiles_per_blk {
-                        let sub = tiles_per_blk - 1;
-                        let kt = kt_base + sub;
-                        let tw = nt_tiles.add(kt * w_words);
-                        let vb0_h0 = vld1q_s8(act0.add((2 * sub) * 16));
-                        let vb0_h1 = vld1q_s8(act0.add((2 * sub + 1) * 16));
-                        let vb1_h0 = vld1q_s8(act1.add((2 * sub) * 16));
-                        let vb1_h1 = vld1q_s8(act1.add((2 * sub + 1) * 16));
-                        let vb2_h0 = vld1q_s8(act2.add((2 * sub) * 16));
-                        let vb2_h1 = vld1q_s8(act2.add((2 * sub + 1) * 16));
-                        let vb3_h0 = if m_pairs == 4 { vld1q_s8(act3.add((2 * sub) * 16)) } else { vdupq_n_s8(0) };
-                        let vb3_h1 =
-                            if m_pairs == 4 { vld1q_s8(act3.add((2 * sub + 1) * 16)) } else { vdupq_n_s8(0) };
-                        decode_tile_pairs_neon::<CODE_IDX, true>(tw, vk0, vk1, v0f, |rp, r0, r1| {
-                            if (o == 0 && rp < 4) || (o == 1 && rp >= 4) {
-                                let rpl = rp & 3;
-                                let q0 = vreinterpretq_u64_u8(r0);
-                                let q1 = vreinterpretq_u64_u8(r1);
-                                let va_h0 = vreinterpretq_u8_u64(vzip1q_u64(q0, q1));
-                                let va_h1 = vreinterpretq_u8_u64(vzip2q_u64(q0, q1));
-                                acc[0][rpl] = usmmla(acc[0][rpl], va_h0, vb0_h0);
-                                acc[0][rpl] = usmmla(acc[0][rpl], va_h1, vb0_h1);
-                                acc[1][rpl] = usmmla(acc[1][rpl], va_h0, vb1_h0);
-                                acc[1][rpl] = usmmla(acc[1][rpl], va_h1, vb1_h1);
-                                acc[2][rpl] = usmmla(acc[2][rpl], va_h0, vb2_h0);
-                                acc[2][rpl] = usmmla(acc[2][rpl], va_h1, vb2_h1);
-                                if m_pairs == 4 {
-                                    acc[3][rpl] = usmmla(acc[3][rpl], va_h0, vb3_h0);
-                                    acc[3][rpl] = usmmla(acc[3][rpl], va_h1, vb3_h1);
-                                }
-                            }
-                        });
-                    }
-
-                    for ql in 0..2 {
-                        for p in 0..m_pairs {
-                            let ma = 2 * p;
-                            let mb = 2 * p + 1;
-                            let va = vuzp1q_s32(acc[p][2 * ql], acc[p][2 * ql + 1]);
-                            if RAW {
-                                let pa = raw_tot[ma].as_mut_ptr().add(4 * ql);
-                                vst1q_s32(pa, vaddq_s32(vld1q_s32(pa), va));
-                                if mb < m_cnt {
-                                    let vb = vuzp2q_s32(acc[p][2 * ql], acc[p][2 * ql + 1]);
-                                    let pb = raw_tot[mb].as_mut_ptr().add(4 * ql);
-                                    vst1q_s32(pb, vaddq_s32(vld1q_s32(pb), vb));
-                                }
-                            } else {
-                                let vba = vdupq_n_s32(c2 * a8.sum_a[ma * n_blk + kb]);
-                                let sxa = vdupq_n_f32(a8.sx[ma * n_blk + kb]);
-                                let da = vsubq_s32(vshlq_n_s32::<1>(va), vba);
-                                let pa = facc[ma].as_mut_ptr().add(4 * ql);
-                                vst1q_f32(pa, vfmaq_f32(vld1q_f32(pa), vcvtq_f32_s32(da), sxa));
-                                if mb < m_cnt {
-                                    let vb = vuzp2q_s32(acc[p][2 * ql], acc[p][2 * ql + 1]);
-                                    let vbb = vdupq_n_s32(c2 * a8.sum_a[mb * n_blk + kb]);
-                                    let sxb = vdupq_n_f32(a8.sx[mb * n_blk + kb]);
-                                    let db = vsubq_s32(vshlq_n_s32::<1>(vb), vbb);
-                                    let pb = facc[mb].as_mut_ptr().add(4 * ql);
-                                    vst1q_f32(pb, vfmaq_f32(vld1q_f32(pb), vcvtq_f32_s32(db), sxb));
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if RAW {
-                    for m in 0..m_cnt {
-                        let out_row = dst_raw.as_mut_ptr().add(m * n + nt * 16 + o * 8);
-                        vst1q_s32(out_row, vld1q_s32(raw_tot[m].as_ptr()));
-                        vst1q_s32(out_row.add(4), vld1q_s32(raw_tot[m].as_ptr().add(4)));
-                    }
-                } else {
-                    let sr_ptr = view.srow_f32.as_ptr().add(nt * 16 + o * 8);
-                    let sa = vmulq_f32(vhu, vld1q_f32(sr_ptr));
-                    let sb = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(4)));
-                    for m in 0..m_cnt {
-                        let out_row = dst_f32.as_mut_ptr().add(m * y_stride + nt * 16 + o * 8);
-                        vst1q_f32(out_row, vmulq_f32(vld1q_f32(facc[m].as_ptr()), sa));
-                        vst1q_f32(out_row.add(4), vmulq_f32(vld1q_f32(facc[m].as_ptr().add(4)), sb));
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Prefill USMMLA kernel (`M >= 9`): tiles `M` into `512`-token panels (reusing thread-local accumulators so each
-/// weight tile is SWAR-decoded ONCE per 512 tokens instead of 8x), reads contiguous `[n_blk, m_pairs, b * 2]`
-/// activations, accumulates 3 token-pairs (6 tokens) per inner loop with split h0/h1 passes (29 vector regs, zero
-/// spills), and writes `dst_f32` / `dst_raw` EXACTLY ONCE per tile.
+/// Prefill USMMLA kernel (`M >= 5`): tiles `M` into `TORC_FITQ2_MTILE` token-pair panels (default `128` pairs =
+/// `256` tokens -> ~50 KiB working set inside 64 KiB L1D), reads contiguous `[n_blk, m_pairs, b * 2]` activations,
+/// decodes each weight tile ONCE per panel into L1-hot `w_zipped`, accumulates 3 token-pairs (6 tokens) per inner loop
+/// with split h0/h1 passes (29 vector regs, zero spills), and writes `dst_f32` / `dst_raw` EXACTLY ONCE per tile.
 #[inline(never)]
 #[target_feature(enable = "i8mm,dotprod")]
 unsafe fn usmmla_general_code<const CODE_IDX: usize, const RAW: bool>(
@@ -1727,8 +1553,10 @@ unsafe fn usmmla_general_code<const CODE_IDX: usize, const RAW: bool>(
     nt_begin: usize,
     nt_end: usize,
 ) {
-    const M_TILE_PAIRS: usize = 256; // 512 tokens per panel -> 1x weight decode for b=512
-    const M_TILE: usize = M_TILE_PAIRS * 2;
+    static MTILE_PAIRS: std::sync::LazyLock<usize> =
+        std::sync::LazyLock::new(|| crate::switches::num::<usize>("TORC_FITQ2_MTILE").unwrap_or(128).clamp(16, 512));
+    let m_tile_pairs = *MTILE_PAIRS;
+    let m_tile = m_tile_pairs * 2;
     let w_words = tile_words_of(CODE_IDX);
     let m_cnt = a8.m;
     let m_pairs = a8.m_pairs;
@@ -1756,7 +1584,7 @@ unsafe fn usmmla_general_code<const CODE_IDX: usize, const RAW: bool>(
         RAW_TLS.with(|rcell| {
             let mut facc_vec = fcell.borrow_mut();
             let mut raw_vec = rcell.borrow_mut();
-            let panel_len = m_cnt.min(M_TILE);
+            let panel_len = m_cnt.min(m_tile);
             if RAW {
                 raw_vec.resize(panel_len, [0i32; 16]);
             } else {
@@ -1779,7 +1607,7 @@ unsafe fn usmmla_general_code<const CODE_IDX: usize, const RAW: bool>(
 
                     let mut mp_blk = 0;
                     while mp_blk < m_pairs {
-                        let mp_end = (mp_blk + M_TILE_PAIRS).min(m_pairs);
+                        let mp_end = (mp_blk + m_tile_pairs).min(m_pairs);
                         let m_base = mp_blk * 2;
                         let m_len = (mp_end * 2).min(m_cnt) - m_base;
                         if RAW {
@@ -2012,7 +1840,6 @@ unsafe fn usmmla_code<const CODE_IDX: usize, const RAW: bool>(
         match a8.m {
             2 => usmmla_m2_code::<CODE_IDX, RAW>(view, a8, dst_f32, y_stride, dst_raw, nt_begin, nt_end),
             3 | 4 => usmmla_m4_code::<CODE_IDX, RAW>(view, a8, dst_f32, y_stride, dst_raw, nt_begin, nt_end),
-            5..=8 => usmmla_m8_code::<CODE_IDX, RAW>(view, a8, dst_f32, y_stride, dst_raw, nt_begin, nt_end),
             _ => usmmla_general_code::<CODE_IDX, RAW>(view, a8, dst_f32, y_stride, dst_raw, nt_begin, nt_end),
         }
     }

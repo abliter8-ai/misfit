@@ -49,7 +49,7 @@ mod imp {
     /// moe::npu_router; elsewhere the routing stays exactly the CPU path's). (gemma4: its dense branch, ffn_gate /
     /// ffn_up / ffn_down, applied one product at a time, with GELU on the CPU). qwen4exp's hyper-connection mixers:
     /// each mixer's down, up and inject products (hc.rs hc_mix asks for them on a prompt block)
-    const DENSE: [&str; 21] = [
+    const DENSE: [&str; 23] = [
         // qwen4exp's n-gram layer projections (hc.rs Ngram::apply; one layer has them)
         "ple_key.weight",
         "ple_value.weight",
@@ -70,6 +70,8 @@ mod imp {
         "ffn_gate_shexp.weight",
         "ffn_up_shexp.weight",
         "ffn_down_shexp.weight",
+        "ffn_latent_down.weight",
+        "ffn_latent_up.weight",
         "ffn_gate.weight",
         "ffn_up.weight",
         "ffn_down.weight",
@@ -254,6 +256,11 @@ mod imp {
                     quant_row(&row_f, &mut out[r * ob..(r + 1) * ob]);
                 }
             }
+            if (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_DELTANET_24X3) != 0 && view.rows_n.is_multiple_of(72) {
+                reorder_rows_24x3(&mut out, view.rows_n, ob);
+            } else if (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_DELTANET_12X3) != 0 && view.rows_n.is_multiple_of(36) {
+                reorder_rows_12x3(&mut out, view.rows_n, ob);
+            }
             return out;
         }
         let rb = m.data.len() / m.rows;
@@ -307,6 +314,30 @@ mod imp {
             }
         }
         out
+    }
+
+    /// Permutes quantized matrix rows `[24, 3, block]` -> `[3, 24, block]` to match `FITQ2_FLAG_REORDER_DELTANET_24X3`.
+    fn reorder_rows_24x3(buf: &mut [u8], rows_n: usize, row_bytes: usize) {
+        let block = rows_n / 72;
+        let block_bytes = block * row_bytes;
+        let src = buf.to_vec();
+        for c_in in 0..72 {
+            let c_out = (c_in % 3) * 24 + (c_in / 3);
+            buf[c_out * block_bytes..(c_out + 1) * block_bytes]
+                .copy_from_slice(&src[c_in * block_bytes..(c_in + 1) * block_bytes]);
+        }
+    }
+
+    /// Permutes quantized matrix rows `[12, 3, block]` -> `[3, 12, block]` to match `FITQ2_FLAG_REORDER_DELTANET_12X3`.
+    fn reorder_rows_12x3(buf: &mut [u8], rows_n: usize, row_bytes: usize) {
+        let block = rows_n / 36;
+        let block_bytes = block * row_bytes;
+        let src = buf.to_vec();
+        for c_in in 0..36 {
+            let c_out = (c_in % 3) * 12 + (c_in / 3);
+            buf[c_out * block_bytes..(c_out + 1) * block_bytes]
+                .copy_from_slice(&src[c_in * block_bytes..(c_in + 1) * block_bytes]);
+        }
     }
 
     /// Converts a matrix's rows to `Q4_0` (`block_q4_0`: 2-byte fp16 `d` + 16 packed nibble bytes per 32 weights,
@@ -364,6 +395,11 @@ mod imp {
                     }
                     quant_row(&row_f, &mut out[r * ob..(r + 1) * ob]);
                 }
+            }
+            if (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_DELTANET_24X3) != 0 && view.rows_n.is_multiple_of(72) {
+                reorder_rows_24x3(&mut out, view.rows_n, ob);
+            } else if (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_DELTANET_12X3) != 0 && view.rows_n.is_multiple_of(36) {
+                reorder_rows_12x3(&mut out, view.rows_n, ob);
             }
             return out;
         }
@@ -547,27 +583,27 @@ mod imp {
                     for &e in pick.get(l).map_or(&[][..], |p| &p[..]) {
                         let (slot, lay) = w.expert(g, e as u32).map_err(|e| e.to_string())?;
                         let [gm, um, mut dm] = crate::moe::mats_of(slot, lay);
-                        dims = (gm.cols, dm.rows);
-                        // a padded expert (Flash Next's are 640 wide, stored as 768 so that a row is whole blocks, and the CPU
-                        // path pads the hidden with zeros): the NPU's down takes only the real columns, or its product with the
-                        // 640-wide hidden does not fit (ggml_can_mul_mat). This is exact, since the dropped columns only met
-                        // zeros. It only works through to_q8_0's exact IQ4_NL copy, which reads a row's first blocks; other
-                        // types get no hot experts
-                        let narrowed = dm.cols != gm.rows;
-                        if narrowed {
-                            if dm.ty != kernels::mix::IQ4_NL || dm.cols < gm.rows || gm.rows % 32 != 0 {
-                                return Err(format!("expert down {} x {} against a {}-wide hidden", dm.rows, dm.cols, gm.rows));
-                            }
-                            dm.cols = gm.rows;
+                        let no_gate = gm.data.is_empty();
+                        if !no_gate {
+                            dims = (gm.cols, dm.rows);
                         }
-                        let exp_bytes: usize = [&gm, &um, &dm].iter().map(|mx| up_bytes(mx, up_ty(mx, narrowed && mx.data.as_ptr() == dm.data.as_ptr()))).sum();
+                        let ref_rows = if no_gate { um.rows } else { gm.rows };
+                        let narrowed = dm.cols != ref_rows;
+                        if narrowed {
+                            if dm.ty != kernels::mix::IQ4_NL || dm.cols < ref_rows || ref_rows % 32 != 0 {
+                                return Err(format!("expert down {} x {} against a {}-wide hidden", dm.rows, dm.cols, ref_rows));
+                            }
+                            dm.cols = ref_rows;
+                        }
+                        let exp_bytes: usize = if no_gate {
+                            [&um, &dm].iter().map(|mx| up_bytes(mx, up_ty(mx, narrowed && mx.data.as_ptr() == dm.data.as_ptr()))).sum()
+                        } else {
+                            [&gm, &um, &dm].iter().map(|mx| up_bytes(mx, up_ty(mx, narrowed && mx.data.as_ptr() == dm.data.as_ptr()))).sum()
+                        };
                         if queued_bytes.saturating_add(exp_bytes) > max_dense_bytes {
                             continue;
                         }
                         queued_bytes += exp_bytes;
-                        // any of the three in a type the NPU cannot take goes up as a Q8_0 copy (the NPU refuses raw IQ4_NL;
-                        // IQ4_NL to Q8_0 is exact, with the same scale and each code an int8)
-                        // (an IQ3 matrix as an exact Q6_K copy: iq3_to_q6k; TY_FITQ2 as Q4_0 by default)
                         let mut put = |mx: &Mat, copy: bool| {
                             let t = up_ty(mx, copy);
                             if t == mx.ty {
@@ -586,17 +622,30 @@ mod imp {
                             conv.push(c);
                             (t, conv.last().unwrap().as_ptr())
                         };
-                        let ((gty, gptr), (uty, uptr), (dty, dptr)) = (put(&gm, false), put(&um, false), put(&dm, narrowed));
-                        // SAFETY: the mmap and conv's buffers (growing conv does not move them) outlive the upload
-                        let ids = unsafe {
-                            [
-                                npu.weight(gty, gptr, gm.rows, gm.cols),
-                                npu.weight(uty, uptr, um.rows, um.cols),
-                                npu.weight(dty, dptr, dm.rows, dm.cols),
-                            ]
-                        };
-                        if let [Some(a), Some(b), Some(c)] = ids {
-                            hot[l].push((e, [a, b, c]));
+                        if no_gate {
+                            let ((uty, uptr), (dty, dptr)) = (put(&um, false), put(&dm, narrowed));
+                            // SAFETY: the mmap and conv's buffers outlive the upload below
+                            let (ub, db) = unsafe {
+                                (npu.weight(uty, uptr, um.rows, um.cols), npu.weight(dty, dptr, dm.rows, dm.cols))
+                            };
+                            if let (Some(b), Some(c)) = (ub, db) {
+                                pending.push((um.data.as_ptr() as usize, b, um.rows, um.cols));
+                                pending.push((dm.data.as_ptr() as usize, c, dm.rows, dm.cols));
+                                hot[l].push((e, [-1, b, c]));
+                            }
+                        } else {
+                            let ((gty, gptr), (uty, uptr), (dty, dptr)) = (put(&gm, false), put(&um, false), put(&dm, narrowed));
+                            // SAFETY: the mmap and conv's buffers (growing conv does not move them) outlive the upload below
+                            let ids = unsafe {
+                                [
+                                    npu.weight(gty, gptr, gm.rows, gm.cols),
+                                    npu.weight(uty, uptr, um.rows, um.cols),
+                                    npu.weight(dty, dptr, dm.rows, dm.cols),
+                                ]
+                            };
+                            if let [Some(a), Some(b), Some(c)] = ids {
+                                hot[l].push((e, [a, b, c]));
+                            }
                         }
                     }
                     hot[l].sort_by_key(|h| h.0);
@@ -608,7 +657,7 @@ mod imp {
         pending.retain(|&(_, id, ..)| npu.ok(id));
         let ids: HashMap<usize, i32> = pending.iter().map(|&(a, id, ..)| (a, id)).collect();
         for h in &mut hot {
-            h.retain(|(_, i)| i.iter().all(|&id| npu.ok(id)));
+            h.retain(|(_, i)| i.iter().all(|&id| id < 0 || npu.ok(id)));
         }
         let min_tokens = npu.min_tokens();
         let n_hot: usize = hot.iter().map(|h| h.len()).sum();
@@ -642,27 +691,30 @@ mod imp {
                 }
             }
             let (cols, rows) = dims;
-            let x = vec![0f32; 64 * cols];
-            let mut y = vec![0f32; 64 * 64 * rows];
-            for h in hot.iter().filter(|h| !h.is_empty()) {
-                let g: Vec<NpuGroup> = h
-                    .iter()
-                    .take(64)
-                    .enumerate()
-                    .map(|(i, &(_, ids))| NpuGroup {
-                        x: x.as_ptr(),
-                        cols,
-                        n: 64,
-                        mm: std::ptr::null(),
-                        n_mm: 0,
-                        ffn: ids,
-                        ffn_y: y[i * 64 * rows..].as_mut_ptr(),
-                    })
-                    .collect();
-                // SAFETY: x and y hold every group's rows across the call
-                if !unsafe { npu.run(&g) } {
-                    eprintln!("npu: a warm-up graph failed");
-                    break;
+            if cols > 0 && rows > 0 {
+                let x = vec![0f32; 64 * cols];
+                let mut y = vec![0f32; 64 * 64 * rows];
+                for h in hot.iter().filter(|h| h.iter().any(|(_, ids)| ids[0] >= 0)) {
+                    let g: Vec<NpuGroup> = h
+                        .iter()
+                        .filter(|(_, ids)| ids[0] >= 0)
+                        .take(64)
+                        .enumerate()
+                        .map(|(i, &(_, ids))| NpuGroup {
+                            x: x.as_ptr(),
+                            cols,
+                            n: 64,
+                            mm: std::ptr::null(),
+                            n_mm: 0,
+                            ffn: ids,
+                            ffn_y: y[i * 64 * rows..].as_mut_ptr(),
+                        })
+                        .collect();
+                    // SAFETY: x and y hold every group's rows across the call
+                    if !unsafe { npu.run(&g) } {
+                        eprintln!("npu: a warm-up graph failed");
+                        break;
+                    }
                 }
             }
             eprintln!("npu: weights warmed in {:.2} s", t.elapsed().as_secs_f64());
@@ -678,6 +730,102 @@ mod imp {
             });
         }
         Ok(Tier { npu: ManuallyDrop::new(npu), ids, min_tokens, hot })
+    }
+
+    /// Uploads an explicit slice of dense matrices (e.g. TP=2 sharded FITQ2 slabs) onto the Hexagon NPU.
+    pub fn load_mats(mats: &[Mat<'_>]) {
+        if TIER.get().is_some() || !configure() || mats.is_empty() {
+            return;
+        }
+        let max_mb = crate::switches::num::<usize>("TORC_NPU_MAX_MB").unwrap_or(usize::MAX);
+        let max_bytes = max_mb.saturating_mul(1024 * 1024);
+        let res: Result<Tier, String> = (|| {
+            let mut npu = match Npu::create() {
+                Ok(Some(p)) => p,
+                Ok(None) => return Err(String::new()),
+                Err(e) => return Err(e),
+            };
+            let mask = kernels::npu::NATIVE_EXT.iter().filter(|&&ty| npu.takes(ty)).fold(0u64, |m, &ty| m | (1 << ty));
+            let _ = NATIVE.set(mask);
+            let mut pending: Vec<(usize, i32, usize, usize)> = Vec::new();
+            let mut conv: Vec<Vec<u8>> = Vec::new();
+            let mut queued_bytes: usize = 0;
+            for m in mats {
+                let native = matches!(m.ty, 0 | 1 | 2 | 8 | 14) || native_ext(m.ty);
+                let copy_ok = !native
+                    && m.cols.is_multiple_of(32)
+                    && (m.ty == kernels::TY_FITQ2 || kernels::dequant::block_geometry(m.ty).is_some());
+                let target_ty = if m.ty == kernels::TY_FITQ2 { fitq2_dense_ty() } else { 8 };
+                let add_bytes = if copy_ok {
+                    let bs = if target_ty == 2 { 18 } else { 34 };
+                    m.rows * (m.cols / 32) * bs
+                } else {
+                    m.data.len()
+                };
+                if queued_bytes.saturating_add(add_bytes) > max_bytes {
+                    continue;
+                }
+                queued_bytes += add_bytes;
+                let (ty, ptr) = if copy_ok {
+                    let c = if target_ty == 2 { to_q4_0(m) } else { to_q8_0(m) };
+                    conv.push(c);
+                    (target_ty, conv.last().unwrap().as_ptr())
+                } else {
+                    (m.ty, m.data.as_ptr())
+                };
+                // SAFETY: `m.data` and `conv`'s Vec buffers live through `npu.upload()`.
+                if let Some(id) = unsafe { npu.weight(ty, ptr, m.rows, m.cols) } {
+                    pending.push((m.data.as_ptr() as usize, id, m.rows, m.cols));
+                }
+            }
+            let (bytes, secs) = npu.upload().map_err(|()| "upload failed".to_string())?;
+            drop(conv);
+            pending.retain(|&(_, id, ..)| npu.ok(id));
+            let ids: HashMap<usize, i32> = pending.iter().map(|&(a, id, ..)| (a, id)).collect();
+            let min_tokens = npu.min_tokens();
+            eprintln!(
+                "npu: {} sharded dense products on the NPU ({:.0} MiB in {:.2} s), blocks of {min_tokens}+ tokens",
+                ids.len(),
+                bytes as f64 / 1048576.0,
+                secs
+            );
+            if crate::switches::get("TORC_NPU_WARM").is_none_or(|v| v != "0") {
+                let t = std::time::Instant::now();
+                for &(_, id, rows, cols) in &pending {
+                    let x = vec![0f32; 64 * cols];
+                    let mut y = vec![0f32; 64 * rows];
+                    let mm = [NpuMm { w: id, y: y.as_mut_ptr(), y_stride: rows }];
+                    let g = [NpuGroup {
+                        x: x.as_ptr(),
+                        cols,
+                        n: 64,
+                        mm: mm.as_ptr(),
+                        n_mm: 1,
+                        ffn: [-1; 3],
+                        ffn_y: std::ptr::null_mut(),
+                    }];
+                    if !unsafe { npu.run(&g) } {
+                        eprintln!("npu: a warm-up graph failed");
+                        break;
+                    }
+                }
+                eprintln!("npu: weights warmed in {:.2} s", t.elapsed().as_secs_f64());
+            }
+            if let Some(e) = npu.broken() {
+                return Err(format!("the NPU could not take it all ({e})"));
+            }
+            Ok(Tier { npu: ManuallyDrop::new(npu), ids, min_tokens, hot: Vec::new() })
+        })();
+        match res {
+            Ok(t) => {
+                let _ = TIER.set(Mutex::new(t));
+            }
+            Err(e) if e.is_empty() => {}
+            Err(e) => {
+                eprintln!("npu: not used: {e}");
+                let _ = FAILED.set(e);
+            }
+        }
     }
 
     pub fn load(w: &Weights, n_layer: u32, groups: &[u32]) {
@@ -766,15 +914,40 @@ mod imp {
             eprintln!("npu: TORC_NPU_HOT_MB={mb}: {n} hot experts, up to {most} in a layer");
         }
         // when the NPU cannot take the hot experts (a buffer it will not map: on Linux's fastrpc, without 64-bit DMA,
-        // a session maps far less than on Windows), try again with the most used half of each layer's, then with the
-        // dense products alone. pick is most used first (choose). Not when it stopped answering: a new session would go
-        // to the same DSP
+        // a session maps far less than on Windows), step the budget down by 15% per attempt (keeping the hottest
+        // experts per MiB globally when using TORC_NPU_HOT_MB) before falling back to the dense products alone.
+        // Not when it stopped answering: a new session would go to the same DSP.
+        let mut cur_mb = mb;
         let t = loop {
             match build(w, n_layer, groups, &pick) {
-                Err(e) if pick.iter().any(|p| !p.is_empty()) && !e.is_empty() && !kernels::npu::stopped() => {
+                Err(e)
+                    if pick.iter().any(|p| !p.is_empty())
+                        && !kernels::npu::stopped()
+                        && (e.contains("could not take it all")
+                            || e.contains("upload failed")
+                            || e.contains("fastrpc")
+                            || e.contains("buffer")) => {
                     let before: usize = pick.iter().map(|p| p.len()).sum();
-                    for p in &mut pick {
-                        p.truncate(p.len() / 2);
+                    if cur_mb > 0 {
+                        cur_mb = (cur_mb * 85) / 100;
+                        if cur_mb < 100 {
+                            cur_mb = 0;
+                            for p in &mut pick {
+                                p.clear();
+                            }
+                        } else {
+                            pick = choose(w, n_layer, groups, k, &profile, cur_mb);
+                            let after: usize = pick.iter().map(|p| p.len()).sum();
+                            if after >= before {
+                                for p in &mut pick {
+                                    p.truncate(p.len().saturating_sub(p.len().div_ceil(7)));
+                                }
+                            }
+                        }
+                    } else {
+                        for p in &mut pick {
+                            p.truncate(p.len().saturating_sub(p.len().div_ceil(7)));
+                        }
                     }
                     let n: usize = pick.iter().map(|p| p.len()).sum();
                     if n == 0 {
@@ -1298,6 +1471,7 @@ mod imp {
     pub fn finish() -> bool {
         false
     }
+    pub fn load_mats(_: &[Mat<'_>]) {}
     pub fn set_geglu() -> bool {
         false
     }
@@ -1306,10 +1480,15 @@ mod imp {
     }
 }
 
-/// Uploads the dense products when TORC_NPU is set (ARM64 Windows), and, with TORC_NPU_PROFILE, the hot experts of each
+/// Uploads the dense products when TORC_NPU is set (ARM64 Windows/Linux), and, with TORC_NPU_PROFILE, the hot experts of each
 /// layer (groups[l] is layer l's EXPERTS record); otherwise does nothing.
 pub fn load(w: &crate::weights::Weights, n_layer: u32, groups: &[u32]) {
     imp::load(w, n_layer, groups)
+}
+
+/// Uploads an explicit slice of dense matrices (e.g. TP=2 sharded FITQ2 slabs) onto the Hexagon NPU.
+pub fn load_mats(mats: &[Mat<'_>]) {
+    imp::load_mats(mats)
 }
 
 /// The products y_j = W_j x over n f32 rows x (n x cols, with y_j[t * rows_j + r], as in apply_group_multi), on the

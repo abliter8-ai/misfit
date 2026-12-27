@@ -23,6 +23,7 @@ use crate::layers::attn::quant8;
 use crate::layers::fattn::{FAST_HD_MAX, drafter_dots, drafter_quantize};
 use crate::moe::{Mat, MoeLayer, apply_group_multi, moe_tokens};
 use crate::ops::{rms_norm, rms_norm_inplace, rope_neox, rope_pairs, rope_row};
+use crate::pool::SyncPtr;
 use crate::weights::Weights;
 use format::meta::{Meta, Value};
 use format::{BlockKind, Result, err};
@@ -131,6 +132,46 @@ fn meta_bool_array(meta: &Meta, key: &str, nl: usize, default: bool) -> Vec<bool
     match meta.get(key) {
         Some(Value::Array(_, v)) if v.len() == nl => v.iter().map(|x| matches!(x, Value::Bool(true))).collect(),
         _ => vec![default; nl],
+    }
+}
+
+/// Adds `coef * (vr[i] as f32)` into `out[i]`, matching scalar IEEE-754 rounding bit-for-bit.
+#[inline]
+fn axpy_i8_f32(out: &mut [f32], coef: f32, vr: &[i8]) {
+    let n = out.len().min(vr.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        // SAFETY: NEON is baseline on aarch64; loop bounds keep all loads/stores inside `n`.
+        unsafe {
+            let vc = vdupq_n_f32(coef);
+            let op = out.as_mut_ptr();
+            let vp = vr.as_ptr();
+            let mut i = 0usize;
+            while i + 16 <= n {
+                let q = vld1q_s8(vp.add(i));
+                let lo16 = vmovl_s8(vget_low_s8(q));
+                let hi16 = vmovl_s8(vget_high_s8(q));
+                let f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16)));
+                let f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16)));
+                let f2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16)));
+                let f3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16)));
+                vst1q_f32(op.add(i), vaddq_f32(vld1q_f32(op.add(i)), vmulq_f32(vc, f0)));
+                vst1q_f32(op.add(i + 4), vaddq_f32(vld1q_f32(op.add(i + 4)), vmulq_f32(vc, f1)));
+                vst1q_f32(op.add(i + 8), vaddq_f32(vld1q_f32(op.add(i + 8)), vmulq_f32(vc, f2)));
+                vst1q_f32(op.add(i + 12), vaddq_f32(vld1q_f32(op.add(i + 12)), vmulq_f32(vc, f3)));
+                i += 16;
+            }
+            while i < n {
+                *op.add(i) += coef * *vp.add(i) as f32;
+                i += 1;
+            }
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    for (o, &val) in out[..n].iter_mut().zip(&vr[..n]) {
+        *o += coef * val as f32;
     }
 }
 
@@ -474,116 +515,117 @@ impl Dflash {
             let mut jobs = [(Mat::of(&tq), &mut big[..]), (Mat::of(&tk), &mut kk[..]), (Mat::of(&tv), &mut vv[..])];
             apply_group_multi(&mut jobs, xq.view(), n);
             let use_rope = self.rope_pattern[l];
+            let (mut cs, mut sn) = (vec![0.0f32; half], vec![0.0f32; half]);
+            kn.copy_from_slice(&kk);
             for t in 0..n {
-                let (mut cs, mut sn) = (vec![0.0f32; half], vec![0.0f32; half]);
                 if use_rope {
                     rope_row(&mut cs, &mut sn, pos0 + t as u32, h.n_rot, h.rope_base);
                 }
                 for q in 0..nh {
-                    let mut v = big[t * qd + q * hd..t * qd + (q + 1) * hd].to_vec();
-                    rms_norm_inplace(&mut v, &self.q_norm[l], h.eps);
+                    let v = &mut big[t * qd + q * hd..t * qd + (q + 1) * hd];
+                    rms_norm_inplace(v, &self.q_norm[l], h.eps);
                     if use_rope {
                         if h.rope_pairs {
-                            rope_pairs(&mut v, h.n_rot as usize, &cs, &sn);
+                            rope_pairs(v, h.n_rot as usize, &cs, &sn);
                         } else {
-                            rope_neox(&mut v, h.n_rot as usize, &cs, &sn);
+                            rope_neox(v, h.n_rot as usize, &cs, &sn);
                         }
                     }
-                    big[t * qd + q * hd..t * qd + (q + 1) * hd].copy_from_slice(&v);
                 }
                 for k_i in 0..nkv {
-                    let mut v = kk[t * kvd + k_i * hd..t * kvd + (k_i + 1) * hd].to_vec();
-                    rms_norm_inplace(&mut v, &self.k_norm[l], h.eps);
+                    let v = &mut kn[t * kvd + k_i * hd..t * kvd + (k_i + 1) * hd];
+                    rms_norm_inplace(v, &self.k_norm[l], h.eps);
                     if use_rope {
                         if h.rope_pairs {
-                            rope_pairs(&mut v, h.n_rot as usize, &cs, &sn);
+                            rope_pairs(v, h.n_rot as usize, &cs, &sn);
                         } else {
-                            rope_neox(&mut v, h.n_rot as usize, &cs, &sn);
+                            rope_neox(v, h.n_rot as usize, &cs, &sn);
                         }
                     }
-                    kn[t * kvd + k_i * hd..t * kvd + (k_i + 1) * hd].copy_from_slice(&v);
                 }
             }
             let scale = 1.0f32 / (hd as f32).sqrt();
             let swa = if self.swa_pattern[l] { self.sliding_window } else { 0 };
             let len = nrs + n;
-            let mut sc = vec![0.0f32; 8 * len];
-            let mut sums = vec![[0i32; 8]; nrs];
-            for kh in 0..nkv {
-                let (ckh, csh) = (&self.ck[l][kh], &self.cks[l][kh]);
-                let (cvh, vs) = (&self.cv[l][kh], &self.cvs[l][kh]);
-                for c in (0..group * n).step_by(8) {
-                    let m = 8.min(group * n - c);
-                    let (mut q16, mut step) = ([[0i16; FAST_HD_MAX]; 8], [0.0f32; 8]);
+            let c_chunks = (group * n).div_ceil(8);
+            let att_ptr = SyncPtr::new(&mut att);
+            let (ck_l, cks_l, cv_l, cvs_l) = (&self.ck[l], &self.cks[l], &self.cv[l], &self.cvs[l]);
+            let (big_ref, kn_ref, vv_ref) = (&big, &kn, &vv);
+            crate::pool::par_for(nkv * c_chunks, &|task| {
+                let kh = task / c_chunks;
+                let c = (task % c_chunks) * 8;
+                let m = 8.min(group * n - c);
+                let (ckh, csh) = (&ck_l[kh], &cks_l[kh]);
+                let (cvh, vs) = (&cv_l[kh], &cvs_l[kh]);
+                let mut sc = crate::scratch::buf::<f32>("dflash.sc", 8 * len);
+                let mut sums = vec![[0i32; 8]; nrs];
+                let (mut q16, mut step) = ([[0i16; FAST_HD_MAX]; 8], [0.0f32; 8]);
+                for u in 0..m {
+                    let i = c + u;
+                    let (qh, j) = (kh * group + i / n, i % n);
+                    step[u] = drafter_quantize(&big_ref[j * qd + qh * hd..j * qd + qh * hd + hd], &mut q16[u][..hd]);
+                }
+                drafter_dots::<8>(ckh, nrs, &q16, hd, &mut sums);
+                for r in 0..nrs {
+                    let ksc = csh[r] * scale;
+                    let kpos = cache_pos0 + r;
+                    for u in 0..m {
+                        let i = c + u;
+                        let j = i % n;
+                        let qpos = pos0 as usize + j;
+                        sc[u * len + r] = if swa > 0 && qpos >= kpos + swa {
+                            f32::NEG_INFINITY
+                        } else {
+                            sums[r][u] as f32 * step[u] * ksc
+                        };
+                    }
+                }
+                for b in 0..n {
                     for u in 0..m {
                         let i = c + u;
                         let (qh, j) = (kh * group + i / n, i % n);
-                        step[u] = drafter_quantize(&big[j * qd + qh * hd..j * qd + qh * hd + hd], &mut q16[u][..hd]);
+                        sc[u * len + nrs + b] = kops::dot_f32(
+                            &big_ref[j * qd + qh * hd..j * qd + qh * hd + hd],
+                            &kn_ref[b * kvd + kh * hd..b * kvd + kh * hd + hd],
+                        ) * scale;
                     }
-                    drafter_dots::<8>(ckh, nrs, &q16, hd, &mut sums);
+                }
+                for u in 0..m {
+                    let i = c + u;
+                    let (qh, j) = (kh * group + i / n, i % n);
+                    let row = &mut sc[u * len..u * len + len];
+                    let mut mx = f32::NEG_INFINITY;
+                    for v in row.iter() {
+                        mx = mx.max(*v);
+                    }
+                    let mut sum = 0.0f32;
+                    for v in row.iter_mut() {
+                        *v = (*v - mx).exp();
+                        sum += *v;
+                    }
+                    let inv = 1.0f32 / sum;
+                    // SAFETY: each `(kh, c + u)` maps bijectively to a unique `(qh, j)` head slice in `att`.
+                    let out = unsafe { att_ptr.slice(j * qd + qh * hd, hd) };
+                    out.fill(0.0);
                     for r in 0..nrs {
-                        let ksc = csh[r] * scale;
-                        let kpos = cache_pos0 + r;
-                        for u in 0..m {
-                            let i = c + u;
-                            let j = i % n;
-                            let qpos = pos0 as usize + j;
-                            sc[u * len + r] = if swa > 0 && qpos >= kpos + swa {
-                                f32::NEG_INFINITY
-                            } else {
-                                sums[r][u] as f32 * step[u] * ksc
-                            };
+                        let coef = row[r] * inv * vs[r];
+                        if coef == 0.0 {
+                            continue;
                         }
+                        axpy_i8_f32(out, coef, &cvh[r * hd..r * hd + hd]);
                     }
                     for b in 0..n {
-                        for u in 0..m {
-                            let i = c + u;
-                            let (qh, j) = (kh * group + i / n, i % n);
-                            sc[u * len + nrs + b] = kops::dot_f32(
-                                &big[j * qd + qh * hd..j * qd + qh * hd + hd],
-                                &kn[b * kvd + kh * hd..b * kvd + kh * hd + hd],
-                            ) * scale;
+                        let p = row[nrs + b] * inv;
+                        if p == 0.0 {
+                            continue;
                         }
-                    }
-                    for u in 0..m {
-                        let i = c + u;
-                        let (qh, j) = (kh * group + i / n, i % n);
-                        let row = &mut sc[u * len..u * len + len];
-                        let mut mx = f32::NEG_INFINITY;
-                        for v in row.iter() {
-                            mx = mx.max(*v);
-                        }
-                        let mut sum = 0.0f32;
-                        for v in row.iter_mut() {
-                            *v = (*v - mx).exp();
-                            sum += *v;
-                        }
-                        let inv = 1.0f32 / sum;
-                        let out = &mut att[j * qd + qh * hd..j * qd + qh * hd + hd];
-                        out.fill(0.0);
-                        for r in 0..nrs {
-                            let coef = row[r] * inv * vs[r];
-                            if coef == 0.0 {
-                                continue;
-                            }
-                            let vr = &cvh[r * hd..r * hd + hd];
-                            for (o, &val) in out.iter_mut().zip(vr) {
-                                *o += coef * val as f32;
-                            }
-                        }
-                        for b in 0..n {
-                            let p = row[nrs + b] * inv;
-                            if p == 0.0 {
-                                continue;
-                            }
-                            let vr = &vv[b * kvd + kh * hd..b * kvd + kh * hd + hd];
-                            for (o, &val) in out.iter_mut().zip(vr) {
-                                *o += p * val;
-                            }
+                        let vr = &vv_ref[b * kvd + kh * hd..b * kvd + kh * hd + hd];
+                        for (o, &val) in out.iter_mut().zip(vr) {
+                            *o += p * val;
                         }
                     }
                 }
-            }
+            });
             let to = self.w.layer(l as u32, "attn_output.weight")?;
             let mut xq2 = Q8::new(n * (qd / QK));
             for t in 0..n {
@@ -726,6 +768,21 @@ impl Dflash {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn axpy_i8_f32_matches_scalar() {
+        for &hd in &[128usize, 256] {
+            let mut got: Vec<f32> = (0..hd).map(|i| (i as f32) * 0.125 - 7.5).collect();
+            let mut want = got.clone();
+            let vr: Vec<i8> = (0..hd).map(|i| (((i * 37 + 11) % 255) as i32 - 127) as i8).collect();
+            let coef = 0.031_738_28f32;
+            axpy_i8_f32(&mut got, coef, &vr);
+            for (o, &v) in want.iter_mut().zip(&vr) {
+                *o += coef * v as f32;
+            }
+            assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "hd={hd}");
+        }
+    }
 
     #[test]
     fn dflash2_conv_matches_scalar_ref() {

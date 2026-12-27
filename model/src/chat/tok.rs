@@ -150,6 +150,83 @@ fn split_gpt4o(s: &str) -> Vec<(usize, usize)> {
     out
 }
 
+/// The tekken-num3 pre-tokenizer (Mistral-5 / NemoChonk): tekken words without contractions, plus numbers split into
+/// right-aligned groups of up to 3 digits (`\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))`), then punctuation and whitespace.
+fn split_tekken_num3(s: &str) -> Vec<(usize, usize)> {
+    let cs: Vec<(usize, char)> = s.char_indices().collect();
+    let n = cs.len();
+    let c = |i: usize| cs[i].1;
+    let at = |i: usize| if i < n { cs[i].0 } else { s.len() };
+    let upper = |ch: char| is_lm(ch) && !ch.is_ascii_lowercase();
+    let lower = |ch: char| is_lm(ch) && !ch.is_ascii_uppercase();
+    let run = |mut i: usize, f: &dyn Fn(char) -> bool| {
+        while i < n && f(c(i)) {
+            i += 1;
+        }
+        i
+    };
+    let word = |k: usize| -> Option<usize> {
+        let a = run(k, &upper);
+        let mut e = None;
+        let mut i = a;
+        loop {
+            if i < n && lower(c(i)) {
+                e = Some(run(i, &lower));
+                break;
+            }
+            if i == k {
+                break;
+            }
+            i -= 1;
+        }
+        e.or_else(|| if a > k { Some(run(a, &lower)) } else { None })
+    };
+    let ws = |ch: char| ch.is_whitespace();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let end = 'm: {
+            let ch = c(i);
+            if !is_crlf(ch)
+                && !is_l(ch)
+                && !is_n(ch)
+                && let Some(e) = word(i + 1)
+            {
+                break 'm e;
+            }
+            if let Some(e) = word(i) {
+                break 'm e;
+            }
+            if is_n(ch) {
+                let e = run(i, &is_n);
+                let rem = e - i;
+                let step = if rem % 3 == 0 { 3 } else { rem % 3 };
+                break 'm i + step;
+            }
+            let other = |ch: char| !ws(ch) && !is_l(ch) && !is_n(ch);
+            let k = if ch == ' ' { i + 1 } else { i };
+            let e = run(k, &other);
+            if e > k {
+                break 'm run(e, &|ch| is_crlf(ch) || ch == '/');
+            }
+            let r = run(i, &ws);
+            if let Some(p) = (i..r).rev().find(|&p| is_crlf(c(p))) {
+                break 'm p + 1;
+            }
+            if r > i {
+                if r == n || r - i == 1 {
+                    break 'm r;
+                }
+                break 'm r - 1;
+            }
+            i + 1
+        };
+        out.push((at(i), at(end)));
+        i = end;
+    }
+    out
+}
+
 /// The qwen35 pre-tokenizer: the text is cut into words by the pattern
 /// `(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}|
 /// ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+` (from Qwen 3.5's tokenizer.json), taking the first
@@ -384,6 +461,8 @@ struct Bpe {
     kimi: bool,
     /// the gpt-4o pre-tokenizer instead (gpt-oss)
     gpt4o: bool,
+    /// the tekken-num3 pre-tokenizer (NemoChonk / Mistral-5: tekken_words + right-aligned 3-digit numbers)
+    tekken_num3: bool,
     text: Vec<Vec<u8>>,
     kind: Vec<u8>,
     ids: HashMap<Vec<u8>, u32>,
@@ -423,6 +502,7 @@ impl Bpe {
         let model = m.str("tokenizer.ggml.model").unwrap_or("");
         let pre = m.str("tokenizer.ggml.pre").unwrap_or("");
         let gpt4o = model == "gpt2" && (pre == "gpt-4o" || pre == "inkling2");
+        let tekken_num3 = model == "gpt2" && pre == "tekken-num3";
         let (gpt2, marks) = match (model, pre) {
             ("gpt2", "qwen35") | ("gpt2", "qwen4") => (true, true),
             ("gpt2", "qwen2")
@@ -431,7 +511,8 @@ impl Bpe {
             | ("gpt2", "kimi-k2")
             | ("gpt2", "bailingmoe2")
             | ("gpt2", "gpt-4o")
-            | ("gpt2", "inkling2") => (true, false),
+            | ("gpt2", "inkling2")
+            | ("gpt2", "tekken-num3") => (true, false),
             ("gemma4", _) | ("llama", _) => (false, false),
             _ => return err(format!("tokenizer {model}/{pre}: not built in ToRc yet")),
         };
@@ -508,6 +589,7 @@ impl Bpe {
             whole_words: llama3 || pre == "qwen4",
             kimi,
             gpt4o,
+            tekken_num3,
             text,
             kind,
             ids,
@@ -635,6 +717,8 @@ impl Bpe {
         if self.gpt2 {
             let words = if self.kimi {
                 split_kimi(s)
+            } else if self.tekken_num3 {
+                split_tekken_num3(s)
             } else if self.gpt4o {
                 split_gpt4o(s)
             } else {

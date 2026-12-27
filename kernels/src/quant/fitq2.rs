@@ -17,6 +17,10 @@ pub const FITQ2_VERSION: u16 = 2;
 pub const FITQ2_SWIZZLE_ORYON_NT_KT_V1: u16 = 1;
 /// Bit 0 in `flags`: permute `[24, 3, block]` -> `[3, 24, block]` on output rows.
 pub const FITQ2_FLAG_REORDER_DELTANET_24X3: u32 = 1;
+/// Bit 1 in `flags`: permute `[12, 3, block]` -> `[3, 12, block]` on output rows (TP=2 half of 24-head GDP).
+pub const FITQ2_FLAG_REORDER_DELTANET_12X3: u32 = 2;
+/// Mask of any DeltaNet `[heads, 3, block] -> [3, heads, block]` output row permutation flag.
+pub const FITQ2_FLAG_REORDER_MASK: u32 = FITQ2_FLAG_REORDER_DELTANET_24X3 | FITQ2_FLAG_REORDER_DELTANET_12X3;
 
 pub const CODE_FQ0P5: i32 = 20050;
 pub const CODE_FQ0P75: i32 = 20075;
@@ -770,7 +774,29 @@ impl Fitq2A8 {
     }
 }
 
-/// Applies output Hadamard (`H_{rot_out}`), `svh`/`svh_zero` signs, and optional `24x3` DeltaNet reorder to rows `nt_begin..nt_end`.
+/// Applies `[24, 3, block] -> [3, 24, block]` or `[12, 3, block] -> [3, 12, block]` row permutation across whole rows.
+pub fn apply_deltanet_reorder(flags: u32, rows_n: usize, m_cnt: usize, dst: &mut [f32], y_stride: usize) {
+    let ng = if (flags & FITQ2_FLAG_REORDER_DELTANET_24X3) != 0 && rows_n.is_multiple_of(72) {
+        24usize
+    } else if (flags & FITQ2_FLAG_REORDER_DELTANET_12X3) != 0 && rows_n.is_multiple_of(36) {
+        12usize
+    } else {
+        return;
+    };
+    let total_chunks = ng * 3;
+    let block = rows_n / total_chunks;
+    let mut scratch = vec![0.0f32; rows_n];
+    for m in 0..m_cnt {
+        let row = &mut dst[m * y_stride..m * y_stride + rows_n];
+        scratch.copy_from_slice(row);
+        for c_in in 0..total_chunks {
+            let c_out = (c_in % 3) * ng + (c_in / 3);
+            row[c_out * block..(c_out + 1) * block].copy_from_slice(&scratch[c_in * block..(c_in + 1) * block]);
+        }
+    }
+}
+
+/// Applies output Hadamard (`H_{rot_out}`), `svh`/`svh_zero` signs, and (for full-matrix calls) DeltaNet reorder.
 pub fn apply_output_epilogue(
     view: &Fitq2View<'_>,
     m_cnt: usize,
@@ -804,18 +830,8 @@ pub fn apply_output_epilogue(
             }
         }
     }
-    if (view.flags & FITQ2_FLAG_REORDER_DELTANET_24X3) != 0 && view.rows_n.is_multiple_of(72) {
-        let block = view.rows_n / 72;
-        let mut scratch = vec![0.0f32; view.rows_n];
-        for m in 0..m_cnt {
-            let row = &mut dst[m * y_stride..m * y_stride + view.rows_n];
-            scratch.copy_from_slice(row);
-            for r in (r0..r1).step_by(block) {
-                let c_in = r / block;
-                let c_out = (c_in % 3) * 24 + (c_in / 3);
-                row[c_out * block..(c_out + 1) * block].copy_from_slice(&scratch[r..r + block]);
-            }
-        }
+    if r0 == 0 && r1 == view.rows_n && (view.flags & FITQ2_FLAG_REORDER_MASK) != 0 {
+        apply_deltanet_reorder(view.flags, view.rows_n, m_cnt, dst, y_stride);
     }
 }
 
@@ -930,6 +946,168 @@ pub fn fitq2_matmul_range(
         }
     }
     fitq2_matmul_range_scalar(view, a8, dst, y_stride, nt_begin, nt_end);
+}
+
+/// Slices an `FTQ2` slab along output rows `[r0..r1]` (column-parallel TP shard).
+/// `r0` and `r1` must be multiples of `rot_out.max(32)` (128 for standard FITQ 2.0) so Hadamard blocks & sign bitmasks
+/// stay 100% exact without re-quantizing.
+pub fn slice_fitq2_rows(slab: &[u8], r0: usize, r1: usize, new_flags: Option<u32>) -> Option<Vec<u8>> {
+    let view = Fitq2View::parse(slab)?;
+    let align_r = view.rot_out.max(32);
+    if r0 >= r1 || r1 > view.rows_n || !r0.is_multiple_of(align_r) || !r1.is_multiple_of(align_r) {
+        return None;
+    }
+    let n_new = r1 - r0;
+    let k = view.cols_k;
+    let w = view.words_per_tile;
+    let kt_total = k / 16;
+    let nt0 = r0 / 16;
+    let nt1 = r1 / 16;
+
+    let mut out = vec![0u8; 64];
+    let put = |buf: &mut Vec<u8>, data: &[u8], a: usize| -> u32 {
+        let pos = (buf.len() + a - 1) & !(a - 1);
+        buf.resize(pos, 0);
+        buf.extend_from_slice(data);
+        pos as u32
+    };
+    let suh_bytes: &[u8] = match view.suh_bits {
+        Some(u) => unsafe { core::slice::from_raw_parts(u.as_ptr().cast::<u8>(), u.len() * 4) },
+        None => &[],
+    };
+    let off_suh = if !suh_bytes.is_empty() { put(&mut out, suh_bytes, 4) } else { 0 };
+    let off_svh = match view.svh_bits {
+        Some(u) => {
+            let sl = &u[r0 / 32..r1 / 32];
+            let b = unsafe { core::slice::from_raw_parts(sl.as_ptr().cast::<u8>(), sl.len() * 4) };
+            put(&mut out, b, 4)
+        }
+        None => 0,
+    };
+    let off_zero = match view.svh_zero {
+        Some(u) => {
+            let sl = &u[r0 / 32..r1 / 32];
+            let b = unsafe { core::slice::from_raw_parts(sl.as_ptr().cast::<u8>(), sl.len() * 4) };
+            put(&mut out, b, 4)
+        }
+        None => 0,
+    };
+    let sr = &view.srow_f32[r0..r1];
+    let sr_b = unsafe { core::slice::from_raw_parts(sr.as_ptr().cast::<u8>(), sr.len() * 4) };
+    let off_srow = put(&mut out, sr_b, 4);
+
+    let tiles = view.tiles_u32();
+    let t_slice = &tiles[nt0 * kt_total * w..nt1 * kt_total * w];
+    let t_bytes = unsafe { core::slice::from_raw_parts(t_slice.as_ptr().cast::<u8>(), t_slice.len() * 4) };
+    let off_tiles = put(&mut out, t_bytes, 64);
+
+    let total = out.len() as u32;
+    let flags = new_flags.unwrap_or(view.flags);
+    out[0..4].copy_from_slice(&FITQ2_MAGIC.to_le_bytes());
+    out[4..6].copy_from_slice(&FITQ2_VERSION.to_le_bytes());
+    out[6..8].copy_from_slice(&FITQ2_SWIZZLE_ORYON_NT_KT_V1.to_le_bytes());
+    out[8..12].copy_from_slice(&view.code_id.to_le_bytes());
+    out[12..16].copy_from_slice(&(n_new as u32).to_le_bytes());
+    out[16..20].copy_from_slice(&(k as u32).to_le_bytes());
+    out[20..22].copy_from_slice(&(w as u16).to_le_bytes());
+    out[22..24].copy_from_slice(&(view.centre_x2 as i16).to_le_bytes());
+    out[24..28].copy_from_slice(&view.unit.to_bits().to_le_bytes());
+    out[28..30].copy_from_slice(&(view.rot_in as u16).to_le_bytes());
+    out[30..32].copy_from_slice(&(view.rot_out as u16).to_le_bytes());
+    out[32..36].copy_from_slice(&off_suh.to_le_bytes());
+    out[36..40].copy_from_slice(&off_svh.to_le_bytes());
+    out[40..44].copy_from_slice(&off_zero.to_le_bytes());
+    out[44..48].copy_from_slice(&off_srow.to_le_bytes());
+    out[48..52].copy_from_slice(&off_tiles.to_le_bytes());
+    out[52..56].copy_from_slice(&total.to_le_bytes());
+    out[56..60].copy_from_slice(&0u32.to_le_bytes());
+    out[60..64].copy_from_slice(&flags.to_le_bytes());
+    Some(out)
+}
+
+/// Slices an `FTQ2` slab along input columns `[c0..c1]` (row-parallel TP shard).
+/// `c0` and `c1` must be multiples of `rot_in.max(32)` (128 for standard FITQ 2.0). Because the output epilogue
+/// (`svh * H_rot_out * srow`) is linear, summing the outputs of disjoint column shards equals the full matmul.
+pub fn slice_fitq2_cols(slab: &[u8], c0: usize, c1: usize) -> Option<Vec<u8>> {
+    let view = Fitq2View::parse(slab)?;
+    let align_c = view.rot_in.max(32);
+    if c0 >= c1 || c1 > view.cols_k || !c0.is_multiple_of(align_c) || !c1.is_multiple_of(align_c) {
+        return None;
+    }
+    let n = view.rows_n;
+    let k_new = c1 - c0;
+    let w = view.words_per_tile;
+    let nt_total = n / 16;
+    let kt_old = view.cols_k / 16;
+    let kt0 = c0 / 16;
+    let kt_new = k_new / 16;
+
+    let mut out = vec![0u8; 64];
+    let put = |buf: &mut Vec<u8>, data: &[u8], a: usize| -> u32 {
+        let pos = (buf.len() + a - 1) & !(a - 1);
+        buf.resize(pos, 0);
+        buf.extend_from_slice(data);
+        pos as u32
+    };
+    let off_suh = match view.suh_bits {
+        Some(u) => {
+            let sl = &u[c0 / 32..c1 / 32];
+            let b = unsafe { core::slice::from_raw_parts(sl.as_ptr().cast::<u8>(), sl.len() * 4) };
+            put(&mut out, b, 4)
+        }
+        None => 0,
+    };
+    let off_svh = match view.svh_bits {
+        Some(u) => {
+            let b = unsafe { core::slice::from_raw_parts(u.as_ptr().cast::<u8>(), u.len() * 4) };
+            put(&mut out, b, 4)
+        }
+        None => 0,
+    };
+    let off_zero = match view.svh_zero {
+        Some(u) => {
+            let b = unsafe { core::slice::from_raw_parts(u.as_ptr().cast::<u8>(), u.len() * 4) };
+            put(&mut out, b, 4)
+        }
+        None => 0,
+    };
+    let sr_b = unsafe { core::slice::from_raw_parts(view.srow_f32.as_ptr().cast::<u8>(), view.srow_f32.len() * 4) };
+    let off_srow = put(&mut out, sr_b, 4);
+
+    let tiles_pos = (out.len() + 63) & !63;
+    out.resize(tiles_pos, 0);
+    let tiles = view.tiles_u32();
+    let row_words = kt_new * w;
+    out.reserve(nt_total * row_words * 4);
+    for nt in 0..nt_total {
+        let start = (nt * kt_old + kt0) * w;
+        let sl = &tiles[start..start + row_words];
+        let b = unsafe { core::slice::from_raw_parts(sl.as_ptr().cast::<u8>(), sl.len() * 4) };
+        out.extend_from_slice(b);
+    }
+    let off_tiles = tiles_pos as u32;
+    let total = out.len() as u32;
+
+    out[0..4].copy_from_slice(&FITQ2_MAGIC.to_le_bytes());
+    out[4..6].copy_from_slice(&FITQ2_VERSION.to_le_bytes());
+    out[6..8].copy_from_slice(&FITQ2_SWIZZLE_ORYON_NT_KT_V1.to_le_bytes());
+    out[8..12].copy_from_slice(&view.code_id.to_le_bytes());
+    out[12..16].copy_from_slice(&(n as u32).to_le_bytes());
+    out[16..20].copy_from_slice(&(k_new as u32).to_le_bytes());
+    out[20..22].copy_from_slice(&(w as u16).to_le_bytes());
+    out[22..24].copy_from_slice(&(view.centre_x2 as i16).to_le_bytes());
+    out[24..28].copy_from_slice(&view.unit.to_bits().to_le_bytes());
+    out[28..30].copy_from_slice(&(view.rot_in as u16).to_le_bytes());
+    out[30..32].copy_from_slice(&(view.rot_out as u16).to_le_bytes());
+    out[32..36].copy_from_slice(&off_suh.to_le_bytes());
+    out[36..40].copy_from_slice(&off_svh.to_le_bytes());
+    out[40..44].copy_from_slice(&off_zero.to_le_bytes());
+    out[44..48].copy_from_slice(&off_srow.to_le_bytes());
+    out[48..52].copy_from_slice(&off_tiles.to_le_bytes());
+    out[52..56].copy_from_slice(&total.to_le_bytes());
+    out[56..60].copy_from_slice(&0u32.to_le_bytes());
+    out[60..64].copy_from_slice(&view.flags.to_le_bytes());
+    Some(out)
 }
 
 /// End-to-end FP32 matrix multiply `y[M, N] = x[M, K] * W^T` over a validated `Fitq2View`.
@@ -1195,9 +1373,9 @@ mod tests {
             assert!(max_dg < 1e-4, "{}: group128 dequant diff {max_dg}", meta.name);
 
             let ms: &[usize] = if matches!(ci, 7 | 11) {
-                &[1, 2, 3, 4, 5, 8, 9, 17, 33, 65, 130, 515]
+                &[1, 2, 3, 4, 5, 6, 7, 8, 9, 17, 33, 65, 130, 257, 515]
             } else {
-                &[1, 2, 3, 4, 5, 8, 9, 17, 33, 65, 130]
+                &[1, 2, 3, 4, 5, 6, 7, 8, 9, 17, 33, 65, 130]
             };
             for &m in ms {
                 // 1. Exact 0-error integer MAC parity
@@ -1265,6 +1443,62 @@ mod tests {
                         assert!(y_str[mi * ys + n..mi * ys + ys].iter().all(|&v| v == -999.0), "{}: y_stride clobbered guard band m={m}", meta.name);
                     }
                 }
+
+                // 4. Bit-exact m-invariance vs m=1 on aarch64
+                #[cfg(target_arch = "aarch64")]
+                if matches!(ci, 0 | 5 | 7 | 11 | 15) && matches!(m, 2 | 3 | 4 | 5 | 6 | 9 | 17 | 65) {
+                    for mi in 0..m {
+                        let mut a1 = Fitq2A8::default();
+                        a1.prepare_from_f32(&x[mi * k..(mi + 1) * k], k, 1, k, view.rot_in, view.suh_bits, false);
+                        let mut y1 = vec![0.0f32; n];
+                        fitq2_matmul_range(&view, &a1, &mut y1, n, 0, n / 16);
+                        let row = &y_rt[mi * n..(mi + 1) * n];
+                        assert!(
+                            row.iter().zip(&y1).all(|(a, b)| a.to_bits() == b.to_bits()),
+                            "{}: m-invariance bit mismatch m={m} row={mi}",
+                            meta.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tp_slice_rows_and_cols_exact() {
+        let (n, k) = (256usize, 256usize);
+        for &cid in &[CODE_FQ2, CODE_FQ4, CODE_PLAIN8] {
+            let slab = build_test_slab(cid, n, k, 128, 128, 0x999 + cid as u64, true);
+            let view = Fitq2View::parse(&slab).unwrap();
+            let x: Vec<f32> = (0..3 * k).map(|i| (((i * 41 + 7) % 997) as f32 / 498.0) - 1.0).collect();
+            let mut y_full = vec![0.0f32; 3 * n];
+            fitq2_matmul_f32(&view, &x, k, 3, &mut y_full, n);
+
+            // Row split (column-parallel)
+            let s0 = slice_fitq2_rows(&slab, 0, n / 2, None).unwrap();
+            let s1 = slice_fitq2_rows(&slab, n / 2, n, None).unwrap();
+            let mut y0 = vec![0.0f32; 3 * (n / 2)];
+            let mut y1 = vec![0.0f32; 3 * (n / 2)];
+            fitq2_matmul_f32(&Fitq2View::parse(&s0).unwrap(), &x, k, 3, &mut y0, n / 2);
+            fitq2_matmul_f32(&Fitq2View::parse(&s1).unwrap(), &x, k, 3, &mut y1, n / 2);
+            for m in 0..3 {
+                for r in 0..n / 2 {
+                    assert!((y0[m * (n / 2) + r] - y_full[m * n + r]).abs() < 1e-4);
+                    assert!((y1[m * (n / 2) + r] - y_full[m * n + n / 2 + r]).abs() < 1e-4);
+                }
+            }
+
+            // Col split (row-parallel)
+            let c0 = slice_fitq2_cols(&slab, 0, k / 2).unwrap();
+            let c1 = slice_fitq2_cols(&slab, k / 2, k).unwrap();
+            let mut p0 = vec![0.0f32; 3 * n];
+            let mut p1 = vec![0.0f32; 3 * n];
+            let x0: Vec<f32> = (0..3).flat_map(|m| x[m * k..m * k + k / 2].iter().copied()).collect();
+            let x1: Vec<f32> = (0..3).flat_map(|m| x[m * k + k / 2..(m + 1) * k].iter().copied()).collect();
+            fitq2_matmul_f32(&Fitq2View::parse(&c0).unwrap(), &x0, k / 2, 3, &mut p0, n);
+            fitq2_matmul_f32(&Fitq2View::parse(&c1).unwrap(), &x1, k / 2, 3, &mut p1, n);
+            for i in 0..3 * n {
+                assert!(((p0[i] + p1[i]) - y_full[i]).abs() < 1e-4, "cid={cid} idx={i}: {} vs {}", p0[i] + p1[i], y_full[i]);
             }
         }
     }

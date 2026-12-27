@@ -1,0 +1,552 @@
+/* rdma_shim.c - Minimal, zero-allocation libibverbs RC RDMA transport for ToRC TP=2.
+ *
+ * Designed specifically for native USB4 RDMA (thunderbolt_ibverbs, 1-2 rails) on ARM64 Linux,
+ * and portable to any RoCEv2 / InfiniBand verbs device.
+ *
+ * Protocol:
+ * - Both ranks allocate 4 KiB-aligned TX and RX double-buffers (2 slots x 8 MiB = 16 MiB each).
+ * - Each active rail registers the same TX/RX buffers with its own PD so multi-rail striping is zero-copy.
+ * - Small transfers (<= 256 KiB, all decode all-reduces) post one IBV_WR_RDMA_WRITE_WITH_IMM on rail 0.
+ * - Large transfers (> 256 KiB, prefill all-reduces) chunk at <= 128-256 KiB (avoiding the 1 MiB cliff)
+ *   and stripe across all active rails, with IBV_WR_RDMA_WRITE_WITH_IMM on each rail's final chunk.
+ * - Waiting tight-spins ibv_poll_cq() with ARM64 yield hint, draining send completions as it goes.
+ */
+
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <infiniband/verbs.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define TORC_RDMA_MAX_RAILS 4
+#define TORC_RDMA_SLOTS     2
+#define TORC_RDMA_SLOT_SIZE (8u * 1024u * 1024u)
+#define TORC_RDMA_BUF_SIZE  (TORC_RDMA_SLOTS * TORC_RDMA_SLOT_SIZE)
+#define TORC_RDMA_RQ_DEPTH  64
+#define TORC_RDMA_SQ_DEPTH  128
+#define TORC_RDMA_MAX_CHUNK (256u * 1024u)
+
+typedef struct {
+    uint32_t qpn;
+    uint32_t psn;
+    uint16_t lid;
+    uint16_t mtu;
+    uint32_t rkey;
+    uint64_t rx_addr;
+    uint8_t  gid[16];
+} TorcRdmaRailInfo;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t n_rails;
+    TorcRdmaRailInfo rails[TORC_RDMA_MAX_RAILS];
+} TorcRdmaHandshake;
+
+typedef struct {
+    struct ibv_context *ctx;
+    struct ibv_pd      *pd;
+    struct ibv_cq      *scq;
+    struct ibv_cq      *rcq;
+    struct ibv_qp      *qp;
+    struct ibv_mr      *tx_mr;
+    struct ibv_mr      *rx_mr;
+    uint8_t             port_num;
+    int                 gid_index;
+    enum ibv_mtu        mtu;
+    uint32_t            local_psn;
+    uint32_t            remote_rkey;
+    uint64_t            remote_rx_addr;
+    uint32_t            tx_pending;
+    char                dev_name[64];
+} TorcRdmaRail;
+
+typedef struct {
+    int          n_rails;
+    uint32_t     max_chunk;
+    uint32_t     max_inline;
+    uint8_t     *tx_buf;
+    uint8_t     *rx_buf;
+    TorcRdmaRail rails[TORC_RDMA_MAX_RAILS];
+} TorcRdmaCtx;
+
+static inline void cpu_relax(void) {
+#if defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__)
+    __asm__ __volatile__("pause" ::: "memory");
+#endif
+}
+
+static int find_roce_gid(struct ibv_context *ctx, uint8_t port_num, int gid_len,
+                         const char *match_ipv4, union ibv_gid *out_gid) {
+    struct in_addr want_ip;
+    int has_ip = (match_ipv4 && match_ipv4[0] && inet_pton(AF_INET, match_ipv4, &want_ip) == 1);
+    int fallback_idx = -1;
+    union ibv_gid fallback_gid;
+    memset(&fallback_gid, 0, sizeof(fallback_gid));
+
+    for (int i = 0; i < gid_len; i++) {
+        union ibv_gid g;
+        if (ibv_query_gid(ctx, port_num, i, &g) != 0) continue;
+        int all_zero = 1;
+        for (int b = 0; b < 16; b++) {
+            if (g.raw[b] != 0) { all_zero = 0; break; }
+        }
+        if (all_zero) continue;
+
+        /* Check IPv4-mapped IPv6: ::ffff:a.b.c.d */
+        int is_v4 = 1;
+        for (int b = 0; b < 10; b++) { if (g.raw[b] != 0) is_v4 = 0; }
+        if (g.raw[10] != 0xff || g.raw[11] != 0xff) is_v4 = 0;
+
+        if (has_ip && is_v4 && memcmp(g.raw + 12, &want_ip.s_addr, 4) == 0) {
+            *out_gid = g;
+            return i;
+        }
+        if (is_v4 && fallback_idx < 0) {
+            fallback_idx = i;
+            fallback_gid = g;
+        } else if (fallback_idx < 0 && i > 0) {
+            fallback_idx = i;
+            fallback_gid = g;
+        }
+    }
+    if (fallback_idx >= 0) {
+        *out_gid = fallback_gid;
+        return fallback_idx;
+    }
+    if (gid_len > 0 && ibv_query_gid(ctx, port_num, 0, out_gid) == 0) {
+        return 0;
+    }
+    return -1;
+}
+
+static int dev_matches_filter(const char *name, const char *filter) {
+    if (!filter || !filter[0]) {
+        return strncmp(name, "usb4_rdma", 9) == 0;
+    }
+    const char *p = filter;
+    size_t nlen = strlen(name);
+    while (*p) {
+        while (*p == ',' || *p == ' ') p++;
+        const char *e = p;
+        while (*e && *e != ',' && *e != ' ') e++;
+        size_t len = (size_t)(e - p);
+        if (len == nlen && memcmp(name, p, len) == 0) return 1;
+        p = e;
+    }
+    return 0;
+}
+
+static int post_dummy_recv(TorcRdmaRail *r) {
+    struct ibv_recv_wr wr;
+    struct ibv_recv_wr *bad = NULL;
+    memset(&wr, 0, sizeof(wr));
+    wr.wr_id = 0;
+    wr.sg_list = NULL;
+    wr.num_sge = 0;
+    return ibv_post_recv(r->qp, &wr, &bad);
+}
+
+TorcRdmaCtx *torc_rdma_open(const char *dev_filter, const char *local_ipv4,
+                            int max_rails, uint32_t max_chunk,
+                            TorcRdmaHandshake *local_hs) {
+    int ndev = 0;
+    struct ibv_device **list = ibv_get_device_list(&ndev);
+    if (!list || ndev <= 0) {
+        if (list) ibv_free_device_list(list);
+        return NULL;
+    }
+    if (max_rails <= 0 || max_rails > TORC_RDMA_MAX_RAILS) max_rails = TORC_RDMA_MAX_RAILS;
+
+    TorcRdmaCtx *c = (TorcRdmaCtx *)calloc(1, sizeof(TorcRdmaCtx));
+    if (!c) {
+        ibv_free_device_list(list);
+        return NULL;
+    }
+    c->max_chunk = (max_chunk >= 4096 && max_chunk <= TORC_RDMA_SLOT_SIZE) ? max_chunk : TORC_RDMA_MAX_CHUNK;
+    c->max_inline = 0;
+
+    if (posix_memalign((void **)&c->tx_buf, 4096, TORC_RDMA_BUF_SIZE) != 0 ||
+        posix_memalign((void **)&c->rx_buf, 4096, TORC_RDMA_BUF_SIZE) != 0) {
+        free(c->tx_buf);
+        free(c->rx_buf);
+        free(c);
+        ibv_free_device_list(list);
+        return NULL;
+    }
+    memset(c->tx_buf, 0, TORC_RDMA_BUF_SIZE);
+    memset(c->rx_buf, 0, TORC_RDMA_BUF_SIZE);
+    memset(local_hs, 0, sizeof(*local_hs));
+    local_hs->magic = 0x5452444Du; /* "TRDM" */
+
+    for (int i = 0; i < ndev && c->n_rails < max_rails; i++) {
+        const char *dname = ibv_get_device_name(list[i]);
+        if (!dname || !dev_matches_filter(dname, dev_filter)) continue;
+
+        struct ibv_context *ctx = ibv_open_device(list[i]);
+        if (!ctx) continue;
+
+        struct ibv_port_attr pattr;
+        if (ibv_query_port(ctx, 1, &pattr) != 0 || pattr.state != IBV_PORT_ACTIVE) {
+            ibv_close_device(ctx);
+            continue;
+        }
+        union ibv_gid gid;
+        int gid_idx = find_roce_gid(ctx, 1, pattr.gid_tbl_len, local_ipv4, &gid);
+        if (gid_idx < 0) {
+            ibv_close_device(ctx);
+            continue;
+        }
+        struct ibv_pd *pd = ibv_alloc_pd(ctx);
+        if (!pd) fprintf(stderr, "torc_rdma: %s ibv_alloc_pd failed: %s\n", dname, strerror(errno));
+        struct ibv_cq *scq = pd ? ibv_create_cq(ctx, TORC_RDMA_SQ_DEPTH * 2, NULL, NULL, 0) : NULL;
+        struct ibv_cq *rcq = scq ? ibv_create_cq(ctx, TORC_RDMA_RQ_DEPTH * 2, NULL, NULL, 0) : NULL;
+        if (pd && (!scq || !rcq)) fprintf(stderr, "torc_rdma: %s ibv_create_cq failed: %s\n", dname, strerror(errno));
+        int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
+        struct ibv_mr *tx_mr = rcq ? ibv_reg_mr(pd, c->tx_buf, TORC_RDMA_BUF_SIZE, access) : NULL;
+        struct ibv_mr *rx_mr = tx_mr ? ibv_reg_mr(pd, c->rx_buf, TORC_RDMA_BUF_SIZE, access) : NULL;
+        if (rcq && (!tx_mr || !rx_mr)) {
+            fprintf(stderr, "torc_rdma: %s ibv_reg_mr(%u MiB) failed: %s (check ulimit -l / RLIMIT_MEMLOCK)\n",
+                    dname, TORC_RDMA_BUF_SIZE / (1024u * 1024u), strerror(errno));
+        }
+
+        struct ibv_qp_init_attr qia;
+        memset(&qia, 0, sizeof(qia));
+        qia.send_cq = scq;
+        qia.recv_cq = rcq;
+        qia.qp_type = IBV_QPT_RC;
+        qia.sq_sig_all = 0;
+        qia.cap.max_send_wr = TORC_RDMA_SQ_DEPTH;
+        qia.cap.max_recv_wr = TORC_RDMA_RQ_DEPTH;
+        qia.cap.max_send_sge = 1;
+        qia.cap.max_recv_sge = 1;
+        qia.cap.max_inline_data = 0;
+        struct ibv_qp *qp = rx_mr ? ibv_create_qp(pd, &qia) : NULL;
+        if (rx_mr && !qp) fprintf(stderr, "torc_rdma: %s ibv_create_qp failed: %s\n", dname, strerror(errno));
+
+        if (!qp) {
+            if (rx_mr) ibv_dereg_mr(rx_mr);
+            if (tx_mr) ibv_dereg_mr(tx_mr);
+            if (rcq) ibv_destroy_cq(rcq);
+            if (scq) ibv_destroy_cq(scq);
+            if (pd) ibv_dealloc_pd(pd);
+            ibv_close_device(ctx);
+            continue;
+        }
+
+        /* RESET -> INIT */
+        struct ibv_qp_attr qa;
+        memset(&qa, 0, sizeof(qa));
+        qa.qp_state = IBV_QPS_INIT;
+        qa.pkey_index = 0;
+        qa.port_num = 1;
+        qa.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
+        if (ibv_modify_qp(qp, &qa,
+                          IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) != 0) {
+            ibv_destroy_qp(qp);
+            ibv_dereg_mr(rx_mr);
+            ibv_dereg_mr(tx_mr);
+            ibv_destroy_cq(rcq);
+            ibv_destroy_cq(scq);
+            ibv_dealloc_pd(pd);
+            ibv_close_device(ctx);
+            continue;
+        }
+
+        int ri = c->n_rails++;
+        TorcRdmaRail *r = &c->rails[ri];
+        r->ctx = ctx;
+        r->pd = pd;
+        r->scq = scq;
+        r->rcq = rcq;
+        r->qp = qp;
+        r->tx_mr = tx_mr;
+        r->rx_mr = rx_mr;
+        r->port_num = 1;
+        r->gid_index = gid_idx;
+        r->mtu = pattr.active_mtu;
+        r->local_psn = 0x1000u + (uint32_t)(ri * 17);
+        r->tx_pending = 0;
+        snprintf(r->dev_name, sizeof(r->dev_name), "%s", dname);
+
+        for (int k = 0; k < TORC_RDMA_RQ_DEPTH; k++) {
+            post_dummy_recv(r);
+        }
+
+        TorcRdmaRailInfo *hi = &local_hs->rails[ri];
+        hi->qpn = qp->qp_num;
+        hi->psn = r->local_psn;
+        hi->lid = pattr.lid;
+        hi->mtu = (uint16_t)pattr.active_mtu;
+        hi->rkey = rx_mr->rkey;
+        hi->rx_addr = (uint64_t)(uintptr_t)c->rx_buf;
+        memcpy(hi->gid, gid.raw, 16);
+    }
+
+    ibv_free_device_list(list);
+    if (c->n_rails == 0) {
+        free(c->tx_buf);
+        free(c->rx_buf);
+        free(c);
+        return NULL;
+    }
+    local_hs->n_rails = (uint32_t)c->n_rails;
+    return c;
+}
+
+int torc_rdma_connect(TorcRdmaCtx *c, const TorcRdmaHandshake *remote_hs) {
+    if (!c || !remote_hs || remote_hs->magic != 0x5452444Du) return -1;
+    int active = c->n_rails;
+    if ((int)remote_hs->n_rails < active) active = (int)remote_hs->n_rails;
+    if (active <= 0) return -2;
+    c->n_rails = active;
+
+    for (int i = 0; i < active; i++) {
+        TorcRdmaRail *r = &c->rails[i];
+        const TorcRdmaRailInfo *rem = &remote_hs->rails[i];
+        r->remote_rkey = rem->rkey;
+        r->remote_rx_addr = rem->rx_addr;
+
+        enum ibv_mtu mtu = r->mtu;
+        if ((enum ibv_mtu)rem->mtu < mtu) mtu = (enum ibv_mtu)rem->mtu;
+        if (mtu < IBV_MTU_256) mtu = IBV_MTU_1024;
+
+        /* INIT -> RTR */
+        struct ibv_qp_attr qa;
+        memset(&qa, 0, sizeof(qa));
+        qa.qp_state = IBV_QPS_RTR;
+        qa.path_mtu = mtu;
+        qa.dest_qp_num = rem->qpn;
+        qa.rq_psn = rem->psn;
+        qa.max_dest_rd_atomic = 1;
+        qa.min_rnr_timer = 12;
+        qa.ah_attr.is_global = 1;
+        qa.ah_attr.dlid = rem->lid;
+        qa.ah_attr.sl = 0;
+        qa.ah_attr.src_path_bits = 0;
+        qa.ah_attr.port_num = r->port_num;
+        qa.ah_attr.grh.sgid_index = (uint8_t)r->gid_index;
+        qa.ah_attr.grh.hop_limit = 1;
+        memcpy(qa.ah_attr.grh.dgid.raw, rem->gid, 16);
+
+        if (ibv_modify_qp(r->qp, &qa,
+                          IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU |
+                          IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
+                          IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) != 0) {
+            return -(10 + i);
+        }
+
+        /* RTR -> RTS */
+        memset(&qa, 0, sizeof(qa));
+        qa.qp_state = IBV_QPS_RTS;
+        qa.timeout = 14;
+        qa.retry_cnt = 7;
+        qa.rnr_retry = 7;
+        qa.sq_psn = r->local_psn;
+        qa.max_rd_atomic = 1;
+        if (ibv_modify_qp(r->qp, &qa,
+                          IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
+                          IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC) != 0) {
+            return -(20 + i);
+        }
+    }
+    return active;
+}
+
+uint8_t *torc_rdma_tx_slot(TorcRdmaCtx *c, uint32_t slot) {
+    return c->tx_buf + (size_t)(slot % TORC_RDMA_SLOTS) * TORC_RDMA_SLOT_SIZE;
+}
+
+uint8_t *torc_rdma_rx_slot(TorcRdmaCtx *c, uint32_t slot) {
+    return c->rx_buf + (size_t)(slot % TORC_RDMA_SLOTS) * TORC_RDMA_SLOT_SIZE;
+}
+
+uint32_t torc_rdma_slot_size(void) {
+    return TORC_RDMA_SLOT_SIZE;
+}
+
+int torc_rdma_num_rails(const TorcRdmaCtx *c) {
+    return c ? c->n_rails : 0;
+}
+
+const char *torc_rdma_rail_name(const TorcRdmaCtx *c, int rail) {
+    if (!c || rail < 0 || rail >= c->n_rails) return "";
+    return c->rails[rail].dev_name;
+}
+
+static int drain_scq(TorcRdmaRail *r, int wait_until_below) {
+    struct ibv_wc wc[16];
+    for (;;) {
+        int n = ibv_poll_cq(r->scq, 16, wc);
+        if (n < 0) return -1;
+        for (int i = 0; i < n; i++) {
+            if (wc[i].status != IBV_WC_SUCCESS) return -(int)wc[i].status - 100;
+            if (r->tx_pending > 0) r->tx_pending--;
+        }
+        if ((int)r->tx_pending <= wait_until_below) return 0;
+        cpu_relax();
+    }
+}
+
+/* Post RDMA WRITE_WITH_IMM of `bytes` from tx_buf[slot] -> remote rx_buf[slot].
+ * Returns bitmask of rails that will deliver `imm_data` on peer (1 for small single-rail,
+ * `(1 << used) - 1` for large multi-rail striped writes), or < 0 on error.
+ */
+int torc_rdma_post_write_imm(TorcRdmaCtx *c, uint32_t slot, uint32_t bytes, uint32_t imm_data) {
+    if (!c || bytes > TORC_RDMA_SLOT_SIZE) return -1;
+    size_t base_off = (size_t)(slot % TORC_RDMA_SLOTS) * TORC_RDMA_SLOT_SIZE;
+    uint32_t chunk = c->max_chunk;
+
+    /* Fast path: small message (<= max_chunk) -> single WR on rail 0 */
+    if (bytes <= chunk || c->n_rails == 1) {
+        TorcRdmaRail *r = &c->rails[0];
+        if (r->tx_pending >= TORC_RDMA_SQ_DEPTH / 2) {
+            int dr = drain_scq(r, TORC_RDMA_SQ_DEPTH / 4);
+            if (dr < 0) return dr;
+        }
+        uint32_t off = 0;
+        do {
+            uint32_t take = bytes - off;
+            if (take > chunk) take = chunk;
+            int is_last = (off + take >= bytes);
+
+            struct ibv_sge sge;
+            sge.addr = (uint64_t)(uintptr_t)(c->tx_buf + base_off + off);
+            sge.length = take;
+            sge.lkey = r->tx_mr->lkey;
+
+            struct ibv_send_wr wr;
+            struct ibv_send_wr *bad = NULL;
+            memset(&wr, 0, sizeof(wr));
+            wr.wr_id = (uint64_t)imm_data;
+            wr.sg_list = (take > 0) ? &sge : NULL;
+            wr.num_sge = (take > 0) ? 1 : 0;
+            wr.opcode = is_last ? IBV_WR_RDMA_WRITE_WITH_IMM : IBV_WR_RDMA_WRITE;
+            wr.send_flags = is_last ? IBV_SEND_SIGNALED : 0;
+            if (is_last) wr.imm_data = htonl(imm_data);
+            wr.wr.rdma.remote_addr = r->remote_rx_addr + base_off + off;
+            wr.wr.rdma.rkey = r->remote_rkey;
+
+            if (ibv_post_send(r->qp, &wr, &bad) != 0) return -2;
+            if (is_last) r->tx_pending++;
+            off += take;
+        } while (off < bytes);
+        return 1;
+    }
+
+    /* Multi-rail striped path for large prefill buffers (> max_chunk) */
+    int nr = c->n_rails;
+    uint32_t per_rail = (bytes + (uint32_t)nr - 1u) / (uint32_t)nr;
+    /* Align per_rail to 64 bytes */
+    per_rail = (per_rail + 63u) & ~63u;
+    int mask = 0;
+
+    for (int ri = 0; ri < nr; ri++) {
+        uint32_t r_start = (uint32_t)ri * per_rail;
+        if (r_start >= bytes) break;
+        uint32_t r_end = r_start + per_rail;
+        if (r_end > bytes) r_end = bytes;
+
+        TorcRdmaRail *r = &c->rails[ri];
+        if (r->tx_pending >= TORC_RDMA_SQ_DEPTH / 2) {
+            int dr = drain_scq(r, TORC_RDMA_SQ_DEPTH / 4);
+            if (dr < 0) return dr;
+        }
+        uint32_t off = r_start;
+        while (off < r_end) {
+            uint32_t take = r_end - off;
+            if (take > chunk) take = chunk;
+            int is_last = (off + take >= r_end);
+
+            struct ibv_sge sge;
+            sge.addr = (uint64_t)(uintptr_t)(c->tx_buf + base_off + off);
+            sge.length = take;
+            sge.lkey = r->tx_mr->lkey;
+
+            struct ibv_send_wr wr;
+            struct ibv_send_wr *bad = NULL;
+            memset(&wr, 0, sizeof(wr));
+            wr.wr_id = (uint64_t)imm_data;
+            wr.sg_list = &sge;
+            wr.num_sge = 1;
+            wr.opcode = is_last ? IBV_WR_RDMA_WRITE_WITH_IMM : IBV_WR_RDMA_WRITE;
+            wr.send_flags = is_last ? IBV_SEND_SIGNALED : 0;
+            if (is_last) wr.imm_data = htonl(imm_data);
+            wr.wr.rdma.remote_addr = r->remote_rx_addr + base_off + off;
+            wr.wr.rdma.rkey = r->remote_rkey;
+
+            if (ibv_post_send(r->qp, &wr, &bad) != 0) return -(30 + ri);
+            if (is_last) r->tx_pending++;
+            off += take;
+        }
+        mask |= (1 << ri);
+    }
+    return mask;
+}
+
+/* Tight-spin until peer's RDMA_WRITE_WITH_IMM arrives on all rails in `rail_mask`. */
+int torc_rdma_wait_imm(TorcRdmaCtx *c, int rail_mask, uint32_t expected_imm) {
+    if (!c || rail_mask <= 0) return -1;
+    int pending = rail_mask;
+    uint64_t spins = 0;
+
+    while (pending != 0) {
+        for (int ri = 0; ri < c->n_rails; ri++) {
+            if (!(pending & (1 << ri))) continue;
+            TorcRdmaRail *r = &c->rails[ri];
+
+            /* Opportunistically drain send completions */
+            if (r->tx_pending > 0) {
+                struct ibv_wc swc[4];
+                int sn = ibv_poll_cq(r->scq, 4, swc);
+                if (sn < 0) return -40;
+                for (int j = 0; j < sn; j++) {
+                    if (swc[j].status != IBV_WC_SUCCESS) return -(int)swc[j].status - 200;
+                    if (r->tx_pending > 0) r->tx_pending--;
+                }
+            }
+
+            struct ibv_wc rwc;
+            int rn = ibv_poll_cq(r->rcq, 1, &rwc);
+            if (rn < 0) return -41;
+            if (rn == 1) {
+                if (rwc.status != IBV_WC_SUCCESS) return -(int)rwc.status - 300;
+                if (post_dummy_recv(r) != 0) return -42;
+                uint32_t got = ntohl(rwc.imm_data);
+                if (got != expected_imm) return -43;
+                pending &= ~(1 << ri);
+            }
+        }
+        if (pending != 0) {
+            cpu_relax();
+            spins++;
+            if (spins > 20000000ULL && (spins & 0xFFFFULL) == 0) {
+                struct timespec ts = {0, 50000}; /* 50 us backoff if peer is stalled */
+                nanosleep(&ts, NULL);
+            }
+        }
+    }
+    return 0;
+}
+
+void torc_rdma_close(TorcRdmaCtx *c) {
+    if (!c) return;
+    for (int i = 0; i < c->n_rails; i++) {
+        TorcRdmaRail *r = &c->rails[i];
+        if (r->qp) ibv_destroy_qp(r->qp);
+        if (r->rx_mr) ibv_dereg_mr(r->rx_mr);
+        if (r->tx_mr) ibv_dereg_mr(r->tx_mr);
+        if (r->rcq) ibv_destroy_cq(r->rcq);
+        if (r->scq) ibv_destroy_cq(r->scq);
+        if (r->pd) ibv_dealloc_pd(r->pd);
+        if (r->ctx) ibv_close_device(r->ctx);
+    }
+    free(c->tx_buf);
+    free(c->rx_buf);
+    free(c);
+}

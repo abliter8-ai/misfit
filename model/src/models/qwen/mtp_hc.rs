@@ -52,9 +52,48 @@ pub struct MtpHc {
     bufs: HcBufs,
     /// TORC_MTP_HEAD=full: the whole vocabulary; otherwise the draft head (with noted ids, as in mtp.rs)
     full: bool,
+    /// When `output.weight` is `TY_FITQ2`, pre-dequantized Q8_0 rows `0..DRAFT_V` so MTP drafting avoids slicing
+    /// an FTQ2 slab or running all 248K vocab rows per draft step.
+    fitq2_draft_q8: Option<Vec<u8>>,
     noted: Vec<u32>,
     noted_rows: Vec<u8>,
     is_noted: Vec<bool>,
+}
+
+fn quantize_row_q8_0(v_row: &[f32], o_row: &mut [u8]) {
+    for (b, o) in o_row.chunks_exact_mut(34).enumerate() {
+        let v = &v_row[b * 32..b * 32 + 32];
+        let amax = v.iter().fold(0f32, |a, &x| a.max(x.abs()));
+        let d = amax / 127.0;
+        let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+        o[..2].copy_from_slice(&kops::fp32_to_fp16(d).to_le_bytes());
+        for i in 0..32 {
+            o[2 + i] = (v[i] * inv).round_ties_even() as i32 as i8 as u8;
+        }
+    }
+}
+
+fn build_fitq2_draft_q8(data: &[u8], rows: usize, cols: usize) -> Result<Vec<u8>> {
+    let view = kernels::fitq2::Fitq2View::parse(data)
+        .ok_or_else(|| format::Error("mtp_hc: invalid FTQ2 slab for output.weight".into()))?;
+    if !rows.is_multiple_of(128) || !cols.is_multiple_of(32) || view.rows_n < rows || view.cols_k != cols {
+        return err(format!("mtp_hc: unexpected FTQ2 head dims {}x{} for draft_v={rows}", view.rows_n, view.cols_k));
+    }
+    let ob = (cols / 32) * 34;
+    let mut out = vec![0u8; rows * ob];
+    let ng = rows / 128;
+    let op = crate::pool::SyncPtr::new(&mut out);
+    crate::pool::par_for(ng, &|g| {
+        let mut gbuf = vec![0f32; 128 * cols];
+        if kernels::fitq2::fitq2_dequant_group128_f32(&view, g, &mut gbuf) {
+            // SAFETY: each group g owns disjoint [g*128*ob .. (g+1)*128*ob] bytes.
+            let dst = unsafe { op.slice(g * 128 * ob, 128 * ob) };
+            for rl in 0..128 {
+                quantize_row_q8_0(&gbuf[rl * cols..(rl + 1) * cols], &mut dst[rl * ob..(rl + 1) * ob]);
+            }
+        }
+    });
+    Ok(out)
 }
 
 impl MtpHc {
@@ -120,6 +159,19 @@ impl MtpHc {
         let mix = LayerHc::load(&wm, h, l)?;
         let head = Mixer::nextn_head(&wm, h, l)?;
         let full = crate::switches::is("TORC_MTP_HEAD", "full");
+        let head_t = w.head()?;
+        let fitq2_draft_q8 = if !full && head_t.t.ty == kernels::TY_FITQ2 {
+            let t0 = std::time::Instant::now();
+            let q8 = build_fitq2_draft_q8(head_t.data, DRAFT_V, dm)?;
+            eprintln!(
+                "mtp: built FITQ2 Q8_0 draft head ({DRAFT_V}x{dm}, {:.1} MiB in {:.2} s)",
+                q8.len() as f64 / 1048576.0,
+                t0.elapsed().as_secs_f64()
+            );
+            Some(q8)
+        } else {
+            None
+        };
         eprintln!(
             "mtp: qwen4exp block from {path} (layer {l}, {} experts), {} head",
             h.n_expert,
@@ -137,9 +189,10 @@ impl MtpHc {
             l,
             own: wm,
             full,
+            fitq2_draft_q8,
             noted: Vec::new(),
             noted_rows: Vec::new(),
-            is_noted: vec![false; w.head()?.shape().1],
+            is_noted: vec![false; head_t.shape().1],
         }))
     }
 
@@ -149,6 +202,36 @@ impl MtpHc {
             return Ok(());
         }
         let out = w.head()?;
+        if out.t.ty == kernels::TY_FITQ2 {
+            let Some(view) = kernels::fitq2::Fitq2View::parse(out.data) else {
+                return Ok(());
+            };
+            let cols = view.cols_k;
+            let ob = (cols / 32) * 34;
+            let mut gbuf = Vec::new();
+            let mut cached_g = usize::MAX;
+            let mut row_q8 = vec![0u8; ob];
+            for &t in ids {
+                let t = t as usize;
+                if t < DRAFT_V || t >= self.is_noted.len() || self.is_noted[t] || self.noted.len() == MAX_NOTED {
+                    continue;
+                }
+                let g = t / 128;
+                if g != cached_g {
+                    gbuf.resize(128 * cols, 0.0);
+                    if !kernels::fitq2::fitq2_dequant_group128_f32(&view, g, &mut gbuf) {
+                        continue;
+                    }
+                    cached_g = g;
+                }
+                let rl = t % 128;
+                quantize_row_q8_0(&gbuf[rl * cols..(rl + 1) * cols], &mut row_q8);
+                self.noted_rows.extend_from_slice(&row_q8);
+                self.noted.push(t as u32);
+                self.is_noted[t] = true;
+            }
+            return Ok(());
+        }
         let rb = out.row_bytes();
         for &t in ids {
             let t = t as usize;
@@ -365,6 +448,15 @@ impl MtpHc {
             let k = self.noted.len();
             if self.full {
                 Mat::of(&out).apply(last, logits);
+            } else if let Some(ref draft_q8) = self.fitq2_draft_q8 {
+                let head = Mat { ty: 8, rows: DRAFT_V, cols: dm, data: draft_q8 };
+                if k == 0 {
+                    apply_group_multi(&mut [(head, logits)], last, 1);
+                } else {
+                    let noted = Mat { ty: 8, rows: k, cols: dm, data: &self.noted_rows };
+                    let (lh, ln) = logits.split_at_mut(DRAFT_V);
+                    apply_group_multi(&mut [(head, lh), (noted, ln)], last, 1);
+                }
             } else {
                 let orb = out.row_bytes();
                 let head = Mat { ty: out.t.ty, rows: DRAFT_V, cols: dm, data: &out.data[..DRAFT_V * orb] };

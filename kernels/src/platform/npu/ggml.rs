@@ -237,7 +237,18 @@ pub fn set_options() {
     if !crate::switches::on("TORC_NPU") {
         return;
     }
-    for (name, value) in [("GGML_HEXAGON_MM_SELECT", "2"), ("GGML_HEXAGON_OPPOLL", "0")] {
+    #[cfg(target_os = "linux")]
+    let defaults: &[(&str, &str)] = &[
+        ("GGML_HEXAGON_MM_SELECT", "2"),
+        ("GGML_HEXAGON_OPPOLL", "0"),
+        // Linux FastRPC dspqueue requires async monitor (qualcomm/fastrpc#377) plus sustained clocks & 256 MB mbufs
+        ("DSPQUEUE_QUEUE_MONITOR", "async:1"),
+        ("GGML_HEXAGON_POWER_MODE", "sustained_high_performance"),
+        ("GGML_HEXAGON_MBUF", "256,256"),
+    ];
+    #[cfg(not(target_os = "linux"))]
+    let defaults: &[(&str, &str)] = &[("GGML_HEXAGON_MM_SELECT", "2"), ("GGML_HEXAGON_OPPOLL", "0")];
+    for &(name, value) in defaults {
         if std::env::var_os(name).is_some() {
             continue;
         }
