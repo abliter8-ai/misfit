@@ -249,8 +249,12 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        if let Err(e) = m.serve_tp_worker() {
+        let res = m.serve_tp_worker();
+        drop(m);
+        model::npu::close();
+        if let Err(e) = res {
             eprintln!("torc-run: {e}");
+            std::process::exit(1);
         }
         return;
     }

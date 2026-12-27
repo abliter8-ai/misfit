@@ -201,7 +201,7 @@ mod ffi {
         pub fn torc_rdma_num_rails(ctx: *const RdmaCtx) -> c_int;
         pub fn torc_rdma_rail_name(ctx: *const RdmaCtx, rail: c_int) -> *const c_char;
         pub fn torc_rdma_post_write_imm(ctx: *mut RdmaCtx, slot: u32, bytes: u32, imm_data: u32) -> c_int;
-        pub fn torc_rdma_wait_imm(ctx: *mut RdmaCtx, rail_mask: c_int, expected_imm: u32) -> c_int;
+        pub fn torc_rdma_wait_imm_tcp(ctx: *mut RdmaCtx, rail_mask: c_int, expected_imm: u32, tcp_fd: c_int) -> c_int;
         pub fn torc_rdma_close(ctx: *mut RdmaCtx);
     }
 }
@@ -230,10 +230,29 @@ impl Drop for RdmaTransport {
     }
 }
 
+static TP_OPEN: std::sync::Mutex<Vec<(u64, TcpStream)>> = std::sync::Mutex::new(Vec::new());
+static TP_NEXT_OPEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn register_tp_socket(s: &TcpStream) -> u64 {
+    let id = TP_NEXT_OPEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(cloned) = s.try_clone() {
+        TP_OPEN.lock().unwrap_or_else(|p| p.into_inner()).push((id, cloned));
+    }
+    id
+}
+
+/// Closes every open TP control socket so peers detect shutdown (called from stop.rs on SIGTERM).
+pub(crate) fn close_all() {
+    for (_, s) in TP_OPEN.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+        let _ = s.shutdown(std::net::Shutdown::Both);
+    }
+}
+
 /// Active 2-rank TP communicator (RDMA hot path when available, tuned TCP fallback).
 pub struct TpComm {
     pub cfg: TpConfig,
     tcp: TcpStream,
+    open_id: u64,
     #[cfg(torc_rdma)]
     rdma: Option<RdmaTransport>,
     seq: u32,
@@ -245,7 +264,11 @@ pub struct TpComm {
 fn tune_tcp_socket(s: &TcpStream) {
     use std::os::unix::io::AsRawFd;
     const SOL_SOCKET: i32 = 1;
+    const SO_KEEPALIVE: i32 = 9;
     const IPPROTO_TCP: i32 = 6;
+    const TCP_KEEPIDLE: i32 = 4;
+    const TCP_KEEPINTVL: i32 = 5;
+    const TCP_KEEPCNT: i32 = 6;
     const SO_BUSY_POLL: i32 = 46;
     const TCP_QUICKACK: i32 = 12;
     unsafe extern "C" {
@@ -254,10 +277,17 @@ fn tune_tcp_socket(s: &TcpStream) {
     let fd = s.as_raw_fd();
     let one: i32 = 1;
     let poll_us: i32 = 100;
+    let keepidle: i32 = 5;
+    let keepintvl: i32 = 2;
+    let keepcnt: i32 = 3;
     // SAFETY: standard POSIX setsockopt calls on live fd.
     unsafe {
         let _ = setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &raw const one, 4);
         let _ = setsockopt(fd, SOL_SOCKET, SO_BUSY_POLL, &raw const poll_us, 4);
+        let _ = setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &raw const one, 4);
+        let _ = setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &raw const keepidle, 4);
+        let _ = setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &raw const keepintvl, 4);
+        let _ = setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &raw const keepcnt, 4);
     }
 }
 
@@ -343,15 +373,30 @@ impl TpComm {
             cfg.rank, cfg.world, cfg.wire, cfg.mode, cfg.overlap
         );
 
+        let open_id = register_tp_socket(&tcp);
         Ok(TpComm {
             cfg,
             tcp,
+            open_id,
             #[cfg(torc_rdma)]
             rdma,
             seq: 1,
             tcp_tx: Vec::with_capacity(64 * 1024),
             tcp_rx: Vec::with_capacity(64 * 1024),
         })
+    }
+
+    #[cfg(all(torc_rdma, unix))]
+    #[inline]
+    fn tcp_raw_fd(&self) -> core::ffi::c_int {
+        use std::os::unix::io::AsRawFd;
+        self.tcp.as_raw_fd()
+    }
+
+    #[cfg(all(torc_rdma, not(unix)))]
+    #[inline]
+    fn tcp_raw_fd(&self) -> core::ffi::c_int {
+        -1
     }
 
     #[cfg(torc_rdma)]
@@ -498,11 +543,15 @@ impl TpComm {
 
         #[cfg(torc_rdma)]
         if p.use_rdma {
+            let tcp_fd = self.tcp_raw_fd();
             let rdma = self.rdma.as_ref().expect("rdma active");
             let tw = Instant::now();
             // SAFETY: valid ctx & rail_mask from post_write_imm.
-            let rc = unsafe { ffi::torc_rdma_wait_imm(rdma.ctx, p.rail_mask, p.seq) };
+            let rc = unsafe { ffi::torc_rdma_wait_imm_tcp(rdma.ctx, p.rail_mask, p.seq, tcp_fd) };
             TP_WAIT_NS.fetch_add(tw.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if rc == -44 {
+                return err("tp: peer disconnected");
+            }
             if rc != 0 {
                 return err(format!("tp rdma wait_imm failed: {rc}"));
             }
@@ -574,6 +623,7 @@ impl TpComm {
         #[cfg(torc_rdma)]
         if let Some(rdma) = &self.rdma {
             if bytes <= rdma.slot_bytes {
+                let tcp_fd = self.tcp_raw_fd();
                 let tw = Instant::now();
                 // SAFETY: valid RDMA slot buffer.
                 unsafe {
@@ -583,7 +633,10 @@ impl TpComm {
                     if mask <= 0 {
                         return err(format!("tp rdma exchange post failed: {mask}"));
                     }
-                    let rc = ffi::torc_rdma_wait_imm(rdma.ctx, mask, seq);
+                    let rc = ffi::torc_rdma_wait_imm_tcp(rdma.ctx, mask, seq, tcp_fd);
+                    if rc == -44 {
+                        return err("tp: peer disconnected");
+                    }
                     if rc != 0 {
                         return err(format!("tp rdma exchange wait failed: {rc}"));
                     }
@@ -655,10 +708,14 @@ impl TpComm {
         debug_assert_eq!(self.cfg.rank, 1);
         #[cfg(torc_rdma)]
         if self.rdma.is_some() {
+            let tcp_fd = self.tcp_raw_fd();
             let (seq, slot) = self.next_seq();
             let rdma = self.rdma.as_ref().unwrap();
             // SAFETY: rank 0 sent matching `(seq, slot)` on rail 0 (or striped if > chunk, always <= 256 KiB for cmds).
-            let rc = unsafe { ffi::torc_rdma_wait_imm(rdma.ctx, 1, seq) };
+            let rc = unsafe { ffi::torc_rdma_wait_imm_tcp(rdma.ctx, 1, seq, tcp_fd) };
+            if rc == -44 {
+                return err("tp: peer disconnected");
+            }
             if rc != 0 {
                 return err(format!("tp rdma recv_cmd failed: {rc}"));
             }
@@ -774,9 +831,11 @@ impl TpComm {
 
 impl Drop for TpComm {
     fn drop(&mut self) {
+        TP_OPEN.lock().unwrap_or_else(|p| p.into_inner()).retain(|o| o.0 != self.open_id);
         if self.cfg.rank == 0 {
             let _ = self.send_cmd(&TpCmd { op: OP_SHUTDOWN, pos0: 0, flags: 0, tokens: Vec::new() });
         }
+        let _ = self.tcp.shutdown(std::net::Shutdown::Both);
     }
 }
 

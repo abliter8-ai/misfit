@@ -51,6 +51,7 @@ fn stop((reply, all): (Duration, Duration)) -> ! {
             std::thread::sleep(Duration::from_millis(20));
         }
         crate::pipe::close_all();
+        crate::tp::close_all();
         crate::npu::close();
         say("stopped\n");
         let _ = tx.send(());

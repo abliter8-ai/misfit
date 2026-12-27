@@ -16,12 +16,14 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <infiniband/verbs.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
 
 #define TORC_RDMA_MAX_RAILS 4
@@ -582,8 +584,9 @@ int torc_rdma_post_write_imm(TorcRdmaCtx *c, uint32_t slot, uint32_t bytes, uint
 }
 
 /* Tight-spin until peer's RDMA_WRITE_WITH_IMM arrives on all rails in `rail_mask`,
- * and ensure any async TX workers for those rails have finished posting. */
-int torc_rdma_wait_imm(TorcRdmaCtx *c, int rail_mask, uint32_t expected_imm) {
+ * checking the TCP control fd for peer disconnect only during slow backoff so fast
+ * spins have zero syscall overhead, then ensure async TX workers finish posting. */
+int torc_rdma_wait_imm_tcp(TorcRdmaCtx *c, int rail_mask, uint32_t expected_imm, int tcp_fd) {
     if (!c || rail_mask <= 0) return -1;
     int pending = rail_mask;
     uint64_t spins = 0;
@@ -619,6 +622,20 @@ int torc_rdma_wait_imm(TorcRdmaCtx *c, int rail_mask, uint32_t expected_imm) {
             cpu_relax();
             spins++;
             if (spins > 20000000ULL && (spins & 0xFFFFULL) == 0) {
+                if (tcp_fd >= 0) {
+                    struct pollfd pfd;
+                    pfd.fd = tcp_fd;
+                    pfd.events = POLLIN | POLLERR | POLLHUP;
+                    pfd.revents = 0;
+                    if (poll(&pfd, 1, 0) > 0) {
+                        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return -44;
+                        if (pfd.revents & POLLIN) {
+                            char b;
+                            ssize_t r = recv(tcp_fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+                            if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) return -44;
+                        }
+                    }
+                }
                 struct timespec ts = {0, 50000}; /* 50 us backoff if peer is stalled */
                 nanosleep(&ts, NULL);
             }
@@ -643,6 +660,10 @@ int torc_rdma_wait_imm(TorcRdmaCtx *c, int rail_mask, uint32_t expected_imm) {
         }
     }
     return 0;
+}
+
+int torc_rdma_wait_imm(TorcRdmaCtx *c, int rail_mask, uint32_t expected_imm) {
+    return torc_rdma_wait_imm_tcp(c, rail_mask, expected_imm, -1);
 }
 
 void torc_rdma_close(TorcRdmaCtx *c) {
