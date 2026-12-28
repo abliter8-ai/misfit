@@ -349,7 +349,7 @@ function profileFrom(text, key) {
   const head = rows[0] || [];
   const at = head.indexOf('torc_settings');
   const sw = head.indexOf('torc_switches');
-  if (at < 0) throw new Error('This file keeps no settings (a benchmark from before MISFIT 0.1.4, or not a benchmark)');
+  if (at < 0) throw new Error('Choose a saved profile or a benchmark CSV that contains engine settings.');
   const kept = rows.slice(1).filter((r) => r[at]);
   if (!kept.length) throw new Error('No row in this file kept its settings');
   const parsed = kept.map((r) => ({ p: JSON.parse(r[at]), sw: sw >= 0 ? r[sw] || '' : '' }));

@@ -12,9 +12,9 @@ const NOTICES = [
       'free. Close other programs and load it again to hold it in memory.',
   ],
   [
-    /^tune: this machine's settings for this model were measured on an older (?:MISFIT|ToRc)/,
+    /^tune: this machine's settings for this model were measured on an older (?:engine|MISFIT|ToRc)/,
     'tune',
-    () => 'Auto-tuned on an older MISFIT. Those settings are still used, but Auto-tune may find faster ones now.',
+    () => 'Settings came from an older engine. Auto-tune can check them again.',
   ],
   [
     /^npu: not used: cannot load .*ggml/,
@@ -37,11 +37,11 @@ const NOTICES = [
   [/this build has no GPU tier/, 'gpu', () => 'The GPU is not used: this engine was built without the GPU feature.'],
   [/^gpu attention: off/, 'gpu', () => 'The GPU is not used: the CPU reads the prompts.'],
   [
-    /TORC_MMPROJ=.*does not go with this model/,
+    /(?:TORC|MISFIT)_MMPROJ=.*does not go with this model/,
     'vision',
     () => 'No pictures: the vision file does not go with this model.',
   ],
-  [/TORC_MMPROJ=.*could not be read/, 'vision', () => 'No pictures: the vision file could not be read.'],
+  [/(?:TORC|MISFIT)_MMPROJ=.*could not be read/, 'vision', () => 'No pictures: the vision file could not be read.'],
   [
     /the worker's context is (\d+), ours (\d+)/,
     'worker',

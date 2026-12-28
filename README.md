@@ -10,14 +10,14 @@ MISFIT grew from the abliter8 Snapdragon Linux fork of **[Rendeverance/ToRc](htt
 
 ## Choose a model and machine
 
-| Hardware | Model and weights | What has been tested |
-| --- | --- | --- |
-| 3 × Snapdragon X, 32 GB each, Linux | NemoChonk Nano 95B A7B · FITQ2 1.90 bpw | Historical three-stage pipeline. Three 46K prompt runs measured 617.3, 619.2 and 621.4 tokens/s. At 124K the rate was 599.5. The 16K quality suite scored 38/40. |
-| 2 × Snapdragon X, 32 GB each, Linux | Same Nano model · FITQ2 1.90 bpw | Historical two-way tensor parallel run. 279.8 prompt tokens/s at 46K. All 49 batch comparisons matched exactly. |
-| 1 × Snapdragon X, 32 GB, Linux | Qwen4 35B A3B · FITQ2 4.0 bpw | Historical single-machine run. 292.8 prompt tokens/s and 23.56 generated tokens/s. |
-| M1 Max, 64 GB, macOS | LFM2.5 8B A1B · Q4_K_M | CPU compatibility check. Conversion matched the previous build byte for byte. Both command names served the model. |
-| Strix Halo, 128 GB · M1 Max, 64 GB | Nano 95B · FITQ2 1.90 bpw | Preview targets. Same-checkpoint output checks and HIP or Metal measurements are pending. |
-| M4, 16 GB | Gemma 4 12B · compact FITQ2 | Preview target. Dense import, memory fit and generation remain unverified. |
+| Hardware | Model and evidence |
+| --- | --- |
+| 3 × Snapdragon X, 32 GB each | **NemoChonk Nano 95B A7B · FITQ2 1.90 bpw**. Linux pipeline. Three 46K prompt runs measured 617.3, 619.2 and 621.4 tokens/s. At 124K the rate was 599.5. The 16K quality suite scored 38/40. |
+| 2 × Snapdragon X, 32 GB each | **Nano 95B A7B · FITQ2 1.90 bpw**. Linux tensor parallel run. 279.8 prompt tokens/s at 46K. All 49 batch comparisons matched exactly. |
+| 1 × Snapdragon X, 32 GB | **Qwen4 35B A3B · FITQ2 4.0 bpw**. Linux. 292.8 prompt tokens/s and 23.56 generated tokens/s. |
+| M1 Max, 64 GB | **LFM2.5 8B A1B · Q4_K_M**. macOS CPU check. Conversion matched the previous build byte for byte. Both command names served the model. |
+| Strix Halo, 128 GB and M1 Max, 64 GB | **Nano 95B · FITQ2 1.90 bpw**. Preview. Same-checkpoint output checks and HIP or Metal measurements are pending. |
+| M4, 16 GB | **Gemma 4 12B · compact FITQ2**. Preview. Dense import, memory fit and generation remain unverified. |
 
 The Snapdragon figures come from the [pre-rename engine](https://github.com/abliter8-ai/misfit/commit/3ce57ce9a27f2897e975e16877500aad5fe760c8). Prompt processing and reply generation are separate measurements. The three-machine pipeline generated 23.2–29.5 tokens/s with greedy decoding and the stock head. A separate sidecar run reached 27.7–37.2. The two-machine 50.4 tokens/s observation was a short speculative run with reasoning output only. It does not predict sustained answer speed.
 
@@ -54,7 +54,7 @@ Existing `.torc` files, saved profiles, `torc*` commands, `TORC_*` settings and 
 
 - [Build, test and contribute](./CONTRIBUTING.md) · [Runtime switches](./SWITCHES.md) · [File format](./FORMAT.md)
 - [Two machines](./TWO-BOX.md) · [Expert cache](./EXPERT-CACHE.md) · [Vision](./VISION.md)
-- [Original ToRc README](./docs/UPSTREAM_README.md) · [Historical results](./RESULTS.md) · [History](./CHANGELOG.md)
+- [Original ToRc README](https://github.com/Rendeverance/ToRc/blob/2fd4641a9eebc7d220362d248dda99dd83abcc96/README.md) · [Historical results](./RESULTS.md) · [History](./CHANGELOG.md)
 
 ```sh
 cargo test --locked --release --workspace
