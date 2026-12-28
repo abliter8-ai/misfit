@@ -58,6 +58,8 @@ pub enum TpMode {
     /// Multi-stage Pipeline Parallel (`TORC_TP_MODE=pipe`, `world=2` or `world=3`): each rank owns a contiguous layer
     /// slice (tail rank owns `lm_head` + MTP), overlapping micro-batch prefill over USB4 RDMA / async TCP with zero intra-layer syncs.
     Pipe,
+    /// Three independent prefill stages with two-rank tensor parallel decode.
+    HybridPpTp,
 }
 
 /// Rank & topology config parsed from environment switches.
@@ -124,6 +126,7 @@ impl TpConfig {
             Some("moe") | Some("moe_only") | Some("moe-only") | Some("selective") => TpMode::MoeOnly,
             Some("smart") | Some("hybrid") => TpMode::Smart,
             Some("pipe") | Some("pp") | Some("pipeline") => TpMode::Pipe,
+            Some("pp3_tp2") => TpMode::HybridPpTp,
             _ => TpMode::Full,
         };
         let overlap = crate::switches::get("TORC_TP_OVERLAP").is_none_or(|v| v != "0");
@@ -169,6 +172,11 @@ pub const OP_PP_STAGE: u32 = 12;
 pub const OP_PP_MTP_DRAFT: u32 = 13;
 pub const OP_PP_MTP_NOTE: u32 = 14;
 pub const OP_PP_MTP_FILL: u32 = 15;
+pub const OP_HYBRID_PP_STAGE: u32 = 16;
+pub const OP_HYBRID_SYNC_STATE: u32 = 17;
+
+// One serialized stage at most (8-bit KV and 128K context). Bound allocation before reading.
+pub const MAX_HYBRID_BLOB_BYTES: usize = 512 * 1024 * 1024;
 
 /// Control command exchanged between rank 0 and rank 1 before each pass.
 #[derive(Clone, Debug)]
@@ -323,7 +331,7 @@ pub struct TpComm {
 }
 
 #[cfg(target_os = "linux")]
-fn tune_tcp_socket(s: &TcpStream) {
+fn tune_tcp_socket(s: &TcpStream, busy_poll: bool) {
     use std::os::unix::io::AsRawFd;
     const SOL_SOCKET: i32 = 1;
     const SO_KEEPALIVE: i32 = 9;
@@ -345,7 +353,9 @@ fn tune_tcp_socket(s: &TcpStream) {
     // SAFETY: standard POSIX setsockopt calls on live fd.
     unsafe {
         let _ = setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &raw const one, 4);
-        let _ = setsockopt(fd, SOL_SOCKET, SO_BUSY_POLL, &raw const poll_us, 4);
+        if busy_poll {
+            let _ = setsockopt(fd, SOL_SOCKET, SO_BUSY_POLL, &raw const poll_us, 4);
+        }
         let _ = setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &raw const one, 4);
         let _ = setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &raw const keepidle, 4);
         let _ = setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &raw const keepintvl, 4);
@@ -354,7 +364,7 @@ fn tune_tcp_socket(s: &TcpStream) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn tune_tcp_socket(_s: &TcpStream) {}
+fn tune_tcp_socket(_s: &TcpStream, _busy_poll: bool) {}
 
 #[cfg(target_os = "linux")]
 fn rearm_quickack(s: &TcpStream) {
@@ -431,7 +441,10 @@ impl TpComm {
             conn.ok_or_else(|| format::Error(format!("tp rank 1 connect {}: {last_err}", cfg.addr)))?
         };
         let _ = tcp.set_nodelay(true);
-        tune_tcp_socket(&tcp);
+        // The hybrid RDMA bootstrap can cross ath12k. Busy polling that control socket
+        // triggered unbalanced IRQ enables. Keep it only on the wired pipeline hop.
+        let busy_poll = cfg.mode != TpMode::HybridPpTp || cfg.world == 2 || cfg.rank == 2;
+        tune_tcp_socket(&tcp, busy_poll);
 
         // Exchange bootstrap banner & optional RDMA QP handshake
         #[cfg(torc_rdma)]
@@ -449,8 +462,10 @@ impl TpComm {
                         r.max_inline,
                         cfg.rdma_decode_dual
                     )
-                } else {
+                } else if busy_poll {
                     "TCP (SO_BUSY_POLL+QUICKACK)".to_string()
+                } else {
+                    "TCP (QUICKACK)".to_string()
                 }
             }
             #[cfg(not(torc_rdma))]
@@ -474,7 +489,7 @@ impl TpComm {
                 false
             }
         };
-        let (pp_tcp_tx, pp_tcp_tx_join) = if cfg.mode == TpMode::Pipe && cfg.rank == 0 && !has_rdma {
+        let (pp_tcp_tx, pp_tcp_tx_join) = if matches!(cfg.mode, TpMode::Pipe | TpMode::HybridPpTp) && cfg.rank == 0 && !has_rdma {
             let mut w_tcp = tcp
                 .try_clone()
                 .map_err(|e| format::Error(format!("tp async tcp clone: {e}")))?;
@@ -493,7 +508,7 @@ impl TpComm {
         } else {
             (None, None)
         };
-        let pp_next = if cfg.mode == TpMode::Pipe && cfg.rank > 0 && cfg.rank + 1 < cfg.world {
+        let pp_next = if matches!(cfg.mode, TpMode::Pipe | TpMode::HybridPpTp) && cfg.rank > 0 && cfg.rank + 1 < cfg.world {
             if cfg.next_addr.is_empty() {
                 return err(format!(
                     "tp pipe rank {}/{} requires TORC_TP_NEXT_ADDR for downstream rank {}",
@@ -563,6 +578,39 @@ impl TpComm {
                 .write_all(&data)
                 .map_err(|e| format::Error(format!("tp tcp w: {e}")))
         }
+    }
+
+    /// Sends one bounded length-prefixed blob over the pipeline TCP link.
+    /// The async pipeline writer receives one frame; the synchronous path avoids a second full-size copy.
+    pub fn send_blob_tcp(&mut self, data: &[u8]) -> Result<()> {
+        if data.len() > MAX_HYBRID_BLOB_BYTES {
+            return err(format!("tp blob too large: {} > {} bytes", data.len(), MAX_HYBRID_BLOB_BYTES));
+        }
+        let len = (data.len() as u64).to_le_bytes();
+        if self.pp_tcp_tx.is_some() {
+            let mut framed = Vec::with_capacity(8 + data.len());
+            framed.extend_from_slice(&len);
+            framed.extend_from_slice(data);
+            self.tcp_write_vec(framed)
+        } else {
+            self.tcp.write_all(&len).map_err(|e| format::Error(format!("tp blob len w: {e}")))?;
+            self.tcp.write_all(data).map_err(|e| format::Error(format!("tp blob w: {e}")))
+        }
+    }
+
+    /// Receives one bounded length-prefixed blob and rejects malformed or excessive receipts before allocation.
+    pub fn recv_blob_tcp(&mut self) -> Result<Vec<u8>> {
+        let mut len_b = [0u8; 8];
+        self.tcp.read_exact(&mut len_b).map_err(|e| format::Error(format!("tp blob len r: {e}")))?;
+        let n64 = u64::from_le_bytes(len_b);
+        let n = usize::try_from(n64).map_err(|_| format::Error("tp blob length does not fit usize".into()))?;
+        if n > MAX_HYBRID_BLOB_BYTES {
+            return err(format!("tp blob too large: {n} > {} bytes", MAX_HYBRID_BLOB_BYTES));
+        }
+        let mut out = vec![0u8; n];
+        self.tcp.read_exact(&mut out).map_err(|e| format::Error(format!("tp blob r: {e}")))?;
+        rearm_quickack(&self.tcp);
+        Ok(out)
     }
 
     #[cfg(all(torc_rdma, unix))]
@@ -2168,6 +2216,46 @@ mod tests {
         assert_eq!(v1, vec![11.0, 22.0, 33.0, 44.0]);
         assert_eq!(t0, vec![(99, 5.25)]);
         assert_eq!(t1, vec![(99, 5.25)]);
+    }
+
+    #[test]
+    fn tcp_loopback_hybrid_blob_is_bounded_and_roundtrips() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        let addr_c = addr.clone();
+        let cfg = |rank: usize, addr: String| TpConfig {
+            rank,
+            world: 2,
+            addr,
+            next_addr: String::new(),
+            wire: WireDtype::F32,
+            wire_prefill: WireDtype::Q8,
+            wire_q8_min: 32768,
+            mode: TpMode::HybridPpTp,
+            overlap: true,
+            rdma_mode: "0".into(),
+            rdma_dev: String::new(),
+            rdma_ip: String::new(),
+            rdma_chunk: 262144,
+            rdma_rails: 1,
+            rdma_decode_dual: true,
+        };
+        let h0 = std::thread::spawn(move || {
+            let mut tp = TpComm::connect(cfg(0, addr)).unwrap();
+            tp.send_blob_tcp(b"hybrid-state").unwrap();
+            let got = tp.recv_blob_tcp().unwrap();
+            assert_eq!(got, b"next-state");
+            tp.tcp.write_all(&((MAX_HYBRID_BLOB_BYTES as u64) + 1).to_le_bytes()).unwrap();
+        });
+        let h1 = std::thread::spawn(move || {
+            let mut tp = TpComm::connect(cfg(1, addr_c)).unwrap();
+            assert_eq!(tp.recv_blob_tcp().unwrap(), b"hybrid-state");
+            tp.send_blob_tcp(b"next-state").unwrap();
+            assert!(tp.recv_blob_tcp().is_err());
+        });
+        h0.join().unwrap();
+        h1.join().unwrap();
     }
 
     #[test]

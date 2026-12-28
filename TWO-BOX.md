@@ -143,3 +143,35 @@ Unlike the layer pipeline (`MISFIT_PIPE`), `NemoChonk-Nano` supports 2-box Tenso
 - **Prefill Wire Compression (`MISFIT_TP_WIRE_PREFILL=q8`):** Keeps decode activations in `bf16` (`MISFIT_TP_WIRE=bf16`) while compressing prefill `all_reduce` payloads `>= 32,768` floats to `Q8` (`36 B / 32 floats`, cutting 20K prefill wire traffic `4,121.5 -> 2,318.9 MB` and `+16.5%–18.3%` prefill speed with greedy parity preserved).
 - **Linux Hexagon NPU & Memory Settings (Snapdragon X Purwa 32 GB, `128K` ctx):** Leave `GGML_HEXAGON_MBUF` unset for the Linux default of `256,256`. The earlier `64,64` setting can fail during the 1024-token warmup. The historical two-machine run used `MISFIT_NPU_MAX_MB=1750` (falls back to `1380` if needed), `MISFIT_NPU_BUF_MB=128`, `MISFIT_FITQ2_EXP_MAX_MB=15360`, `MISFIT_FITQ2_EXP_PREWARM_MB=15360` (`8,706` top routed experts in `Q4_K+KLAY`), `MISFIT_KLAY_LARGE=1`, `MISFIT_PIN=1`, `MISFIT_KV=8`, `MISFIT_BLOCK=1024`, and pin USB4 controller IRQs off CPU 0 (e.g. `echo 80 > /proc/irq/$irq/smp_affinity`). Leaves `~4.1–5.4 GiB` free per box at full `131,072` context (`VmSwap=0`).
 - **Persistent NVMe Prefix Marks (`MISFIT_NEMO_DISK_MARKS=1`):** Both ranks save and restore matched prefixes (`GDP conv+SSM` + `MQA KV/idx` + `MTP draft MQA` + `last_hidden`) atomically to NVMe (`MISFIT_MARK_DIR`, mode `0700`/`0600`), separating immutable pinned system/tool profiles (`pinned/`, `MISFIT_PROFILE_MARKS=64`, `MISFIT_PROFILE_MAX_MB=6144`) from rotating session marks (`MISFIT_MARKS=16`). Restores `126.6 MiB/rank` in `~0.48 s` (`~0.72 s` cold disk) with synchronized TP rollback on any corruption or missing peer checkpoint (`OP_DISK_MARK_SAVE` / `OP_DISK_MARK_LOAD`).
+
+## Three-stage prefill and two-host decode
+
+This experimental mode targets the 40-layer NemoChonk Nano FITQ2 model on three Linux ARM64 hosts.
+Use the same build and weights on all three. Select 8-bit KV, a context of at most 131,072 tokens,
+and a separate mark directory for each layout. Start with the same settings on each rank.
+
+```sh
+export MISFIT_TP_WORLD=3 MISFIT_TP_MODE=pp3_tp2 MISFIT_PIPE_SPLIT=14,27
+export MISFIT_BLOCK=1024 MISFIT_MTP=4 MISFIT_MTP_TAIL=2048
+```
+
+Set `MISFIT_TP_RANK` to 0 for the server and 1 and 2 for the two `misfit-run serve-tp` workers.
+Ranks 0 and 1 use the same `MISFIT_TP_ADDR` with two USB4 RDMA rails. Set rank 1's
+`MISFIT_TP_NEXT_ADDR` and rank 2's `MISFIT_TP_ADDR` to the same wired TCP endpoint on rank 1.
+Set `MISFIT_TP_RDMA=0` on rank 2. Start both workers and the server. Check the connections and
+NPU warm-up on each host before sending a request.
+
+For a cold prompt the stages process layers 0–13, 14–26 and 27–39. Rank 2 sends its recurrent
+state, attention cache, index and final hidden rows to rank 1. The first two ranks exchange
+complementary state, check the token position and process the final two prompt tokens.
+Rank 0 runs the model's embedded MTP head. Rank 2 sits idle during generation.
+The first two ranks share the output projection and selected mixers. Routed experts in layers
+0–26 stay on their original host. Both ranks hold half-width experts for layers 27–39.
+This avoids loading a second set of expert weights at the switch.
+
+The server uses the two-host path directly for short prompts, prefix hits, new pinned system
+profiles, and draft settings that require more hidden rows than one maximum block can hold.
+An MTP tail of zero requests full history and also uses that path. For a cold test, look for
+`nemochonk three-stage:` with the prefix length, tail length and handoff time. Include pipeline
+drain and checkpoint time when comparing time to first token. Test visible answers and memory
+headroom before selecting this mode. The split can change floating-point results and draft acceptance.

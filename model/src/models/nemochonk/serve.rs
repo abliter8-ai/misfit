@@ -319,11 +319,45 @@ impl Serve for Engine {
         } else {
             0
         };
-        let mut skipped_mtp_kv = false;
+        // A trunk-only session mark carries no draft rows. Ignore the empty prefix
+        // in the draft cache when the prompt resumes just before its last token.
+        let mut skipped_mtp_kv = self.m.is_hybrid_pp_tp() && mtp_on && keep > 0 && prev_h.is_none();
         let mut restarted_mtp_kv = false;
         let mut p0 = keep;
+        // A cold prompt goes through three independent stages. Return the final hidden rows
+        // with the recurrent and attention states, so the two peers never rerun the MTP tail.
+        let pp_end = ids.len().saturating_sub(2);
+        let draft_rows = if mtp_on { mtp_tail.saturating_sub(1).min(pp_end) } else { 0 };
+        let hybrid = self.m.is_hybrid_pp_tp()
+            && p0 == 0
+            && !df_on
+            && pp_end >= self.block
+            && (!mtp_on || (draft_rows > 0 && draft_rows <= super::nemochonk::BLOCK_MAX))
+            && !will_save_pinned;
+        if hybrid {
+            self.m.prefill_hybrid_pp3(&ids[..pp_end], self.block, draft_rows)?;
+            if mtp_on {
+                let first = pp_end - draft_rows;
+                self.m.mtp_note_tokens(&ids[..pp_end])?;
+                self.m.mtp_set_kv_start(first);
+                let hidden = std::mem::take(&mut self.m.last_hidden);
+                let dm = self.m.h.d_model;
+                for (i, ts) in ids[first + 1..pp_end].chunks(self.block).enumerate() {
+                    let off = i * self.block;
+                    self.m.mtp_prefill_kv(ts, &hidden[off * dm..(off + ts.len()) * dm], (first + off) as u32)?;
+                }
+                prev_h = Some(hidden[hidden.len() - dm..].to_vec());
+                skipped_mtp_kv = first > 0;
+                restarted_mtp_kv = true;
+            }
+            p0 = pp_end;
+        }
         while p0 < ids.len() && !recovered {
             let mut p1 = (p0 + self.block).min(ids.len());
+            if hybrid && p0 == pp_end && ids.len() > 2048 {
+                // Reach the normal penultimate checkpoint, then compute the first logits on TP2.
+                p1 = p0 + 1;
+            }
             let mut hit_sys_boundary = false;
             if !df_on && self.disk_marks_on && self.pipe.is_none()
                 && let Some(sl) = sys_len

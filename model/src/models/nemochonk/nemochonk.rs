@@ -22,6 +22,9 @@ use format::{BlockKind, Result, err};
 use kernels::{Q8, QK, ops as kops};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[path = "three_stage.rs"]
+mod three_stage;
+
 /// Maximum tokens per forward block.
 pub const BLOCK_MAX: usize = 4096;
 
@@ -1706,6 +1709,7 @@ impl MqaState {
     }
 }
 
+#[derive(Clone)]
 enum MixerWeights {
     Gdp {
         conv1d: Vec<f32>, // `[channels, 4]` transposed for fast inner loop `[c * 4 + tap]`
@@ -1774,6 +1778,17 @@ struct MtpLayer {
     noted: Vec<u32>,
     noted_q4: Vec<u8>,
     is_noted: Vec<bool>,
+}
+
+impl MtpLayer {
+    fn reset_context(&mut self) {
+        self.mqa.reset();
+        // The fixed draft rows also own bits in is_noted. Only the appended rows expire.
+        for id in self.noted.drain(..) {
+            self.is_noted[id as usize] = false;
+        }
+        self.noted_q4.clear();
+    }
 }
 
 #[inline(never)]
@@ -3862,6 +3877,9 @@ pub struct Nemo {
     pp_mtp_skipped: bool,
     pp_mtp_restarted: bool,
     pp_h_last: Vec<f32>,
+    /// Layers preceding the last pipeline stage keep their experts on their stage owner.
+    hybrid_split: usize,
+    phase: Option<three_stage::Layouts>,
 }
 
 fn read3(w: &Weights, name: &str) -> Result<[f32; 3]> {
@@ -3896,7 +3914,17 @@ impl Nemo {
         };
         let h = NemoHp::from_meta(&w.file.metadata)?;
         let pipe_tp = tp_cfg.as_ref().is_some_and(|c| c.mode == crate::tp::TpMode::Pipe);
-        let (stage_l0, stage_l1) = if pipe_tp {
+        let three_stage = tp_cfg.as_ref().is_some_and(|c| c.mode == crate::tp::TpMode::HybridPpTp);
+        if three_stage
+            && (!cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                || tp_cfg.as_ref().unwrap().world != 3
+                || h.n_layer != 40
+                || n_ctx > 131072)
+        {
+            return err("pp3_tp2 requires three Linux ARM64 ranks, a 40-layer trunk and up to 131072 tokens");
+        }
+        let mut hybrid_split = 0usize;
+        let (stage_l0, stage_l1) = if pipe_tp || three_stage {
             let cfg = tp_cfg.as_ref().unwrap();
             let raw_split = crate::switches::get("TORC_PIPE_SPLIT").unwrap_or_default();
             if cfg.world == 3 {
@@ -3917,6 +3945,9 @@ impl Nemo {
                         h.n_layer
                     ));
                 }
+                if three_stage {
+                    hybrid_split = s2;
+                }
                 match cfg.rank {
                     0 => (0, s1),
                     1 => (s1, s2),
@@ -3933,9 +3964,13 @@ impl Nemo {
         } else {
             (0, h.n_layer)
         };
+        let is_hybrid_r2 = three_stage && tp_cfg.as_ref().is_some_and(|c| c.rank == 2);
         let hc_head_read = read3(&w, "hc_head_read.weight")?;
         let output_norm = w.need("output_norm.weight")?.f32s()?;
         let kvf = crate::attn::kv_switch()?.unwrap_or(KvFmt::I8);
+        if three_stage && !matches!(kvf, KvFmt::I8) {
+            return err("pp3_tp2 needs the 8-bit KV layout on all ranks");
+        }
         let ch = h.conv_channels();
 
         let mut layers = Vec::with_capacity(h.n_layer);
@@ -3945,7 +3980,7 @@ impl Nemo {
 
         for l in 0..h.n_layer {
             let lu = l as u32;
-            let owned_layer = l >= stage_l0 && l < stage_l1;
+            let owned_layer = if pipe_tp || is_hybrid_r2 { l >= stage_l0 && l < stage_l1 } else { true };
             let f = |s: &str| -> Result<Vec<f32>> { w.layer(lu, s)?.f32s() };
             let attn_norm = f("attn_norm.weight")?;
             let hc_attn_read = read3(&w, &format!("blk.{l}.hc_attn_read.weight"))?;
@@ -4031,7 +4066,7 @@ impl Nemo {
         let has_mtp_head = h.n_nextn == 1 && w.tensor(&format!("blk.{}.nextn.eh_proj.weight", h.n_layer)).is_some();
         let mtp_owner_rank = if pipe_tp { tp_cfg.as_ref().unwrap().world - 1 } else { 0usize };
         let is_mtp_owner = tp_cfg.as_ref().is_none_or(|c| c.rank == mtp_owner_rank);
-        let mtp = if has_mtp_head && (!pipe_tp || is_mtp_owner) {
+        let mtp = if has_mtp_head && (!pipe_tp || is_mtp_owner) && !is_hybrid_r2 {
             let lu = h.n_layer as u32;
             let f = |s: &str| -> Result<Vec<f32>> { w.layer(lu, s)?.f32s() };
             let g = w
@@ -4163,18 +4198,22 @@ impl Nemo {
             None
         };
 
+        let full_mixers = (three_stage && !is_hybrid_r2)
+            .then(|| layers[stage_l0..stage_l1].iter().map(|l| l.mixer.clone()).collect::<Vec<_>>());
         let (tp, fattn, mtp_experts, dense_cache) = if let Some(cfg) = tp_cfg {
             let t_tp = std::time::Instant::now();
             let rank = cfg.rank;
             let world = cfg.world;
-            if !((world == 2 && rank < 2) || (pipe_tp && world == 3 && rank < 3)) {
+            if !((world == 2 && rank < 2) || ((pipe_tp || three_stage) && world == 3 && rank < 3)) {
                 return err(format!("nemochonk tp: unsupported rank={rank} world={world} mode={:?}", cfg.mode));
             }
             let full_tp = cfg.mode == crate::tp::TpMode::Full;
-            let smart_tp = cfg.mode == crate::tp::TpMode::Smart;
+            let smart_tp = cfg.mode == crate::tp::TpMode::Smart || (three_stage && rank < 2);
+            let exp_full_width = pipe_tp || is_hybrid_r2;
+            let (exp_l0, exp_l1) = if exp_full_width { (stage_l0, stage_l1) } else { (0, h.n_layer) };
             let comm = crate::tp::TpComm::connect(cfg)?;
 
-            // 1. Load RAM-resident routed experts: half-width across all 28 MoE layers (TP) or full-width for owned stage (Pipe).
+            // The hybrid keeps full experts on their stage owner and splits only the tail experts.
             let remote_exp = match crate::switches::get("TORC_EXPERT_ADDR").filter(|s| !s.is_empty()) {
                 Some(ref addr) => Some(RemoteExpertReader::connect(addr, 4)?),
                 None => None,
@@ -4183,11 +4222,16 @@ impl Nemo {
                 .map_err(|e| format::Error(format!("nemochonk tp open {path}: {e}")))?;
             let mut experts: Vec<Vec<ExpSlot>> = (0..h.n_layer).map(|_| Vec::new()).collect();
             let mut total_exp_bytes: usize = 0;
-            for l in stage_l0..stage_l1 {
+            for l in exp_l0..exp_l1 {
                 let FfnWeights::Moe { group, .. } = layers[l].ffn else { continue };
+                let local = three_stage && l < hybrid_split;
+                if local && !(stage_l0..stage_l1).contains(&l) {
+                    continue;
+                }
+                let exp_full_width = exp_full_width || local;
                 let ff_full = h.ff_exp_len[l];
-                let ff_local = if pipe_tp { ff_full } else { ff_full / 2 };
-                let r0 = if pipe_tp { 0 } else { rank * ff_local };
+                let ff_local = if exp_full_width { ff_full } else { ff_full / 2 };
+                let r0 = if exp_full_width { 0 } else { rank * ff_local };
                 let r1 = r0 + ff_local;
                 let le = w.layer_experts(group);
                 let ne = le.n_expert as usize;
@@ -4225,7 +4269,7 @@ impl Nemo {
                         let dn_raw = shape.down.of(&pack);
                         let up_ty = shape.up.ty;
                         let dn_ty = shape.down.ty;
-                        let (up_data, dn_data) = if pipe_tp {
+                        let (up_data, dn_data) = if exp_full_width {
                             (up_raw.to_vec(), dn_raw.to_vec())
                         } else if up_ty == kernels::TY_FITQ2 && dn_ty == kernels::TY_FITQ2 {
                             let u = kernels::fitq2::slice_fitq2_rows(up_raw, r0, r1, None)
@@ -4383,6 +4427,8 @@ impl Nemo {
                 } else {
                     None
                 }
+            } else if is_hybrid_r2 {
+                None
             } else {
                 let nv_half = head.shape().1 / 2;
                 Some(slice_fitq2_owned(&head, rank * nv_half, (rank + 1) * nv_half, None)?)
@@ -4461,10 +4507,11 @@ impl Nemo {
                     Some(om)
                 };
                 let adaptive_mqa = smart_tp && tp_adaptive_mqa();
-                for l in stage_l0..stage_l1 {
+                for l in exp_l0..exp_l1 {
                     let lu = l as u32;
                     let dc = &mut dense_cache[l];
-                    let sharded_mixer = tp_layers[l].attn_q.is_some();
+                    let sharded_mixer =
+                        tp_layers[l].attn_q.is_some() && !(three_stage && (stage_l0..stage_l1).contains(&l));
                     let want_dc_mqa = !h.is_recr(l) && (!sharded_mixer || adaptive_mqa);
                     if !sharded_mixer || want_dc_mqa {
                         if !h.is_recr(l)
@@ -4630,11 +4677,12 @@ impl Nemo {
                 None
             };
             let tp_state = TpState { comm, stage_l0, stage_l1, experts, layers: tp_layers, head_half, head_2s };
-            // Upload this rank's dense matrices (sharded + replicated from dense_cache/file) onto Hexagon NPU!
+            // Upload this rank's dense matrices (sharded + replicated from dense_cache/file, or unsharded stage in HybridPpTp) onto Hexagon NPU!
             {
                 let mut npu_mats: Vec<Mat<'_>> = Vec::new();
+                let local = TpLayerWeights::default();
                 for l in stage_l0..stage_l1 {
-                    let tl = &tp_state.layers[l];
+                    let tl = if three_stage { &local } else { &tp_state.layers[l] };
                     let dc = &dense_cache[l];
                     let lu = l as u32;
                     for (sh, cached, name) in [
@@ -4755,7 +4803,7 @@ impl Nemo {
                             by_layer_raw[l].push((cnt, ei));
                         }
                     }
-                    let exp_w = if pipe_tp {
+                    let exp_w = if pipe_tp || three_stage {
                         h.ff_exp_len.iter().copied().max().unwrap_or(4096)
                     } else {
                         h.ff_exp_len.iter().copied().max().unwrap_or(4096) / 2
@@ -4831,7 +4879,7 @@ impl Nemo {
                 {
                     ggml_klay.push((dq4.as_slice(), mtp_l.fitq2_draft_v, h.d_model, 12));
                 }
-                for l in stage_l0..stage_l1 {
+                for l in exp_l0..exp_l1 {
                     let lu = l as u32;
                     for name in [
                         "attn_q.weight",
@@ -5065,11 +5113,12 @@ impl Nemo {
                             }
                         }
                         let is_ordinal = max_l < moe_layers.len();
+                        let (pw_l0, pw_l1) = if pipe_tp || three_stage { (stage_l0, stage_l1) } else { (0, h.n_layer) };
                         let mut picks: Vec<(u64, usize, usize)> = raw
                             .into_iter()
                             .filter_map(|(li, ei, cnt)| {
                                 let l = if is_ordinal { *moe_layers.get(li)? } else { li };
-                                if l >= stage_l0 && l < stage_l1 && l < tps.experts.len() && ei < tps.experts[l].len() {
+                                if l >= pw_l0 && l < pw_l1 && l < tps.experts.len() && ei < tps.experts[l].len() {
                                     Some((cnt, l, ei))
                                 } else {
                                     None
@@ -5077,7 +5126,7 @@ impl Nemo {
                             })
                             .collect();
                         picks.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-                        let est_gross = if pipe_tp { 3_700_000usize } else { 1_850_000usize };
+                        let est_gross = if pipe_tp || three_stage { 3_700_000usize } else { 1_850_000usize };
                         let max_cnt = budget / est_gross;
                         if picks.len() > max_cnt {
                             picks.truncate(max_cnt);
@@ -5179,6 +5228,7 @@ impl Nemo {
             }
         }
 
+        let phase = full_mixers.map(|mixers| three_stage::Layouts::new(h.n_layer, mixers));
         let fattn_full = Fattn::new(h.n_head, 1, h.head_dim, Some(1.0 / (h.head_dim as f32).sqrt()), 0);
         Ok(Nemo {
             h,
@@ -5197,7 +5247,7 @@ impl Nemo {
             tp,
             dense_cache,
             mtp_experts,
-            exp_cache,
+            exp_cache: if three_stage && !is_hybrid_r2 { None } else { exp_cache },
             exp_promoted_net_bytes,
             exp_promoted_count,
             verify_armed: false,
@@ -5211,6 +5261,8 @@ impl Nemo {
             pp_mtp_skipped: false,
             pp_mtp_restarted: false,
             pp_h_last: Vec::new(),
+            hybrid_split,
+            phase,
         })
     }
 
@@ -5221,6 +5273,20 @@ impl Nemo {
     #[inline]
     pub fn is_pp(&self) -> bool {
         self.tp.as_ref().is_some_and(|t| t.comm.cfg.mode == crate::tp::TpMode::Pipe)
+    }
+
+    #[inline]
+    pub fn is_hybrid_pp_tp(&self) -> bool {
+        self.tp.as_ref().is_some_and(|t| t.comm.cfg.mode == crate::tp::TpMode::HybridPpTp)
+    }
+
+    #[inline]
+    fn single_owner(&self, l: usize) -> bool {
+        l < self.hybrid_split && self.is_hybrid_pp_tp() && self.tp_rank() < 2
+    }
+
+    fn is_pp_exec(&self) -> bool {
+        self.is_pp() || (self.is_hybrid_pp_tp() && self.tp_rank() == 2)
     }
 
     #[inline]
@@ -5362,10 +5428,7 @@ impl Nemo {
             m.reset();
         }
         if let Some(mtp) = self.mtp.as_mut() {
-            mtp.mqa.reset();
-            mtp.noted.clear();
-            mtp.noted_q4.clear();
-            mtp.is_noted.fill(false);
+            mtp.reset_context();
         }
         self.pp_prev_h = None;
         self.pp_mtp_skipped = false;
@@ -5449,10 +5512,7 @@ impl Nemo {
             }
         }
         if let Some(mtp) = self.mtp.as_mut() {
-            mtp.mqa.reset();
-            mtp.noted.clear();
-            mtp.noted_q4.clear();
-            mtp.is_noted.fill(false);
+            mtp.reset_context();
             if let Some(ref pm) = parsed.mtp_slice
                 && let Err(e) = restore_mqa_slice(&mut mtp.mqa, hd, npos - 1, pm)
             {
@@ -5477,7 +5537,7 @@ impl Nemo {
             _ => "rx",
         };
         let payload = self.state_bytes(npos, include_mtp);
-        let (sl0, sl1) = self.stage_range();
+        let (sl0, sl1) = if self.is_pp() { self.stage_range() } else { (0, self.h.n_layer) };
         let (l0, l1) = (sl0 as u32, sl1 as u32);
         let res = if pinned {
             crate::markfile::save_pinned(key, who, ident, l0, l1, npos as u32, &payload)
@@ -5497,7 +5557,7 @@ impl Nemo {
             2 => "r2",
             _ => "rx",
         };
-        let (sl0, sl1) = self.stage_range();
+        let (sl0, sl1) = if self.is_pp() { self.stage_range() } else { (0, self.h.n_layer) };
         let (l0, l1) = (sl0 as u32, sl1 as u32);
         let (payload, _) = if pinned {
             crate::markfile::load_pinned(key, who, ident, l0, Some(l1), npos as u32)?
@@ -5880,10 +5940,18 @@ impl Nemo {
             return err("serve_tp_worker requires TORC_TP_WORLD>=2 and TORC_TP_RANK>=1");
         }
         let is_mid = self.is_pp_mid();
+        let is_hybrid_r1 = self.is_hybrid_pp_tp() && self.tp_rank() == 1;
+        let is_hybrid_r2 = self.is_hybrid_pp_tp() && self.tp_rank() == 2;
         let (sl0_init, sl1_init) = self.stage_range();
         eprintln!(
             "torc-run: NemoChonk {} rank {}/{} worker ready (layers {sl0_init}..{sl1_init})",
-            if self.is_pp() { "PP" } else { "TP" },
+            if self.is_hybrid_pp_tp() {
+                "HYBRID-PP3-TP2"
+            } else if self.is_pp() {
+                "PP"
+            } else {
+                "TP"
+            },
             self.tp_rank(),
             self.tp_world()
         );
@@ -5922,7 +5990,7 @@ impl Nemo {
                     }
                 }
                 crate::tp::OP_RESET => {
-                    if is_mid {
+                    if is_mid || is_hybrid_r1 {
                         self.tp.as_mut().unwrap().comm.pp_next_mut().unwrap().send_cmd(&cmd)?;
                     }
                     self.reset_local();
@@ -6014,6 +6082,9 @@ impl Nemo {
                     let argmax_only = (cmd.flags & 4) != 0;
                     let mtp_fill = (cmd.flags & 16) != 0;
                     let mtp_note_only = (cmd.flags & 32) != 0;
+                    if is_hybrid_r2 {
+                        self.pp_mtp_flags = cmd.flags;
+                    }
                     if (cmd.flags & 8) != 0 {
                         self.verify_begin_local();
                     } else {
@@ -6024,7 +6095,7 @@ impl Nemo {
                     self.tp.as_mut().unwrap().comm.pp_recv_stage_carry(&cmd.tokens[..6], &mut streams)?;
                     let (sl0, sl1) = self.stage_range();
                     let n_rows = if all_logits { n } else { 1 };
-                    if is_mid {
+                    if is_mid || self.is_pp_mid() {
                         let carry_out = self
                             .forward_range(toks, cmd.pos0, Some(Carry { streams }), sl0, sl1, None)?
                             .ok_or_else(|| format::Error("nemochonk pp: mid stage produced no carry".into()))?;
@@ -6293,8 +6364,19 @@ impl Nemo {
                     self.ensure_slots(s + 1, slot_ctx);
                     self.swap_slot_local(s);
                 }
+                crate::tp::OP_HYBRID_PP_STAGE if is_hybrid_r1 && !self.is_pp() => {
+                    self.begin_three_stage()?;
+                }
+                crate::tp::OP_HYBRID_SYNC_STATE if is_hybrid_r2 => {
+                    self.send_tail_state(cmd.pos0 as usize, cmd.flags as usize)?;
+                    self.reset_local();
+                }
+                crate::tp::OP_HYBRID_SYNC_STATE if is_hybrid_r1 && self.is_pp() => {
+                    self.tp.as_mut().unwrap().comm.pp_next_mut().unwrap().send_cmd(&cmd)?;
+                    self.finish_three_stage(cmd.pos0 as usize, cmd.flags as usize)?;
+                }
                 crate::tp::OP_SHUTDOWN => {
-                    if is_mid {
+                    if is_mid || is_hybrid_r1 {
                         let _ = self.tp.as_mut().unwrap().comm.pp_next_mut().unwrap().send_cmd(&cmd);
                     }
                     break;
@@ -6972,7 +7054,11 @@ impl Nemo {
                 self.cap_layer_tap(l as u32, &streams, &cur, n);
             }
             prof_add(0, t_hc);
-            if (tp_ov && has_moe && self.tp_mixer_sharded_for_n(l, n)) || (self.is_pp() && has_moe && n >= nemo_npu_min_n()) {
+            if (tp_ov
+                && has_moe
+                && (self.tp_mixer_sharded_for_n(l, n) || (self.is_hybrid_pp_tp() && n >= nemo_npu_min_n())))
+                || (self.is_pp_exec() && has_moe && n >= nemo_npu_min_n())
+            {
                 if n >= nemo_npu_min_n() {
                     self.run_sharded_moe_layer_prefill(l, &mut cur, &shortcut, &mut streams, &mut upd, pos0, n)?;
                 } else {
@@ -7218,7 +7304,11 @@ impl Nemo {
             }
             prof_add(0, t_hc);
 
-            if (tp_ov && has_moe && self.tp_mixer_sharded_for_n(l, n)) || (self.is_pp() && has_moe && n >= nemo_npu_min_n()) {
+            if (tp_ov
+                && has_moe
+                && (self.tp_mixer_sharded_for_n(l, n) || (self.is_hybrid_pp_tp() && n >= nemo_npu_min_n())))
+                || (self.is_pp_exec() && has_moe && n >= nemo_npu_min_n())
+            {
                 if n >= nemo_npu_min_n() {
                     self.run_sharded_moe_layer_prefill(l, &mut cur, &shortcut, &mut streams, &mut upd, pos0, n)?;
                 } else {
@@ -7344,7 +7434,13 @@ impl Nemo {
         hc_read(&streams, &self.hc_head_read, &self.output_norm, self.h.rms_eps, dm, n, &mut cur);
         self.cap_tap(self.h.n_layer as u32, &cur, n);
         // Keep last hidden state(s) for native sm125 MTP head or PP=3 LmHead2S
-        if self.mtp.is_some() || self.tp.as_ref().is_some_and(|t| t.head_2s.is_some()) {
+        if self.is_hybrid_pp_tp() && self.tp_rank() == 2 {
+            let rows = (self.pp_mtp_flags >> 8) as usize;
+            if rows > n || self.pp_h_last.len() + rows * dm > BLOCK_MAX * dm {
+                return err("pp3_tp2: bad hidden-state range");
+            }
+            self.pp_h_last.extend_from_slice(&cur[(n - rows) * dm..n * dm]);
+        } else if self.mtp.is_some() || self.tp.as_ref().is_some_and(|t| t.head_2s.is_some()) {
             self.last_hidden.resize(n * dm, 0.0);
             self.last_hidden.copy_from_slice(&cur);
         }
@@ -7540,8 +7636,12 @@ impl Nemo {
             act
         };
 
+        if self.single_owner(l) && self.tp.as_ref().unwrap().experts[l].is_empty() {
+            active.clear();
+        }
         let d_ff_exp_full = self.h.ff_exp_len[l];
-        let is_pp = self.is_pp();
+        let is_pp = self.is_pp_exec();
+        let need_mix_ar = !is_pp && self.tp_mixer_sharded_for_n(l, n);
         // Hide NPU `attn_output` behind ~12–16% of routed experts, hide `pending_mix` RDMA (TP only) behind ~16%,
         // then run `hc_write_and_read` and overlap fused NPU `shexp + hot experts` behind the remaining ~67–87% of CPU routed experts!
         let mut hc2_done = false;
@@ -7552,7 +7652,7 @@ impl Nemo {
         let mut latent_out = if out_pending && active.len() >= 16 && nemo_shexp_overlap() && crate::npu::usable() {
             let prep = self.prepare_moe_experts(lu, &latent_in, &mut active, n);
             let hot_min_m = nemo_npu_hot_min_m();
-            let want_hot = nemo_npu_hot_mb() > 0 && nemo_shexp_fuse();
+            let want_hot = nemo_npu_hot_mb() > 0 && nemo_shexp_fuse() && (is_pp || !self.is_hybrid_pp_tp());
             let k_hot_fixed = nemo_npu_hot_k();
             let m_hot_fixed = nemo_npu_hot_m();
             let use_fixed_hot = n >= 512;
@@ -7600,9 +7700,9 @@ impl Nemo {
             let cpu_tok_sum: u64 = cpu_active.iter().map(|(_, v)| v.len() as u64).sum();
             MOE_TOTAL_TOKS.fetch_add(hot_tok_sum + cpu_tok_sum, Ordering::Relaxed);
             let mut part_a = Vec::with_capacity(cpu_active.len().div_ceil(6));
-            let mut part_b1 = Vec::with_capacity(if is_pp { 0 } else { cpu_active.len().div_ceil(6) });
+            let mut part_b1 = Vec::with_capacity(if !need_mix_ar { 0 } else { cpu_active.len().div_ceil(6) });
             let mut part_b2 = Vec::with_capacity(cpu_active.len());
-            if is_pp {
+            if !need_mix_ar {
                 for (i, item) in cpu_active.into_iter().enumerate() {
                     if i % 8 == 0 {
                         part_a.push(item);
@@ -7622,7 +7722,7 @@ impl Nemo {
             let mut lo = vec![0.0f32; n * lat];
             self.run_moe_experts_slice(lu, group, &latent_in, &part_a, n, &prep, &mut lo);
             self.finish_deferred_attn_output(l, is_recr, n, upd)?;
-            if !is_pp {
+            if need_mix_ar {
                 let t_ar = std::time::Instant::now();
                 let pending_mix = self.tp.as_mut().unwrap().comm.all_reduce_start(upd)?;
                 prof_add(if is_recr { 1 } else { 3 }, t_ar);
@@ -7778,7 +7878,7 @@ impl Nemo {
             let mut lo = vec![0.0f32; n * lat];
             self.run_moe_experts_slice(lu, group, &latent_in, &part_a, n, &prep, &mut lo);
             self.finish_deferred_attn_output(l, is_recr, n, upd)?;
-            let pending_mix = if !is_pp {
+            let pending_mix = if need_mix_ar {
                 let t_ar = std::time::Instant::now();
                 let p = self.tp.as_mut().unwrap().comm.all_reduce_start(upd)?;
                 prof_add(if is_recr { 1 } else { 3 }, t_ar);
@@ -7799,7 +7899,7 @@ impl Nemo {
             if out_pending {
                 self.finish_deferred_attn_output(l, is_recr, n, upd)?;
             }
-            let pending_mix = if !is_pp {
+            let pending_mix = if need_mix_ar {
                 let t_ar = std::time::Instant::now();
                 let p = self.tp.as_mut().unwrap().comm.all_reduce_start(upd)?;
                 prof_add(if is_recr { 1 } else { 3 }, t_ar);
@@ -8706,7 +8806,7 @@ impl Nemo {
                 }
             } else {
                 // Lightning Indexer: select top_k causal positions per token
-                let tp_rank_opt = (allow_idx_shard && !self.is_pp() && n >= 64 && nemo_idx_shard())
+                let tp_rank_opt = (allow_idx_shard && !self.is_pp_exec() && n >= 64 && nemo_idx_shard())
                     .then(|| self.tp.as_ref().map(|tp| tp.comm.cfg.rank))
                     .flatten();
                 let n_mid = n / 2;
@@ -9549,7 +9649,11 @@ impl Nemo {
         let lat = self.h.moe_latent;
         let is_tp_layer = self.tp.as_ref().is_some_and(|t| (lu as usize) < t.experts.len() && !t.experts[lu as usize].is_empty());
         let d_ff_exp_full = self.h.ff_exp_len[lu as usize];
-        let d_ff_exp = if is_tp_layer && !self.is_pp() { d_ff_exp_full / 2 } else { d_ff_exp_full };
+        let d_ff_exp = if is_tp_layer && !self.is_pp_exec() && !self.single_owner(lu as usize) {
+            d_ff_exp_full / 2
+        } else {
+            d_ff_exp_full
+        };
         let t1 = std::time::Instant::now();
         let clamp = self.h.relu_clamp;
         let nb_in = lat / QK;
@@ -10093,8 +10197,12 @@ impl Nemo {
     ) -> Result<()> {
         let t2 = std::time::Instant::now();
         let d_ff_exp_full = self.h.ff_exp_len[lu as usize];
-        let is_tp_layer = !self.is_pp()
-            && self.tp.as_ref().is_some_and(|t| (lu as usize) < t.experts.len() && !t.experts[lu as usize].is_empty());
+        let is_tp_layer = !self.is_pp_exec()
+            && (self.single_owner(lu as usize)
+                || self
+                    .tp
+                    .as_ref()
+                    .is_some_and(|t| (lu as usize) < t.experts.len() && !t.experts[lu as usize].is_empty()));
         let overlap = is_tp_layer && self.tp.as_ref().unwrap().comm.cfg.overlap;
         let pending_ar = if is_tp_layer && overlap {
             Some(self.tp.as_mut().unwrap().comm.all_reduce_start(latent_out)?)
@@ -10206,8 +10314,15 @@ impl Nemo {
         let ne = self.h.n_expert;
         let k_used = self.h.n_used;
         let is_tp_layer = self.tp.as_ref().is_some_and(|t| (lu as usize) < t.experts.len() && !t.experts[lu as usize].is_empty());
+        if self.single_owner(lu as usize) && !is_tp_layer {
+            return Ok(vec![0.0; n * lat]);
+        }
         let d_ff_exp_full = self.h.ff_exp_len[lu as usize];
-        let d_ff_exp = if is_tp_layer && !self.is_pp() { d_ff_exp_full / 2 } else { d_ff_exp_full };
+        let d_ff_exp = if is_tp_layer && !self.is_pp_exec() && !self.single_owner(lu as usize) {
+            d_ff_exp_full / 2
+        } else {
+            d_ff_exp_full
+        };
 
         #[cfg(target_arch = "aarch64")]
         if (2..=8).contains(&n)
@@ -10943,8 +11058,12 @@ impl Nemo {
         let lat = self.h.moe_latent;
         let d_ff_exp_full = self.h.ff_exp_len[lu as usize];
         let clamp = self.h.relu_clamp;
-        let is_tp_layer = !self.is_pp()
-            && self.tp.as_ref().is_some_and(|t| (lu as usize) < t.experts.len() && !t.experts[lu as usize].is_empty());
+        let is_tp_layer = !self.is_pp_exec()
+            && (self.single_owner(lu as usize)
+                || self
+                    .tp
+                    .as_ref()
+                    .is_some_and(|t| (lu as usize) < t.experts.len() && !t.experts[lu as usize].is_empty()));
 
         let t2 = std::time::Instant::now();
         let overlap = is_tp_layer && self.tp.as_ref().unwrap().comm.cfg.overlap;
