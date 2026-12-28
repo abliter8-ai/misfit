@@ -1,7 +1,8 @@
-# Vendored `thunderbolt-ibverbs` (`v0.3.4`, commit `f1e5f48`) — abliter8 Snapdragon X Purwa Notes
+# Vendored `thunderbolt-ibverbs` (package 0.3.4, base `f1e5f48`) — abliter8 Snapdragon X Purwa Notes
 
 - **Upstream repository:** [hellas-ai/thunderbolt-ibverbs](https://github.com/hellas-ai/thunderbolt-ibverbs)
-- **Pinned upstream commit:** `f1e5f48` (`v0.3.4`, "Fix DKMS targets and test the documented install workflow")
+- **Vendored base:** [f1e5f48](https://github.com/hellas-ai/thunderbolt-ibverbs/commit/f1e5f48fe589cc65fb1b9fb9973b34b17e088a9e) with local Purwa changes. The package still reports 0.3.4. The upstream release tag points to `f6ea14b`.
+- **Driver fork:** [abliter8-ai/thunderbolt-ibverbs](https://github.com/abliter8-ai/thunderbolt-ibverbs/blob/24f740d3c43d64ceb1e10bebd12ba4a3a7a1ac62/docs/PURWA.md) carries the same `kernel/path.c` on top of upstream `96e0725`. It also includes upstream [#89](https://github.com/hellas-ai/thunderbolt-ibverbs/pull/89), which skips redundant send cancellation scans. This vendored build retains the original `ibdev.c` after the paired throughput check showed no consistent advantage.
 - **Licence:** GNU General Public License v2.0 (`LICENSE` preserved verbatim in this directory). This vendored kernel module and `rdma-core` userspace provider retain their upstream GPL-2.0 licence; `ToRc` itself remains MIT / Apache-2.0 and links dynamically against standard `libibverbs` at runtime.
 
 ## Why this is vendored here
@@ -32,6 +33,14 @@ the 350 MHz rate in the Qualcomm GCC table and checks the result before
 starting DMA. The second rail reuses the clock. Other boards and controllers
 keep their existing clock settings.
 
+The three-hop controller latches an empty-ring event when RX is enabled.
+At that instant Linux has yet to post the first receive buffer. After that
+first post and before tunnel activation, the provider acknowledges only
+the pending bit for the new RX ring. It logs the event as `primed ring`.
+This startup path never runs during live refills. Interrupt masks and
+normal overflow reporting remain unchanged. Five paired reloads plus
+the installed restart completed without RX overflow warnings.
+
 On deployed systems, replace the module selected by
 `modinfo -n thunderbolt_ibverbs`. An older copy under `updates/` can take
 precedence over `modules_install`. Back up that file and the matching boot
@@ -47,6 +56,7 @@ cat /sys/module/thunderbolt_ibverbs/srcversion
 modinfo -F srcversion thunderbolt_ibverbs
 sudo grep -E 'gcc_(usb4_0_master|aggre_usb4_0_axi)_clk ' /sys/kernel/debug/clk/clk_summary
 sudo grep 'data_ready=1' /sys/kernel/debug/thunderbolt_ibverbs/peers
+sudo journalctl -k -b --grep 'primed ring|RX overflow for ring'
 ```
 
 With two rails, 32 in-flight TX descriptors per path and 256 KiB chunks,

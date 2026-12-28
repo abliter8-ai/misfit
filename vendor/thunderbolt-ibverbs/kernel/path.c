@@ -3,6 +3,7 @@
 #include <linux/clk.h>
 #include <linux/errno.h>
 #include <linux/dma-mapping.h>
+#include <linux/io.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -1178,6 +1179,12 @@ const char *tbv_path_state_name(enum tbv_path_state state)
 	}
 }
 
+static bool tbv_purwa_usb4(struct device *dev)
+{
+	return of_device_is_compatible(dev->of_node, "qcom,x1e80100-usb4") &&
+	       of_machine_is_compatible("lenovo,purwa-ideacentre-mini-01q8x10");
+}
+
 /*
  * The Purwa Mini device tree leaves the USB4 master and its AXI sibling
  * on the 19.2 MHz reference. The NHI reports RX overflows under burst
@@ -1190,8 +1197,7 @@ static int tbv_purwa_usb4_clock(struct device *dev)
 	unsigned long rate;
 	int ret = 0;
 
-	if (!of_device_is_compatible(dev->of_node, "qcom,x1e80100-usb4") ||
-	    !of_machine_is_compatible("lenovo,purwa-ideacentre-mini-01q8x10"))
+	if (!tbv_purwa_usb4(dev))
 		return 0;
 
 	master = clk_get(dev, "master");
@@ -1332,14 +1338,60 @@ err_in_hop:
 	return ret;
 }
 
+/* Qualcomm NHI line interrupt registers from qcom-usb4-irq.c. */
+#define TBV_QCOM_IRQ_PENDING	0x37800
+#define TBV_QCOM_IRQ_ACK	0x37808
+#define TBV_QCOM_DMA_MISC	0x39864
+#define TBV_QCOM_NO_CLEAR_ON_READ	BIT(17)
+
+/*
+ * On the three-hop Purwa NHI, enabling RX latches an empty-ring event
+ * before the first descriptor can be posted. The tunnel is still closed.
+ * Acknowledge only that ring's startup bit once the first buffer is posted.
+ * Leave the interrupt mask and all live RX events to the host driver.
+ */
+static void tbv_purwa_rx_primed(struct tb_ring *ring)
+{
+	struct tb_nhi *nhi = ring->nhi;
+	void __iomem *base;
+	unsigned long flags;
+	bool initial = false;
+	u32 bit;
+
+	if (nhi->hop_count != 3)
+		return;
+
+	base = nhi->iobase;
+	bit = BIT(2 * nhi->hop_count + ring->hop);
+	spin_lock_irqsave(&nhi->lock, flags);
+	spin_lock(&ring->lock);
+	if (!nhi->going_away && ring->running && !ring->tail &&
+	    ring->head == 1 &&
+	    (readl(base + TBV_QCOM_DMA_MISC) & TBV_QCOM_NO_CLEAR_ON_READ) &&
+	    (readl(base + TBV_QCOM_IRQ_PENDING) & bit)) {
+		writel(bit, base + TBV_QCOM_IRQ_ACK);
+		readl(base + TBV_QCOM_DMA_MISC);
+		initial = true;
+	}
+	spin_unlock(&ring->lock);
+	spin_unlock_irqrestore(&nhi->lock, flags);
+
+	if (initial)
+		dev_info(tb_ring_dma_device(ring),
+			 "primed ring %d: acknowledged initial empty RX before tunnel\n",
+			 ring->hop);
+}
+
 int tbv_path_start_rings(struct tbv_path *path)
 {
+	bool purwa;
 	u32 i;
 	int ret;
 
 	if (path->state != TBV_PATH_RING_ALLOCATED)
 		return -EINVAL;
 
+	purwa = tbv_purwa_usb4(tb_ring_dma_device(path->rx_ring));
 	tb_ring_start(path->tx_ring);
 	tb_ring_start(path->rx_ring);
 	path->state = TBV_PATH_RING_STARTED;
@@ -1350,6 +1402,8 @@ int tbv_path_start_rings(struct tbv_path *path)
 				path->rx_frame_count, ret);
 			return ret;
 		}
+		if (!i && purwa)
+			tbv_purwa_rx_primed(path->rx_ring);
 	}
 	return 0;
 }
