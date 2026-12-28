@@ -17,11 +17,20 @@ MISFIT grew from the abliter8 Snapdragon Linux fork of **[Rendeverance/ToRc](htt
 | 1 × Snapdragon X, 32 GB | **Qwen4 35B A3B · FITQ2 4.0 bpw**. Linux. 292.8 prompt tokens/s and 23.56 generated tokens/s. |
 | M1 Max, 64 GB | **LFM2.5 8B A1B · Q4_K_M**. macOS CPU check. Conversion matched the previous build byte for byte. Both command names served the model. |
 | Strix Halo, 128 GB and M1 Max, 64 GB | **Nano 95B · FITQ2 1.90 bpw**. Preview. Same-checkpoint output checks and HIP or Metal measurements are pending. |
-| M4, 16 GB | **Gemma 4 12B · compact FITQ2**. Preview. Dense import, memory fit and generation remain unverified. |
+| M4, 16 GB | **Gemma 4 12B · compact FITQ2**. The current graph rejects dense 12B weights. The M4 fit test is pending. |
 
-The Snapdragon figures come from the [pre-rename engine](https://github.com/abliter8-ai/misfit/commit/3ce57ce9a27f2897e975e16877500aad5fe760c8). Prompt processing and reply generation are separate measurements. The three-machine pipeline generated 23.2–29.5 tokens/s with greedy decoding and the stock head. A separate sidecar run reached 27.7–37.2. The two-machine 50.4 tokens/s observation was a short speculative run with reasoning output only. It does not predict sustained answer speed.
+The Nano runs used the **v2-s125** conversion with a native multi-token prediction head in block 40. The Snapdragon figures come from the [pre-rename engine](https://github.com/abliter8-ai/misfit/commit/3ce57ce9a27f2897e975e16877500aad5fe760c8). Prompt processing and reply generation are separate measurements. The three-machine pipeline generated 23.2–29.5 tokens/s with greedy decoding and the stock head. A separate sidecar run reached 27.7–37.2. The two-machine 50.42 tokens/s observation was a short speculative run with reasoning output only. It does not predict sustained answer speed.
 
 See the [hardware measurements](./docs/SNAPDRAGON-CLUSTER-ARCHITECTURE.md) and [deployment examples](./deploy/snapdragon-cluster/README.md). A model family, file suffix or architecture name alone cannot establish that a specific export works.
+
+### Which SNAP-GGUF exports pass the file check?
+
+On 28 December 2026, [MISFIT `64807e4`](https://github.com/abliter8-ai/misfit/commit/64807e486e73f521b4668da81907d04095f1ebb2) ran `misfit plan` on six exports under Linux x86-64. The planner checks the model layout and estimates memory. Generation and device speed require separate tests.
+
+- **Passed** · NemoChonk Nano 1.90 bpw, Inkling 2 Mini 3.5 bpw and Qwen3.8 27B Heretic at 2.5 and 3.5 bpw.
+- **Rejected** · Gemma 4 12B at 2.5 and 3.5 bpw. Its dense first layer lacks the routed experts expected by the current Gemma graph.
+
+The [pinned Nano GGUF](https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-SNAP-GGUF/tree/edfed8cae395c09bbcb9825dd58aaffefcca9ba3) ends at block 39. It lacks the extra head that produced the two-machine speculative result. Its snapFIT measurements apply to that engine.
 
 ## Run locally
 

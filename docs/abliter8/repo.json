@@ -17,12 +17,12 @@
   "support": [
     {
       "system": "3 × Snapdragon X, 32 GB each, Ubuntu ARM64",
-      "status": "Nano 95B FITQ2 1.90 bpw, PP=3 historical. 617.3 / 619.2 / 621.4 prompt tokens/s at 46K, 599.5 at 124K. 38/40 at 16K. Greedy generation 23.2–29.5 tokens/s with the stock head.",
+      "status": "Nano 95B FITQ2 1.90 bpw v2-s125, PP=3 historical. 617.3 / 619.2 / 621.4 prompt tokens/s at 46K, 599.5 at 124K. 38/40 at 16K. Greedy generation 23.2–29.5 tokens/s with the stock head.",
       "source": "https://github.com/abliter8-ai/misfit/commit/3ce57ce9a27f2897e975e16877500aad5fe760c8"
     },
     {
       "system": "2 × Snapdragon X, 32 GB each, Ubuntu ARM64",
-      "status": "Nano 95B FITQ2 1.90 bpw, TP=2 historical. 279.8 prompt tokens/s at 46K. 49/49 exact batch comparisons.",
+      "status": "Nano 95B FITQ2 1.90 bpw v2-s125, TP=2 historical. 279.8 prompt tokens/s at 46K. 49/49 exact batch comparisons.",
       "source": "https://github.com/abliter8-ai/misfit/commit/3ce57ce9a27f2897e975e16877500aad5fe760c8"
     },
     {
@@ -42,7 +42,7 @@
     },
     {
       "system": "M4, 16 GB",
-      "status": "Compact Gemma 4 12B FITQ2 preview. Dense graph and fit pending.",
+      "status": "Dense Gemma 4 12B rejected at layer 0 by the current graph on Linux. M4 hardware qualification pending.",
       "source": "https://github.com/abliter8-ai/misfit/blob/main/README.md"
     }
   ],
@@ -115,5 +115,60 @@
       "url": "https://raw.githubusercontent.com/abliter8-ai/misfit/main/ui/assets/BebasNeue-Regular.ttf",
       "sha256": "830ea186acffc2316ed1a4e42319246ba3b46b04e33a211079249bf901193f04"
     }
-  ]
+  ],
+  "file_checks": {
+    "engine_revision": "64807e486e73f521b4668da81907d04095f1ebb2",
+    "platform": "Linux x86_64",
+    "date": "2026-12-28",
+    "exports": [
+      {
+        "repo": "abliter8-ai/Gemma-4-12B-it-FITQ2-2.5bpw-SNAP-GGUF",
+        "base_revision": "e5d1fa0d390f1fc0e46731fe4ba6730245f7815f",
+        "plan": "misfit plan ./Gemma-4-12B-it-FITQ2-2.5bpw-SNAP-GGUF-00001-of-00004.gguf",
+        "status": "dense_graph_unsupported",
+        "exit_code": 1,
+        "generation": "not_tested"
+      },
+      {
+        "repo": "abliter8-ai/Gemma-4-12B-it-FITQ2-3.5bpw-SNAP-GGUF",
+        "base_revision": "74b8d1969e67ebcd8a3c1441df5d8e50d568a2a4",
+        "plan": "misfit plan ./Gemma-4-12B-it-SNAP-GGUF-00001-of-00004.gguf",
+        "status": "dense_graph_unsupported",
+        "exit_code": 1,
+        "generation": "not_tested"
+      },
+      {
+        "repo": "abliter8-ai/Inkling-2-Mini-abliterated-FITQ2-3.5bpw-SNAP-GGUF",
+        "base_revision": "604e1d322696d056cc59957a402487ad6d5e3f50",
+        "plan": "misfit plan ./Inkling-2-Mini-abliterated-FITQ2-3.5bpw-SNAP-GGUF-00001-of-00008.gguf",
+        "status": "plan_passed",
+        "exit_code": 0,
+        "generation": "not_tested"
+      },
+      {
+        "repo": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-SNAP-GGUF",
+        "base_revision": "edfed8cae395c09bbcb9825dd58aaffefcca9ba3",
+        "plan": "misfit plan ./nemochonk-nano-fitq2-1.90bpw-snap.gguf",
+        "status": "plan_passed",
+        "exit_code": 0,
+        "generation": "not_tested"
+      },
+      {
+        "repo": "abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-2.5bpw-SNAP-GGUF",
+        "base_revision": "a4ef17537d70e50a1bb5c46e9bb0e02832af8b3d",
+        "plan": "misfit plan ./Qwen3.8-27B-Heretic-FITQ2-2.5bpw-SNAP-GGUF-00001-of-00008.gguf",
+        "status": "plan_passed",
+        "exit_code": 0,
+        "generation": "not_tested"
+      },
+      {
+        "repo": "abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-3.5bpw-SNAP-GGUF",
+        "base_revision": "5ffb1609bc09555b0e23c785cf2071503df43801",
+        "plan": "misfit plan ./Qwen3.8-27B-Heretic-SNAP-GGUF-00001-of-00008.gguf",
+        "status": "plan_passed",
+        "exit_code": 0,
+        "generation": "not_tested"
+      }
+    ]
+  }
 }
