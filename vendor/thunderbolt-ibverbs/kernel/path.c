@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0
 
+#include <linux/clk.h>
 #include <linux/errno.h>
 #include <linux/dma-mapping.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/thunderbolt.h>
+#include <linux/units.h>
 
 #include "../proto/native_data.h"
 #include "tbv.h"
@@ -1175,6 +1178,43 @@ const char *tbv_path_state_name(enum tbv_path_state state)
 	}
 }
 
+/*
+ * The Purwa Mini device tree leaves the USB4 master and its AXI sibling
+ * on the 19.2 MHz reference. The NHI reports RX overflows under burst
+ * traffic at that rate. Set the master before starting either rail.
+ */
+static int tbv_purwa_usb4_clock(struct device *dev)
+{
+	const unsigned long target_mhz = 350;
+	struct clk *master;
+	unsigned long rate;
+	int ret = 0;
+
+	if (!of_device_is_compatible(dev->of_node, "qcom,x1e80100-usb4") ||
+	    !of_machine_is_compatible("lenovo,purwa-ideacentre-mini-01q8x10"))
+		return 0;
+
+	master = clk_get(dev, "master");
+	if (IS_ERR(master))
+		return dev_err_probe(dev, PTR_ERR(master), "USB4 master clock unavailable\n");
+
+	/* GPLL8 rounds slightly below nominal. The second rail shares this clock. */
+	rate = clk_get_rate(master);
+	if (DIV_ROUND_CLOSEST(rate, HZ_PER_MHZ) < target_mhz) {
+		ret = clk_set_rate(master, target_mhz * HZ_PER_MHZ);
+		rate = clk_get_rate(master);
+		if (!ret && DIV_ROUND_CLOSEST(rate, HZ_PER_MHZ) < target_mhz)
+			ret = -ERANGE;
+		if (ret)
+			dev_err(dev, "USB4 master clock at %lu Hz, requested %lu MHz: %d\n",
+				rate, target_mhz, ret);
+		else
+			dev_info(dev, "USB4 master clock at %lu Hz\n", rate);
+	}
+	clk_put(master);
+	return ret;
+}
+
 int tbv_path_alloc_rings(struct tbv_path *path, struct tb_xdomain *xd,
 			 int requested_transmit_path)
 {
@@ -1209,6 +1249,10 @@ int tbv_path_alloc_rings(struct tbv_path *path, struct tb_xdomain *xd,
 		ret = -ENOMEM;
 		goto err_in_hop;
 	}
+
+	ret = tbv_purwa_usb4_clock(tb_ring_dma_device(path->tx_ring));
+	if (ret)
+		goto err_tx_ring;
 
 	transmit_path = tb_xdomain_alloc_out_hopid(xd,
 						   requested_transmit_path);

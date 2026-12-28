@@ -38,6 +38,8 @@ These examples preserve the pre-rename ToRc service names, environment paths and
    ```
 4. **Verify RDMA and FastRPC before starting MISFIT:**
    ```sh
+   # Lenovo Purwa Mini only. Expect about 350 MHz on both USB4 clocks.
+   sudo grep -E 'gcc_(usb4_0_master|aggre_usb4_0_axi)_clk ' /sys/kernel/debug/clk/clk_summary
    ibv_devices                 # Expect: usb4_rdma0 and usb4_rdma1 (Nodes 0 & 1)
    ls -la /dev/fastrpc-cdsp    # Expect: crw-rw---- root fastrpc (all 3 nodes)
    fuser -v /dev/fastrpc*      # Expect: empty (no stale/orphaned NPU daemons)
