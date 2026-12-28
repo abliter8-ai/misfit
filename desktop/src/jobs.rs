@@ -107,10 +107,10 @@ impl Shell {
     /// once it says it is serving.
     pub fn start_worker(&self, app: &AppHandle, s: &Value) -> Value {
         let bin = PathBuf::from(s["binDir"].as_str().unwrap_or(""));
-        let exe = bin.join(format!("torc-run{EXE}"));
+        let exe = crate::engine_binary(&bin, "misfit-run", "torc-run");
         let model = s["lastModel"].as_str().unwrap_or("").to_string();
         if !exe.exists() {
-            return json!({"ok": false, "kept": true, "error": format!("torc-run is not in {}", bin.display())});
+            return json!({"ok": false, "kept": true, "error": format!("misfit-run (legacy torc-run) is not in {}", bin.display())});
         }
         if !Path::new(&model).exists() {
             return json!({"ok": false, "kept": true, "error": "that model file is not there"});
@@ -137,7 +137,7 @@ impl Shell {
             .stderr(Stdio::piped());
         let mut child = match quiet(&mut cmd).spawn() {
             Ok(c) => c,
-            Err(e) => return json!({"ok": false, "kept": true, "error": format!("torc-run would not start: {e}")}),
+            Err(e) => return json!({"ok": false, "kept": true, "error": format!("misfit-run would not start: {e}")}),
         };
         // its log goes to the page; the line that says it is listening is watched for here
         let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -195,9 +195,9 @@ impl Shell {
             return self.convert(app, &s, args);
         }
         let bin = PathBuf::from(s["binDir"].as_str().unwrap_or(""));
-        let exe = bin.join(format!("torc-tune{EXE}"));
+        let exe = crate::engine_binary(&bin, "misfit-tune", "torc-tune");
         if !exe.exists() {
-            return json!({"ok": false, "kept": true, "error": format!("torc-tune is not in {}", bin.display())});
+            return json!({"ok": false, "kept": true, "error": format!("misfit-tune (legacy torc-tune) is not in {}", bin.display())});
         }
         let model = s["lastModel"].as_str().unwrap_or("").to_string();
         self.stop_server();
@@ -219,7 +219,7 @@ impl Shell {
     pub fn model_arch(&self, path: &str) -> Value {
         let s = self.settings();
         let bin = PathBuf::from(s["binDir"].as_str().unwrap_or(""));
-        let mut c = Command::new(bin.join(format!("torc{EXE}")));
+        let mut c = Command::new(crate::engine_binary(&bin, "misfit", "torc"));
         crate::without_app_vars(&mut c);
         let first = quiet(c.args(["info", path]))
             .output()
@@ -238,12 +238,16 @@ impl Shell {
         let s = self.settings();
         let bin = PathBuf::from(s["binDir"].as_str().unwrap_or(""));
         let run = |exe: &str, args: &[&str]| {
-            let mut c = Command::new(bin.join(format!("{exe}{EXE}")));
+            let mut c = Command::new(match exe {
+                "torc" => crate::engine_binary(&bin, "misfit", "torc"),
+                "torc-server" => crate::engine_binary(&bin, "misfit-server", "torc-server"),
+                _ => bin.join(format!("{exe}{EXE}")),
+            });
             crate::without_app_vars(&mut c);
             quiet(c.args(args)).output().ok().filter(|o| o.status.success())
         };
         let Some(info) = run("torc", &["gguf-info", src]) else {
-            let error = format!("torc could not read {src} as a GGUF (is torc in {}?)", bin.display());
+            let error = format!("MISFIT could not read {src} as a GGUF (is misfit in {}?)", bin.display());
             return json!({"ok": false, "error": error});
         };
         let first = String::from_utf8_lossy(&info.stdout).lines().next().unwrap_or("").to_string();
@@ -251,7 +255,7 @@ impl Shell {
         let archs = run("torc-server", &["--archs"]).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
         // torc plan makes the load's own checks (architecture, weight types, the model's settings, each layer's
         // experts), so a model that couldn't run is refused here, with the reason, before it is converted
-        let mut plan = Command::new(bin.join(format!("torc{EXE}")));
+        let mut plan = Command::new(crate::engine_binary(&bin, "misfit", "torc"));
         crate::without_app_vars(&mut plan);
         let plan = quiet(plan.args(["plan", src])).output().ok();
         let supported = plan.as_ref().is_some_and(|o| o.status.success());
@@ -259,7 +263,10 @@ impl Shell {
             .filter(|o| !o.status.success())
             .map(|o| {
                 let e = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                e.split_once("won't run in this build of ToRc: ").map_or(e.clone(), |(_, w)| w.to_string())
+                ["won't run in this build of MISFIT: ", "won't run in this build of ToRc: "]
+                    .iter()
+                    .find_map(|prefix| e.strip_prefix(prefix).map(str::to_string))
+                    .unwrap_or(e.clone())
             })
             .unwrap_or_default();
         let src_path = PathBuf::from(src);
@@ -277,7 +284,7 @@ impl Shell {
     fn convert(&self, app: &AppHandle, s: &Value, args: &Value) -> Value {
         let (src, dst) = (args["src"].as_str().unwrap_or(""), args["dst"].as_str().unwrap_or(""));
         if src.is_empty() || dst.is_empty() {
-            return json!({"ok": false, "error": "give the GGUF and where the ToRc file goes"});
+            return json!({"ok": false, "error": "give the GGUF and where the .torc file goes"});
         }
         if std::path::Path::new(dst).exists() {
             return json!({"ok": false, "error": format!("{dst} is there already: choose another name")});
@@ -289,7 +296,7 @@ impl Shell {
             return json!({"ok": false, "error": error});
         }
         let bin = PathBuf::from(s["binDir"].as_str().unwrap_or(""));
-        let mut cmd = Command::new(bin.join(format!("torc{EXE}")));
+        let mut cmd = Command::new(crate::engine_binary(&bin, "misfit", "torc"));
         crate::without_app_vars(&mut cmd);
         cmd.args(["convert-gguf", src, dst]);
         let done = self.follow(app, cmd);

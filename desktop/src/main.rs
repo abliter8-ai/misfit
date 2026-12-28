@@ -1,4 +1,4 @@
-//! torc-desktop - the ToRc desktop app. The page is ui/renderer; this is the shell behind it: the settings, saved chats
+//! MISFIT desktop shell for ui/renderer. Manages settings, saved chats
 //! and primers, the file dialogs, torc-server as a child process, and a chat turn (the reply streamed to the page,
 //! tools run between rounds). jobs.rs has the second machine and the tuner, tools.rs the MCP servers, node.rs Node,
 //! ToolFunnel and the benchmark, basic.rs the two built-in tools.
@@ -35,11 +35,33 @@ const MAX_ATTACH_BYTES: u64 = 4 << 20;
 const MAX_IMAGE_BYTES: u64 = 11 << 20;
 const CHAT_FORMAT: &str = "torc-chat-1";
 const SPLASH: Duration = Duration::from_millis(1500);
+static WARNED_SWITCH_CONFLICT: AtomicBool = AtomicBool::new(false);
 
 #[cfg(windows)]
 pub(crate) const EXE: &str = ".exe";
 #[cfg(not(windows))]
 pub(crate) const EXE: &str = "";
+
+/// Resolve branded child names first while retaining installed ToRc folders and scripts.
+pub(crate) fn engine_binary(bin: &Path, branded: &str, legacy: &str) -> PathBuf {
+    let mut dirs = vec![bin.to_path_buf(), bin.join("engine")];
+    if let Some(parent) = bin.parent() {
+        dirs.push(parent.join("engine"));
+    }
+    for dir in &dirs {
+        let candidate = dir.join(format!("{branded}{EXE}"));
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    for dir in &dirs {
+        let candidate = dir.join(format!("{legacy}{EXE}"));
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    bin.join(format!("{branded}{EXE}"))
+}
 
 /// torc-server while it runs (or torc-run, as the second machine of two).
 pub(crate) struct Server {
@@ -71,6 +93,8 @@ pub(crate) struct Shell {
     pub asked: std::sync::atomic::AtomicU64,
     /// the page has been told that the window is being closed and has not answered yet
     closing: AtomicBool,
+    /// Process-wide lock for this writable data root. Held for the app lifetime.
+    state_lock: Option<std::fs::File>,
 }
 
 // ---- settings: one JSON file, over the defaults
@@ -87,11 +111,30 @@ pub fn portable_dir(name: &str) -> Option<PathBuf> {
     portable_root().map(|r| r.join(name))
 }
 
+/// Keep the old non-portable app-data root visible after the Tauri identifier changed.
+/// The new root wins when both exist; no data is merged or moved.
+fn resolve_app_data_dir(primary: PathBuf) -> PathBuf {
+    let Some(parent) = primary.parent() else { return primary };
+    let legacy = parent.join("dev.torc.desktop");
+    match (primary.exists(), legacy.exists()) {
+        (false, true) => {
+            eprintln!("MISFIT: using legacy ToRc data root {}", legacy.display());
+            legacy
+        }
+        (true, true) => {
+            eprintln!("MISFIT: both branded and legacy data roots exist; using {}", primary.display());
+            primary
+        }
+        _ => primary,
+    }
+}
+
 fn defaults() -> Value {
     // the engine folder beside the app (a portable zip), else the one this checkout builds
-    let server = if cfg!(windows) { "torc-server.exe" } else { "torc-server" };
+    let server = if cfg!(windows) { "misfit-server.exe" } else { "misfit-server" };
+    let legacy_server = if cfg!(windows) { "torc-server.exe" } else { "torc-server" };
     let here = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
-    let beside = here.map(|d| d.join("engine")).filter(|d| d.join(server).is_file());
+    let beside = here.map(|d| d.join("engine")).filter(|d| d.join(server).is_file() || d.join(legacy_server).is_file());
     let bin = beside.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("target").join("release"));
     json!({
         "saveChats": true, "chatDir": "", "autoCompact": true, "compactShare": 15, "compactMaxWords": 5000,
@@ -101,7 +144,7 @@ fn defaults() -> Value {
         "npu": false, "gpu": false, "fast": false, "worker": "", "asWorker": false, "workerBind": "", "env": {},
         "tools": "basic", "basic": {"now": true, "calc": true, "ctx": true, "compact": false, "wake": false},
         "mcp": [], "toolfunnel": "", "agentSetup": false,
-        // the update check (update.rs): off until the user turns it on; asked about once
+        // Old settings round-trip even though the updater is disabled.
         "updateCheck": false, "updateAsked": false,
     })
 }
@@ -120,6 +163,30 @@ impl Shell {
             waiting: Mutex::new(std::collections::HashMap::new()),
             asked: std::sync::atomic::AtomicU64::new(0),
             closing: AtomicBool::new(false),
+            state_lock: None,
+        }
+    }
+
+    fn acquire_state_lock(&mut self) -> Result<(), String> {
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|e| format!("cannot create MISFIT data folder {}: {e}", self.dir.display()))?;
+        let lock_path = self.dir.join(".misfit-state.lock");
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| format!("cannot open MISFIT data lock {}: {e}", lock_path.display()))?;
+        match lock.try_lock() {
+            Ok(()) => {
+                self.state_lock = Some(lock);
+                Ok(())
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                Err(format!("MISFIT data folder is already in use: {}", self.dir.display()))
+            }
+            Err(std::fs::TryLockError::Error(e)) => Err(format!("cannot lock MISFIT data folder: {e}")),
         }
     }
 
@@ -138,6 +205,7 @@ impl Shell {
                 for (k, v) in saved {
                     s[k] = v;
                 }
+                s["env"] = switches_only(&s["env"]);
                 s
             }
             // a file that isn't JSON is kept aside, never thrown away
@@ -186,17 +254,31 @@ impl Shell {
     }
 }
 
-/// The TORC_* names with text values out of an env object; anything else is dropped, and so are the switches the app
-/// sets itself (APP_OWNED)
+/// Accept branded and legacy switch names, but pass one canonical TORC_* spelling to the engine.
 fn switches_only(env: &Value) -> Value {
     let named = |k: &str| {
-        !APP_OWNED.contains(&k)
-            && k.strip_prefix("TORC_").is_some_and(|r| {
-                !r.is_empty() && r.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-            })
+        k.strip_prefix("TORC_").or_else(|| k.strip_prefix("MISFIT_")).is_some_and(|r| {
+            !r.is_empty() && r.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        })
     };
-    let kept = env.as_object().into_iter().flatten().filter(|(k, v)| named(k) && v.is_string());
-    Value::Object(kept.map(|(k, v)| (k.clone(), v.clone())).collect())
+    let mut out = serde_json::Map::new();
+    for (k, v) in env.as_object().into_iter().flatten().filter(|(k, v)| named(k) && v.is_string()) {
+        let canonical = k.strip_prefix("MISFIT_").map_or_else(|| k.clone(), |rest| format!("TORC_{rest}"));
+        if APP_OWNED.contains(&canonical.as_str()) {
+            continue;
+        }
+        if !out.contains_key(&canonical) || k.starts_with("MISFIT_") {
+            if k.starts_with("MISFIT_")
+                && let Some(old) = env.get(&canonical)
+                && old != v
+                && !WARNED_SWITCH_CONFLICT.swap(true, Ordering::Relaxed)
+            {
+                eprintln!("MISFIT config: branded and legacy switch values conflict; MISFIT_* takes precedence");
+            }
+            out.insert(canonical, v.clone());
+        }
+    }
+    Value::Object(out)
 }
 
 // ---- chats and primers, as plain files
@@ -434,6 +516,11 @@ fn engine_settings(shell: &Shell, profile: Option<&Value>) -> Value {
 /// record every TORC_ variable they see
 pub(crate) fn without_app_vars(cmd: &mut Command) -> &mut Command {
     cmd.env_remove("TORC_DEVTOOLS_PORT")
+        .env_remove("MISFIT_DEVTOOLS_PORT")
+        .env_remove("TORC_HOST")
+        .env_remove("TORC_API_KEY")
+        .env_remove("MISFIT_HOST")
+        .env_remove("MISFIT_API_KEY")
 }
 
 /// What the Load screen asks for, read from the saved settings (never from the page).
@@ -469,7 +556,7 @@ pub(crate) fn switches_for(s: &Value) -> Vec<(String, String)> {
 }
 
 /// The switches the app sets itself, which the Advanced list shows but does not take.
-pub(crate) const APP_OWNED: &[&str] = &["TORC_HOST", "TORC_API_KEY"];
+pub(crate) const APP_OWNED: &[&str] = &["TORC_HOST", "TORC_API_KEY", "MISFIT_HOST", "MISFIT_API_KEY"];
 
 /// The server's switches: the Load screen's, and where it listens. The app talks to its server on 127.0.0.1, so the
 /// server listens there, or on every network when Settings shares it (0.0.0.0 takes 127.0.0.1 too); an address of one
@@ -496,7 +583,12 @@ const GENIEX: &str = "https://github.com/qualcomm/GenieX/releases/tag/v0.13.0";
 /// Whether the ggml library the NPU needs is where the engine looks for it (kernels: ggml.rs default_dir):
 /// TORC_NPU_DIR, from Advanced or this program's environment, else GenieX's folder, or /usr/local/lib on Linux.
 fn npu_library(env: &Value) -> bool {
-    let set = env["TORC_NPU_DIR"].as_str().map(str::to_string).or_else(|| std::env::var("TORC_NPU_DIR").ok());
+    let set = env["TORC_NPU_DIR"]
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| env["MISFIT_NPU_DIR"].as_str().map(str::to_string))
+        .or_else(|| std::env::var("MISFIT_NPU_DIR").ok())
+        .or_else(|| std::env::var("TORC_NPU_DIR").ok());
     let dir = match set.filter(|d| !d.is_empty()) {
         Some(d) => PathBuf::from(d),
         None if cfg!(windows) => {
@@ -612,10 +704,10 @@ impl Shell {
             return json!({"ok": false, "kept": true, "error": "the context has to be 1024 tokens or more"});
         }
         let bin = PathBuf::from(s["binDir"].as_str().unwrap_or(""));
-        let exe = bin.join(format!("torc-server{EXE}"));
+        let exe = engine_binary(&bin, "misfit-server", "torc-server");
         let model = s["lastModel"].as_str().unwrap_or("").to_string();
         if !exe.exists() {
-            return json!({"ok": false, "kept": true, "error": format!("torc-server is not in {}", bin.display())});
+            return json!({"ok": false, "kept": true, "error": format!("misfit-server (legacy torc-server) is not in {}", bin.display())});
         }
         if !Path::new(&model).exists() {
             return json!({"ok": false, "kept": true, "error": "that model file is not there"});
@@ -649,7 +741,7 @@ impl Shell {
         }
         let mut child = match cmd.spawn() {
             Ok(c) => c,
-            Err(e) => return json!({"ok": false, "kept": true, "error": format!("torc-server would not start: {e}")}),
+            Err(e) => return json!({"ok": false, "kept": true, "error": format!("misfit-server would not start: {e}")}),
         };
         if let Some(err) = child.stderr.take() {
             lines_of(err, app.clone());
@@ -1101,7 +1193,7 @@ fn pick(app: &AppHandle, kind: &str, start: PathBuf) -> Value {
             Some(m) => d.set_directory(m),
             None => d,
         }
-        .add_filter("ToRc or GGUF model", &["torc", "gguf"])
+        .add_filter("MISFIT model (.torc) or GGUF", &["torc", "gguf"])
         .blocking_pick_file()
         .into_iter()
         .filter_map(|p| p.into_path().ok())
@@ -1217,30 +1309,9 @@ async fn call(app: AppHandle, shell: State<'_, Arc<Shell>>, name: String, args: 
         "addresses" => {
             json!(jobs::interfaces().into_iter().map(|(n, a)| json!({"name": n, "address": a})).collect::<Vec<_>>())
         }
-        // the update check calls the internet without anyone pressing a button, so it does nothing while the
-        // user has it off
-        "updateCheck" if shell.settings()["updateCheck"] != true => json!({"ok": false, "off": true}),
-        "updateCheck" => update::check(),
-        "updateInstall" if shell.settings()["updateCheck"] != true => json!({"ok": false, "off": true}),
-        "updateInstall" => {
-            let say = |line: &str| {
-                let _ = app.emit("torc:joblog", format!("{line}\n"));
-            };
-            // the engine's files are about to be replaced, so it must not be running by then
-            let stopped = std::cell::Cell::new(false);
-            let mut r = update::install(&say, &|| {
-                stopped.set(true);
-                shell.stop_job();
-                shell.stop_server();
-            });
-            r["stopped"] = json!(stopped.get());
-            r
-        }
-        // the page is up, so this version runs: what the last update left behind can go
-        "updateTidy" => {
-            update::tidy();
-            json!(true)
-        }
+        // A saved preference from the old UI must never enable an upstream install.
+        "updateCheck" | "updateInstall" | "updateRestart" => update::disabled(),
+        "updateTidy" => json!(true),
         // the page's answers to a window being closed: that it heard, and then that nothing holds it open
         "closing" => {
             shell.closing.store(false, Ordering::SeqCst);
@@ -1250,19 +1321,6 @@ async fn call(app: AppHandle, shell: State<'_, Arc<Shell>>, name: String, args: 
                 let _ = w.destroy();
             }
             json!(true)
-        }
-        "updateRestart" => {
-            let r = update::restart();
-            if r["ok"] == true {
-                // exit does not close the window, which is what ends these; a running tool first, as it holds the
-                // servers
-                shell.stop_turn();
-                shell.stop_job();
-                shell.stop_server();
-                shell.close_servers();
-                app.exit(0);
-            }
-            r
         }
         other => json!({"ok": false, "error": format!("{other}: not a call this shell knows")}),
     })
@@ -1321,7 +1379,7 @@ fn browser<'a, R: tauri::Runtime, M: Manager<R>>(
     // TORC_DEVTOOLS_PORT=n: the page on WebView2's DevTools port, for the test that drives it. Tauri sets its own
     // browser arguments, so WebView2's environment variable for them is not read
     #[cfg(windows)]
-    let w = match std::env::var("TORC_DEVTOOLS_PORT") {
+    let w = match std::env::var("MISFIT_DEVTOOLS_PORT").or_else(|_| std::env::var("TORC_DEVTOOLS_PORT")) {
         Ok(p) => w.additional_browser_args(&format!(
             "--remote-debugging-port={p} --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"
         )),
@@ -1362,7 +1420,7 @@ fn fatal(text: &str) {
             fn MessageBoxW(owner: *mut std::ffi::c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
         }
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        let (t, c) = (wide(text), wide("ToRc"));
+        let (t, c) = (wide(text), wide("MISFIT"));
         const MB_ICONERROR: u32 = 0x10;
         // SAFETY: both strings are NUL-terminated UTF-16 that outlive the call; no owner window
         unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_ICONERROR) };
@@ -1375,15 +1433,6 @@ fn main() {
     let run = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            // an update that was cut short is undone before anything reads the folder
-            match update::recover() {
-                Some(Ok(())) => eprintln!("update: one was cut short; the old version is back in place"),
-                Some(Err(e)) => fatal(&format!(
-                    "An update of ToRc was cut short, and {e}. Close every ToRc, wait a moment and start it again: it \
-                     will put the old version back."
-                )),
-                None => {}
-            }
             // portable: settings, Node, ToolFunnel, the benchmark and the window's own cache in data, chats in
             // chats, beside the app. Otherwise the system's folder for app data.
             // a portable folder that cannot be written to (unpacked into Program Files, say) falls back, and says so
@@ -1395,26 +1444,34 @@ fn main() {
             };
             let root = portable_root();
             let portable = root.as_ref().is_some_and(|r| writable(&r.join("data")));
-            let dir =
-                if portable { root.clone().unwrap_or_default().join("data") } else { app.path().app_data_dir()? };
+            let dir = if portable {
+                root.clone().unwrap_or_default().join("data")
+            } else {
+                resolve_app_data_dir(app.path().app_data_dir()?)
+            };
             if let (Some(r), false) = (&root, portable) {
                 app.dialog()
                     .message(format!(
-                        "ToRc cannot write to {}, so your settings and chats are kept in {} instead. To keep \
-                         everything in one folder, move ToRc to a folder of your own, such as one in Documents.",
+                        "MISFIT cannot write to {}, so your settings and chats are kept in {} instead. To keep \
+                         everything in one folder, move MISFIT to a folder of your own, such as one in Documents.",
                         r.display(),
                         dir.display()
                     ))
-                    .title("ToRc")
+                    .title("MISFIT")
                     .show(|_| {});
             }
-            app.manage(Arc::new(Shell::new(dir.clone())));
+            let mut shell = Shell::new(dir.clone());
+            if let Err(e) = shell.acquire_state_lock() {
+                fatal(&e);
+                return Err(e.into());
+            }
+            app.manage(Arc::new(shell));
             let cache = portable.then(|| dir.join("webview"));
             let webview = |w| browser(w, cache.clone());
             // the splash, while the app's page loads behind it. Each window shows once its page has drawn, so
             // neither flashes white in dark mode. A splash that cannot open costs nothing: the app shows without it
             let splash = WebviewWindowBuilder::new(app, "splash", WebviewUrl::App("renderer/splash.html".into()))
-                .title("ToRc")
+                .title("MISFIT")
                 .inner_size(620.0, 300.0)
                 .resizable(false)
                 .decorations(false)
@@ -1441,7 +1498,7 @@ fn main() {
             });
             let started = Instant::now();
             let main = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("renderer/index.html".into()))
-                .title("ToRc")
+                .title("MISFIT")
                 .inner_size(1280.0, 840.0)
                 .min_inner_size(900.0, 600.0)
                 .visible(false)
@@ -1488,7 +1545,7 @@ fn main() {
         .run(tauri::generate_context!());
     if let Err(e) = run {
         fatal(&format!(
-            "ToRc could not open its window ({e}).\n\nOn Windows the window is Microsoft's WebView2 Runtime, which Windows \
+            "MISFIT could not open its window ({e}).\n\nOn Windows the window is Microsoft's WebView2 Runtime, which Windows \
              11 has built in and most Windows 10 machines have from Edge's updates; where it is missing (Windows 10 \
              LTSC, Windows Server), install it from https://developer.microsoft.com/microsoft-edge/webview2/. On Linux \
              it is WebKitGTK 4.1 (on Ubuntu or Debian: sudo apt install libwebkit2gtk-4.1-0)."
@@ -1596,6 +1653,48 @@ mod tests {
     }
 
     #[test]
+    fn branded_switches_normalise_to_legacy_engine_names() {
+        let env = serde_json::json!({"MISFIT_CPU_FAST": "1", "TORC_CPU_FAST": "0", "PATH": "x"});
+        assert_eq!(super::switches_only(&env), serde_json::json!({"TORC_CPU_FAST": "1"}));
+    }
+
+    #[test]
+    fn legacy_app_data_root_is_selected_only_when_new_root_is_absent() {
+        let base = std::env::temp_dir().join(format!("misfit-data-root-{}", std::process::id()));
+        let primary = base.join("ai.abliter8.misfit");
+        let legacy = base.join("dev.torc.desktop");
+        std::fs::create_dir_all(&legacy).unwrap();
+        assert_eq!(super::resolve_app_data_dir(primary.clone()), legacy);
+        std::fs::create_dir_all(&primary).unwrap();
+        assert_eq!(super::resolve_app_data_dir(primary.clone()), primary);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn data_root_lock_is_exclusive() {
+        let dir = std::env::temp_dir().join(format!("misfit-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut first = super::Shell::new(dir.clone());
+        first.acquire_state_lock().unwrap();
+        let mut second = super::Shell::new(dir.clone());
+        assert!(second.acquire_state_lock().is_err());
+        drop(first);
+        assert!(second.acquire_state_lock().is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn child_commands_cannot_inherit_managed_host_or_key() {
+        let mut cmd = std::process::Command::new("misfit-test");
+        cmd.env("MISFIT_HOST", "bad").env("MISFIT_API_KEY", "bad").env("TORC_HOST", "bad");
+        super::without_app_vars(&mut cmd);
+        assert!(cmd.get_envs().all(|(name, value)| {
+            !matches!(name.to_str(), Some("MISFIT_HOST" | "MISFIT_API_KEY" | "TORC_HOST" | "TORC_API_KEY"))
+                || value.is_none()
+        }));
+    }
+
+    #[test]
     fn a_line_that_is_not_utf8_does_not_end_the_log() {
         let mut got = Vec::new();
         super::each_line(&b"one\r\nd\xe9j\xe0\nthree"[..], |l| got.push(l.to_string()));
@@ -1604,7 +1703,16 @@ mod tests {
 
     #[test]
     fn env_keeps_only_switches() {
-        let env = serde_json::json!({"TORC_NPU": "1", "PATH": "x", "TORC_X": 1, "torc_lower": "1", "TORC_": "1"});
+        let env = serde_json::json!({
+            "TORC_NPU": "1",
+            "MISFIT_NPU": "1",
+            "MISFIT_HOST": "0.0.0.0",
+            "MISFIT_API_KEY": "secret",
+            "PATH": "x",
+            "TORC_X": 1,
+            "torc_lower": "1",
+            "TORC_": "1"
+        });
         assert_eq!(super::switches_only(&env), serde_json::json!({"TORC_NPU": "1"}));
     }
 

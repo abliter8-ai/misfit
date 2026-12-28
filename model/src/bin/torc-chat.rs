@@ -4,15 +4,15 @@
 
 use std::io::Write;
 
-fn main() {
+pub fn main() {
     model::set_npu_env();
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 3 {
-        eprintln!("usage: torc-chat <model.torc> \"<message>\" [max new tokens] [threads]");
+        eprintln!("usage: misfit-chat <model.torc> \"<message>\" [max new tokens] [threads]");
         std::process::exit(2);
     }
     if let Err(e) = run(&a) {
-        eprintln!("torc-chat: {e}");
+        eprintln!("misfit-chat: {e}");
         std::process::exit(1)
     }
 }

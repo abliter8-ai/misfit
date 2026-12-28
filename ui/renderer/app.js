@@ -89,7 +89,6 @@ async function start() {
   setStatus('Idle', false);
   render();
   refreshServers();
-  updateOnStart();
 }
 
 start();

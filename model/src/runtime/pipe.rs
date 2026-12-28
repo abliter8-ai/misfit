@@ -245,7 +245,7 @@ fn connect(a: &str, resume: bool, lane: usize) -> std::result::Result<Conn, (boo
         (
             true,
             format!(
-                "the worker at {a} refused this model: {e} (it serves another file, or runs another ToRc version: run \
+                "the worker at {a} refused this model: {e} (it serves another file, or runs another MISFIT version: run \
                  the same version on both machines, with this model; this one speaks pipe protocol {VERSION})"
             ),
         )

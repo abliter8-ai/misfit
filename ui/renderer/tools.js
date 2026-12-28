@@ -35,7 +35,7 @@ function redrawTools() {
 // The two ways the model gets its tools.
 function toolsChoice() {
   const choices = [
-    ['basic', 'Basic tools', 'The built-in tools, and MCP servers connected straight to ToRc.'],
+    ['basic', 'Basic tools', 'The built-in tools, and MCP servers connected straight to MISFIT.'],
     ['toolfunnel', 'ToolFunnel', 'The built-in tools, and a gateway for many more, with a policy check on every call.'],
   ];
   const pick = el('div', 'pick');
@@ -106,8 +106,8 @@ function toolfunnelGroup() {
       have ? `ToolFunnel ${S.toolfunnel}` : 'Not installed',
       running,
       control,
-      'ToolFunnel is a separate open-source gateway by the same author. It puts many tools and MCP servers ' +
-      'behind one connection and checks every call against a policy before it runs. It is not bundled: ToRc ' +
+      'ToolFunnel is a separate open-source gateway from Rendeverance. It puts many tools and MCP servers ' +
+      'behind one connection and checks every call against a policy before it runs. It is not bundled: MISFIT ' +
       'downloads the current release from npm when you ask, checks the download against the hash npm publishes, ' +
       'and keeps it in its own folder in mcps. With ToolFunnel chosen, every MCP server you add on this screen is ' +
       'added to ToolFunnel, and the model reaches it through ToolFunnel.',
@@ -164,7 +164,7 @@ async function tfRun(name, args) {
   try {
     return JSON.parse(JSON.parse(r.text).stdout);
   } catch (_) {
-    return { ok: false, error: 'ToolFunnel gave an answer ToRc could not read' };
+    return { ok: false, error: 'ToolFunnel gave an answer MISFIT could not read' };
   }
 }
 
@@ -233,14 +233,14 @@ function serversGroup(viaToolfunnel) {
   };
   const how = viaToolfunnel
     ? 'Added to ToolFunnel, with its policy checks'
-    : 'Connected straight to ToRc. You approve each call';
+    : 'Connected straight to MISFIT. You approve each call';
   rows.push(
     row(
       rows.length ? 'Another server' : 'No MCP servers yet',
       how,
       show,
       'An MCP server gives the model more tools: files, a browser, a database. With Basic tools chosen a server ' +
-      'is connected straight to ToRc, runs with your rights, and ToRc asks you before each call it makes. With ' +
+      'is connected straight to MISFIT, runs with your rights, and MISFIT asks you before each call it makes. With ' +
       'ToolFunnel chosen it is added to ToolFunnel, which checks each call against its policy.',
     ),
   );

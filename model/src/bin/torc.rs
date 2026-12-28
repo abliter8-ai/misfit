@@ -4,18 +4,18 @@ use format::{check, read::Model};
 use std::process::ExitCode;
 
 const USAGE: &str = "usage:
-  torc plan <in.gguf|file.torc>                         (will it run on this build and machine, and if not, why)
-  torc convert-gguf <in.gguf> <out.torc> [--hash-source]  (a split GGUF: name its first part; asks plan first)
-  torc gguf-info <in.gguf>
-  torc check <file.torc>
-  torc check <file.torc> --against <in.gguf>          (every tensor and expert against its source bytes)
-  torc check <file.torc> --layers <a-b> [ngram-layer]  (a shard: what a machine running layers a..b holds)
-  torc info <file.torc>
-  torc tensors <file.torc>
-  torc meta <file.torc>                                (the metadata, long arrays as their length)
-  torc shard-plan <model> <a-b> [ngram-layer]          (what a machine running layers a..b needs)
-  torc pack <model> <out|-> <a-b> [ngram-layer]        (those byte ranges as a stream)
-  torc unpack <in|-> <out>                             (a stream into a sparse full-length file)";
+  misfit plan <in.gguf|file.torc>                         (will it run on this build and machine, and if not, why)
+  misfit convert-gguf <in.gguf> <out.torc> [--hash-source] [--extra <mtp.gguf>]
+  misfit gguf-info <in.gguf>
+  misfit check <file.torc>
+  misfit check <file.torc> --against <in.gguf>          (every tensor and expert against its source bytes)
+  misfit check <file.torc> --layers <a-b> [ngram-layer]  (a shard: what a machine running layers a..b holds)
+  misfit info <file.torc>
+  misfit tensors <file.torc>
+  misfit meta <file.torc>                                (the metadata, long arrays as their length)
+  misfit shard-plan <model> <a-b> [ngram-layer]          (what a machine running layers a..b needs)
+  misfit pack <model> <out|-> <a-b> [ngram-layer]        (those byte ranges as a stream)
+  misfit unpack <in|-> <out>                             (a stream into a sparse full-length file)";
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -74,7 +74,7 @@ fn run(args: &[String]) -> format::Result<()> {
     match args.iter().map(|s| s.as_str()).collect::<Vec<_>>().as_slice() {
         ["plan", path] => {
             let p = model::preflight::check_path(path)
-                .map_err(|e| format::Error(format!("{path} won't run in this build of ToRc: {}", e.0)))?;
+                .map_err(|e| format::Error(format!("{path} won't run in this build of MISFIT: {}", e.0)))?;
             println!("{path} will run: {}, {} layers, {}", p.arch, p.layers, p.memory_note());
             Ok(())
         }
@@ -100,7 +100,7 @@ fn run(args: &[String]) -> format::Result<()> {
             let is_dflash = format::gguf::Gguf::open(src).is_ok_and(|g| g.arch == "dflash");
             if !is_dflash {
                 model::preflight::check_path(src).map_err(|e| {
-                    format::Error(format!("not converting {src}: it won't run in this build of ToRc: {}", e.0))
+                    format::Error(format!("not converting {src}: it won't run in this build of MISFIT: {}", e.0))
                 })?;
             }
             let r = format::convert::convert_gguf_with_extra(src, extra, dst, hash_source)?;
@@ -219,12 +219,20 @@ fn run(args: &[String]) -> format::Result<()> {
     }
 }
 
-fn main() -> ExitCode {
+pub fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.as_slice(), [opt] if opt == "--help" || opt == "-h") {
+        println!("MISFIT · local inference\n{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    if matches!(args.as_slice(), [opt] if opt == "--version" || opt == "-V") {
+        println!("MISFIT {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("torc: {e}");
+            eprintln!("misfit: {e}");
             ExitCode::FAILURE
         }
     }

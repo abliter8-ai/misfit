@@ -82,8 +82,8 @@ fn old_note_in(v: &Value, lay: &str) -> Option<String> {
     let names: Vec<&str> = TUNED.into_iter().filter(|n| old(n)).collect();
     (!names.is_empty()).then(|| {
         format!(
-            "tune: this machine's settings for this model were measured on an older ToRc ({}). They stay in use, \
-             except a block that was tuned from another rule; this ToRc may be faster with others, so run torc-tune \
+            "tune: this machine's settings for this model were measured on an older engine ({}). They stay in use, \
+             except a block that was tuned from another rule; run misfit-tune \
              again",
             names.join(", ")
         )
@@ -338,7 +338,7 @@ mod pair_tests {
         });
         assert_eq!(tuned_block_in(&v, "one-cpu", 512), Some(1024));
         let note = old_note_in(&v, "one-cpu").expect("old values");
-        assert!(note.contains("were measured on an older ToRc (block, pin). They stay in use"), "{note}");
+        assert!(note.contains("were measured on an older engine (block, pin). They stay in use"), "{note}");
         for lay in ["two-cpu", "one-npu", "two-npu"] {
             assert_eq!(old_note_in(&v, lay), None, "{lay}");
         }

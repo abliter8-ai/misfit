@@ -115,7 +115,7 @@ function emptyState() {
     return e;
   }
   e.append(el('h2', '', 'Load a model to begin'));
-  e.append(el('p', '', 'Pick a .torc file and ToRc starts the engine for it. The model runs on this machine.'));
+  e.append(el('p', '', 'Pick a .torc file and MISFIT starts the engine for it. The model runs on this machine.'));
   const load = el('button', 'btn primary', 'Load a model');
   load.onclick = openLoader;
   e.append(load);
@@ -192,7 +192,7 @@ function renderTerminal() {
     line('d', '-- compacted: the model now works from a summary of everything above --');
     line('d', '');
   };
-  line('d', `ToRc ${S.info.version}  ${S.loaded || 'no model loaded'}   /new  /compact  /load  /unload  /primer`);
+  line('d', `MISFIT ${S.info.version}  ${S.loaded || 'no model loaded'}   /new  /compact  /load  /unload  /primer`);
   line('d', '');
   chat.turns.forEach((turn, i) => {
     if (chat.compact && i === chat.compact.upto) mark();
@@ -683,7 +683,7 @@ function showThinking() {
   const t = (S.settings && S.settings.thinking) || 'default';
   const e = (S.settings && S.settings.effort) || 'default';
   $('btnThink').textContent = isOss() ? `Effort: ${e}` : `Thinking: ${t}`;
-  // ToRc runs Gemma 4 without thinking and LFM2's chat format has no switch for it, so for them it would do nothing
+  // MISFIT runs Gemma 4 without thinking and LFM2's chat format has no switch for it, so for them it would do nothing
   const arch = (S.modelArch && S.modelArch.arch) || '';
   $('btnThink').hidden = /^(gemma|lfm2)/.test(arch);
 }

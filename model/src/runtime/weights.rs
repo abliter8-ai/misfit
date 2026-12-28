@@ -224,7 +224,7 @@ pub fn unsupported_weight(file: &File) -> Option<(String, u32)> {
 /// What the load and the preflight say about such a weight.
 pub fn unsupported_message(name: &str, ty: u32) -> String {
     format!(
-        "{name} is {}, a type ToRc has no kernel for yet. Use a file of this model without it (a Q4_K_M or Q4_0, say)",
+        "{name} is {}, a type MISFIT has no kernel for yet. Use a file of this model without it (a Q4_K_M or Q4_0, say)",
         type_name(ty)
     )
 }
@@ -1478,7 +1478,7 @@ mod type_tests {
         match super::Weights::load_with(&bad, false) {
             Ok(_) => panic!("a Q8_K weight was loaded"),
             Err(e) => assert!(
-                e.0.contains("blk.0.ffn_gate_exps.weight is Q8_K (ggml type 15), a type ToRc has no kernel for"),
+                e.0.contains("blk.0.ffn_gate_exps.weight is Q8_K (ggml type 15), a type MISFIT has no kernel for"),
                 "{}",
                 e.0
             ),

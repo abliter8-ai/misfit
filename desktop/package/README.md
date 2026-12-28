@@ -1,86 +1,57 @@
-     ToRc                                                                                 ,---,_          ,
-         Author: Rendeverance                                                           _>   `'-.  .--'/
-         Copyright (c) 2026 Rendeverance. MIT or Apache-2.0.                       .--'` ._      `/   <_
-                                                                                     >,-' ._'.. ..__ . ' '-.
-                                                                                 .-'   .'`         `'.     '.
-                                                                                  >   / >`-.     .-'< \ , '._\
-                                                                                 /    ; '-._>   <_.-' ;  '._>
-                                                                                `>  ,/  /___\ /___\  \_  /
-                                                                                 `.-|(|  \o_/  \o_/   |)|`
-                                                                                     \;        \      ;/
-                                                                                       \  .-,   )-.  /
-                                                                                        /`  .'-'.  `\
-                                                                                       ;_.-`.___.'-.;
-    
-         Big models, small machines.
+# MISFIT
 
-# ToRc
-
-A CPU-first inference engine for mixture-of-experts language models, with a desktop app to chat with them. This
-folder is the whole program: nothing is installed, and the app keeps its settings and your chats in here.
-
-Source, issues and the full documentation: https://github.com/Rendeverance/ToRc
+Run large language models locally on the hardware you already own. MISFIT is a
+Rust inference engine and desktop app for tested abliter8 FITQ2 models. It grew
+from the Snapdragon Linux fork of [Rendeverance/ToRc](https://github.com/Rendeverance/ToRc);
+the upstream authorship, history, notices and licences remain part of this
+distribution.
 
 ## Start
 
-1. Open `ToRc`.
-2. Pick a model: a `.torc` file, or a GGUF, which the app converts once to ToRc's format (it tells you first how much
-   space that takes). The `models` folder is the first place it looks.
-3. Press Auto-tune once: it measures this machine and keeps the fastest settings.
-4. Load the model and talk.
+1. Open `MISFIT` (`MISFIT.exe` on Windows).
+2. Choose a `.torc` model or a GGUF. The app checks the required space before
+   converting a GGUF.
+3. Use Auto-tune once, then load the model and chat.
 
-On a Snapdragon X, the NPU reads prompts several times faster with Qwen4. It needs GenieX 0.13 or later, a free download from Qualcomm:
-https://github.com/qualcomm/GenieX/releases/tag/v0.13.0 (`geniex-cli-setup-windows-arm64-v0.13.0.exe`). Install it
-once, then say yes when the app asks about the NPU at the first load. The switch is on the Load screen too.
+The `models` folder is the first place MISFIT looks. Existing ToRc portable
+folders, settings, chats, profiles and `.torc` files remain valid. The app also
+keeps the legacy `ToRc` executable alias and `torc-*` engine aliases for scripts
+and installed clients.
 
-To show a model pictures (Qwen3.5, Qwen3.6, Qwen3 VL or Qwen4), put its vision file (`mmproj-*.gguf`, on the model's
-Hugging Face page) beside it and tick Vision before you load. Qwen4 reads them on one machine; the others on two as well.
+## Engine commands
 
-On Linux the app needs WebKitGTK 4.1, which most desktops already have (if yours hasn't, on Ubuntu 22.04 or later and
-Debian 12 or later: `sudo apt install libwebkit2gtk-4.1-0`). `unzip` keeps the programs executable; if whatever
-unpacked the zip did not, run `chmod +x ToRc engine/*` in this folder.
+The new commands and their aliases accept the same arguments.
 
-On a Mac the zip isn't signed, so macOS will block it: run `xattr -dr com.apple.quarantine .` in this folder in
-Terminal once, then open `ToRc`.
+| MISFIT command | Legacy alias | Purpose |
+|---|---|---|
+| `engine/misfit-server` | `engine/torc-server` | Chat server |
+| `engine/misfit-run` | `engine/torc-run` | Two-machine worker |
+| `engine/misfit-chat` | `engine/torc-chat` | One ChatML turn |
+| `engine/misfit-tune` | `engine/torc-tune` | Auto-tuning |
+| `engine/misfit` | `engine/torc` | Convert, inspect and plan models |
+| `engine/misfit-hwscan` | `engine/hwscan` | Hardware discovery |
 
-## What is in here
+## Hardware notes
 
-| | |
-|---|---|
-| `ToRc` | the app |
-| `engine` | the engine: `torc-server` (the chat server the app runs), `torc-tune`, `torc-run`, `torc` (converts and checks model files) and `hwscan` |
-| `engine/marks` | the engine's saved state for your last 16 chats (with their tokens), so it can carry on from one without reading it all again. Nothing is kept when Settings doesn't save chats, and deleting a chat in the app leaves its file here until newer ones push it out |
-| `models` | where the app looks for models first. Models can live anywhere else too |
-| `chats` | your saved chats. You can choose another folder in Settings |
-| `primers` | your primers: the standing instructions a chat can start with |
-| `workspace` | kept for the agent's own files, for when ToRc has file tools |
-| `mcps` | MCP servers: yours, and ToolFunnel when you install it. Servers added through ToolFunnel live in its folder |
-| `tools` | the Node.js the app downloads if a tool needs one and you have none |
-| `data` | the app's settings and benchmark results |
-| `docs` | the guides |
+The optional Snapdragon NPU tier needs a compatible Hexagon backend. Vision
+models need their matching projector. The Linux app requires WebKitGTK 4.1.
+Read [migration and rollback](docs/migration.md) before changing an existing
+installation.
 
-The app can tell you when a new ToRc is out and install it. It asks once, and does not check unless you say yes
-(Settings, Updates).
+## Updates and data
 
-To move ToRc, move the folder. To remove it, delete the folder. The folder has to be one you can write to, so keep it
-somewhere like Documents rather than Program Files. What the engine learns about your machine (Auto-tune's results,
-which experts a model uses most) is kept outside it, in `%LOCALAPPDATA%\torc` on Windows and `~/.cache/torc` on Linux
-and macOS: delete that folder too to remove every trace.
+The upstream ToRc updater is disabled in MISFIT. It does not contact the ToRc
+GitHub release feed or install an upstream archive. A future MISFIT updater must
+provide a signed feed, artifact identity and tested rollback before it is
+enabled. Update settings are retained for legacy compatibility but have no
+effect.
 
-## Guides
+Portable data stays beside the app: `data`, `chats`, `models`, `primers`,
+`mcps`, `tools` and `workspace`. Auto-tune state may also be stored in the
+platform cache directory. Move the complete folder to move a portable install.
 
-- [docs/GUIDE.md](docs/GUIDE.md): converting, serving and tuning, step by step
-- [docs/AGENTS.md](docs/AGENTS.md): the same, for an AI agent helping you set ToRc up
-- [docs/AUTOTUNE.md](docs/AUTOTUNE.md): what Auto-tune measures
-- [docs/SWITCHES.md](docs/SWITCHES.md): every setting the engine reads
-- [docs/TWO-BOX.md](docs/TWO-BOX.md): two machines on one model
-- [docs/EXPERT-CACHE.md](docs/EXPERT-CACHE.md): models larger than memory
-- [docs/FORMAT.md](docs/FORMAT.md): the `.torc` file format
-- [docs/RESULTS.md](docs/RESULTS.md): measured speeds
-- [docs/CHANGELOG.md](docs/CHANGELOG.md): what each release changed
+## Licences
 
-## Licence
-
-MIT or Apache-2.0, at your choice (`LICENSE-MIT`, `LICENSE-APACHE`). The libraries built into ToRc keep their own
-licences: `THIRD-PARTY-NOTICES.md`, `THIRD-PARTY-LICENSES.md` (the engine) and `THIRD-PARTY-LICENSES-APP.md` (the
-app), with `THIRD-PARTY-DLLS.md` in the Windows on ARM zip. Models keep their own licences too.
+MISFIT is distributed under MIT or Apache-2.0. See the bundled third-party
+notices and application licences. The Bitcount, IBM Plex Mono and Bebas Neue
+font licence files are bundled beside the app. Models retain their own terms.

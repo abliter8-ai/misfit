@@ -1,5 +1,7 @@
 # ToRc build sheet (SPEC.md)
 
+> **MISFIT** · This reference describes the inherited runtime. See the [ToRc source](https://github.com/Rendeverance/ToRc/tree/2fd4641a9eebc7d220362d248dda99dd83abcc96) and [current MISFIT guide](GUIDE.md).
+
 What ToRc is built from: per component, what it must do, the definitions that fix its output, and where the
 mathematics comes from. Kept current with the code.
 

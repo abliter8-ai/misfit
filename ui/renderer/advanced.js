@@ -41,7 +41,7 @@ const privacyWarning = (name, settings) =>
   `With this on, the status page shows ${PRIVATE[name]} to anyone who can open it. ` +
   (settings
     ? 'If Other machines is on, turn on Ask for the API key so they need it.'
-    : 'If the page is open to your network (TORC_STATUS_NET=1), set TORC_STATUS_KEY=1 so other machines need the ' +
+    : 'If the page is open to your network (MISFIT_STATUS_NET=1), set MISFIT_STATUS_KEY=1 so other machines need the ' +
       'API key.');
 
 // `openName`: a switch to show with its explanation already open.
@@ -69,6 +69,7 @@ function openAdvanced(openName) {
 
 // The switches that match the search, grouped by kind.
 function switchGroups(wanted, openName) {
+  wanted = wanted.replace(/^misfit_/, 'torc_');
   const rank = (w) => {
     const at = FIRST.indexOf(w.name);
     return at < 0 ? FIRST.length : at;
@@ -134,7 +135,8 @@ function switchRow(w, open) {
   const fallback = others.length ? `${text}. Set together with: ${others.join(', ')}.` : text;
   // a switch that is not a setting also says which part of the engine it belongs to
   const hint = w.kind === 'setting' ? text : `${w.group}: ${text}`;
-  const rows = row(w.name, hint, control, window.EXPLAIN[w.name] || fallback);
+  const display = (s) => s.replaceAll('TORC_', 'MISFIT_');
+  const rows = row(display(w.name), display(hint), control, display(window.EXPLAIN[w.name] || fallback));
   rows[0].querySelector('b').classList.add('mono');
   if (open) {
     rows[1].hidden = false;

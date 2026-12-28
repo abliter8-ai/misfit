@@ -25,7 +25,7 @@ fn golden_path() -> PathBuf {
             return p;
         }
         if !d.pop() {
-            eprintln!("torc-golden: tools/golden.json not found here or above (run it inside the workspace)");
+            eprintln!("misfit-golden: tools/golden.json not found here or above (run it inside the workspace)");
             std::process::exit(2);
         }
     }
@@ -34,7 +34,9 @@ fn golden_path() -> PathBuf {
 /// A sibling executable of this one.
 fn tool(name: &str) -> PathBuf {
     let me = std::env::current_exe().unwrap_or_default();
-    me.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+    let exe = |n: &str| me.with_file_name(format!("{n}{}", std::env::consts::EXE_SUFFIX));
+    let branded = exe(name);
+    if branded.is_file() { branded } else { exe(&name.replacen("misfit-", "torc-", 1)) }
 }
 
 /// The BLAKE3 of entry e's logits, or None when its model file is not in `models`.
@@ -48,17 +50,22 @@ fn run(e: &Value, root: &Path, models: &Path, threads: &str) -> Option<String> {
     let (toks, dump) = (dir.join("p.int32"), dir.join("logits.f32"));
     let prompt = root.join("tools").join(e["prompt"].as_str().unwrap_or_default());
     let quiet = |c: &mut Command| -> std::process::Output {
-        c.env("TORC_NPU", "0").env_remove("TORC_GPU_ATTN").output().unwrap_or_else(|x| {
-            eprintln!("torc-golden: {x}");
-            std::process::exit(2)
-        })
+        c.env("MISFIT_NPU", "0")
+            .env("TORC_NPU", "0")
+            .env_remove("MISFIT_GPU_ATTN")
+            .env_remove("TORC_GPU_ATTN")
+            .output()
+            .unwrap_or_else(|x| {
+                eprintln!("misfit-golden: {x}");
+                std::process::exit(2)
+            })
     };
-    let t = quiet(Command::new(tool("torc-tok")).arg(&model).arg(&prompt).arg(&toks));
+    let t = quiet(Command::new(tool("misfit-tok")).arg(&model).arg(&prompt).arg(&toks));
     if !t.status.success() {
-        eprintln!("torc-golden: {}: torc-tok failed\n{}", e["name"], String::from_utf8_lossy(&t.stderr));
+        eprintln!("misfit-golden: {}: misfit-tok failed\n{}", e["name"], String::from_utf8_lossy(&t.stderr));
         std::process::exit(2)
     }
-    let runner = if e["gemma"].as_bool().unwrap_or(false) { "torc-gemma" } else { "torc-run" };
+    let runner = if e["gemma"].as_bool().unwrap_or(false) { "misfit-gemma" } else { "misfit-run" };
     let mut c = Command::new(tool(runner));
     c.arg(&model).arg(&toks).arg(e["n"].as_u64().unwrap_or(32).to_string()).arg(threads);
     c.arg(format!("dump={}", dump.display()));
@@ -73,19 +80,19 @@ fn run(e: &Value, root: &Path, models: &Path, threads: &str) -> Option<String> {
         None => {
             // what it printed too: torc-gemma's block check says there which positions differ
             let (out, err) = (String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&r.stderr));
-            eprintln!("torc-golden: {}: {runner} failed\n{out}{err}", e["name"]);
+            eprintln!("misfit-golden: {}: {runner} failed\n{out}{err}", e["name"]);
             std::process::exit(2)
         }
     }
 }
 
-fn main() {
+pub fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let record = match a.first().map(String::as_str) {
         Some("record") => true,
         Some("check") => false,
         _ => {
-            eprintln!("usage: torc-golden <record|check> <models folder> [threads] [only=name]");
+            eprintln!("usage: misfit-golden <record|check> <models folder> [threads] [only=name]");
             std::process::exit(2)
         }
     };
@@ -96,7 +103,7 @@ fn main() {
     let root = path.parent().and_then(Path::parent).unwrap_or(Path::new(".")).to_path_buf();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let mut g: Value = serde_json::from_str(&text).unwrap_or_else(|e| {
-        eprintln!("torc-golden: {}: {e}", path.display());
+        eprintln!("misfit-golden: {}: {e}", path.display());
         std::process::exit(2)
     });
     let (mut ran, mut compared, mut moved) = (0, 0, Vec::new());
@@ -132,7 +139,7 @@ fn main() {
     if record {
         let out = serde_json::to_string_pretty(&g).unwrap_or_default() + "\n";
         if let Err(e) = std::fs::write(&path, out) {
-            eprintln!("torc-golden: {}: {e}", path.display());
+            eprintln!("misfit-golden: {}: {e}", path.display());
             std::process::exit(2);
         }
     }

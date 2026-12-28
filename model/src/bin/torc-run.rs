@@ -49,15 +49,15 @@ fn clear_phases() {
     }
 }
 
-fn main() {
+pub fn main() {
     model::set_npu_env();
     model::pool::timer_1ms_if_asked();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 2 {
-        eprintln!("usage: torc-run <model.torc> <tokens.int32> [n] [threads|auto] [dump=logits.f32]");
+        eprintln!("usage: misfit-run <model.torc> <tokens.int32> [n] [threads|auto] [dump=logits.f32]");
         std::process::exit(2);
     }
-    eprintln!("torc-run: switches {}", model::switches::listed());
+    eprintln!("misfit-run: switches {}", model::switches::listed());
     let dump = args.iter().find_map(|a| a.strip_prefix("dump="));
     // block=N: read the tokens in blocks of N (Model::prefill, with every position's logits) rather than one by one.
     // Unset, a run that only needs the last row's logits reads the way the server does, with its block (TORC_BLOCK,
@@ -118,7 +118,7 @@ fn main() {
         }),
         None if serving => Vec::new(),
         None => {
-            eprintln!("usage: torc-run <model.torc> <tokens.int32> [n] [threads] [options]");
+            eprintln!("usage: misfit-run <model.torc> <tokens.int32> [n] [threads] [options]");
             std::process::exit(2)
         }
     };
@@ -144,11 +144,11 @@ fn main() {
         && inkling
     {
         let mut m = model::models::inkling::inkling::Ink::load(pos[0], n_ctx).unwrap_or_else(|e| {
-            eprintln!("torc-run: {e}");
+            eprintln!("misfit-run: {e}");
             std::process::exit(1)
         });
         if let Err(e) = model::models::inkling::pipe::serve(&mut m, port) {
-            eprintln!("torc-run: {e}");
+            eprintln!("misfit-run: {e}");
         }
         return;
     }
@@ -156,11 +156,11 @@ fn main() {
         && nemochonk
     {
         let mut m = model::models::nemochonk::nemochonk::Nemo::load(pos[0], n_ctx).unwrap_or_else(|e| {
-            eprintln!("torc-run: {e}");
+            eprintln!("misfit-run: {e}");
             std::process::exit(1)
         });
         if let Err(e) = model::models::nemochonk::pipe::serve(&mut m, port) {
-            eprintln!("torc-run: {e}");
+            eprintln!("misfit-run: {e}");
         }
         return;
     }
@@ -172,7 +172,7 @@ fn main() {
         let mut m = match model::models::nemochonk::nemochonk::Nemo::load(pos[0], n_ctx) {
             Ok(m) => m,
             Err(e) => {
-                eprintln!("torc-run: {e}");
+                eprintln!("misfit-run: {e}");
                 std::process::exit(1);
             }
         };
@@ -245,7 +245,7 @@ fn main() {
         let mut m = match model::models::nemochonk::nemochonk::Nemo::load(pos[0], n_ctx) {
             Ok(m) => m,
             Err(e) => {
-                eprintln!("torc-run: {e}");
+                eprintln!("misfit-run: {e}");
                 std::process::exit(1);
             }
         };
@@ -253,7 +253,7 @@ fn main() {
         drop(m);
         model::npu::close();
         if let Err(e) = res {
-            eprintln!("torc-run: {e}");
+            eprintln!("misfit-run: {e}");
             std::process::exit(1);
         }
         return;
@@ -261,7 +261,7 @@ fn main() {
     let mut m = match model::Model::load(pos[0], n_ctx) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("torc-run: {e}");
+            eprintln!("misfit-run: {e}");
             std::process::exit(1);
         }
     };
@@ -274,7 +274,7 @@ fn main() {
             Ok(s) if s > 0.0 => eprintln!("klay: every layer laid out at load in {s:.1} s"),
             Ok(_) => {}
             Err(e) => {
-                eprintln!("torc-run: {e}");
+                eprintln!("misfit-run: {e}");
                 std::process::exit(1);
             }
         }
@@ -283,7 +283,7 @@ fn main() {
     // stopped
     if let Some(port) = args.iter().find_map(|a| a.strip_prefix("serve-ep=")).and_then(|v| v.parse::<u16>().ok()) {
         if let Err(e) = model::ep::serve(&m.w, port) {
-            eprintln!("torc-run: {e}");
+            eprintln!("misfit-run: {e}");
         }
         return;
     }
@@ -291,7 +291,7 @@ fn main() {
     // stopped
     if let Some(port) = args.iter().find_map(|a| a.strip_prefix("serve-pipe=")).and_then(|v| v.parse::<u16>().ok()) {
         if let Err(e) = model::pipe::serve(&mut m, port) {
-            eprintln!("torc-run: {e}");
+            eprintln!("misfit-run: {e}");
         }
         return;
     }

@@ -4,7 +4,7 @@ version = "0.1.18"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "The ToRc model file format: reader, writer, GGUF converter, checker and shards (the torc command that drives them is in torc-model, which also knows what a model needs to run)"
+description = "The MISFIT reader for the ToRc model format: reader, writer, GGUF converter, checker and shards (the misfit command that drives them is in torc-model, which also knows what a model needs to run)"
 
 [lib]
 name = "format"

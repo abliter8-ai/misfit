@@ -8,10 +8,10 @@ fn die(e: impl std::fmt::Display) -> ! {
     std::process::exit(1)
 }
 
-fn main() {
+pub fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 4 {
-        eprintln!("usage: torc-tok <model.torc> <text file> <out.int32> [max]");
+        eprintln!("usage: misfit-tok <model.torc> <text file> <out.int32> [max]");
         std::process::exit(2);
     }
     let tok = Tokenizer::open(&a[1]).unwrap_or_else(|e| die(e));

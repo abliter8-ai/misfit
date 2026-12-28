@@ -1,5 +1,7 @@
 # Vision tower against llama.cpp, node by node
 
+> These are the original ToRc measurements. Use `misfit-vit` in a MISFIT build to repeat the comparison.
+
 Ground truth: `llama-mtmd-debug` from llama.cpp `4663f9c` built on am08 (Release, `-DLLAMA_BUILD_MTMD=ON -DLLAMA_BUILD_TOOLS=ON`, no GPU):
 
 ```

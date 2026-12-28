@@ -13,10 +13,10 @@ fn hash(v: &[f32]) -> u64 {
     v.iter().fold(0xcbf29ce484222325u64, |h, x| (h ^ x.to_bits() as u64).wrapping_mul(0x100000001b3))
 }
 
-fn main() {
+pub fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 3 {
-        eprintln!("usage: torc-repeat <model.torc> <text file> [len] [blocks] [runs] [ctx]");
+        eprintln!("usage: misfit-repeat <model.torc> <text file> [len] [blocks] [runs] [ctx]");
         std::process::exit(2);
     }
     let num = |i: usize, d: usize| a.get(i).and_then(|v| v.parse().ok()).unwrap_or(d);
@@ -26,7 +26,7 @@ fn main() {
         a.get(4).map_or("1024", |v| v.as_str()).split(',').filter_map(|v| v.parse().ok()).collect();
     model::pool::init(0);
     let fail = |e: &dyn std::fmt::Display| -> ! {
-        eprintln!("torc-repeat: {e}");
+        eprintln!("misfit-repeat: {e}");
         std::process::exit(1)
     };
     let tok = model::tok::Tokenizer::open(&a[1]).unwrap_or_else(|e| fail(&e));

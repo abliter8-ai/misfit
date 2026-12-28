@@ -1,6 +1,6 @@
-//! hwscan - inventory the machine and measure the numbers that decide how fast a model can run on it (RAM bandwidth by
-//! thread count, real clock under load, drive random-read speed). What a machine reports about itself is not always
-//! what it does, so every figure here is measured.
+// hwscan - inventory the machine and measure the numbers that decide how fast a model can run on it (RAM bandwidth by
+// thread count, real clock under load, drive random-read speed). What a machine reports about itself is not always
+// what it does, so every figure here is measured.
 
 mod bench;
 mod inventory;
@@ -11,9 +11,9 @@ mod sys;
 use std::time::Instant;
 
 const USAGE: &str = "\
-hwscan - hardware inventory and speed tests for tuning ToRc to a machine
+misfit-hwscan - hardware inventory and speed tests for tuning MISFIT to a machine
 
-USAGE: hwscan [--json] [--quick] [--no-bench]
+USAGE: misfit-hwscan [--json] [--quick] [--no-bench]
 
   --json      machine-readable output on stdout (progress goes to stderr)
   --quick     shorter speed tests (about 10 s; the full run is about 25 s plus a

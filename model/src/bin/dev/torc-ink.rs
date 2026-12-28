@@ -119,18 +119,18 @@ fn kbench(m: &Ink, spread: bool) {
     }
 }
 
-fn main() {
+pub fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let opt =
         |k: &str| args.iter().find_map(|a| a.strip_prefix(k).and_then(|r| r.strip_prefix('=')).map(str::to_string));
     let Some(path) = args.first().filter(|a| !a.contains('=')) else {
         eprintln!(
-            "usage: torc-ink <model> [text=PROMPT | toks=tokens.int32] [n=N] [gen=G] [block=B] [ref=F] [dump=F] [ctx=N]"
+            "usage: misfit-ink <model> [text=PROMPT | toks=tokens.int32] [n=N] [gen=G] [block=B] [ref=F] [dump=F] [ctx=N]"
         );
         std::process::exit(2)
     };
     let fail = |e: format::Error| -> ! {
-        eprintln!("torc-ink: {}", e.0);
+        eprintln!("misfit-ink: {}", e.0);
         std::process::exit(1)
     };
     let tok = model::tok::Tokenizer::open(path).unwrap_or_else(|e| fail(e));

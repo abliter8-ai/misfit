@@ -15,7 +15,7 @@ pub const BASIC: [(&str, &str, bool); 5] = [
         "wake",
         concat!(
             "Sets a timer that wakes you later with a message you write to yourself, sent into this chat as a new ",
-            "turn. Only while the ToRc app stays open; at most 3 waiting at once, 1 to 1440 minutes ahead."
+            "turn. Only while the MISFIT app stays open, at most 3 waiting at once, 1 to 1440 minutes ahead."
         ),
         false,
     ),

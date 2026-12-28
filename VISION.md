@@ -1,6 +1,6 @@
 # Vision heads
 
-A picture reaches a model through a second file, the projector (`mmproj-*.gguf`, `TORC_MMPROJ`). What it holds is a
+A picture reaches a model through a second file, the projector (`mmproj-*.gguf`, `MISFIT_MMPROJ`). What it holds is a
 **head**: the vision tower and the projector that turns its features into rows of the language model's width. Heads come
 in types (`clip.projector_type` in the file), and this build runs one: `qwen3vl_merger`, for Qwen3 VL, Qwen3.5, Qwen3.6
 and Qwen4. This page is for adding another.
@@ -43,19 +43,19 @@ Rules that hold for every head:
 
 ## The likely next ones
 
-By the models ToRc runs, from llama.cpp's `tools/mtmd` (commit b662635, November 2026):
+By the models MISFIT runs, from llama.cpp's `tools/mtmd` (commit b662635, November 2026):
 
 | Type | For | Where llama.cpp has it | What it takes here |
 |---|---|---|---|
 | `ling3vl` | Ling 3.0 VL | `clip.cpp:1004`, `models/ling3vl.cpp` | the head is close to a copy: qwen3vl's tower, with the last norm stored as the projector's (`clip.cpp:2647`). But Ling's latent attention (`mla.rs`) reads no rope planes, so the forward pass comes first; until then a picture is refused |
 | `gemma4v` | Gemma 4 | `clip.cpp:973`, `models/gemma4v.cpp` | another tower: RMS norms, one position table for x and one for y, average pooling, its own picture tokens (`mtmd.cpp:953`). Gemma has an engine and a server half of its own, and the larger ones read a picture's rows without the causal mask (`mtmd.cpp:2351`), so this is more than a head |
-| `qwen2.5vl_merger` | Qwen2.5 VL | `clip.cpp:996`, `models/qwen2vl.cpp` | the head alone, a tower with windowed attention and RMS norms; ToRc does not run its language model yet |
+| `qwen2.5vl_merger` | Qwen2.5 VL | `clip.cpp:996`, `models/qwen2vl.cpp` | the head alone, a tower with windowed attention and RMS norms; MISFIT does not run its language model yet |
 
 ## Which passes take a picture
 
 - **The standard pass** (Qwen3.5, Qwen3.6, Qwen3 VL): one machine or two. The rope sections are interleaved over the
-  pairs, as in llama.cpp; Qwen3 VL's two spare pairs turn as in Qwen's own code (`TORC_QWEN3VL_ROPE`,
-  [docs/vision-vs-llama-cpp.md](docs/vision-vs-llama-cpp.md)). On two machines (`TORC_PIPE`) the main machine runs the
+  pairs, as in llama.cpp; Qwen3 VL's two spare pairs turn as in Qwen's own code (`MISFIT_QWEN3VL_ROPE`,
+  [docs/vision-vs-llama-cpp.md](docs/vision-vs-llama-cpp.md)). On two machines (`MISFIT_PIPE`) the main machine runs the
   tower, writes the picture's rows over the embedding and adds the deepstack planes after its first layers, so the split
   must leave it at least as many layers as there are deepstack planes (3 for Qwen3 VL; fewer is refused with a 400). The
   worker needs only where each row stands: every request of a prompt with a picture, and of its reply, carries four rope

@@ -49,12 +49,12 @@ fn nll(all: &[f32], tokens: &[u32], nv: usize) -> f64 {
     sum / (n - 1) as f64
 }
 
-fn main() {
+pub fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let opt = |k: &str| args.iter().find_map(|a| a.strip_prefix(k)).map(|s| s.to_string());
     let pos: Vec<&String> = args.iter().filter(|a| !a.contains('=')).collect();
     if pos.len() < 2 {
-        eprintln!("usage: torc-gemma <model.torc> <tokens.int32> [n] [threads] [ref=F] [dump=F] [block=B] [ctx=N]");
+        eprintln!("usage: misfit-gemma <model.torc> <tokens.int32> [n] [threads] [ref=F] [dump=F] [block=B] [ctx=N]");
         std::process::exit(2);
     }
     let raw = std::fs::read(pos[1]).unwrap_or_else(|e| {

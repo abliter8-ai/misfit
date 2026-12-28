@@ -11,13 +11,13 @@ window.EXPLAIN = {
     'Gemma 4’s drafting: the path to its assistant model. Gemma drafts with that model, not with an MTP ' +
     'block, and each draft is checked by the main model.',
   TORC_DRAFTS:
-    'A file where the draft planner keeps what it has learned. Only torc-run reads it; torc-server keeps ' +
-    'its planner in memory, so this does nothing for the server ToRc starts.',
+    'A file where the draft planner keeps what it has learned. Only misfit-run reads it; misfit-server keeps ' +
+    'its planner in memory, so this does nothing for the server MISFIT starts.',
   TORC_DECODE_THREADS:
     'How many threads write a reply. Reading a prompt uses all of them, but writing is different: ' +
     'on a CPU with two threads per core, one per core can write faster. The tuner sets this.',
   TORC_BLOCK:
-    'How many prompt tokens are read in one go. torc-tune tries the sizes on your machine and saves the best one.',
+    'How many prompt tokens are read in one go. misfit-tune tries the sizes on your machine and saves the best one.',
   TORC_BLOCK_LONG:
     'A second block size for long prompts, written b or b,n: prompts of n tokens or more (2048 unless ' +
     'you say) are read in blocks of b. Unset, two machines with Qwen4 and the NPU use 2048 from 3000 tokens on, ' +
@@ -115,7 +115,7 @@ window.EXPLAIN = {
     'the exact reply.',
   TORC_API_KEY:
     'The key another machine’s requests must carry (as "Authorization: Bearer <key>" or "x-api-key: <key>"); ' +
-    'requests from this machine never need it. For torc-server run by hand only: in the app, Share on my network ' +
+    'requests from this machine never need it. For misfit-server run by hand only: in the app, Share on my network ' +
     'in Settings makes one and sets this itself.',
   TORC_STATUS:
     'The server’s own status page: open the server’s address in a browser to see the model, how far the prompt ' +
@@ -142,7 +142,7 @@ window.EXPLAIN = {
     'the page to this machine, or set TORC_STATUS_KEY=1 when it is open to the network.',
   TORC_HOST:
     'The address the server listens on. This machine only by default. Set it to open the server to your ' +
-    'network, and set TORC_API_KEY with it, or anyone there can use it. For torc-server run by hand only: in the ' +
+    'network, and set TORC_API_KEY with it, or anyone there can use it. For misfit-server run by hand only: in the ' +
     'app, use Share on my network in Settings, since the app sets this itself.',
   TORC_PIPE_BIND:
     'On a worker: the address it listens on. By default that’s every interface, and a worker has no ' +
@@ -162,8 +162,8 @@ window.EXPLAIN = {
   TORC_TOKENIZER: 'For a model with a sliced vocabulary: its original tokenizer.',
   TORC_VOCAB_MAP: 'For a model with a sliced vocabulary: the map back to the original token ids.',
   TORC_NGRAM_IDMAP: 'For a model with a sliced vocabulary: the id map its n-gram table needs.',
-  TORC_TUNE_LENS: 'The prompt lengths torc-tune measures with. Change it to tune for the lengths you actually use.',
-  TORC_TUNE_TEXT: 'The text torc-tune builds its prompts from. Change it to tune on text like your own.',
+  TORC_TUNE_LENS: 'The prompt lengths misfit-tune measures with. Change it to tune for the lengths you actually use.',
+  TORC_TUNE_TEXT: 'The text misfit-tune builds its prompts from. Change it to tune on text like your own.',
   TORC_PIPE:
     'The second machine, as host:port. Start the worker there first. The Load screen’s Second machine box ' +
     'sets this for you. TWO-BOX.md has the rest.',

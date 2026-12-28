@@ -1,7 +1,7 @@
 // load.js - the Load a model sheet, and the sheet that runs the tuner or the benchmark and shows what it prints.
 
 const WAIT_FOR_REPLY = 'Wait for the reply to finish, or press Stop';
-const WAIT_FOR_JOB = 'Wait for the tuner, the benchmark or the update to finish';
+const WAIT_FOR_JOB = 'Wait for the tuner or benchmark to finish';
 const WAIT_FOR_LOAD = 'A model is loading: wait for it, or unload it';
 
 // The architectures whose engine reads pictures, given their vision file (VISION.md)
@@ -97,8 +97,8 @@ function openLoader() {
         'Model file',
         'A .torc file, or a GGUF to convert once',
         file,
-        'ToRc has its own model format. Choose a GGUF and ToRc converts it once, to a .torc file beside it (or in ' +
-          'models, when ToRc runs from its own folder). Models keep their own licences.',
+        'Choose a GGUF and MISFIT converts it once to a .torc file beside it (or in ' +
+          'models, when MISFIT runs from its own folder). Models keep their own licences.',
       ),
       vision,
       row(
@@ -323,7 +323,7 @@ function geniexButton(always) {
 function askNpuFirst() {
   if (S.info.npu !== 'snapdragon' || S.settings.npu || (S.settings.asked || {}).npu) return false;
   if ((S.settings.env || {}).TORC_NPU !== undefined) return false;
-  sheet('Before the first load', 'This machine has an NPU that ToRc can use.').append(consent('npu', loadNow));
+  sheet('Before the first load', 'This machine has an NPU that MISFIT can use.').append(consent('npu', loadNow));
   return true;
 }
 
@@ -393,14 +393,14 @@ async function loadNow() {
 // conversion as a job, and the new file chosen.
 async function openConvert(src) {
   const c = await window.torc.ggufCheck(src);
-  const lead = 'ToRc reads its own format. A GGUF is converted once, then it loads like any model.';
+  const lead = 'MISFIT reads its own format. A GGUF is converted once, then it loads like any model.';
   const body = sheet('Convert a GGUF', lead);
   if (!c.ok) return body.append(el('div', 'note warn', c.error));
   const gb = (c.bytes / 2 ** 30).toFixed(1);
   if (!c.supported) {
     const why = c.why
-      ? `This model won't run in ToRc yet: ${c.why}.`
-      : `This is a ${c.arch} model, which ToRc doesn't run yet. It runs: ${c.archs}.`;
+      ? `This model won't run in MISFIT yet: ${c.why}.`
+      : `This is a ${c.arch} model, which MISFIT doesn't run yet. It runs: ${c.archs}.`;
     return body.append(el('div', 'note warn', why));
   }
   const out = field('text', c.out, () => {});
@@ -442,14 +442,14 @@ function syncTuneLabel() {
 }
 
 // The tuner's words when it could not reach the second machine (pipe.rs), and what to do about it. A refusal is not
-// a machine that isn't waiting: it runs another model file or another ToRc version (the two must match).
+// a machine that isn't waiting: it runs another model file or another MISFIT version (the two must match).
 const NO_WORKER = /cannot reach|no answer from the worker/;
 const NO_WORKER_HELP =
   'The second machine is not waiting. On it, tick "This is the second machine", load the same model, then run ' +
   'Auto-tune again here.';
 const REFUSED = /refused this model/;
 const REFUSED_HELP =
-  'The second machine is waiting with another model file or another version of ToRc. Give both machines the same ' +
+  'The second machine is waiting with another model file or another version of MISFIT. Give both machines the same ' +
   'version and the same model, then run Auto-tune again here.';
 
 // The tuner, the benchmark or a conversion, with what it prints shown as it runs.
@@ -476,7 +476,7 @@ async function openJob(kind, args) {
     bench:
       'Sends the standard prompts to the loaded model and writes the speeds to a CSV. ' +
       'Leave the machine alone while it runs.',
-    convert: 'Converts the GGUF into a ToRc file. Every tensor is checked as it is written.',
+    convert: 'Converts the GGUF into a MISFIT file. Every tensor is checked as it is written.',
   };
   const titles = { tune: 'Auto-tune', bench: 'Benchmark', convert: 'Convert a GGUF' };
   const body = sheet(titles[kind], leads[kind], true);
@@ -580,7 +580,7 @@ function consent(kind, then) {
 function showLog(title, text) {
   const body = sheet(
     title || 'Engine log',
-    'What the engine and the tool servers have printed since ToRc started.',
+    'What the engine and the tool servers have printed since MISFIT started.',
     true,
   );
   const log = el('pre', 'joblog tall', text || S.log.join('') || 'Nothing yet.');

@@ -121,7 +121,7 @@ const LENS: [usize; 2] = [600, 1800];
 const FAR: f64 = 0.10;
 
 fn fail(e: impl std::fmt::Display) -> ! {
-    eprintln!("torc-tune: {e}");
+    eprintln!("misfit-tune: {e}");
     std::process::exit(1)
 }
 
@@ -313,11 +313,11 @@ fn load(path: &str, ctx: u32) -> Box<dyn Engine> {
     }
 }
 
-fn main() {
+pub fn main() {
     model::set_npu_env();
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 2 {
-        eprintln!("usage: torc-tune <model.torc> [threads|auto] [ctx]");
+        eprintln!("usage: misfit-tune <model.torc> [threads|auto] [ctx]");
         std::process::exit(2);
     }
     let asked: usize = a.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -381,7 +381,7 @@ fn main() {
     let tag = pair.then(|| model::pipe::worker_hw().map(|(mc, npu)| model::tune::worker_tag(mc, npu))).flatten();
     if pair {
         eprintln!(
-            "torc-tune: both machines tuned together (TORC_PIPE_TUNED), worker {}",
+            "misfit-tune: both machines tuned together (MISFIT_PIPE_TUNED), worker {}",
             tag.clone().unwrap_or_default()
         );
     }
@@ -398,7 +398,7 @@ fn main() {
     let ceil = longest.next_power_of_two().min(ctx as usize).min(max_block);
     let ok = |b: usize| b >= 32 && b <= ceil;
     eprintln!(
-        "torc-tune: layout {}, threads {threads}, climbing from the rule {rule} (blocks 32..={ceil}), texts {:?}, \
+        "misfit-tune: layout {}, threads {threads}, climbing from the rule {rule} (blocks 32..={ceil}), texts {:?}, \
         prompts of {lens:?}",
         model::tune::layout(),
         texts.iter().map(|t| t.0.as_str()).collect::<Vec<_>>()
@@ -686,7 +686,7 @@ fn main() {
         "texts": texts.iter().map(|t| t.0.clone()).collect::<Vec<_>>(), "prompt_tokens": lens, "threads": threads,
         "when": when});
     match model::tune::put("block", entry) {
-        Ok(p) => eprintln!("torc-tune: block {value} kept in {}", p.display()),
+        Ok(p) => eprintln!("misfit-tune: block {value} kept in {}", p.display()),
         Err(e) => fail(format!("writing the result: {e}")),
     }
     // the long-prompt block beside it (two machines): always written there, so an old one does not outlive a new tune
@@ -695,8 +695,8 @@ fn main() {
         let entry =
             json!({"value": lv, "from": from, "block": value, "race": long_race, "threads": threads, "when": when});
         match model::tune::put("block_long", entry) {
-            Ok(_) if lv > 0 => eprintln!("torc-tune: prompts of {from} tokens or more in blocks of {lv}"),
-            Ok(_) => eprintln!("torc-tune: no bigger block for long prompts"),
+            Ok(_) if lv > 0 => eprintln!("misfit-tune: prompts of {from} tokens or more in blocks of {lv}"),
+            Ok(_) => eprintln!("misfit-tune: no bigger block for long prompts"),
             Err(e) => fail(format!("writing the result: {e}")),
         }
     }

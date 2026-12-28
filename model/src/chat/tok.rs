@@ -514,7 +514,7 @@ impl Bpe {
             | ("gpt2", "inkling2")
             | ("gpt2", "tekken-num3") => (true, false),
             ("gemma4", _) | ("llama", _) => (false, false),
-            _ => return err(format!("tokenizer {model}/{pre}: not built in ToRc yet")),
+            _ => return err(format!("tokenizer {model}/{pre}: not built in MISFIT yet")),
         };
         let spm = model == "llama";
         let strs = |key: &str| -> Result<Vec<Vec<u8>>> {

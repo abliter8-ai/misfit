@@ -620,7 +620,7 @@ pub fn client_name(addr: &str) -> Option<&'static str> {
         return None;
     }
     static NAMES: LazyLock<HashMap<String, String>> =
-        LazyLock::new(|| parse_names(&std::env::var("TORC_STATUS_NAMES").unwrap_or_default()));
+        LazyLock::new(|| parse_names(&crate::switches::get("TORC_STATUS_NAMES").unwrap_or_default()));
     NAMES.get(addr).map(String::as_str)
 }
 
@@ -1093,7 +1093,7 @@ mod tests {
     #[test]
     fn the_page_reads_the_address_the_data_is_answered_at() {
         // the route is written in two places, and a rename that misses one shows as a blank page
-        assert!(PAGE_LF.contains("/torc/status"), "the page must poll what the server answers");
+        assert!(PAGE_LF.contains("/misfit/status"), "the page must poll what the server answers");
         assert!(!PAGE_LF.contains("http://") && !PAGE_LF.contains("https://"), "it loads nothing from anywhere else");
     }
 
@@ -1128,7 +1128,7 @@ mod tests {
         }
         // the header is the desktop app's: its mark served by this server (not a copy of it in another folder, and not
         // a fetch to somewhere else), and the product named before the model, so a page on a LAN is recognisably ours
-        assert!(PAGE_LF.contains(".src = \"/torc/mark.png\""), "the app's mark is asked for from this server");
+        assert!(PAGE_LF.contains(".src = \"/misfit/mark.png\""), "the app's mark is asked for from this server");
         // the app's own file and crop, at the size a heading across a room is read at rather than the 28 px a
         // window draws it at - the file is not resized, only the box it is drawn into
         assert!(PAGE_LF.contains(".brand .mark { width: 50px"), "the mark is sized for the page, not for the app");
@@ -1136,7 +1136,7 @@ mod tests {
         // rule after it with it: no error anywhere, and a mark that was meant to be 50 px is drawn at its file's 96
         let style = PAGE.split("<style>").nth(1).unwrap().split("</style>").next().unwrap();
         assert!(!style.lines().any(|l| l.trim_start().starts_with("//")), "no line comments in the stylesheet");
-        assert!(PAGE_LF.contains("ToRc ${d.engine"), "the page leads with the product and its version");
+        assert!(PAGE_LF.contains("MISFIT ${d.engine"), "the page leads with the product and its version");
         // the tuning answer belongs to the layout word as a hover, not to the page as a line above the rates: it is
         // looked up rather than watched, and it is the word it describes that should show when something is wrong
         assert!(PAGE_LF.contains("class=\"lay"), "the layout word is what carries the tuning answer");

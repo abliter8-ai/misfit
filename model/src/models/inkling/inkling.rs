@@ -100,7 +100,7 @@ impl InkHp {
             let v = m.ints(&m.arch_key(k)).ok_or_else(|| missing(k))?;
             match v.first() {
                 Some(&a) if v.len() == n_layer && v.iter().all(|&b| b == a) && a > 0 => Ok(a as usize),
-                _ => err(format!("{arch}.{k}: layers that differ are not built in ToRc yet")),
+                _ => err(format!("{arch}.{k}: layers that differ are not built in MISFIT yet")),
             }
         };
         let swa = match m.get(&m.arch_key("attention.sliding_window_pattern")) {

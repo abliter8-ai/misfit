@@ -11,11 +11,11 @@
 //!
 //! Flash Next's shape is 24 2 256 1, the Qwen 35B's 16 2 256 0, Gemma 4's sliding layers 16 8 256 1 with window 1024.
 
-fn main() {
+pub fn main() {
     #[cfg(feature = "gpu")]
     run();
     #[cfg(not(feature = "gpu"))]
-    eprintln!("torc-gpubench: built without the gpu feature");
+    eprintln!("misfit-gpubench: built without the gpu feature");
 }
 
 #[cfg(feature = "gpu")]
@@ -26,7 +26,7 @@ fn run() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 6 {
         eprintln!(
-            "usage: torc-gpubench <query heads> <KV heads> <head dim> <16-bit 0|1> <ctx> [block] [threads] [window]"
+            "usage: misfit-gpubench <query heads> <KV heads> <head dim> <16-bit 0|1> <ctx> [block] [threads] [window]"
         );
         std::process::exit(2);
     }
@@ -85,7 +85,7 @@ fn run() {
         match model::gpu::run_block(&kv, &f, &q[..m * qd], qd, m, pos0, &mut out[..m * qd]) {
             Some(hi) => kv.gpu_lo = hi,
             None => {
-                eprintln!("torc-gpubench: the GPU tier did not take the block at {pos0}");
+                eprintln!("misfit-gpubench: the GPU tier did not take the block at {pos0}");
                 std::process::exit(1);
             }
         }

@@ -71,7 +71,7 @@ pub fn check(f: &File) -> Result<Preflight> {
     if !models::ARCHS.contains(&arch.as_str()) {
         let named = if arch.is_empty() { "unnamed" } else { arch.as_str() };
         return err(format!(
-            "its architecture, {named}, isn't one ToRc runs yet (it runs {})",
+            "its architecture, {named}, isn't one MISFIT runs yet (it runs {})",
             models::ARCHS.join(", ")
         ));
     }
@@ -95,9 +95,9 @@ pub fn check(f: &File) -> Result<Preflight> {
     let sidecar = f.tensors.iter().any(|t| t.name.ends_with("nextn.eh_proj.weight"));
     if !sidecar && arch != "nemochonk" && let Some(l) = (0..layers).find(|&l| !has_experts(f, l)) {
         let which =
-            if arch == "gemma4" { " (of Gemma 4, ToRc runs the 26B-A4B, not the dense models yet)" } else { "" };
+            if arch == "gemma4" { " (of Gemma 4, MISFIT runs the 26B-A4B, not the dense models yet)" } else { "" };
         return err(format!(
-            "layer {l} has no routed experts: ToRc runs {arch} as a mixture-of-experts model, and this one is \
+            "layer {l} has no routed experts: MISFIT runs {arch} as a mixture-of-experts model, and this one is \
              dense{which}"
         ));
     }
@@ -158,8 +158,8 @@ mod tests {
     #[test]
     fn what_cannot_run_is_refused_by_name() {
         let e = super::check(&tiny("clip", 8)).err().expect("clip refused").0;
-        assert!(e.contains("its architecture, clip, isn't one ToRc runs yet"), "{e}");
+        assert!(e.contains("its architecture, clip, isn't one MISFIT runs yet"), "{e}");
         let e = super::check(&tiny("qwen35moe", 15)).err().expect("Q8_K refused").0;
-        assert!(e.contains("blk.0.ffn_gate_exps.weight is Q8_K (ggml type 15), a type ToRc has no kernel for"), "{e}");
+        assert!(e.contains("blk.0.ffn_gate_exps.weight is Q8_K (ggml type 15), a type MISFIT has no kernel for"), "{e}");
     }
 }

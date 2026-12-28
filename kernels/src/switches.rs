@@ -1,6 +1,6 @@
-//! switches.rs - the TORC_ environment switches, read once. The first use takes every TORC_ variable as the process
-//! was started with, and nothing looks at the environment for one after that, so a run cannot change its settings
-//! half way through. A program that fixes a switch for the code under it (the tuner trying a split, a benchmark
+//! switches.rs - the MISFIT_ environment switches, with TORC_ compatibility, read once. The first use takes every
+//! variable at process start. Later environment changes cannot alter the run.
+//! A program that fixes a switch for the code under it (the tuner trying a split, a benchmark
 //! pinning the GPU's share) says so with `set`, before that code runs. SWITCHES.md lists every switch, and a test
 //! (model/tests/switches.rs) keeps that list and the code in step.
 
@@ -12,13 +12,43 @@ fn all() -> &'static RwLock<HashMap<String, String>> {
     static ALL: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
     ALL.get_or_init(|| {
         // a value that is not Unicode counts as not set, as it always has
-        RwLock::new(
-            std::env::vars_os()
-                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-                .filter(|(k, _)| k.starts_with("TORC_"))
-                .collect(),
-        )
+        RwLock::new(read_environment())
     })
+}
+
+/// Read branded variables first, then legacy variables. Internally the engine keeps the upstream TORC_ names so
+/// model code, saved profiles, and wire-compatible tools remain unchanged.
+fn read_environment() -> HashMap<String, String> {
+    let raw: HashMap<String, String> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(k, _)| k.starts_with("MISFIT_") || k.starts_with("TORC_"))
+        .collect();
+    normalize(raw)
+}
+
+fn normalize(raw: HashMap<String, String>) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for (name, value) in &raw {
+        if let Some(suffix) = name.strip_prefix("MISFIT_") {
+            let torc = format!("TORC_{suffix}");
+            if !valid_name(&torc) {
+                continue;
+            }
+            if let Some(legacy) = raw.get(&torc)
+                && legacy != value
+                && said_once(&torc)
+            {
+                eprintln!("switch conflict for {torc}: MISFIT_ takes precedence");
+            }
+            out.insert(torc, value.clone());
+        }
+    }
+    for (name, value) in raw {
+        if name.starts_with("TORC_") {
+            out.entry(name).or_insert(value);
+        }
+    }
+    out
 }
 
 /// A switch's value, when it is set.
@@ -76,11 +106,11 @@ fn secret(name: &str) -> bool {
 }
 
 /// Every switch set, as NAME=value in name order, or "none". The programs print it when they start, so a log or a
-/// bug report says what the run was given. A secret's value is shown only as "(set)".
+/// bug report says what the run was given. Secret switches are omitted.
 pub fn listed() -> String {
     let all = all().read().unwrap();
     let mut v: Vec<String> =
-        all.iter().map(|(k, x)| if secret(k) { format!("{k}=(set)") } else { format!("{k}={x}") }).collect();
+        all.iter().filter(|(k, _)| !secret(k) && valid_name(k)).map(|(k, x)| format!("{k}={x}")).collect();
     if v.is_empty() {
         return "none".to_string();
     }
@@ -88,10 +118,27 @@ pub fn listed() -> String {
     v.join(" ")
 }
 
+fn valid_name(name: &str) -> bool {
+    let Some(suffix) = name.strip_prefix("TORC_") else { return false };
+    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// The normalized switch snapshot for settings/profile consumers.
+pub fn entries() -> Vec<(String, String)> {
+    all()
+        .read()
+        .unwrap()
+        .iter()
+        .filter(|(k, _)| valid_name(k))
+        .map(|(k, v)| (k.clone(), if secret(k) { "<key>".into() } else { v.clone() }))
+        .collect()
+}
+
 /// Sets a switch for the rest of the run. For a program that fixes one for the code under it; call it before that
 /// code first runs, since much of it reads its switches once and keeps the answer.
 pub fn set(name: &str, value: &str) {
-    all().write().unwrap().insert(name.to_string(), value.to_string());
+    let name = name.strip_prefix("MISFIT_").map_or_else(|| name.to_string(), |s| format!("TORC_{s}"));
+    all().write().unwrap().insert(name, value.to_string());
 }
 
 #[cfg(test)]
@@ -120,7 +167,20 @@ mod tests {
         assert!(!on("TORC_TEST_SWITCH"));
         assert!(listed().split(' ').any(|s| s == "TORC_TEST_SWITCH=fast"), "{}", listed());
         set("TORC_TEST_API_KEY", "hunter2");
-        assert!(listed().split(' ').any(|s| s == "TORC_TEST_API_KEY=(set)"), "{}", listed());
+        assert!(!listed().contains("TORC_TEST_API_KEY"), "{}", listed());
         assert!(!listed().contains("hunter2"), "{}", listed());
+        assert!(!entries().iter().any(|(_, v)| v == "hunter2"));
+    }
+
+    #[test]
+    fn branded_environment_wins_without_exposing_values() {
+        let raw = HashMap::from([
+            ("TORC_BLOCK".to_string(), "512".to_string()),
+            ("MISFIT_BLOCK".to_string(), "1024".to_string()),
+            ("MISFIT_PIN".to_string(), "1".to_string()),
+        ]);
+        let got = normalize(raw);
+        assert_eq!(got.get("TORC_BLOCK").map(String::as_str), Some("1024"));
+        assert_eq!(got.get("TORC_PIN").map(String::as_str), Some("1"));
     }
 }

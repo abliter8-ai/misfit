@@ -1,5 +1,7 @@
 # Performance
 
+> **MISFIT** · Historical measurements and examples retain their original attribution. See the [ToRc source](https://github.com/Rendeverance/ToRc/tree/2fd4641a9eebc7d220362d248dda99dd83abcc96) and [current MISFIT guide](GUIDE.md).
+
 How fast ToRc runs on the machines it was built and tested on: one section per model, one table per machine. Each
 cell is **read / write** in tokens per second: read is the prompt (prefill), write is the reply (decode). The columns
 are the prompt length, from a short question to 128k tokens of text.

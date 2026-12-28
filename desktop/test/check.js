@@ -45,7 +45,7 @@ const check = (name, ok, detail) => {
 // the portable folder: the app, its data folder with the settings, and mcps with the test's own MCP server
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'torc-check-'));
 for (const d of ['data', 'mcps', 'chats', 'models']) fs.mkdirSync(path.join(root, d));
-const app = path.join(root, 'ToRc.exe');
+const app = path.join(root, 'MISFIT.exe');
 fs.copyFileSync(exe, app);
 fs.copyFileSync(path.join(__dirname, 'echo-mcp.js'), path.join(root, 'mcps', 'echo-mcp.js'));
 const settings = {
@@ -54,7 +54,7 @@ const settings = {
 fs.writeFileSync(path.join(root, 'data', 'settings.json'), JSON.stringify(settings));
 
 (async () => {
-  const proc = spawn(app, [], { env: { ...process.env, TORC_DEVTOOLS_PORT: String(PORT) }, stdio: 'ignore' });
+  const proc = spawn(app, [], { env: { ...process.env, MISFIT_DEVTOOLS_PORT: String(PORT) }, stdio: 'ignore' });
   let target;
   for (let i = 0; i < 60 && !target; i++) {
     await sleep(500);
@@ -397,13 +397,10 @@ fs.writeFileSync(path.join(root, 'data', 'settings.json'), JSON.stringify(settin
   check('Settings has the Share settings group', /Share settings/.test(sheetText));
   const look = JSON.parse(await page('window.torc.updateCheck().then((r) => JSON.stringify(r))'));
   const put = JSON.parse(await page('window.torc.updateInstall().then((r) => JSON.stringify(r))'));
-  check('with the update check off, the app asks GitHub nothing', look.off === true && put.off === true);
+  check('upstream checks and installs are disabled', !look.ok && !put.ok &&
+    (look.off || look.disabled) && (put.off || put.disabled));
+  check('no upstream update prompt', (await page('typeof askUpdateOnce')) === 'undefined');
   await page('closeSheet()');
-  await page('askUpdateOnce()');
-  const question = await page("sheetIs('Check for new versions?')");
-  await page('closeSheet()');
-  const off = (await page('window.torc.settings().then((s) => s.updateCheck)')) === false;
-  check('its question closed without an answer leaves it off', question && off);
 
   // ---- what a new user does first: with a model loaded, a new context typed in and Load pressed again, by the buttons
   const reload = async (n) => {
@@ -570,7 +567,7 @@ fs.writeFileSync(path.join(root, 'data', 'settings.json'), JSON.stringify(settin
     const stays = proc.exitCode === null && (await page('S.chat.turns.length')) === 1;
     const again = await press();
     await page('setSettings({ saveChats: true })');
-    page("[...document.querySelectorAll('#asks .ask .btn')].find((b) => b.textContent === 'Close ToRc').click()");
+    page("[...document.querySelectorAll('#asks .ask .btn')].find((b) => b.textContent === 'Close MISFIT').click()");
     for (let i = 0; i < 40 && proc.exitCode === null; i++) await sleep(250);
     const ended = proc.exitCode !== null;
     const ok = /not saved/.test(asks) && /not saved/.test(again) && stays && ended;
@@ -625,7 +622,7 @@ fs.writeFileSync(path.join(root, 'data', 'settings.json'), JSON.stringify(settin
 
   async function fast() {
     // the engine's own line "torc-server: switches ..." (the app's log) names every switch it was started with
-    const switches = () => page("(S.log.join('').match(/torc-server: switches[^\\n]*/g) || []).pop() || ''");
+    const switches = () => page("(S.log.join('').match(/(?:misfit|torc)-server: switches[^\\n]*/g) || []).pop() || ''");
     const loaded = async () => {
       for (let i = 0; i < 600 && !(await page('S.loaded')); i++) await sleep(500);
       return page('S.loaded');
@@ -751,7 +748,7 @@ fs.writeFileSync(path.join(root, 'data', 'settings.json'), JSON.stringify(settin
     const only = shown !== '127.0.0.1' && !loopback;
     check('it listens only on the address it shows', only, `${shown}, loopback ${loopback}`);
     const env = { ...process.env, TORC_PIPE: `${shown}:50052` };
-    const server = path.join(bin, 'torc-server.exe');
+    const server = path.join(bin, 'misfit-server.exe');
     const first = spawn(server, [model, '18431', 'auto', '16384'], { env, windowsHide: true });
     let firstLog = '';
     first.stderr.on('data', (d) => (firstLog = (firstLog + d).slice(-3000)));

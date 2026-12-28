@@ -12,9 +12,9 @@ const NOTICES = [
       'free. Close other programs and load it again to hold it in memory.',
   ],
   [
-    /^tune: this machine's settings for this model were measured on an older ToRc/,
+    /^tune: this machine's settings for this model were measured on an older (?:MISFIT|ToRc)/,
     'tune',
-    () => 'Auto-tuned on an older ToRc. Those settings are still used, but Auto-tune may find faster ones now.',
+    () => 'Auto-tuned on an older MISFIT. Those settings are still used, but Auto-tune may find faster ones now.',
   ],
   [
     /^npu: not used: cannot load .*ggml/,

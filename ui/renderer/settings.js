@@ -5,7 +5,7 @@ function openSettings() {
   const s = S.settings;
   const body = sheet('Settings', 'These apply to every model.');
 
-  // the folder chats go to: the one chosen, or ToRc's own (chats beside the app when it runs from its folder)
+  // the folder chats go to: the one chosen, or MISFIT's own (chats beside the app when it runs from its folder)
   const folder = el('button', 'btn', s.chatDir || S.info.chatsDir || 'Choose a folder');
   folder.onclick = async () => {
     const [picked] = await window.torc.pick('folder', S.settings.chatDir || S.info.chatsDir);
@@ -44,7 +44,7 @@ function openSettings() {
         'Keep conversations on this machine',
         saveChats,
         'When on, each chat is written to the folder below so you can come back to it from the list on the left. ' +
-          'When off, a chat is gone when you close ToRc, and the engine keeps nothing of it on disk either (from ' +
+          'When off, a chat is gone when you close MISFIT, and the engine keeps nothing of it on disk either (from ' +
           'the next time a model is loaded). The chats are plain JSON files and stay on this machine.',
       ),
       row('Folder', 'Where saved chats go. Click to choose another', folder),
@@ -82,7 +82,7 @@ function openSettings() {
     group('Appearance', [
       row(
         'Open in',
-        'The view ToRc starts in',
+        'The view MISFIT starts in',
         firstView,
         'Chat is the plain conversation view. Terminal shows the same conversation as a dark, monospaced stream. ' +
         'You can switch at any time from the top bar.',
@@ -131,7 +131,7 @@ function openSettings() {
     keyCtl,
     'Another machine’s requests must carry this key, the way any OpenAI or Anthropic client sends one: paste it ' +
       'where your app or agent asks for an API key (it goes as "Authorization: Bearer <key>" or "x-api-key: ' +
-      '<key>"). Requests from this machine, ToRc itself included, need no key. With Ask for the API key on, the ' +
+      '<key>"). Requests from this machine, MISFIT itself included, need no key. With Ask for the API key on, the ' +
       'status page asks other machines for it too, in their browser’s login box. New key replaces it from the next ' +
       'Load, and anything using the old one is refused after that. Keep it like a password.',
   );
@@ -147,16 +147,16 @@ function openSettings() {
     group('Engine', [
       row(
         'Engine folder',
-        'Where torc-server is',
+        'Where misfit-server is',
         engineDir,
-        'The folder holding torc-server. After "cargo build --release" that is target/release in the ToRc folder. ' +
+        'After "cargo build --release", look for misfit-server in target/release. ' +
           'Used from the next Load.',
       ),
       row(
         'Port',
         'The port the engine’s API listens on',
         port,
-        'ToRc, and any app or agent you point at the engine, reaches it on this port: http://127.0.0.1:8080/v1 ' +
+        'MISFIT, and any app or agent you point at the engine, reaches it on this port: http://127.0.0.1:8080/v1 ' +
           'by default. Change it if something else is using 8080. Used from the next Load.',
       ),
       row(
@@ -167,7 +167,7 @@ function openSettings() {
           'on (0.0.0.0), so other machines can use its OpenAI and Anthropic APIs at this machine’s address and ' +
           'the port above, with the API key below; the side pane shows the address once the model is loaded. ' +
           'The key is all that guards it and the traffic is not encrypted, so only turn it on for a network you ' +
-          'trust. Windows may ask once whether to let torc-server through its firewall. Used from the next Load.',
+          'trust. Windows may ask once whether to let misfit-server through its firewall. Used from the next Load.',
       ),
       keyRow,
       row('Log', 'What the engine and the tool servers have printed', log),
@@ -194,8 +194,6 @@ function openSettings() {
       ),
     ]),
   );
-
-  body.append(updatesGroup());
 
   const saveSet = el('button', 'btn', 'Save…');
   saveSet.onclick = saveProfile;
@@ -235,6 +233,7 @@ function statusGroup(keyChanged) {
     else draft[name] = value;
     return setSettings({ env: { ...draft } });
   };
+  const publicEnv = (name) => name.replace(/^TORC_/, 'MISFIT_');
   const flag = (name) =>
     toggle(env()[name] === '1', (v) => setEnv(name, v ? '1' : undefined));
   const port = field(
@@ -271,16 +270,21 @@ function statusGroup(keyChanged) {
   return group('Status page', [
     row(
       'Status page',
-      'The engine’s own page: the model, the prompt being read, the replies',
+      `${publicEnv('TORC_STATUS')} · the engine’s own page: the model, the prompt being read, the replies`,
       flag('TORC_STATUS'),
       window.EXPLAIN.TORC_STATUS,
     ),
-    row('Its own port', 'Empty: the API’s port', port, window.EXPLAIN.TORC_STATUS_PORT),
-    row('Other machines', 'Off: this machine only', flag('TORC_STATUS_NET'), window.EXPLAIN.TORC_STATUS_NET),
-    row('Ask for the API key', 'Other machines log in with it', asks, window.EXPLAIN.TORC_STATUS_KEY),
-    ...warned('TORC_STATUS_TEXT', 'Show what was asked', 'The end of each request and the start of its reply',
+    row('Its own port', `${publicEnv('TORC_STATUS_PORT')} · empty: the API’s port`,
+      port, window.EXPLAIN.TORC_STATUS_PORT),
+    row('Other machines', `${publicEnv('TORC_STATUS_NET')} · off: this machine only`,
+      flag('TORC_STATUS_NET'), window.EXPLAIN.TORC_STATUS_NET),
+    row('Ask for the API key', `${publicEnv('TORC_STATUS_KEY')} · other machines log in with it`,
+      asks, window.EXPLAIN.TORC_STATUS_KEY),
+    ...warned('TORC_STATUS_TEXT', `${publicEnv('TORC_STATUS_TEXT')} · show what was asked`,
+      'The end of each request and the start of its reply',
       window.EXPLAIN.TORC_STATUS_TEXT),
-    ...warned('TORC_STATUS_CLIENT', 'Show where from', 'The address each request came from',
+    ...warned('TORC_STATUS_CLIENT', `${publicEnv('TORC_STATUS_CLIENT')} · show where from`,
+      'The address each request came from',
       window.EXPLAIN.TORC_STATUS_CLIENT),
   ]);
 }
@@ -289,7 +293,7 @@ function statusGroup(keyChanged) {
 function newApiKey() {
   const bytes = crypto.getRandomValues(new Uint8Array(24));
   const text = btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  return `torc-${text}`;
+  return `misfit-${text}`;
 }
 
 // The loaded model's settings, saved as a file to keep or pass on.
@@ -338,14 +342,14 @@ function profileFrom(text, key) {
   const t = text.trim();
   if (t.startsWith('{')) {
     const p = JSON.parse(t);
-    if (!p.torc_settings) throw new Error('This is not a ToRc settings file');
+    if (!p.torc_settings) throw new Error('This is not a MISFIT settings file');
     return p;
   }
   const rows = csvRows(t);
   const head = rows[0] || [];
   const at = head.indexOf('torc_settings');
   const sw = head.indexOf('torc_switches');
-  if (at < 0) throw new Error('This file keeps no settings (a benchmark from before ToRc 0.1.4, or not a benchmark)');
+  if (at < 0) throw new Error('This file keeps no settings (a benchmark from before MISFIT 0.1.4, or not a benchmark)');
   const kept = rows.slice(1).filter((r) => r[at]);
   if (!kept.length) throw new Error('No row in this file kept its settings');
   const parsed = kept.map((r) => ({ p: JSON.parse(r[at]), sw: sw >= 0 ? r[sw] || '' : '' }));

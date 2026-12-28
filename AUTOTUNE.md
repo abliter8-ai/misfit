@@ -1,12 +1,12 @@
 # Autotuning
 
-Each machine gets the settings measured best on it, for each model, instead of rules picked on mine. `torc-tune`
+Auto-tune measures each model on the local machine and saves the best settings it finds. `misfit-tune`
 measures them once and keeps them; the server reads them at start. An environment variable always wins over a tuned
 value.
 
 ## What is tuned
 
-`torc-tune <model> [threads|auto] [ctx]` tunes four settings, in this order, each from the values already chosen:
+`misfit-tune <model> [threads|auto] [ctx]` tunes four settings, in this order, each from the values already chosen:
 
 | Setting | Candidates | Phase it moves |
 |---|---|---|
@@ -22,11 +22,11 @@ skipped for now, since the engine can't see the cores there (README, Running).
 Pinning is measured because neither way wins everywhere: pinned threads keep their caches, but a pinned thread also
 waits when something else takes its CPU for a moment. The prompts are read and 64 tokens written both ways. Windows'
 default (pinned) is kept unless the other way is faster over reading and writing together by the margin and slower on
-neither, and the server is what uses the result (`torc-run` and `torc-chat` keep the default). `TORC_PIN` set by hand
+neither, and the server is what uses the result (`misfit-run` and `misfit-chat` keep the default). `MISFIT_PIN` set by hand
 skips the step. On Linux the step is skipped for now and the threads stay unpinned, and on macOS, where a thread
 can't be pinned, there is nothing to measure.
 
-It tunes every model ToRc runs. A step a model's engine doesn't read is not measured, so nothing is kept that changes
+It tunes every model MISFIT runs. A step a model's engine doesn't read is not measured, so nothing is kept that changes
 nothing:
 
 | Engine | Block rule (untuned) | Work split | Two machines |
@@ -36,19 +36,19 @@ nothing:
 | Gemma 4 | 512 | measured | no |
 | gpt-oss | 512 | not measured (its experts' work is split by block size alone) | no |
 
-With no tune file each engine reads with its rule above, as it always has, so an untuned model runs as before. A tuned block is kept with the rule it was measured from: when a later build has another rule for the model and layout, the old tuned block is passed over and the new rule reads until `torc-tune` runs again (a block tuned on an older engine otherwise holds a faster one back). The other tuned values stay in use, whatever engine measured them. Each is kept with a version, and when torc-tune's values are from an older engine the server says so in its log at the start, and the app beside the model.
+With no tune file each engine reads with its rule above, as it always has, so an untuned model runs as before. A tuned block is kept with the rule it was measured from: when a later build has another rule for the model and layout, the old tuned block is passed over and the new rule reads until `misfit-tune` runs again (a block tuned on an older engine otherwise holds a faster one back). The other tuned values stay in use, whatever engine measured them. Each is kept with a version, and when misfit-tune's values are from an older engine the server says so in its log at the start, and the app beside the model.
 
-One more value is learned by the server rather than by `torc-tune`: with the GPU tier on, the GPU's share of each
+One more value is learned by the server rather than by `misfit-tune`: with the GPU tier on, the GPU's share of each
 block's attention, measured on the first long prompts and kept in the same file (GUIDE, Making it fast).
 
-Run it with the server's environment (`TORC_NPU`, and `TORC_PIPE` with the worker up for two machines): the result is
+Run it with the server's environment (`MISFIT_NPU`, and `MISFIT_PIPE` with the worker up for two machines): the result is
 kept per layout, one machine or two, NPU or CPU, since the best block changes with both. On two machines it also races
 the chosen block against bigger ones on one long prompt (4,678 tokens) and keeps a second, long-prompt block when one
 wins: a pipeline's best block for a short prompt is smaller than its best for a long one. Qwen4 with the NPU on two
-machines doesn't use that second block: from 3,000 tokens on it reads in blocks of 2048, unless `TORC_BLOCK_LONG` says
+machines doesn't use that second block: from 3,000 tokens on it reads in blocks of 2048, unless `MISFIT_BLOCK_LONG` says
 otherwise. It does not measure what one pass has settled: a block more than 10% behind after its first pass is not run
 again, the work split and pinning stop after one pass when the two settings are more than 10% apart, and those two
-stages read one text (the climb reads all three). On two machines it runs on the main one; with `TORC_PIPE_TUNED=1` it
+stages read one text (the climb reads all three). On two machines it runs on the main one; with `MISFIT_PIPE_TUNED=1` it
 tunes the worker's half together with it ([TWO-BOX.md](TWO-BOX.md), Tuning the pair).
 
 ## How a setting is measured
@@ -78,14 +78,14 @@ tunes the worker's half together with it ([TWO-BOX.md](TWO-BOX.md), Tuning the p
 
 ## When it runs
 
-`torc-tune <model>`, by hand: from about ten minutes to most of an hour, depending on the model. Start the server
+`misfit-tune <model>`, by hand: from about ten minutes to most of an hour, depending on the model. Start the server
 again afterwards; it reads the file once.
 
 ## The NPU and the GPU
 
 The NPU and the GPU's share of long prompts read faster, but they round differently from the CPU, so the results are
 not bit-exact: not with the CPU's, and not between platforms and vendors. The effect on quality is slight, and replies
-are written on the CPU (except with Gemma's whole-NPU tier, `TORC_NPU=pure`). With Qwen4 the NPU also turns on 8-bit
+are written on the CPU (except with Gemma's whole-NPU tier, `MISFIT_NPU=pure`). With Qwen4 the NPU also turns on 8-bit
 attention scores, which the CPU then uses for replies too.
 
 So when Auto-tune finishes, the app asks: on a Snapdragon X with the NPU off, whether to use the NPU, and once the GPU
@@ -95,20 +95,20 @@ isn't asked again; the switches on the Load screen change it any time.
 ## Sharing settings
 
 The settings a model runs with on one machine can go to another. The server gives them as a profile at
-`GET /torc/settings`: the values in use (the prompt block, the work split, pinning, the reply threads and the NPU's hot
+`GET /misfit/settings`: the values in use (the prompt block, the work split, pinning, the reply threads and the NPU's hot
 experts a layer) and what chose each (a switch, the tune file or the engine's default), with the switches it was
 started with, the model file it was measured on
-and the hardware. `tools/bench/torc-bench.js` keeps the same settings in every row of its CSV, so a result always says
+and the hardware. `tools/bench/misfit-bench.js` keeps the same settings in every row of its CSV, so a result always says
 how it was run.
 
 In the desktop app, Settings > Share settings saves the loaded model's settings as a file, and reads one back in from a
-settings file or a benchmark CSV. Reading in (`POST /torc/settings`) writes the values a switch or the tune file chose
+settings file or a benchmark CSV. Reading in (`POST /misfit/settings`) writes the values a switch or the tune file chose
 (not the engine's defaults, which differ from machine to machine) into this machine's tune file for the same model,
 under the layout they were measured in (one machine or two, NPU or CPU), and the model loads again with them. They count
-as tuned values: a switch still wins over them, and running `torc-tune` measures the block, the split, pinning and the
-reply threads again on this machine. The hot experts a layer stay as read in (`TORC_NPU_HOT` overrides them), and more
+as tuned values: a switch still wins over them, and running `misfit-tune` measures the block, the split, pinning and the
+reply threads again on this machine. The hot experts a layer stay as read in (`MISFIT_NPU_HOT` overrides them), and more
 than 16 are only taken where the whole model fits in memory with 8 GB to spare; Qwen4 takes none, whatever was read in,
-unless `TORC_NPU_PIPE=0`. Settings that name a model file of another size or shape are refused. A switch holding a path
+unless `MISFIT_NPU_PIPE=0`. Settings that name a model file of another size or shape are refused. A switch holding a path
 or an address is never written into a profile, and the app only takes switches back in that are plain numbers or single
 words and point at nothing on the disk or the network.
 

@@ -1,5 +1,7 @@
 # The ToRc model file, layout 3
 
+> **MISFIT** · The layout and identifiers below remain in use. See the [ToRc source](https://github.com/Rendeverance/ToRc/tree/2fd4641a9eebc7d220362d248dda99dd83abcc96) and [current MISFIT guide](GUIDE.md).
+
 A ToRc file holds one model for the engine: its metadata, its resident tensors (read on every token) and its routed
 experts (read when the router picks them). It is made from a GGUF file without changing any weight: every weight byte
 is a byte of the GGUF, or a zero added to widen a matrix (section 6). Little-endian throughout.

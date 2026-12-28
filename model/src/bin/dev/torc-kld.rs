@@ -109,10 +109,10 @@ fn pct(v: &mut [f64], q: f64) -> f64 {
     v[((v.len() - 1) as f64 * q).round() as usize]
 }
 
-fn main() {
+pub fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 4 {
-        eprintln!("usage: torc-kld tokens <base.kld> <dir> | torc-kld score <base.kld> <dir> [chunks]");
+        eprintln!("usage: misfit-kld tokens <base.kld> <dir> | misfit-kld score <base.kld> <dir> [chunks]");
         std::process::exit(2);
     }
     let (base, mut f) = open(&a[2]);

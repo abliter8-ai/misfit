@@ -42,7 +42,7 @@ jobs:
             target/dist .
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4 (v4.6.2)
         with:
-          name: ToRc-${{ matrix.platform }}
+          name: MISFIT-${{ matrix.platform }}
           path: dist/*.zip
 
   release:
@@ -64,8 +64,8 @@ jobs:
         run: |
           v=${GITHUB_REF_NAME#v}
           for p in windows-x64 windows-arm64 linux-x64 linux-arm64; do
-            [[ -f dist/ToRc-$v-$p.zip ]] || { echo "the $p zip is missing: no release" >&2; exit 1; }
+            [[ -f dist/MISFIT-$v-$p.zip ]] || { echo "the $p zip is missing: no release" >&2; exit 1; }
           done
           (cd dist && sha256sum *.zip > SHA256SUMS)
-          gh release create "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS --draft --title "ToRc $GITHUB_REF_NAME" \
+          gh release create "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS --draft --title "MISFIT $GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY"

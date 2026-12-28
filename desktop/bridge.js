@@ -1,4 +1,4 @@
-// bridge.js - window.torc for the page: each named call goes to the Rust shell, and its events come back the same way.
+// bridge.js - window.misfit for the page; window.torc remains a compatibility alias.
 // Run before the page's own scripts.
 (() => {
   const CALLS = [
@@ -22,6 +22,7 @@
   };
   // the commands take one argument, `args`: the call's arguments as a list
   for (const name of CALLS) api[name] = (...args) => tauri().core.invoke('call', { name, args });
+  window.misfit = api;
   window.torc = api;
   // a file dropped on the window comes as its path, from Tauri's own drop event, and is attached as the page does it
   const onDrop = () => tauri().event.listen('torc:drop', (e) => window.attachPaths && window.attachPaths(e.payload));

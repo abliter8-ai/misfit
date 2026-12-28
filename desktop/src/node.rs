@@ -248,11 +248,8 @@ impl Shell {
             .arg(&results)
             .envs(crate::switches_for(&cfg));
         // hwscan from the engine's folder names the hardware in the results
-        let hwscan = PathBuf::from(self.settings()["binDir"].as_str().unwrap_or("")).join(if cfg!(windows) {
-            "hwscan.exe"
-        } else {
-            "hwscan"
-        });
+        let bin = PathBuf::from(self.settings()["binDir"].as_str().unwrap_or(""));
+        let hwscan = crate::engine_binary(&bin, "misfit-hwscan", "hwscan");
         if hwscan.is_file() {
             cmd.arg("--hwscan").arg(hwscan);
         }

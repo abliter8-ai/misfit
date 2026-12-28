@@ -1,5 +1,7 @@
 # Results
 
+> **MISFIT** · Historical measurements and examples retain their original attribution. See the [ToRc source](https://github.com/Rendeverance/ToRc/tree/2fd4641a9eebc7d220362d248dda99dd83abcc96) and [current MISFIT guide](GUIDE.md).
+
 How fast ToRc runs on real machines, measured with the same script and texts (the notes under the table list where
 my own rows differ).
 

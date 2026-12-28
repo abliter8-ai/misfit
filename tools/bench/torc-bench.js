@@ -37,17 +37,17 @@ const args = process.argv.slice(2);
 const port = Number(args[0]);
 const opt = (k, d) => { const i = args.indexOf('--' + k); return i > 0 && args[i + 1] !== undefined ? args[i + 1] : d; };
 if (!port) {
-  console.error('usage: node torc-bench.js <port> [--sizes alice,1k,4k,8k,16k] [--runs 2] [--model name] [--settings text] [--name you] [--out file] [--hwscan path] [--host address]');
+  console.error('usage: node misfit-bench.js <port> [--sizes alice,1k,4k,8k,16k] [--runs 2] [--model name] [--settings text] [--name you] [--out file] [--hwscan path] [--host address]');
   process.exit(2);
 }
 const FILES = { alice: 'lb_alice.txt', '1k': 'lb_p1k.txt', '4k': 'lb_p4k.txt', '8k': 'lb_p8192.txt', '16k': 'lb_p16k.txt', '32k': 'lb_p32k.txt' };
 const sizes = opt('sizes', 'alice,1k,4k,8k,16k').split(',').map((s) => s.trim()).filter(Boolean);
 for (const s of sizes) if (!FILES[s]) { console.error(`unknown size ${s} (sizes: ${Object.keys(FILES).join(', ')})`); process.exit(2); }
 const runs = Math.max(1, Number(opt('runs', 2)));
-const out = opt('out', 'torc-bench.csv');
+const out = opt('out', path.basename(process.argv[1]) === 'misfit-bench.js' ? 'misfit-bench.csv' : 'torc-bench.csv');
 
 // the key a server on another machine may ask for (only another machine's requests need it)
-const key = opt('key', process.env.TORC_API_KEY || '');
+const key = opt('key', process.env.MISFIT_API_KEY ?? process.env.TORC_API_KEY ?? '');
 const auth = key ? { Authorization: `Bearer ${key}` } : {};
 
 // one request; resolves to the reply's JSON
@@ -120,14 +120,24 @@ function hardware() {
   // the API key never at all
   const ADDRESSES = ['TORC_HOST', 'TORC_PIPE', 'TORC_PIPE_BIND'];
   const isPath = (v) => /[\\/:]/.test(v);
-  const shown = (k) =>
-    k === 'TORC_API_KEY' ? `${k}=<key>` : ADDRESSES.includes(k) ? `${k}=<address>` : isPath(process.env[k]) ? `${k}=<path>` : `${k}=${process.env[k]}`;
-  const env = Object.keys(process.env).filter((k) => k.startsWith('TORC_')).sort().map(shown).join(' ');
+  const switches = new Map();
+  for (const [k,v] of Object.entries(process.env)) {
+    if (!/^(?:TORC|MISFIT)_[A-Z0-9_]+$/.test(k)) continue;
+    const canonical = k.replace(/^MISFIT_/, 'TORC_');
+    if (!switches.has(canonical) || k.startsWith('MISFIT_')) switches.set(canonical,v);
+  }
+  const env = [...switches.keys()].sort().map(k => {
+    const v = switches.get(k);
+    const safe = /_(?:KEY|SECRET|PASS|PASSWORD)(?:_|$)/.test(k) ? '<key>'
+      : ADDRESSES.includes(k) ? '<address>' : isPath(v) ? '<path>' : v;
+    return k+'='+safe;
+  }).join(' ');
   // the settings the server runs with, ToRc's own (another server has none)
   let tuned = '';
-  if (engine === 'ToRc') {
+  if (engine === 'misfit') engine = 'MISFIT';
+  if (engine === 'ToRc' || engine === 'MISFIT') {
     try {
-      const p = await ask('/torc/settings');
+      const p = await ask(engine === 'MISFIT' ? '/misfit/settings' : '/torc/settings');
       if (p && p.torc_settings) tuned = JSON.stringify({ torc_settings: p.torc_settings, model_key: p.model_key, layout: p.layout, in_use: p.in_use, chosen: p.chosen });
     } catch (_e) { /* an older server: no settings to keep */ }
   }

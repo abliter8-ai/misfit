@@ -32,7 +32,7 @@ function modelCard() {
     head.append(off);
   }
   card.append(head);
-  // nothing loads by itself when ToRc starts: the model last chosen is one press away
+  // nothing loads by itself when MISFIT starts: the model last chosen is one press away
   if (!S.loaded && !S.loading && s.lastModel && !S.job) {
     const again = el('button', 'btn primary pane-load', `Load ${baseName(s.lastModel).replace(/\.torc$/i, '')}`);
     again.title = 'Load it with the settings on Load a model';
@@ -261,7 +261,7 @@ async function closing() {
   // the question stands over the message box, behind any sheet, and a job's sheet stays up
   if (S.unsaved && S.job) return toast(WAIT_FOR_JOB);
   if (S.unsaved) closeSheet();
-  if (await mayLeave('Close ToRc')) window.torc.closing(true);
+  if (await mayLeave('Close MISFIT')) window.torc.closing(true);
 }
 
 async function startNew() {

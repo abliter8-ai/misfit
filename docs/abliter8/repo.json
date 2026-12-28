@@ -1,63 +1,71 @@
 {
   "version": 2,
-  "repo": "abliter8-ai/torc",
+  "repo": "abliter8-ai/misfit",
   "revision": "main",
   "reviewed_on": "2026-12-28",
-  "title": "ToRc (abliter8 Snapdragon Linux Fork)",
-  "type": "inference engine fork",
-  "description": "Snapdragon X Linux fork of ToRc: FITQ 2.0 zero-spill ARMv8.6 kernels, NemoChonk-Nano 95B, 2-rail USB4 RDMA TP=2, 3-box hybrid PP=3 (623 tok/s prefill), and vendored thunderbolt_ibverbs.",
+  "title": "MISFIT",
+  "type": "Rust inference engine",
+  "description": "Run large language models locally with a Rust engine built for compressed FITQ2 weights.",
   "hero": {
-    "display": "ToRc",
-    "subtitle": "Snapdragon X Linux fork: FITQ 2.0, USB4 RDMA & 3-box PP=3",
-    "platform": "Snapdragon X  /  Linux",
-    "provider_icon": "platform.snapdragon",
-    "platform_icon": "system.ubuntu",
-    "split": [
-      {
-        "name": "NPU",
-        "verb": "Reads prompts",
-        "caption": "617–623 tok/s across 3× Hexagon v73"
-      },
-      {
-        "name": "CPU",
-        "verb": "Writes replies",
-        "caption": "Oryon Q4_K+KLAY · USB4 RDMA + 1GbE"
-      }
-    ],
-    "alt": "abliter8-ai/torc on Snapdragon X Linux. The Hexagon NPU reads prompts while the Oryon CPU writes replies across 1, 2 or 3 Snapdragon X mini PCs over USB4 RDMA and wired 1GbE."
+    "display": "MISFIT",
+    "subtitle": "It wasn’t supposed to fit.",
+    "platform": "More intelligence. Less silicon.",
+    "alt": "MISFIT. It wasn’t supposed to fit. More intelligence. Less silicon."
   },
-  "purpose": "Run 35B–95B mixture-of-experts language models at 600+ tok/s prompt reading across 32 GB Snapdragon X mini PCs under Linux without a discrete GPU. Extends Rendeverance/ToRc (v0.1.18) with FITQ 2.0 zero-spill ARMv8.6 kernels, NemoChonk-Nano 95B, 2-rail native USB4 RDMA TP=2, 3-box hybrid PP=3, vendored thunderbolt_ibverbs, and Linux FastRPC hardening.",
-  "limitations": "Bare-metal benchmarks target Qualcomm Snapdragon X Purwa (X1-26-100, 32 GB) on Ubuntu ARM64 (7.3.6-omarchy-usb4). Upstream Windows, x86-64, and macOS paths are preserved but not re-benchmarked in this fork. 3-box PP=3 maximises prefill (617–623 tok/s) and RAM capacity (96 GB) while single-stream decode is sequential across stages (23–37 tok/s); use 2-box TP=2 for peak single-user greedy decode (31–50 tok/s).",
+  "purpose": "Run large language models locally. Inspect a GGUF, convert its weights and serve the model through the desktop app or HTTP API.",
+  "limitations": "The Snapdragon results are pre-rename measurements. M1 Max has a CPU compatibility check with LFM2.5 only. Nano on Strix Halo and M1 Max and compact Gemma on M4 await qualification. No HIP or Metal performance claim.",
   "support": [
     {
-      "system": "3× Snapdragon X ARM64 (96 GB) · Ubuntu Linux · USB4 RDMA + 1GbE",
-      "status": "Verified PP=3 NemoChonk-Nano 95B: 617–623 tok/s 46K prefill (599.5 @ 124K), 38/40 (95.0%) frozen 16K 4×10, 10/10 CDSP soak PASS",
-      "source": "https://github.com/abliter8-ai/torc/blob/main/deploy/snapdragon-cluster/README.md"
+      "system": "3 × Snapdragon X, 32 GB each, Ubuntu ARM64",
+      "status": "Nano 95B FITQ2 1.90 bpw, PP=3 historical. 617.3 / 619.2 / 621.4 prompt tokens/s at 46K, 599.5 at 124K. 38/40 at 16K. Greedy generation 23.2–29.5 tokens/s with the stock head.",
+      "source": "https://github.com/abliter8-ai/misfit/commit/3ce57ce9a27f2897e975e16877500aad5fe760c8"
     },
     {
-      "system": "2× Snapdragon X ARM64 (64 GB) · Ubuntu Linux · 2-rail USB4 RDMA",
-      "status": "Verified TP=2 NemoChonk-Nano 95B: 280 tok/s 46K prefill (256.7 @ 124K), 31.6–50.4 tok/s MTP=4 greedy decode, 49/49 0-ULP batch parity (64.2 agg @ B=8)",
-      "source": "https://github.com/abliter8-ai/torc/blob/main/TWO-BOX.md"
+      "system": "2 × Snapdragon X, 32 GB each, Ubuntu ARM64",
+      "status": "Nano 95B FITQ2 1.90 bpw, TP=2 historical. 279.8 prompt tokens/s at 46K. 49/49 exact batch comparisons.",
+      "source": "https://github.com/abliter8-ai/misfit/commit/3ce57ce9a27f2897e975e16877500aad5fe760c8"
     },
     {
-      "system": "1× Snapdragon X ARM64 (32 GB) · Ubuntu Linux · Hexagon NPU",
-      "status": "Verified Qwen4-35B-A3B FITQ 2.0 4bpw (292.8 pp / 23.6 tg) & IQ3_XXS (392.3 pp / 36.8 tg)",
-      "source": "https://github.com/abliter8-ai/torc/blob/main/RESULTS.md"
+      "system": "Snapdragon X, 32 GB, Ubuntu ARM64",
+      "status": "Qwen4 35B A3B FITQ2 4.0 bpw, historical. 292.8 prompt and 23.56 generated tokens/s.",
+      "source": "https://github.com/abliter8-ai/misfit/commit/3ce57ce9a27f2897e975e16877500aad5fe760c8"
+    },
+    {
+      "system": "M1 Max, 64 GB, macOS",
+      "status": "LFM2.5 8B A1B Q4_K_M CPU conversion and HTTP compatibility passed.",
+      "source": "https://github.com/abliter8-ai/misfit/blob/main/README.md"
+    },
+    {
+      "system": "Strix Halo, 128 GB and M1 Max, 64 GB",
+      "status": "Nano 95B FITQ2 1.90 bpw preview. Qualification pending.",
+      "source": "https://github.com/abliter8-ai/misfit/blob/main/README.md"
+    },
+    {
+      "system": "M4, 16 GB",
+      "status": "Compact Gemma 4 12B FITQ2 preview. Dense graph and fit pending.",
+      "source": "https://github.com/abliter8-ai/misfit/blob/main/README.md"
     }
   ],
   "checks": [
     {
-      "requires": "ARM64 Ubuntu Linux with Rust stable (>= 1.85), gcc, g++, cmake, pkg-config, and libibverbs-dev.",
-      "command": "RUSTFLAGS=\"-C target-cpu=oryon-1\" cargo build --release --bin torc-server --bin torc-run\npython3 scripts/check-fitq2-spills.py target/release/torc-server\ncargo test -p torc-model --lib runtime::tp::tests\ncargo test -p torc-model --lib lm_head_2s_exact_matches_full_argmax\ncargo test -p torc-model --test switches",
-      "expected": "Release binaries build cleanly; 0 inner-loop FP/NEON register spills across all 82 audited FITQ2 ARM64 symbols; all TP/PP3, LmHead2S, and switch-documentation unit tests pass.",
-      "status": "Executed on Snapdragon X X1-26-100 Ubuntu 26.04.1 ARM64.",
-      "source": "https://github.com/abliter8-ai/torc/blob/main/Cargo.toml"
+      "requires": "Apple Silicon Mac with Rust, Xcode command line tools and the locked dependencies.",
+      "command": "cargo build --locked --release --workspace\ncargo test --locked --release --workspace\ncargo test --locked --release --manifest-path desktop/Cargo.toml\n./target/release/misfit-server --archs",
+      "expected": "Build completes, tests pass, and the graph list includes lfm2moe and nemochonk.",
+      "status": "Passed on M1 Max. Additional architecture-specific tests remain ignored.",
+      "source": "https://github.com/abliter8-ai/misfit/blob/main/Cargo.toml"
+    },
+    {
+      "requires": "Snapdragon X Linux with the Oryon toolchain, C++ compiler, RDMA headers and ARM disassembler.",
+      "command": "RUSTFLAGS=\"-C target-cpu=oryon-1\" cargo build --release --bin misfit-server --bin misfit-run\npython3 scripts/check-fitq2-spills.py target/release/misfit-server\ncargo test -p torc-model --lib runtime::tp::tests\ncargo test -p torc-model --lib lm_head_2s_exact_matches_full_argmax\ncargo test -p torc-model --test switches",
+      "expected": "Test suites pass and the spill audit finds at least one FITQ2 symbol and no inner-loop spills.",
+      "status": "Historical control only. Run again before a Snapdragon cutover.",
+      "source": "https://github.com/abliter8-ai/misfit/blob/main/AGENTS.md"
     }
   ],
-  "engine": "ToRc v0.1.18 (abliter8 Snapdragon Linux fork)",
+  "engine": "MISFIT (based on ToRc v0.1.18)",
   "upstream": "https://github.com/Rendeverance/ToRc/tree/2fd4641a9eebc7d220362d248dda99dd83abcc96",
   "charts": {},
-  "revision_url": "https://github.com/abliter8-ai/torc",
+  "revision_url": "https://github.com/abliter8-ai/misfit",
   "assets_used": [
     {
       "id": "brand.wordmark",
@@ -78,16 +86,34 @@
       "sha256": "723363f90af33cdf1d07322d082a66f4e2595d1f26edc75b935e9084bc351ea3"
     },
     {
-      "id": "system.ubuntu",
-      "label": "Ubuntu",
-      "url": "https://get.abliter8.ai/doc-assets/other_icons/ubuntu.png",
-      "sha256": "7fa494fadfd359a183d67fef1eed2875fc4a819d99877b1cc9893a80ec6accea"
+      "id": "misfit.hero",
+      "label": "MISFIT README hero",
+      "url": "https://raw.githubusercontent.com/abliter8-ai/misfit/main/docs/abliter8/hero.png",
+      "sha256": "40d1ada18d3a1b506defde5e4ca6aa63416c03e422aa724bbd9552a1f76ef6b3"
     },
     {
-      "id": "platform.snapdragon",
-      "label": "Snapdragon",
-      "url": "https://get.abliter8.ai/doc-assets/other_icons/snapdragon.png",
-      "sha256": "e22fe90ad44b13a36e8bf1fc82cefa7b4b74e326799bd1fe53c8fd790915e36f"
+      "id": "misfit.social",
+      "label": "MISFIT sharing card",
+      "url": "https://raw.githubusercontent.com/abliter8-ai/misfit/main/docs/abliter8/social-card.png",
+      "sha256": "be6ad865871ef89e535b59ccaa32902c29a1723f1e454617d5ec1a7b43d68bc9"
+    },
+    {
+      "id": "misfit.mark",
+      "label": "Abliter8 app mark",
+      "url": "https://raw.githubusercontent.com/abliter8-ai/misfit/main/ui/assets/mark.png",
+      "sha256": "d1ebca6a2595c99356cd18ac2d954d14e9cb782870f65fd9eb8f7360811b17bf"
+    },
+    {
+      "id": "misfit.mono",
+      "label": "IBM Plex Mono",
+      "url": "https://raw.githubusercontent.com/abliter8-ai/misfit/main/ui/assets/IBMPlexMono-Regular.ttf",
+      "sha256": "ab08018ccd276b79fb2c636bb95b9c543598f9d50505fe92506fcb4dae7810cd"
+    },
+    {
+      "id": "misfit.headings",
+      "label": "Bebas Neue",
+      "url": "https://raw.githubusercontent.com/abliter8-ai/misfit/main/ui/assets/BebasNeue-Regular.ttf",
+      "sha256": "830ea186acffc2316ed1a4e42319246ba3b46b04e33a211079249bf901193f04"
     }
   ]
 }

@@ -104,10 +104,10 @@ fn point(path: &str, file_len: u64, size: usize, threads: usize, secs: f64) -> (
     (lat.len() as f64 * size as f64 / el / 1e6, lat.len() as f64 / el, q(0.5), q(0.99))
 }
 
-fn main() {
+pub fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(path) = args.first() else {
-        eprintln!("usage: torc-probe <model file> [seconds per point] [sizes in KiB, comma separated]");
+        eprintln!("usage: misfit-probe <model file> [seconds per point] [sizes in KiB, comma separated]");
         std::process::exit(2);
     };
     let secs: f64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(2.0);
@@ -119,7 +119,7 @@ fn main() {
         .map(|k| k << 10)
         .collect();
     let f = open_unbuffered(path).unwrap_or_else(|e| {
-        eprintln!("torc-probe: {path}: {e}");
+        eprintln!("misfit-probe: {path}: {e}");
         std::process::exit(1)
     });
     let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);

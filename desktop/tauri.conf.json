@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "ToRc",
+  "productName": "MISFIT",
   "version": "0.1.18",
-  "identifier": "dev.torc.desktop",
+  "identifier": "ai.abliter8.misfit",
   "build": {
     "frontendDist": "../ui"
   },

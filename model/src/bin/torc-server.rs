@@ -237,11 +237,31 @@ fn key_refused(path: &str) -> String {
 /// trailing slash, and with the /v1 that clients given a base address without it leave out.
 fn route(path: &str) -> String {
     let p = path.split('?').next().unwrap_or("").trim_end_matches('/');
+    if let Some(suffix) = p.strip_prefix("/misfit/") {
+        return format!("/torc/{suffix}");
+    }
     if p.is_empty() || p == "/v1" || p.starts_with("/v1/") || p.starts_with("/torc/") {
         p.to_string()
     } else {
         format!("/v1{p}")
     }
+}
+
+/// These local assets follow exactly the same access checks as the status page.
+fn status_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
+    let asset: (&str, &[u8]) = match path {
+        "/torc/mark.png" => ("image/png", model::status::MARK),
+        "/torc/word.png" => ("image/png", include_bytes!("../../../ui/assets/word-dark.png")),
+        "/torc/fonts/BitcountGridSingle.ttf" => {
+            ("font/ttf", include_bytes!("../../../ui/assets/BitcountGridSingle.ttf"))
+        }
+        "/torc/fonts/BebasNeue-Regular.ttf" => ("font/ttf", include_bytes!("../../../ui/assets/BebasNeue-Regular.ttf")),
+        "/torc/fonts/IBMPlexMono-Regular.ttf" => {
+            ("font/ttf", include_bytes!("../../../ui/assets/IBMPlexMono-Regular.ttf"))
+        }
+        _ => return None,
+    };
+    Some(asset)
 }
 
 /// Why the status page was refused. Like this server's other refusals, the reason says what would change the answer,
@@ -250,9 +270,9 @@ fn route(path: &str) -> String {
 /// the switch decides between them and the address does not have to be looked at again.
 fn status_refused() -> String {
     let text = if !model::switches::on("TORC_STATUS") {
-        "this server's status page is off: start it with TORC_STATUS=1 to see it"
+        "this server's status page is off: start it with MISFIT_STATUS=1 to see it"
     } else {
-        "this server's status page answers only to the machine it runs on: start it with TORC_STATUS_NET=1 \
+        "this server's status page answers only to the machine it runs on: start it with MISFIT_STATUS_NET=1 \
          to answer other machines"
     };
     json!({"error": {"message": text, "type": "permission_error"}}).to_string()
@@ -265,7 +285,7 @@ fn status_key_refused(has_key: bool) -> String {
         "this server's status page needs its API key from other machines: a browser asks for it (any user name, the \
          key as the password), and a client sends it as \"Authorization: Bearer <key>\" or \"x-api-key: <key>\""
     } else {
-        "this server's status page asks other machines for the API key (TORC_STATUS_KEY=1), and no TORC_API_KEY is \
+        "this server's status page asks other machines for the API key (MISFIT_STATUS_KEY=1), and no MISFIT_API_KEY is \
          set, so it answers only the machine it runs on"
     };
     json!({"error": {"message": text, "type": "authentication_error"}}).to_string()
@@ -275,7 +295,12 @@ fn status_key_refused(has_key: bool) -> String {
 fn model_entry(name: &str) -> Value {
     let created = CREATED.get().copied().unwrap_or(0);
     let vision = VISION.get().copied().unwrap_or(false);
-    json!({"id": name, "object": "model", "created": created, "owned_by": "torc", "vision": vision})
+    // A portable installation ships the same binary under both names.
+    let legacy = std::env::args_os()
+        .next()
+        .is_some_and(|name| std::path::Path::new(&name).file_stem() == Some(std::ffi::OsStr::new("torc-server")));
+    let owner = if legacy { "torc" } else { "misfit" };
+    json!({"id": name, "object": "model", "created": created, "owned_by": owner, "vision": vision})
 }
 
 /// A path segment with its %XX escapes undone ("Llama%203" is "Llama 3"); a bad escape is kept as written.
@@ -320,7 +345,7 @@ fn refuse(s: &mut TcpStream, r: &mut BufReader<Deadline>, status: &str, body: &s
 /// login box and sends the key with everything the page reads after that.
 fn ask_for_key(s: &mut TcpStream, r: &mut BufReader<Deadline>, body: &str) {
     let head = format!(
-        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"ToRc status\", charset=\"UTF-8\"\r\n\
+        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"MISFIT status\", charset=\"UTF-8\"\r\n\
          Content-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\
          Connection: close\r\n\r\n",
         body.len()
@@ -868,7 +893,8 @@ fn handle(mut s: TcpStream, jobs: &std::sync::mpsc::Sender<Job>, open: Open, por
     let status_here = port == Port::Status || model::status::port().is_none() || !model::switches::on("TORC_STATUS");
     if method == "GET" && status_here {
         let page = route(&raw);
-        if page.is_empty() || page == "/torc/status" || page == "/torc/mark.png" {
+        let asset = status_asset(&page);
+        if page.is_empty() || page == "/torc/status" || asset.is_some() {
             drain(&mut r, len);
             // from this machine, a page is only answered under this machine's own name: a site that points its
             // name at 127.0.0.1 (DNS rebinding) would otherwise read the page from the user's browser as its own
@@ -890,11 +916,11 @@ fn handle(mut s: TcpStream, jobs: &std::sync::mpsc::Sender<Job>, open: Open, por
                     return ask_for_key(&mut s, &mut r, &status_key_refused(true));
                 }
             }
-            match page.as_str() {
-                "" => respond(&mut s, "200 OK", "text/html", model::status::PAGE),
+            match (page.as_str(), asset) {
+                ("", _) => respond(&mut s, "200 OK", "text/html", model::status::PAGE),
                 // the app's mark, so the page's header is the header of the app next to it. It is under the same
                 // switch as the page: a machine that may not read the page may not read the mark either
-                "/torc/mark.png" => respond_bytes(&mut s, "200 OK", "image/png", model::status::MARK),
+                (_, Some((mime, data))) => respond_bytes(&mut s, "200 OK", mime, data),
                 _ => respond(&mut s, "200 OK", "application/json", &status_json().to_string()),
             }
             return;
@@ -910,7 +936,7 @@ fn handle(mut s: TcpStream, jobs: &std::sync::mpsc::Sender<Job>, open: Open, por
     // anywhere
     if (method == "GET" || key.is_some()) && rebound(local, named, key, &given) {
         let why = "this server answers this machine only as localhost or by an IP address, or with its API key \
-                       (TORC_API_KEY; in the app, turn on Share on my network). A proxy can send Host: localhost";
+                       (MISFIT_API_KEY; in the app, turn on Share on my network). A proxy can send Host: localhost";
         let why = json!({"error": {"message": why, "type": "permission_error"}}).to_string();
         return refuse(&mut s, &mut r, "403 Forbidden", &why);
     }
@@ -1052,7 +1078,7 @@ fn run(e: &mut Noted, j: Job) {
             // is looked at: a client that sends its request and then closes its side, as some scripts do, is still
             // there to read the reply, and to a look it seems gone)
             if waited && gone(s) {
-                eprintln!("torc-server: a waiting request's client left before its turn: not started");
+                eprintln!("misfit-server: a waiting request's client left before its turn: not started");
                 return;
             }
             let Ok(req) = serde_json::from_slice::<Value>(&body) else {
@@ -1258,7 +1284,7 @@ fn complete(e: &mut dyn Serve, s: &mut TcpStream, a: Api, mut c: api::Chat) {
     }
 }
 
-fn main() {
+pub fn main() {
     model::set_npu_env();
     // every panic's message and backtrace is appended to panic.log next to the executable, and a panic on the main
     // thread (where the model answers requests) ends the server there and then, rather than leaving the process alive
@@ -1282,11 +1308,11 @@ fn main() {
     }));
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 2 {
-        eprintln!("usage: torc-server <model.torc> [port] [threads|auto] [ctx] [name]");
+        eprintln!("usage: misfit-server <model.torc> [port] [threads|auto] [ctx] [name]");
         eprintln!(
-            "       torc-server <model.torc> --tokenize <text>   (the prompt's ids as the server makes them, BOS first)"
+            "       misfit-server <model.torc> --tokenize <text>   (the prompt's ids as the server makes them, BOS first)"
         );
-        eprintln!("       torc-server --archs                          (the architectures it runs, one line)");
+        eprintln!("       misfit-server --archs                          (the architectures it runs, one line)");
         std::process::exit(2);
     }
     if a[1] == "--archs" {
@@ -1298,14 +1324,14 @@ fn main() {
     // tokenizer against llama-tokenize)
     if a.get(2).map(String::as_str) == Some("--tokenize") {
         let tok = model::tok::Tokenizer::open(&a[1]).unwrap_or_else(|e| {
-            eprintln!("torc-server: {e}");
+            eprintln!("misfit-server: {e}");
             std::process::exit(1)
         });
         let text = a.get(3).cloned().unwrap_or_default().replace("\\n", "\n");
         match tok.encode(&text, true) {
             Ok(ids) => println!("{:?}", tok.bos().into_iter().chain(ids).collect::<Vec<u32>>()),
             Err(e) => {
-                eprintln!("torc-server: {e}");
+                eprintln!("misfit-server: {e}");
                 std::process::exit(1)
             }
         }
@@ -1315,14 +1341,14 @@ fn main() {
     model::stop::install(|| state().busy() == 0);
     let port: u16 = a.get(2).and_then(|v| v.parse().ok()).unwrap_or(8080);
     if !cfg!(feature = "gpu") && model::switches::on("TORC_GPU_ATTN") {
-        eprintln!("torc-server: TORC_GPU_ATTN is set, but this build has no GPU tier (--features torc-model/gpu)");
+        eprintln!("misfit-server: MISFIT_GPU_ATTN is set, but this build has no GPU tier (--features torc-model/gpu)");
     }
     // threads: a number, or auto (or nothing) for every CPU of the fastest core class (pool.rs), never more than there
     // are CPUs
     let asked: usize = a.get(3).and_then(|v| v.parse().ok()).unwrap_or(0);
     let threads = model::pool::init(asked).threads as i32;
-    eprintln!("torc-server: threads {threads}{}", if asked == 0 { " (auto: the fastest cores)" } else { "" });
-    eprintln!("torc-server: switches {}", model::switches::listed());
+    eprintln!("misfit-server: threads {threads}{}", if asked == 0 { " (auto: the fastest cores)" } else { "" });
+    eprintln!("misfit-server: switches {}", model::switches::listed());
     let ctx: usize = a.get(4).and_then(|v| v.parse().ok()).unwrap_or(8192);
     // each family answers through its own module (serve.rs), chosen by the file's architecture
     let meta = format::read::Model::open(&a[1]).ok().and_then(|f| format::meta::Meta::parse(&f.metadata).ok());
@@ -1333,7 +1359,7 @@ fn main() {
         && ctx > trained as usize
     {
         eprintln!(
-            "torc-server: context {ctx} is past the {trained} tokens this model was made for: past that, replies get worse"
+            "misfit-server: context {ctx} is past the {trained} tokens this model was made for: past that, replies get worse"
         );
     }
     let (path, name) = (a[1].as_str(), a.get(5).cloned());
@@ -1345,7 +1371,7 @@ fn main() {
     let n_slots = model::switches::num::<usize>("TORC_SLOTS").unwrap_or(1).max(1);
     let shared = !matches!(arch.as_deref(), Some("gemma4" | "gpt-oss" | "inkling2_loop"));
     if n_slots > 1 && !shared {
-        eprintln!("torc-server: TORC_SLOTS={n_slots}: this model's engine holds one conversation; one slot");
+        eprintln!("misfit-server: MISFIT_SLOTS={n_slots}: this model's engine holds one conversation; one slot");
     }
     let mut e: Box<dyn Serve> = match arch.as_deref() {
         Some("gemma4") => model::models::gemma::serve::open(path, ctx, name),
@@ -1415,7 +1441,7 @@ fn listen(e: &mut dyn Serve, port: u16, ctx: usize) {
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                eprintln!("torc-server: no longer taking connections");
+                eprintln!("misfit-server: no longer taking connections");
                 std::process::exit(1)
             }
         }
@@ -1434,32 +1460,34 @@ fn open_ports(served: &str, sees: bool, port: u16, ctx: usize) -> std::sync::mps
     let _ = SERVED.set((served.to_string(), ctx));
     let _ = VISION.set(sees);
     let l = TcpListener::bind((host.as_str(), port)).unwrap_or_else(|err| {
-        eprintln!("torc-server: cannot listen on {host}:{port}: {err}");
+        eprintln!("misfit-server: cannot listen on {host}:{port}: {err}");
         std::process::exit(1)
     });
     let mut open = !(host.eq_ignore_ascii_case("localhost") || host.parse().is_ok_and(local_peer));
     // the key is only news when other machines can reach the API: a key set for the status page alone is said with it
     let needs = if keyed && open { ", other machines need the API key" } else { "" };
-    eprintln!("torc-server: {served} on {host}:{port}{needs}");
+    eprintln!("misfit-server: {served} on {host}:{port}{needs}");
     if model::switches::get("TORC_STATUS_PORT").is_some() && model::status::port().is_none() {
-        eprintln!("torc-server: TORC_STATUS_PORT is not a port (1 to 65535): the status page stays on the API's port");
+        eprintln!(
+            "misfit-server: MISFIT_STATUS_PORT is not a port (1 to 65535): the status page stays on the API's port"
+        );
     }
     // the status page on a port of its own: every network when other machines may see it, this machine otherwise,
     // whatever the API listens on
     let page = match model::status::port().filter(|_| model::switches::on("TORC_STATUS")) {
         Some(p) if p == port => {
-            eprintln!("torc-server: TORC_STATUS_PORT is the API's port ({port}): give the status page another one");
+            eprintln!("misfit-server: MISFIT_STATUS_PORT is the API's port ({port}): give the status page another one");
             std::process::exit(1)
         }
         Some(p) => {
             open = model::switches::on("TORC_STATUS_NET");
             let at = if open { "0.0.0.0" } else { "127.0.0.1" };
             let l = TcpListener::bind((at, p)).unwrap_or_else(|err| {
-                eprintln!("torc-server: cannot open the status page on {at}:{p}: {err}");
+                eprintln!("misfit-server: cannot open the status page on {at}:{p}: {err}");
                 std::process::exit(1)
             });
             let needs = if open && keyed && model::status::keyed() { ", other machines need the API key" } else { "" };
-            eprintln!("torc-server: status page on {at}:{p}{needs}");
+            eprintln!("misfit-server: status page on {at}:{p}{needs}");
             Some(l)
         }
         None => None,
@@ -1472,7 +1500,7 @@ fn open_ports(served: &str, sees: bool, port: u16, ctx: usize) -> std::sync::mps
         eprintln!("{w}");
     } else if reach.page && reach.net && reach.keyed && !keyed {
         eprintln!(
-            "torc-server: TORC_STATUS_KEY is on and no TORC_API_KEY is set: other machines are refused the status page"
+            "misfit-server: MISFIT_STATUS_KEY is on and no MISFIT_API_KEY is set: other machines are refused the status page"
         );
     }
     let (jobs, queue) = std::sync::mpsc::channel::<Job>();
@@ -1481,13 +1509,13 @@ fn open_ports(served: &str, sees: bool, port: u16, ctx: usize) -> std::sync::mps
         let accepting =
             std::thread::Builder::new().name("accept status".into()).spawn(move || accept(l, jobs, Port::Status));
         if let Err(err) = accepting {
-            eprintln!("torc-server: cannot start taking connections for the status page: {err}");
+            eprintln!("misfit-server: cannot start taking connections for the status page: {err}");
             std::process::exit(1)
         }
     }
     let accepting = std::thread::Builder::new().name("accept".into()).spawn(move || accept(l, jobs, Port::Api));
     if let Err(err) = accepting {
-        eprintln!("torc-server: cannot start taking connections: {err}");
+        eprintln!("misfit-server: cannot start taking connections: {err}");
         std::process::exit(1)
     }
     queue
@@ -1574,7 +1602,7 @@ fn listen_slots(engines: Vec<Box<dyn Serve + Send>>, port: u16, ctx: usize) {
             }
         });
         if let Err(err) = t {
-            eprintln!("torc-server: cannot start slot {i}: {err}");
+            eprintln!("misfit-server: cannot start slot {i}: {err}");
             std::process::exit(1)
         }
         slots.push(SlotRun {
@@ -1597,7 +1625,7 @@ fn listen_slots(engines: Vec<Box<dyn Serve + Send>>, port: u16, ctx: usize) {
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                eprintln!("torc-server: no longer taking connections");
+                eprintln!("misfit-server: no longer taking connections");
                 std::process::exit(1)
             }
         }
@@ -1623,7 +1651,7 @@ fn listen_slots(engines: Vec<Box<dyn Serve + Send>>, port: u16, ctx: usize) {
                     }
                     slots[i].busy = true;
                     if slots[i].tx.send(Work::Job(job)).is_err() {
-                        eprintln!("torc-server: slot {i} has stopped");
+                        eprintln!("misfit-server: slot {i} has stopped");
                         std::process::exit(1)
                     }
                 }
@@ -1636,7 +1664,7 @@ fn listen_slots(engines: Vec<Box<dyn Serve + Send>>, port: u16, ctx: usize) {
                 sl.saved_idle = true;
                 sl.busy = true;
                 if sl.tx.send(Work::Idle).is_err() {
-                    eprintln!("torc-server: slot {i} has stopped");
+                    eprintln!("misfit-server: slot {i} has stopped");
                     std::process::exit(1)
                 }
             }
@@ -1655,7 +1683,7 @@ fn accept(l: TcpListener, jobs: std::sync::mpsc::Sender<Job>, port: Port) {
         let c = match c {
             Ok(c) => c,
             Err(err) => {
-                eprintln!("torc-server: accept: {err}");
+                eprintln!("misfit-server: accept: {err}");
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 continue;
             }
@@ -1871,7 +1899,9 @@ mod guards {
     /// monitor's look at whether the server is up, are answered as before.
     #[test]
     fn a_get_under_another_sites_name_is_refused() {
-        for path in ["/v1/models", "/v1/slots", "/slots", "/v1/metrics", "/metrics", "/torc/settings"] {
+        for path in
+            ["/v1/models", "/v1/slots", "/slots", "/v1/metrics", "/metrics", "/torc/settings", "/misfit/settings"]
+        {
             let got = answer(&format!("GET {path} HTTP/1.1\r\nHost: evil.example:8080\r\n\r\n"));
             assert!(got.starts_with("HTTP/1.1 403 "), "{path}: {got}");
         }
@@ -1934,6 +1964,11 @@ mod guards {
         assert_eq!(route("/v1/messages?beta=true"), "/v1/messages");
         assert_eq!(route("/chat/completions"), "/v1/chat/completions");
         assert_eq!(route("/torc/settings"), "/torc/settings");
+        for name in ["status", "settings", "mark.png", "word.png", "fonts/BitcountGridSingle.ttf"] {
+            assert_eq!(route(&format!("/misfit/{name}/?v=1")), route(&format!("/torc/{name}")));
+        }
+        assert!(status_asset(&route("/misfit/word.png")).is_some());
+        assert!(status_asset(&route("/misfit/fonts/../../Cargo.toml")).is_none());
         assert_eq!(route("/"), "");
         assert_eq!(route("/health"), "/v1/health");
         assert_eq!(route("/v1/health/"), "/v1/health");

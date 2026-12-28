@@ -6,7 +6,7 @@ bit for bit what one machine gives. Code: `model/src/runtime/pipe.rs`.
 
 ## Run it
 
-Both machines need the same ToRc version (0.1.18 speaks pipe protocol 16 and refuses an older one when it connects) and
+Both machines need the same MISFIT version (0.1.18 speaks pipe protocol 16 and refuses an older one when it connects) and
 the same model file (any path). The model is split by layers, not by file: each machine maps the whole file but only
 ever reads its own layers from it, so each one's memory holds its half. Where the split falls is learned (half to start
 with, then whatever balanced the two machines on earlier runs of that model).
@@ -18,24 +18,24 @@ address. On the main machine, put that address in the Second machine box and loa
 
 On the worker:
 
-    torc-run <model.torc> serve-pipe=50052 ctx=16384
+    misfit-run <model.torc> serve-pipe=50052 ctx=16384
 
 `ctx=` is the longest chat the worker will take (4096 if you leave it out). Make it at least the context the main
 machine runs with, or longer chats fail on the worker. A worker reads no tokens, so it needs no tokens file, and it
 runs on every core of the fastest class.
 
-On the main machine, any torc-run command with:
+On the main machine, any misfit-run command with:
 
-    TORC_PIPE=<worker address>:50052 torc-run <model.torc> <tokens> <n> 8 block=64 ...
+    MISFIT_PIPE=<worker address>:50052 misfit-run <model.torc> <tokens> <n> 8 block=64 ...
 
-`torc-server` takes `TORC_PIPE` the same way, and that is how you'd normally use it: start the worker, then the
+`misfit-server` takes `MISFIT_PIPE` the same way, and that is how you'd normally use it: start the worker, then the
 server on the main machine.
 
 A worker has no authentication: whoever can reach its port can use it. Run it on a link you trust, and on a machine
-with other networks attached set `TORC_PIPE_BIND=<the link's address on the worker>` so it listens there only.
+with other networks attached set `MISFIT_PIPE_BIND=<the link's address on the worker>` so it listens there only.
 
 Any address the main machine can reach will do; a fast direct link (USB4, 10 GbE) helps. The worker resets at each new
-run, and serves each of a server's slots (`TORC_SLOTS`) on a connection of its own.
+run, and serves each of a server's slots (`MISFIT_SLOTS`) on a connection of its own.
 
 ## Memory
 
@@ -43,14 +43,14 @@ Each machine counts only its own layers when it decides whether the model fits i
 9), so a model bigger than one machine can sit whole in the two. The main machine counts the layers up to the split it
 learned on earlier runs, and the worker counts from the split it was last asked for (half the layers the first time),
 both with two layers to spare. If the split then gives the worker more layers than it made room for, it says so and may
-read slowly: start the worker again, or set `TORC_PIPE_SPLIT` to the same number on both machines. A machine without the
+read slowly: start the worker again, or set `MISFIT_PIPE_SPLIT` to the same number on both machines. A machine without the
 memory for its half streams its experts from its own disk.
 
 ## The NPU on both machines
 
-`TORC_NPU=1` is set on each machine for itself. With Qwen4 (not Flash Next, unless `TORC_NPU_PIPE=1`) each machine then
+`MISFIT_NPU=1` is set on each machine for itself. With Qwen4 (not Flash Next, unless `MISFIT_NPU_PIPE=1`) each machine then
 works on a prompt block's two halves at the same time, one on its NPU and one on its CPU ([GUIDE.md](GUIDE.md), Making
-it fast, step 5), and torc-server reads prompts of 3,000 tokens or more in blocks of 2,048 (`TORC_BLOCK_LONG` overrides
+it fast, step 5), and misfit-server reads prompts of 3,000 tokens or more in blocks of 2,048 (`MISFIT_BLOCK_LONG` overrides
 it). Two Snapdragon X boxes over USB4 read the GSQ IQ3_XXS file at 635 tokens a second at 4k and 718 at 16k, and Q4_K_M at
 680 and 757 (ToRc 0.1.18; 0.1.17: 396 and 422, 297 and 310).
 
@@ -58,34 +58,34 @@ it). Two Snapdragon X boxes over USB4 read the GSQ IQ3_XXS file at 635 tokens a 
 
 | Setting | Default | What it does |
 |---|---|---|
-| `TORC_PIPE=host:port` | off | use the worker |
-| `TORC_PIPE_BIND=address` (worker) | every interface | the address the worker listens on |
-| `TORC_PIPE_SPLIT=S` (both) | learned | the first layer the worker runs, and on the worker the layers it makes room in memory for; otherwise the balance learned on earlier runs of a model of this shape (saved in ToRc's cache folder, %LOCALAPPDATA%\torc or ~/.cache/torc, running mean), else half |
-| `TORC_PIPE_TIMEOUT=s` | 90 | the longest the main machine waits for a reply, or for a request to go out to a worker that has stopped reading; 0 waits for ever |
-| `block=N` (torc-run) | - | prompt block size: smaller blocks keep both machines busy |
-| `TORC_PIPE_PULL=1` | off | gen mode: after the prompt, pull the worker's layer states back and reply on this machine alone |
-| `TORC_CACHE_LAYERS=a-b` | this machine's half | the layers a machine loads ahead: its expert cache's warm set and its NPU's hot experts. By default the main machine takes 0 to S + 2 and the worker S - 2 to the end (S from `TORC_PIPE_SPLIT`, else the split of an earlier run, else half), so a split a layer or two off S is still covered; for two machines that differ, set `TORC_PIPE_SPLIT` on both. With `TORC_PIPE_PULL` or `TORC_PIPE_FALLBACK` the main machine loads every layer |
-| `TORC_PIPE_TUNED=1` (main) | off | tune and run the pair as one: see below |
-| `TORC_SLOTS=N` (main) | 1 | several chats at once: see below |
-| `TORC_SLOT_SLICE=ms` (main) | 1000 | with slots, the least time a prompt is read before it gives way to a waiting chat |
+| `MISFIT_PIPE=host:port` | off | use the worker |
+| `MISFIT_PIPE_BIND=address` (worker) | every interface | the address the worker listens on |
+| `MISFIT_PIPE_SPLIT=S` (both) | learned | the first layer the worker runs, and on the worker the layers it makes room in memory for; otherwise the balance learned on earlier runs of a model of this shape (saved in MISFIT's cache folder, %LOCALAPPDATA%\torc or ~/.cache/torc, running mean), else half |
+| `MISFIT_PIPE_TIMEOUT=s` | 90 | the longest the main machine waits for a reply, or for a request to go out to a worker that has stopped reading; 0 waits for ever |
+| `block=N` (misfit-run) | - | prompt block size: smaller blocks keep both machines busy |
+| `MISFIT_PIPE_PULL=1` | off | gen mode: after the prompt, pull the worker's layer states back and reply on this machine alone |
+| `MISFIT_CACHE_LAYERS=a-b` | this machine's half | the layers a machine loads ahead: its expert cache's warm set and its NPU's hot experts. By default the main machine takes 0 to S + 2 and the worker S - 2 to the end (S from `MISFIT_PIPE_SPLIT`, else the split of an earlier run, else half), so a split a layer or two off S is still covered; for two machines that differ, set `MISFIT_PIPE_SPLIT` on both. With `MISFIT_PIPE_PULL` or `MISFIT_PIPE_FALLBACK` the main machine loads every layer |
+| `MISFIT_PIPE_TUNED=1` (main) | off | tune and run the pair as one: see below |
+| `MISFIT_SLOTS=N` (main) | 1 | several chats at once: see below |
+| `MISFIT_SLOT_SLICE=ms` (main) | 1000 | with slots, the least time a prompt is read before it gives way to a waiting chat |
 
 ## Several chats at once
 
-With `TORC_SLOTS=N` the server holds N chats, each with its own state, and they take turns. Each chat has its own
+With `MISFIT_SLOTS=N` the server holds N chats, each with its own state, and they take turns. Each chat has its own
 connection to the worker, and with Qwen4 the worker runs one chat's half of a token while the main machine runs
 another's. On two Snapdragon X boxes over USB4 with Qwen4-35B-A3B (Q4_K_M), one chat writes 23.5 tokens a second and
 two at once about 43 between them. A long prompt gives a waiting chat a turn at least once a second
-(`TORC_SLOT_SLICE`), so a new chat starts in about a second instead of waiting for the whole prompt. On the CPU every
+(`MISFIT_SLOT_SLICE`), so a new chat starts in about a second instead of waiting for the whole prompt. On the CPU every
 reply is the same text as that chat alone.
 
 ## Tuning the pair
 
-`torc-tune` runs on the main machine, with the worker up. By default it measures the pair but only changes the main
+`misfit-tune` runs on the main machine, with the worker up. By default it measures the pair but only changes the main
 machine's settings: the worker keeps its own (its tune file's one-machine values, or the rules), whatever the main
-machine tries. With `TORC_PIPE_TUNED=1` on the main machine, each candidate of the settings both halves read (guided,
+machine tries. With `MISFIT_PIPE_TUNED=1` on the main machine, each candidate of the settings both halves read (guided,
 pinning, the reply's threads) runs on the worker too, and the values chosen are kept in the main machine's tune file
 together with the worker they were measured with (its machine and whether its NPU is on). A server started with
-`TORC_PIPE_TUNED=1` then sends the worker those values when it connects, and only if it is that same worker; any other
+`MISFIT_PIPE_TUNED=1` then sends the worker those values when it connects, and only if it is that same worker; any other
 worker keeps its own. The worker's prompt block is the main machine's anyway, and the split is learned as before. A
 worker goes back to its own values at every new connection. Both machines need a build of the same protocol (an older
 one is refused at the hello). The switch is off until it has been measured on every two-machine model.
@@ -93,18 +93,18 @@ one is refused at the hello). The switch is off until it has been measured on ev
 ## When to use which
 
 - Model bigger than one machine: both machines for everything. Each machine caches only its half of the experts.
-- Model that fits one machine: both machines for the prompt, then `TORC_PIPE_PULL=1` so the reply runs on one machine
+- Model that fits one machine: both machines for the prompt, then `MISFIT_PIPE_PULL=1` so the reply runs on one machine
   (no network hop per token).
 - MTP drafts work over two machines (the worker returns the hidden rows with the logits). A qwen4exp file (Qwen4,
-  Flash Next) drafts through the pipeline with its own draft block, or with the one `TORC_MTP_FILE` names when the
-  file has none: the reply is the same text as on one machine, written faster. `TORC_MTP=0` turns it off.
-- With several conversations (`TORC_SLOTS`) a Qwen4 file's drafts are checked several at a time as one block through
+  Flash Next) drafts through the pipeline with its own draft block, or with the one `MISFIT_MTP_FILE` names when the
+  file has none: the reply is the same text as on one machine, written faster. `MISFIT_MTP=0` turns it off.
+- With several conversations (`MISFIT_SLOTS`) a Qwen4 file's drafts are checked several at a time as one block through
   both machines, and the conversations hand each other the machines mid-pass: two of them write at about one
-  machine's speed each (`TORC_PIPE_BLOCKDRAFT=0` goes back to one token a pass).
+  machine's speed each (`MISFIT_PIPE_BLOCKDRAFT=0` goes back to one token a pass).
 - Pictures go over two machines on Qwen3.5, Qwen3.6 and Qwen3 VL. Only the main machine needs the vision file
-  (`TORC_MMPROJ`). With Qwen3 VL the main machine has to run at least the first 3 layers. A Qwen4 file takes a picture
+  (`MISFIT_MMPROJ`). With Qwen3 VL the main machine has to run at least the first 3 layers. A Qwen4 file takes a picture
   on one machine only and refuses it here. The desktop app offers Vision the same way.
-- A long prompt's checkpoint is taken every 16,384 tokens (`TORC_CHECKPOINT`), inside the read, so it costs no speed: a
+- A long prompt's checkpoint is taken every 16,384 tokens (`MISFIT_CHECKPOINT`), inside the read, so it costs no speed: a
   smaller number only means less to read again after a dropped link.
 
 ## When the link drops or damages a frame
@@ -112,11 +112,11 @@ one is refused at the hello). The switch is off until it has been measured on ev
 Every frame the two machines send each other ends with a check over its bytes and its number on the connection (since
 ToRc 0.1.17). Windows has a USB4 network adapter check TCP's checksum itself, and a pair of Snapdragon X boxes measured
 one segment's bytes delivered in another's place about once in 70 GB, with no error; the check makes that an error like
-a dropped link. torc-server then connects to the worker again and goes on: a prompt from its last checkpoint (taken at
-the start of every stretch of 512 tokens or more, `TORC_CHECKPOINT_MIN`, then every 16,384), a reply from its prompt's
+a dropped link. misfit-server then connects to the worker again and goes on: a prompt from its last checkpoint (taken at
+the start of every stretch of 512 tokens or more, `MISFIT_CHECKPOINT_MIN`, then every 16,384), a reply from its prompt's
 mark, without drafts. A short prompt with no checkpoint yet fails its request and the next request starts from zero;
-torc-run stops. The log says so each time ("arrived damaged or out of turn", with a count since the start).
-`TORC_PIPE_DAMAGE=N` changes one byte of the Nth frame of rows a machine sends, to see it happen.
+misfit-run stops. The log says so each time ("arrived damaged or out of turn", with a count since the start).
+`MISFIT_PIPE_DAMAGE=N` changes one byte of the Nth frame of rows a machine sends, to see it happen.
 
 ## Only the worker's half on the worker
 
@@ -128,18 +128,18 @@ The worker reads only its own layers, so it can hold only those: less to copy, a
 
 Copy half.part to the worker and there run `torc unpack half.part <model.torc>` (a new file: it won't write over one
 that exists). That writes a file of the model's full length holding only those layers' bytes (a sparse file, so the rest
-takes no disk). Then, on the worker, `torc check <model.torc> --layers S-999` checks those layers against their hashes
+takes no disk). Then, on the worker, `misfit check <model.torc> --layers S-999` checks those layers against their hashes
 and writes `<model.torc>.layers`, which tells the engine the file is a half and keeps the split where it was cut. Set
-`TORC_PIPE_SPLIT=S` on the main machine as well. With the whole file on both machines none of this is needed, and the
+`MISFIT_PIPE_SPLIT=S` on the main machine as well. With the whole file on both machines none of this is needed, and the
 app assumes the whole file.
 
 ---
 
 ## Tensor Parallelism over USB4 RDMA (`NemoChonk-Nano 95B`)
 
-Unlike the layer pipeline (`TORC_PIPE`), `NemoChonk-Nano` supports 2-box Tensor Parallelism (`TORC_TP_WORLD=2`) over native USB4/Thunderbolt `libibverbs` RDMA (`TORC_TP_RDMA=1`, 2 rails `TORC_RDMA_RAILS=2` on `usb4_rdma0`/`usb4_rdma1`, `256 KiB` chunks):
+Unlike the layer pipeline (`MISFIT_PIPE`), `NemoChonk-Nano` supports 2-box Tensor Parallelism (`MISFIT_TP_WORLD=2`) over native USB4/Thunderbolt `libibverbs` RDMA (`MISFIT_TP_RDMA=1`, 2 rails `MISFIT_RDMA_RAILS=2` on `usb4_rdma0`/`usb4_rdma1`, `256 KiB` chunks):
 
-- **Sharding (`TORC_TP_MODE=smart`, default):** Replicates GDP-only and dense-FFN layers (`12` of `40` layers) to avoid extra RDMA syncs, and shards all `28` MoE layers (`512` routed experts + MQA `Q`/`O` + MoE-layer GDP projections) plus the 262K `Q4_K` vocabulary head (`head_half`, `131,072` rows per rank, 8-byte argmax gather). Only `57` syncs per decode pass (`0` blocking layer syncs) with async overlap (`TORC_TP_OVERLAP=1`).
-- **Prefill Wire Compression (`TORC_TP_WIRE_PREFILL=q8`):** Keeps decode activations in `bf16` (`TORC_TP_WIRE=bf16`) while compressing prefill `all_reduce` payloads `>= 32,768` floats to `Q8` (`36 B / 32 floats`, cutting 20K prefill wire traffic `4,121.5 -> 2,318.9 MB` and `+16.5%–18.3%` prefill speed with greedy parity preserved).
-- **Linux Hexagon NPU & Memory Settings (Snapdragon X Purwa 32 GB, `128K` ctx):** Use `GGML_HEXAGON_MBUF=64,64`, `TORC_NPU_MAX_MB=1750` (falls back to `1380` if needed), `TORC_NPU_BUF_MB=128`, `TORC_FITQ2_EXP_MAX_MB=15360`, `TORC_FITQ2_EXP_PREWARM_MB=15360` (`8,706` top routed experts in `Q4_K+KLAY`), `TORC_KLAY_LARGE=1`, `TORC_PIN=1`, `TORC_KV=8`, `TORC_BLOCK=1024`, and pin USB4 controller IRQs off CPU 0 (e.g. `echo 80 > /proc/irq/$irq/smp_affinity`). Leaves `~4.1–5.4 GiB` free per box at full `131,072` context (`VmSwap=0`).
-- **Persistent NVMe Prefix Marks (`TORC_NEMO_DISK_MARKS=1`):** Both ranks save and restore matched prefixes (`GDP conv+SSM` + `MQA KV/idx` + `MTP draft MQA` + `last_hidden`) atomically to NVMe (`TORC_MARK_DIR`, mode `0700`/`0600`), separating immutable pinned system/tool profiles (`pinned/`, `TORC_PROFILE_MARKS=64`, `TORC_PROFILE_MAX_MB=6144`) from rotating session marks (`TORC_MARKS=16`). Restores `126.6 MiB/rank` in `~0.48 s` (`~0.72 s` cold disk) with synchronized TP rollback on any corruption or missing peer checkpoint (`OP_DISK_MARK_SAVE` / `OP_DISK_MARK_LOAD`).
+- **Sharding (`MISFIT_TP_MODE=smart`, default):** Replicates GDP-only and dense-FFN layers (`12` of `40` layers) to avoid extra RDMA syncs, and shards all `28` MoE layers (`512` routed experts + MQA `Q`/`O` + MoE-layer GDP projections) plus the 262K `Q4_K` vocabulary head (`head_half`, `131,072` rows per rank, 8-byte argmax gather). Only `57` syncs per decode pass (`0` blocking layer syncs) with async overlap (`MISFIT_TP_OVERLAP=1`).
+- **Prefill Wire Compression (`MISFIT_TP_WIRE_PREFILL=q8`):** Keeps decode activations in `bf16` (`MISFIT_TP_WIRE=bf16`) while compressing prefill `all_reduce` payloads `>= 32,768` floats to `Q8` (`36 B / 32 floats`, cutting 20K prefill wire traffic `4,121.5 -> 2,318.9 MB` and `+16.5%–18.3%` prefill speed with greedy parity preserved).
+- **Linux Hexagon NPU & Memory Settings (Snapdragon X Purwa 32 GB, `128K` ctx):** Leave `GGML_HEXAGON_MBUF` unset for the Linux default of `256,256`. The earlier `64,64` setting can fail during the 1024-token warmup. The historical two-machine run used `MISFIT_NPU_MAX_MB=1750` (falls back to `1380` if needed), `MISFIT_NPU_BUF_MB=128`, `MISFIT_FITQ2_EXP_MAX_MB=15360`, `MISFIT_FITQ2_EXP_PREWARM_MB=15360` (`8,706` top routed experts in `Q4_K+KLAY`), `MISFIT_KLAY_LARGE=1`, `MISFIT_PIN=1`, `MISFIT_KV=8`, `MISFIT_BLOCK=1024`, and pin USB4 controller IRQs off CPU 0 (e.g. `echo 80 > /proc/irq/$irq/smp_affinity`). Leaves `~4.1–5.4 GiB` free per box at full `131,072` context (`VmSwap=0`).
+- **Persistent NVMe Prefix Marks (`MISFIT_NEMO_DISK_MARKS=1`):** Both ranks save and restore matched prefixes (`GDP conv+SSM` + `MQA KV/idx` + `MTP draft MQA` + `last_hidden`) atomically to NVMe (`MISFIT_MARK_DIR`, mode `0700`/`0600`), separating immutable pinned system/tool profiles (`pinned/`, `MISFIT_PROFILE_MARKS=64`, `MISFIT_PROFILE_MAX_MB=6144`) from rotating session marks (`MISFIT_MARKS=16`). Restores `126.6 MiB/rank` in `~0.48 s` (`~0.72 s` cold disk) with synchronized TP rollback on any corruption or missing peer checkpoint (`OP_DISK_MARK_SAVE` / `OP_DISK_MARK_LOAD`).

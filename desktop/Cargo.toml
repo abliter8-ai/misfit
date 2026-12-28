@@ -4,7 +4,7 @@ version = "0.1.18"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["Rendeverance"]
-description = "The ToRc desktop app: the page in ui/renderer on a Rust shell"
+description = "The MISFIT desktop app: the page in ui/renderer on a Rust shell"
 
 # its own workspace: the engine's doesn't build the app
 [workspace]

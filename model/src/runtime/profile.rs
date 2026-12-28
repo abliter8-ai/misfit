@@ -70,7 +70,7 @@ pub fn chosen() -> Value {
 /// only, so a profile never carries a folder name or an address, and the API key is never given at all.
 pub fn switches() -> Value {
     let mut m = Map::new();
-    for (k, v) in std::env::vars().filter(|(k, _)| k.starts_with("TORC_")) {
+    for (k, v) in crate::switches::entries() {
         let hidden = if k == "TORC_API_KEY" {
             "<key>"
         } else if ["TORC_HOST", "TORC_PIPE", "TORC_PIPE_BIND"].contains(&k.as_str()) {
@@ -130,7 +130,7 @@ fn checked(p: &Value, key: u64) -> Result<(String, Vec<(&'static str, u64)>), St
         Value::String(_) => {
             return Err("these settings were measured on another model file: load that model to read them in".into());
         }
-        _ => return Err("the model key in these settings is not one ToRc writes".into()),
+        _ => return Err("the model key in these settings is not one MISFIT writes".into()),
     }
     let lay = p["layout"].as_str().unwrap_or("");
     if !LAYOUTS.contains(&lay) {

@@ -4,7 +4,7 @@ version = "0.1.18"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "The forward pass: block dispatch over a ToRc file"
+description = "The forward pass: block dispatch over a MISFIT .torc file"
 
 [lib]
 name = "model"

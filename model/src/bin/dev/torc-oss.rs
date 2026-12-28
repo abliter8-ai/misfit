@@ -29,13 +29,13 @@ fn compare(a: &[f32], b: &[f32], nv: usize, what: &str) {
     println!("{what}: {differ} of {n} positions differ in some bit, {picks} pick another token, biggest gap {gap:.3e}");
 }
 
-fn main() {
+pub fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let opt = |k: &str| args.iter().find_map(|a| a.strip_prefix(k)).map(|s| s.to_string());
     let pos: Vec<&String> = args.iter().filter(|a| !a.contains('=')).collect();
     if pos.is_empty() || (pos.len() < 2 && opt("ask=").is_none()) {
         eprintln!(
-            "usage: torc-oss <model.torc> <tokens.int32> [n] [threads] [ref=F] [dump=F] [block=B] [ctx=N] | ask=Q"
+            "usage: misfit-oss <model.torc> <tokens.int32> [n] [threads] [ref=F] [dump=F] [block=B] [ctx=N] | ask=Q"
         );
         std::process::exit(2);
     }

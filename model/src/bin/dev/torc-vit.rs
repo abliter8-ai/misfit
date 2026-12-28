@@ -9,10 +9,10 @@
 //! every node of its graph, and the stages below are those nodes in the same order. `--out` is for a row-by-row
 //! comparison of the final embeddings.
 
-fn main() {
+pub fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: torc-vit <mmproj.gguf> [pattern=gray] [n=64] [threads] [--image <file>] [--out <file>]");
+        eprintln!("usage: misfit-vit <mmproj.gguf> [pattern=gray] [n=64] [threads] [--image <file>] [--out <file>]");
         eprintln!("       pattern: gray white black cb red green blue rainbow");
         std::process::exit(2);
     }
@@ -40,7 +40,7 @@ fn main() {
     let n: usize = pos.get(2).and_then(|s| s.parse().ok()).unwrap_or(64);
     let nt: usize = pos.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
     if nt > 0 && model::pool::init(nt).threads == 0 {
-        eprintln!("torc-vit: the pool did not start");
+        eprintln!("misfit-vit: the pool did not start");
         std::process::exit(1);
     }
 
@@ -48,7 +48,7 @@ fn main() {
     let mp = match model::vision::Mmproj::load(&pos[0]) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("torc-vit: {e}");
+            eprintln!("misfit-vit: {e}");
             std::process::exit(1);
         }
     };
@@ -87,7 +87,7 @@ fn main() {
                     "blue" => (0.0, 0.0, 1.0),
                     "rainbow" => rainbow(x, y, n),
                     other => {
-                        eprintln!("torc-vit: unknown pattern {other}");
+                        eprintln!("misfit-vit: unknown pattern {other}");
                         std::process::exit(2);
                     }
                 };
@@ -102,14 +102,14 @@ fn main() {
         let bytes = match std::fs::read(&image) {
             Ok(b) => b,
             Err(e) => {
-                eprintln!("torc-vit: cannot read {image}: {e}");
+                eprintln!("misfit-vit: cannot read {image}: {e}");
                 std::process::exit(1);
             }
         };
         let img = match model::vision::decode(&bytes) {
             Ok(p) => p,
             Err(e) => {
-                eprintln!("torc-vit: {image}: {e}");
+                eprintln!("misfit-vit: {image}: {e}");
                 std::process::exit(1);
             }
         };
@@ -305,7 +305,7 @@ fn main() {
     }) {
         Ok(e) => e,
         Err(e) => {
-            eprintln!("torc-vit: {e}");
+            eprintln!("misfit-vit: {e}");
             std::process::exit(1);
         }
     };
@@ -332,7 +332,7 @@ fn main() {
             b.extend_from_slice(&v.to_le_bytes());
         }
         if let Err(e) = std::fs::write(&out, &b) {
-            eprintln!("torc-vit: cannot write {out}: {e}");
+            eprintln!("misfit-vit: cannot write {out}: {e}");
             std::process::exit(1);
         }
         println!("wrote {} rows of {} f32 to {out}", enc.nx * enc.ny, hp.proj);

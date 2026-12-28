@@ -5,10 +5,10 @@
 
 use std::io::Read;
 
-fn main() {
+pub fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 4 {
-        eprintln!("usage: torc-kl <tokens.int32> <ref.f32> <a.f32> [b.f32 ...]");
+        eprintln!("usage: misfit-kl <tokens.int32> <ref.f32> <a.f32> [b.f32 ...]");
         std::process::exit(2);
     }
     let tb = std::fs::read(&a[1]).expect("tokens");

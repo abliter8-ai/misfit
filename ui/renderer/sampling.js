@@ -66,7 +66,7 @@ const SAMPLING = [
 ];
 // a model whose card gives no settings (ERNIE 4.5, Moonlight, Inkling 2), or that isn't known here: a common middle
 // ground, said as such
-const SAMPLING_NONE = { name: 'a general default, as ToRc knows none from its maker', think: [0.7, 0.95, 40] };
+const SAMPLING_NONE = { name: 'a general default, as MISFIT knows none from its maker', think: [0.7, 0.95, 40] };
 SAMPLING_NONE.plain = SAMPLING_NONE.think;
 
 // The entry for a model ({arch, name} from window.torc.modelArch).

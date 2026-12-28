@@ -1,5 +1,7 @@
 # Accuracy
 
+> **MISFIT** · Historical measurements and examples retain their original attribution. See the [ToRc source](https://github.com/Rendeverance/ToRc/tree/2fd4641a9eebc7d220362d248dda99dd83abcc96) and [current MISFIT guide](GUIDE.md).
+
 How close each quant of a model comes to the original BF16 weights, measured in ToRc (on the CPU and with the NPU) and
 in llama.cpp, on the same file and the same tokens. It answers two questions: how much a quant costs in quality, and
 whether ToRc's maths gives the same answer as llama.cpp's on that quant.
