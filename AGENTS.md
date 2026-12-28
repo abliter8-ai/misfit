@@ -1,14 +1,15 @@
 # abliter8 Snapdragon Linux Fork — Agent Notes
 
-Read [docs/abliter8/repo.json](./docs/abliter8/repo.json) and [README.md](./README.md) first. This fork (`abliter8-ai/torc`) tracks `Rendeverance/ToRc` `v0.1.18` (`2fd4641a9eebc7d220362d248dda99dd83abcc96`) as the base for Snapdragon X Linux, FITQ 2.0, `NemoChonk-Nano-95B`, `LFM3`, native Hexagon `IQ` DSP kernels, 300K NVMe paging, `DFlash2` / trimmed draft vocab and Linux FastRPC hardening.
+Read [docs/abliter8/repo.json](./docs/abliter8/repo.json), [README.md](./README.md), [deploy/snapdragon-cluster/README.md](./deploy/snapdragon-cluster/README.md), and [docs/SNAPDRAGON-CLUSTER-ARCHITECTURE.md](./docs/SNAPDRAGON-CLUSTER-ARCHITECTURE.md) first. This fork (`abliter8-ai/torc`) builds on `Rendeverance/ToRc` `v0.1.18` (`2fd4641a9eebc7d220362d248dda99dd83abcc96`) and ships FITQ 2.0 zero-spill ARMv8.6 kernels, `NemoChonk-Nano 95B` (plus BF16 sidecar overrides), 2-rail native USB4 RDMA `TP=2`, 3-box hybrid USB4 RDMA + wired 1GbE `PP=3`, vendored `thunderbolt_ibverbs` (`vendor/thunderbolt-ibverbs/`), and Linux FastRPC hardening.
 
 ## Fork-specific rules (Linux Snapdragon X)
 
-- Do **not** cite upstream Windows benchmark figures as Linux measurements. Mark planned features explicitly until merged and benchmarked on bare-metal Linux.
-- Build and check CPU kernels / NPU guard logic with `cargo build --release --workspace && cargo test --release -p torc-kernels -- --test-threads=1` (package name is `torc-kernels`, not `kernels`).
-- On Linux, `TORC_NPU_DIR` must point at the directory containing GenieX `v0.13.0` Linux ARM64's `libggml-base.so`, `libggml.so`, `libggml-hexagon.so` and `libggml-htp-v73.so` (typically `geniex-cli-linux-arm64-v0.13.0/llama_cpp/`), and the user must have access to `/dev/fastrpc-cdsp`.
-- Always confirm actual NPU execution via `GET /health` (`"npu": "on"`; inspect `"npu_why"` otherwise) after a realistic prompt (`4K`, `16K`, `32K` — never `512`-only). Check swap (`VmSwap == 0`) and Linux `Unacc` CDSP memory before/after every run.
-- Always stop `torc-server` / `npucheck` cleanly with `Ctrl+C` or `SIGTERM` — never `SIGKILL`, which can leak FastRPC DSP memory until reboot.
+- Do **not** cite upstream Windows benchmark figures as Linux measurements.
+- Build Oryon-native ThinLTO release binaries with `RUSTFLAGS="-C target-cpu=oryon-1" cargo build --release --bin torc-server --bin torc-run` (avoid `cargo test --release --lib` under single-CGU ThinLTO; run debug `cargo test -p torc-model --lib runtime::tp::tests`, `lm_head_2s_exact_matches_full_argmax`, and `cargo test -p torc-model --test switches`). Audit ARM64 FITQ2 inner loops with `python3 scripts/check-fitq2-spills.py target/release/torc-server` (**0 spills required**).
+- On Linux, **never** run `torc-server`/`torc-run` as `root` when using the Hexagon NPU — `root` can open `/dev/fastrpc-cdsp-secure` and trip `fastrpc_mmap`. Always run as an unprivileged user in group `fastrpc` with `LimitMEMLOCK=infinity` (`ulimit -l unlimited` for RDMA `ibv_reg_mr`).
+- Leave `GGML_HEXAGON_MBUF` unset so ToRc uses its built-in `256,256` Linux default (setting `64,64` breaks 1024-token warmup graphs). Keep `TORC_NPU_MAX_MB=1800` within Purwa's ~2 GiB SMMU IOVA ceiling and ensure `fuser -v /dev/fastrpc*` is empty before launch.
+- Always confirm live NPU execution via `GET /health` (`"npu": "on"`; inspect `"npu_why"` otherwise) after a realistic prompt (`4K`–`46K`), verify `VmSwap == 0`, and never put `TP`/`PP` control or data traffic on Wi-Fi.
+- Always stop `torc-server` / `torc-run` cleanly with `SIGTERM` (`SendSIGKILL=no`, `TimeoutStopSec=45`) — never `SIGKILL`, which can leak FastRPC SMMU IOVA mappings until reboot.
 
 ## Model and runtime work
 

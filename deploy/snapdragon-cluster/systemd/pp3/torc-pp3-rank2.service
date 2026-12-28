@@ -1,0 +1,31 @@
+[Unit]
+Description=ToRc PP=3 Rank 2 Tail Worker (Layers 27..40 + lm_head + blk.40 MTP, Wired 1GbE <- Rank 1, Hexagon NPU)
+After=network-online.target snap-memlat.service snap-cpu-performance.service
+Wants=network-online.target snap-memlat.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=torc
+Group=torc
+SupplementaryGroups=fastrpc
+WorkingDirectory=/opt/torc
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+EnvironmentFile=/etc/torc/nemochonk-pp3.env
+Environment=TORC_TP_RANK=2
+# Wired 1GbE address of Rank 1's TORC_TP_NEXT_ADDR
+Environment=TORC_TP_ADDR=192.168.10.12:7779
+Environment=TORC_TP_RDMA=0
+ExecStartPre=/bin/sh -c 'mkdir -p /var/cache/torc-marks; for _ in $(seq 180); do [ -e /dev/fastrpc-cdsp ] && exit 0; sleep 1; done; echo "cdsp not ready after 180s" >&2; exit 1'
+ExecStart=/opt/torc/target/release/torc-run /opt/torc-models/nemochonk-fitq2-1p9-s125.torc serve-tp ctx=131072
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStartSec=300
+TimeoutStopSec=45
+SendSIGKILL=no
+
+[Install]
+WantedBy=multi-user.target

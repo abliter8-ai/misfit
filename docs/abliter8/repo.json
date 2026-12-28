@@ -1,14 +1,14 @@
 {
   "version": 2,
   "repo": "abliter8-ai/torc",
-  "revision": "2fd4641a9eebc7d220362d248dda99dd83abcc96",
-  "reviewed_on": "2026-12-26",
+  "revision": "main",
+  "reviewed_on": "2026-12-28",
   "title": "ToRc (abliter8 Snapdragon Linux Fork)",
   "type": "inference engine fork",
-  "description": "Snapdragon X Linux fork of ToRc: FITQ 2.0 kernels, Hexagon NPU overlap, NemoChonk & USB4 two-box inference.",
+  "description": "Snapdragon X Linux fork of ToRc: FITQ 2.0 zero-spill ARMv8.6 kernels, NemoChonk-Nano 95B, 2-rail USB4 RDMA TP=2, 3-box hybrid PP=3 (623 tok/s prefill), and vendored thunderbolt_ibverbs.",
   "hero": {
     "display": "ToRc",
-    "subtitle": "Snapdragon X Linux fork for FITQ 2.0 & USB4",
+    "subtitle": "Snapdragon X Linux fork: FITQ 2.0, USB4 RDMA & 3-box PP=3",
     "platform": "Snapdragon X  /  Linux",
     "provider_icon": "platform.snapdragon",
     "platform_icon": "system.ubuntu",
@@ -16,47 +16,48 @@
       {
         "name": "NPU",
         "verb": "Reads prompts",
-        "caption": "Whole-layer overlap & USB4 two-box"
+        "caption": "617–623 tok/s across 3× Hexagon v73"
       },
       {
         "name": "CPU",
-        "verb": "Writes replies"
+        "verb": "Writes replies",
+        "caption": "Oryon Q4_K+KLAY · USB4 RDMA + 1GbE"
       }
     ],
-    "alt": "abliter8-ai/torc on Snapdragon X Linux. The Hexagon NPU reads prompts while the Oryon CPU writes replies, with planned FITQ 2.0 and Linux two-box USB4 extensions."
+    "alt": "abliter8-ai/torc on Snapdragon X Linux. The Hexagon NPU reads prompts while the Oryon CPU writes replies across 1, 2 or 3 Snapdragon X mini PCs over USB4 RDMA and wired 1GbE."
   },
-  "purpose": "Run larger language models faster on **32 GB Snapdragon X mini PCs** under Linux. This fork builds on [Rendeverance/ToRc](https://github.com/Rendeverance/ToRc) (`v0.1.18`) — a Rust engine with CPU, Hexagon NPU and USB4 two-box support — to bring in abliter8's FITQ 2.0 kernels, extra model architectures, native Hexagon IQ kernels, long-context NVMe paging and Linux FastRPC hardening.",
-  "limitations": "This fork currently tracks upstream `v0.1.18` (`2fd4641a`) with no kernel or format changes merged yet. End-to-end Linux bare-metal and GenieX `v0.13.0` NPU benchmarks are in progress, and upstream's Windows Snapdragon X figures (`485 / 32 tok/s` one box, `718 / 41 tok/s` two boxes) have **not** yet been reproduced on Linux here.",
+  "purpose": "Run 35B–95B mixture-of-experts language models at 600+ tok/s prompt reading across 32 GB Snapdragon X mini PCs under Linux without a discrete GPU. Extends Rendeverance/ToRc (v0.1.18) with FITQ 2.0 zero-spill ARMv8.6 kernels, NemoChonk-Nano 95B, 2-rail native USB4 RDMA TP=2, 3-box hybrid PP=3, vendored thunderbolt_ibverbs, and Linux FastRPC hardening.",
+  "limitations": "Bare-metal benchmarks target Qualcomm Snapdragon X Purwa (X1-26-100, 32 GB) on Ubuntu ARM64 (7.3.6-omarchy-usb4). Upstream Windows, x86-64, and macOS paths are preserved but not re-benchmarked in this fork. 3-box PP=3 maximises prefill (617–623 tok/s) and RAM capacity (96 GB) while single-stream decode is sequential across stages (23–37 tok/s); use 2-box TP=2 for peak single-user greedy decode (31–50 tok/s).",
   "support": [
     {
-      "system": "Snapdragon X ARM64 · Ubuntu Linux · 32 GB",
-      "status": "Build and torc-kernels parity tests passed (64/64); Linux NPU and USB4 benchmarks in progress",
-      "source": "https://github.com/abliter8-ai/torc/tree/2fd4641a9eebc7d220362d248dda99dd83abcc96"
+      "system": "3× Snapdragon X ARM64 (96 GB) · Ubuntu Linux · USB4 RDMA + 1GbE",
+      "status": "Verified PP=3 NemoChonk-Nano 95B: 617–623 tok/s 46K prefill (599.5 @ 124K), 38/40 (95.0%) frozen 16K 4×10, 10/10 CDSP soak PASS",
+      "source": "https://github.com/abliter8-ai/torc/blob/main/deploy/snapdragon-cluster/README.md"
     },
     {
-      "system": "Windows on ARM / x86-64 / macOS",
-      "status": "Upstream v0.1.18 baseline (not re-tested in this fork)",
-      "source": "https://github.com/abliter8-ai/torc/blob/2fd4641a9eebc7d220362d248dda99dd83abcc96/PERFORMANCE.md"
+      "system": "2× Snapdragon X ARM64 (64 GB) · Ubuntu Linux · 2-rail USB4 RDMA",
+      "status": "Verified TP=2 NemoChonk-Nano 95B: 280 tok/s 46K prefill (256.7 @ 124K), 31.6–50.4 tok/s MTP=4 greedy decode, 49/49 0-ULP batch parity (64.2 agg @ B=8)",
+      "source": "https://github.com/abliter8-ai/torc/blob/main/TWO-BOX.md"
     },
     {
-      "system": "FITQ 2.0, NemoChonk-95B, LFM3, Hexagon IQ kernels, 300K NVMe paging",
-      "status": "Planned — not yet implemented in this branch",
-      "source": "https://github.com/abliter8-ai/torc/tree/2fd4641a9eebc7d220362d248dda99dd83abcc96"
+      "system": "1× Snapdragon X ARM64 (32 GB) · Ubuntu Linux · Hexagon NPU",
+      "status": "Verified Qwen4-35B-A3B FITQ 2.0 4bpw (292.8 pp / 23.6 tg) & IQ3_XXS (392.3 pp / 36.8 tg)",
+      "source": "https://github.com/abliter8-ai/torc/blob/main/RESULTS.md"
     }
   ],
   "checks": [
     {
-      "requires": "ARM64 Ubuntu Linux with Rust stable (`>= 1.85`, edition 2024; verified on `rustc 1.101.0`), `gcc`, `g++`, `cmake`, `pkg-config` and `git`. No model weights are required for the kernel tests.",
-      "command": "git clone https://github.com/abliter8-ai/torc.git\ncd torc\ngit checkout --detach 2fd4641a9eebc7d220362d248dda99dd83abcc96\ncargo build --release --workspace\ncargo test --release -p torc-kernels -- --test-threads=1",
-      "expected": "Release workspace build completes cleanly (`target/release/torc`, `torc-server`, `torc-run`, `torc-tune`, `npucheck`, `hwscan`). `torc-kernels` passes all 64 active tests across 3 binaries: `44 passed; 0 failed; 4 ignored` (unit), `2 passed; 0 failed; 0 ignored` (`gdn32`), `18 passed; 0 failed; 11 ignored` (`parity`). This checks CPU kernels and NPU guard logic only — not live NPU execution.",
-      "status": "Executed on Snapdragon X (8-core Oryon) Ubuntu Linux at commit 2fd4641a9eebc7d220362d248dda99dd83abcc96.",
-      "source": "https://github.com/abliter8-ai/torc/blob/2fd4641a9eebc7d220362d248dda99dd83abcc96/Cargo.toml"
+      "requires": "ARM64 Ubuntu Linux with Rust stable (>= 1.85), gcc, g++, cmake, pkg-config, and libibverbs-dev.",
+      "command": "RUSTFLAGS=\"-C target-cpu=oryon-1\" cargo build --release --bin torc-server --bin torc-run\npython3 scripts/check-fitq2-spills.py target/release/torc-server\ncargo test -p torc-model --lib runtime::tp::tests\ncargo test -p torc-model --lib lm_head_2s_exact_matches_full_argmax\ncargo test -p torc-model --test switches",
+      "expected": "Release binaries build cleanly; 0 inner-loop FP/NEON register spills across all 82 audited FITQ2 ARM64 symbols; all TP/PP3, LmHead2S, and switch-documentation unit tests pass.",
+      "status": "Executed on Snapdragon X X1-26-100 Ubuntu 26.04.1 ARM64.",
+      "source": "https://github.com/abliter8-ai/torc/blob/main/Cargo.toml"
     }
   ],
-  "engine": "ToRc v0.1.18 (upstream base)",
+  "engine": "ToRc v0.1.18 (abliter8 Snapdragon Linux fork)",
   "upstream": "https://github.com/Rendeverance/ToRc/tree/2fd4641a9eebc7d220362d248dda99dd83abcc96",
   "charts": {},
-  "revision_url": "https://github.com/abliter8-ai/torc/tree/2fd4641a9eebc7d220362d248dda99dd83abcc96",
+  "revision_url": "https://github.com/abliter8-ai/torc",
   "assets_used": [
     {
       "id": "brand.wordmark",

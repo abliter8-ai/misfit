@@ -61,14 +61,14 @@ the desktop writes 33 at 16k and 27 at 32k. The mini PC rows at 32k already use 
 
 ---
 
-## Snapdragon X Purwa 2-Box USB4 RDMA TP=2 (`abliter8-snap1` + `abliter8-snap2`): `NemoChonk-Nano 95B-A7B` FITQ 2.0 `1.90bpw-s125`
+## Snapdragon X Purwa 2-Box USB4 RDMA TP=2 (`node0` + `node1`): `NemoChonk-Nano 95B-A7B` FITQ 2.0 `1.90bpw-s125`
 
 - **Build & zero-spill gate:** `cargo build --release -p torc-model --features gpu --bin torc-server --bin torc-run` with `CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_DEBUG=0` (`opt-level=3`, `TORC_RDMA_RAILS=2`, `GGML_HEXAGON_POWER_MODE=burst`). `scripts/check-fitq2-spills.py target/release/torc-server` verified **0 inner-loop FP/NEON register spills across all 98 audited ARM64 FITQ2 symbols** (`usdot_m1_code`, `usmmla_m2_code`, `usmmla_m4_code`, `usmmla_general_code`). All `48/48` non-ignored `torc-kernels` tests, `9/9` `nemochonk` tests, `3/3` `tp::tests`, `3/3` `markfile::tests`, and `model/tests/switches` passed.
-- **Note on BreadChonk `-loaf`:** No BreadChonk `-loaf` pack is present on `snap1`/`snap2` storage (`/home/abliter8/torc-models/`); `think=off` speed was measured on the `1.90bpw-s125` pack directly (`27.6–33.3 tok/s`).
+- **Note on BreadChonk `-loaf`:** In the initial Wave 8 run, `think=off` speed was measured on the `1.90bpw-s125` pack directly (`27.6–33.3 tok/s`); BreadChonk v4.0 hybrid sidecar results are recorded in the 3-box `PP=3` section below.
 
 ### Hardware Roofline (`hwscan`) & Rank-0 Phase Breakdown (Arm 2 Plain Control)
 
-Live `hwscan 0.1.18` on `abliter8-snap1` (`2026-12-27T21:16:53Z`, 1024 MiB buffer, NEON 4×128-bit loads, 2.94–2.95 GHz sustained all-core clock): **69.0 GB/s** (1T), **116.4 GB/s** (2T), **120.0 GB/s** (4T peak, min 119.5 / max 120.7), **114.8 GB/s** (8T). NVMe random reads via `torc-probe` on `nemochonk-fitq2-1p9-s125.torc` (`16 MiB` blocks, 16T): **27,492 MB/s**; `512 MiB` blocks, 4T: **20,082 MB/s**.
+Live `hwscan 0.1.18` on Snapdragon X `X1-26-100` (`node0`, `2026-12-27`, 1024 MiB buffer, NEON 4×128-bit loads, 2.94–2.95 GHz sustained all-core clock): **69.0 GB/s** (1T), **116.4 GB/s** (2T), **120.0 GB/s** (4T peak, min 119.5 / max 120.7), **114.8 GB/s** (8T). NVMe random reads via `torc-probe` on `nemochonk-fitq2-1p9-s125.torc` (`16 MiB` blocks, 16T): **27,492 MB/s**; `512 MiB` blocks, 4T: **20,082 MB/s**.
 
 From `Arm 2` plain decode (`prose`, `28.00 tok/s`, `35.55 ms/tok` across 8 profiled phases, `8.60 ms/tok` RDMA wait across 5,415 syncs / 96 tok, `19.48 MB` wire):
 
@@ -121,7 +121,7 @@ Using `torc-run ... bench-batch=1,2,4,8:48` (and cross-checked on `EXP_CACHE=off
 | `4` | **`68.85`** | `17.21` | `58.10` | `59.03` | `2.48×` aggregate; fluent completion verified |
 | `8` | **`88.15`** (`3.18×`) | `11.02` | `90.75` | `80.27` | `78.75 MB` wire/48 steps (`0.50 s` TP wait) |
 
-*Batch parity note:* `bench-batch` truncates all 8 prompts to `min(len)=15` tokens mid-sentence before `[/INST]` (`"<s>[INST]Explain how RDMA Write bypasses the remote CPU and OS kernel"`), while `M > 1` uses `run_moe_experts_only` + `gemm_q45k_lay` (`SMMLA`) / `usmmla_m2/m4/general` rather than `M=1` `q45k_lay_matmul` / `usdot`. Decoded spot-check on `snap1+snap2` confirmed `B=1,2,4,8` all generate fluent, on-topic English completions (`5/33` identical opening tokens on `FITQ2` before diverging at `"and why this is with the network interface card (NIC)..."`).
+*Batch parity note:* `bench-batch` truncates all 8 prompts to `min(len)=15` tokens mid-sentence before `[/INST]` (`"<s>[INST]Explain how RDMA Write bypasses the remote CPU and OS kernel"`), while `M > 1` uses `run_moe_experts_only` + `gemm_q45k_lay` (`SMMLA`) / `usmmla_m2/m4/general` rather than `M=1` `q45k_lay_matmul` / `usdot`. Decoded spot-check on `node0+node1` confirmed `B=1,2,4,8` all generate fluent, on-topic English completions (`5/33` identical opening tokens on `FITQ2` before diverging at `"and why this is with the network interface card (NIC)..."`). Subsequent IP-631 fixes achieved `49/49` exact `0-ULP` slot-0 parity through `B=8` (`64.21` CLI / `55.68` HTTP agg tok/s).
 
 ### Persistent Hermes NVMe Prefix Caching (`10` Paired Pilots + Fault Matrix + 48K Turn-2)
 
@@ -144,7 +144,24 @@ Using `torc-run ... bench-batch=1,2,4,8:48` (and cross-checked on `EXP_CACHE=off
   - Clean restart warm restore (`p0`): `18,907 / 19,860` (`95.2%`), `672.57 ms` restore, `6.23 s` TTFT (`52.6 tok/s`, exact marker).
   - Clean restart cold NVMe restore (`POSIX_FADV_DONTNEED` on pinned marks only, `p5`): `23,003 / 23,115` (`session` mark), **`717.05 ms` restore**, `2.07 s` TTFT (`76.9 tok/s`, exact marker).
   - Negative same-token-length mutated system prompt (`Arm 1`): **`cached=0`**, no false hit.
-  - Corrupt `snap1` mark (`BADMAGIC`, Wave 8B) and missing `snap2` mark (`rm *-r1.mark`, Wave 8B): **`cached=0`**, synchronized TP reset, zero hangs, clean cold fallback (`260.9–261.8 tok/s`), exact marker output.
+  - Corrupt `rank0` mark (`BADMAGIC`, Wave 8B) and missing `rank1` mark (`rm *-r1.mark`, Wave 8B): **`cached=0`**, synchronized TP reset, zero hangs, clean cold fallback (`260.9–261.8 tok/s`), exact marker output.
   - 48K NIAH Turn 1 (`45,870` tok): **`257.4 tok/s`**, `60.0 tok/s` decode, `CRITICAL-MARKER-42`. Turn 2 (`45,892` tok, `45,056` cached = `98.2%`): **`3.68 s` TTFT** (`4.61 s` wall, **`52.4 tok/s`**), `CRITICAL-MARKER-42 VERIFIED`.
-  - Peak RSS / Swap (`128K` context, after 48K + 10 pilots): `VmHWM 24.18 GiB` (`snap1`), `24.61 GiB` (`snap2`), **`VmSwap 0.0`**, `4.10–4.68 GiB` `MemAvailable` remaining (`28.57 / 28.60 GiB` free after clean `SIGTERM` teardown).
+  - Peak RSS / Swap (`128K` context, after 48K + 10 pilots): `VmHWM 24.18 GiB` (`rank0`), `24.61 GiB` (`rank1`), **`VmSwap 0.0`**, `4.10–4.68 GiB` `MemAvailable` remaining (`28.57 / 28.60 GiB` free after clean `SIGTERM` teardown).
 - **Phase 3 HorizonKV Demand-Paging Verdict:** Eager restore into RAM wins decisively through **128K** context because full `128K` capacity already leaves `4.1–5.4 GiB` free RAM/box with `0` swap and restoring `126.6 MiB` from NVMe takes `0.48–0.72 s` (`~180–270 MB/s` deserialization + tensor restore). Disk-backed scattered KV paging (`HorizonKV` style) would contend with cold FITQ2 expert streaming (`~12%` of expert reads) and hurt Lightning Indexer latency below 128K; revisit only if scaling past `128K–256K` or holding many concurrent long-context sessions resident.
+
+---
+
+## Snapdragon X Purwa 3-Box Linear-Chain PP=3 (`node0` + `node1` + `node2`, 96 GB Unified): `NemoChonk-Nano 95B-A7B` FITQ 2.0 `1.90bpw-s125`
+
+- **Topology:** `node0` (Rank 0, layers `0..14`, `:8091`) <-> 2-rail USB4 RDMA (`0.08 ms`, zero-Wi-Fi credit-controlled `ctrl+stage+ack+reply`) <-> `node1` (Rank 1, layers `14..27`) <-> wired 1GbE (`0.234 ms`, `117.7 MB/s`) <-> `node2` (Rank 2, layers `27..40` + `lm_head` + `blk.40` MTP). All 3 boxes hold local NVMe `.torc` weights, run Hexagon v73 NPU (`~144` dense products + `640` hot experts each, `~1.74 GiB` DMA), and prewarm 100% of stage routed experts into `Q4_K+KLAY`.
+- **Prefill (`128K` context):**
+  - 3 warm 46K cold NIAH reps: **`617.3 / 619.2 / 621.4 tok/s`** (**`623.3`** peak, **`616.9 tok/s`** live production verification, **2.41×** vs 2-box baseline).
+  - Deep context cold NIAH: **`609.6 tok/s`** @ 96K, **`599.5 tok/s`** @ 124K (`100%` needle recall).
+- **Decode (`MTP=4 + suffix draft + TORC_PP_LOGITS_TOPK=512`):**
+  - Stock `1.90bpw`: **`23.2–29.5 tok/s`** core greedy (`math 29.5`, `json 28.3`, `code 27.0`, `prose 23.2`), **`17.6–20.8 tok/s`** sampled `temp=0.2` (pre-topK).
+  - BreadChonk v4.0 (`Q5_K` 72-tensor BF16 override + `TORC_PP_LOGITS_TOPK=512`): **`23.6–37.7 tok/s`** core greedy (`math 32.5`, `json 37.7`, `code 27.2`, `prose 23.6`), **`23.4–26.1 tok/s`** sampled `temp=0.2` (`code 26.1`, `json 25.2`, `prose 23.4` — **+25–39%** vs full `f32` logit wire transfer), **`20.3 tok/s`** at 46K depth (`611.5 tok/s` cold prefill).
+  - Multi-stream (`TORC_SLOTS=4`, `32K/slot`): **`23.25` (`c=1`) / `33.24` (`c=2`) / `41.14` (`c=4`) agg tok/s**.
+- **Quality & Reliability:**
+  - Frozen `16K` `4×10` quality (stock): **`38/40 (95.0%)`** (`LCB 8/10`, `MATH 10/10`, `MMLU 10/10`, `IFEval+Tools 10/10` with `4/4` strict tools).
+  - **`10/10`** clean start/stop CDSP NPU soak PASS (`26.3–28.0 s` cycle, `0` NPU/fastrpc faults, `0` CMA drift).
+  - Full prewarmed production boot **`72.9 s`**, coordinated rank-0-only restart auto-rejoin **`90.5 s`**, post-restart NVMe prefix restore **`12.0×`** (`5.64 s -> 0.47 s`), **`8.58 / 7.17 / 5.26 GiB`** free RAM per box (`VmSwap = 0`).

@@ -3102,8 +3102,7 @@ impl LmHead2S {
         })
     }
 
-    /// Evaluates exact argmax for a single row (`x[dm]`) locally without TP communication (unit test helper).
-    #[cfg(test)]
+    /// Evaluates exact argmax for a single row (`x[dm]`) locally without TP communication.
     fn eval_local_row(
         &mut self,
         x: &[f32],
@@ -3432,6 +3431,61 @@ impl LmHead2S {
         self.audit_mismatch = 0;
         self.sum_perp_ratio = 0.0;
         Some(s)
+    }
+}
+
+/// Top-K logit wire compression for PP=3 sampled decode (`TORC_PP_LOGITS_TOPK`, default `512`; `0` = full f32).
+fn pp_logits_topk(nv: usize) -> usize {
+    let k = crate::switches::num::<usize>("TORC_PP_LOGITS_TOPK").unwrap_or(512);
+    if k == 0 || k >= nv { 0 } else { k }
+}
+
+fn pack_topk_logits(logits: &[f32], n_rows: usize, nv: usize, topk: usize) -> Vec<u32> {
+    let mut out = vec![u32::MAX; n_rows * 2 * topk];
+    let neg_inf_bits = f32::NEG_INFINITY.to_bits();
+    for r in 0..n_rows {
+        let row = &logits[r * nv..(r + 1) * nv];
+        let mut max_v = f32::NEG_INFINITY;
+        for &v in row {
+            if v > max_v {
+                max_v = v;
+            }
+        }
+        let cutoff = max_v - 20.0;
+        let mut cands: Vec<(u32, f32)> = Vec::with_capacity(topk.min(1024));
+        for (i, &v) in row.iter().enumerate() {
+            if v >= cutoff {
+                cands.push((i as u32, v));
+            }
+        }
+        if cands.len() > topk {
+            cands.select_nth_unstable_by(topk - 1, |a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            cands.truncate(topk);
+        }
+        let base = r * 2 * topk;
+        for (j, &(id, v)) in cands.iter().enumerate() {
+            out[base + 2 * j] = id;
+            out[base + 2 * j + 1] = v.to_bits();
+        }
+        for j in cands.len()..topk {
+            out[base + 2 * j] = u32::MAX;
+            out[base + 2 * j + 1] = neg_inf_bits;
+        }
+    }
+    out
+}
+
+fn unpack_topk_logits(packed: &[u32], out_logits: &mut [f32], n_rows: usize, nv: usize, topk: usize) {
+    out_logits[..n_rows * nv].fill(f32::NEG_INFINITY);
+    for r in 0..n_rows {
+        let base = r * 2 * topk;
+        let row = &mut out_logits[r * nv..(r + 1) * nv];
+        for j in 0..topk {
+            let id = packed[base + 2 * j] as usize;
+            if id < nv {
+                row[id] = f32::from_bits(packed[base + 2 * j + 1]);
+            }
+        }
     }
 }
 
@@ -5789,15 +5843,43 @@ impl Nemo {
                             let picks = self.tp.as_mut().unwrap().comm.pp_next_mut().unwrap().pp_recv_u32s(n_rows)?;
                             self.tp.as_mut().unwrap().comm.pp_send_u32s(&picks)?;
                         } else if want_logits {
-                            let need = n_rows * nv;
-                            if dummy_logits.len() < need {
-                                dummy_logits.resize(need, 0.0);
+                            let topk = pp_logits_topk(nv);
+                            if topk > 0 {
+                                let packed = self.tp.as_mut().unwrap().comm.pp_next_mut().unwrap().pp_recv_u32s(n_rows * 2 * topk)?;
+                                self.tp.as_mut().unwrap().comm.pp_send_u32s(&packed)?;
+                            } else {
+                                let need = n_rows * nv;
+                                if dummy_logits.len() < need {
+                                    dummy_logits.resize(need, 0.0);
+                                }
+                                self.tp.as_mut().unwrap().comm.pp_next_mut().unwrap().pp_recv_f32s(&mut dummy_logits[..need])?;
+                                self.tp.as_mut().unwrap().comm.pp_send_f32s(&dummy_logits[..need])?;
                             }
-                            self.tp.as_mut().unwrap().comm.pp_next_mut().unwrap().pp_recv_f32s(&mut dummy_logits[..need])?;
-                            self.tp.as_mut().unwrap().comm.pp_send_f32s(&dummy_logits[..need])?;
                         }
                     } else {
-                        if argmax_only || want_logits {
+                        let has_h2s = self.tp.as_ref().is_some_and(|t| t.head_2s.is_some() && t.head_half.is_some());
+                        let topk = pp_logits_topk(nv);
+                        if argmax_only && has_h2s {
+                            let _ = self.forward_range(toks, cmd.pos0, Some(Carry { streams }), sl0, sl1, None)?;
+                            let mut picks = vec![0u32; n_rows];
+                            let x_head = if all_logits {
+                                &self.last_hidden[..n * dm]
+                            } else {
+                                &self.last_hidden[(n - 1) * dm..n * dm]
+                            };
+                            let tp = self.tp.as_mut().unwrap();
+                            let hh = tp.head_half.as_ref().unwrap();
+                            let h2s = tp.head_2s.as_mut().unwrap();
+                            for r in 0..n_rows {
+                                let ((id, _), _, _) = h2s.eval_local_row(&x_head[r * dm..(r + 1) * dm], hh, 0, None);
+                                picks[r] = id;
+                                // Early-exit speculative verify: stop at first rejected draft token (0-ULP bit-identical!)
+                                if all_logits && r + 1 < n && id != toks[r + 1] {
+                                    break;
+                                }
+                            }
+                            self.tp.as_mut().unwrap().comm.pp_send_u32s(&picks)?;
+                        } else if argmax_only || want_logits {
                             let need = n_rows * nv;
                             if dummy_logits.len() < need {
                                 dummy_logits.resize(need, 0.0);
@@ -5815,6 +5897,9 @@ impl Nemo {
                                     .map(|r| crate::ops::argmax(&dummy_logits[r * nv..(r + 1) * nv]) as u32)
                                     .collect();
                                 self.tp.as_mut().unwrap().comm.pp_send_u32s(&picks)?;
+                            } else if topk > 0 {
+                                let packed = pack_topk_logits(&dummy_logits[..need], n_rows, nv, topk);
+                                self.tp.as_mut().unwrap().comm.pp_send_u32s(&packed)?;
                             } else {
                                 self.tp.as_mut().unwrap().comm.pp_send_f32s(&dummy_logits[..need])?;
                             }
@@ -5956,12 +6041,18 @@ impl Nemo {
                             )?;
                             self.tp.as_mut().unwrap().comm.pp_next_mut().unwrap().pp_send_f32s(&mid_out)?;
                             if want_logits {
-                                let need = b * nv;
-                                if dummy_logits.len() < need {
-                                    dummy_logits.resize(need, 0.0);
+                                let topk = pp_logits_topk(nv);
+                                if topk > 0 {
+                                    let packed = self.tp.as_mut().unwrap().comm.pp_next_mut().unwrap().pp_recv_u32s(b * 2 * topk)?;
+                                    self.tp.as_mut().unwrap().comm.pp_send_u32s(&packed)?;
+                                } else {
+                                    let need = b * nv;
+                                    if dummy_logits.len() < need {
+                                        dummy_logits.resize(need, 0.0);
+                                    }
+                                    self.tp.as_mut().unwrap().comm.pp_next_mut().unwrap().pp_recv_f32s(&mut dummy_logits[..need])?;
+                                    self.tp.as_mut().unwrap().comm.pp_send_f32s(&dummy_logits[..need])?;
                                 }
-                                self.tp.as_mut().unwrap().comm.pp_next_mut().unwrap().pp_recv_f32s(&mut dummy_logits[..need])?;
-                                self.tp.as_mut().unwrap().comm.pp_send_f32s(&dummy_logits[..need])?;
                             } else {
                                 let picks = self.tp.as_mut().unwrap().comm.pp_next_mut().unwrap().pp_recv_u32s(b)?;
                                 self.tp.as_mut().unwrap().comm.pp_send_u32s(&picks)?;
@@ -5981,7 +6072,13 @@ impl Nemo {
                                 Some(&mut dummy_logits[..need]),
                             )?;
                             if self.is_pp() {
-                                self.tp.as_mut().unwrap().comm.pp_send_f32s(&dummy_logits[..need])?;
+                                let topk = pp_logits_topk(nv);
+                                if topk > 0 {
+                                    let packed = pack_topk_logits(&dummy_logits[..need], b, nv, topk);
+                                    self.tp.as_mut().unwrap().comm.pp_send_u32s(&packed)?;
+                                } else {
+                                    self.tp.as_mut().unwrap().comm.pp_send_f32s(&dummy_logits[..need])?;
+                                }
                             }
                         } else {
                             let picks = self.forward_batch_slots_impl(&slot_ids, toks, positions, slot_ctx, carry_in, None, None)?;
@@ -6242,7 +6339,13 @@ impl Nemo {
             let tp = self.tp.as_mut().unwrap();
             tp.comm.pp_send_f32s(&streams)?;
             if let Some(out_lg) = out_logits {
-                tp.comm.pp_recv_f32s(&mut out_lg[..n * nv])?;
+                let topk = pp_logits_topk(nv);
+                if topk > 0 {
+                    let packed = tp.comm.pp_recv_u32s(n * 2 * topk)?;
+                    unpack_topk_logits(&packed, out_lg, n, nv, topk);
+                } else {
+                    tp.comm.pp_recv_f32s(&mut out_lg[..n * nv])?;
+                }
                 return Ok(Vec::new());
             }
             return tp.comm.pp_recv_u32s(n);
@@ -6271,9 +6374,13 @@ impl Nemo {
             && let Some(hh) = &tp.head_half
         {
             if tp.comm.cfg.mode == crate::tp::TpMode::Pipe {
-                let mut lg = vec![0.0f32; n * nv];
-                mm_group(&mut [(hh.as_mat(), &mut lg)], &cur, dm, n);
-                (0..n).map(|r| crate::ops::argmax(&lg[r * nv..(r + 1) * nv]) as u32).collect()
+                if let Some(ref mut h2s) = tp.head_2s {
+                    (0..n).map(|r| h2s.eval_local_row(&cur[r * dm..(r + 1) * dm], hh, 0, None).0.0).collect()
+                } else {
+                    let mut lg = vec![0.0f32; n * nv];
+                    mm_group(&mut [(hh.as_mat(), &mut lg)], &cur, dm, n);
+                    (0..n).map(|r| crate::ops::argmax(&lg[r * nv..(r + 1) * nv]) as u32).collect()
+                }
             } else {
                 maybe_dump_head_x(&cur, n, dm, tp.comm.cfg.rank);
                 if let Some(ref mut h2s) = tp.head_2s {
@@ -7022,7 +7129,13 @@ impl Nemo {
             if let Some((out_logits, all_logits)) = logits {
                 let nv = self.h.n_vocab;
                 let n_rows = if all_logits { n } else { 1 };
-                tp.comm.pp_recv_f32s(&mut out_logits[..n_rows * nv])?;
+                let topk = pp_logits_topk(nv);
+                if topk > 0 {
+                    let packed = tp.comm.pp_recv_u32s(n_rows * 2 * topk)?;
+                    unpack_topk_logits(&packed, out_logits, n_rows, nv, topk);
+                } else {
+                    tp.comm.pp_recv_f32s(&mut out_logits[..n_rows * nv])?;
+                }
             }
             return Ok(None);
         }
@@ -7034,8 +7147,8 @@ impl Nemo {
         let t_head = std::time::Instant::now();
         hc_read(&streams, &self.hc_head_read, &self.output_norm, self.h.rms_eps, dm, n, &mut cur);
         self.cap_tap(self.h.n_layer as u32, &cur, n);
-        // Keep last hidden state(s) for native sm125 MTP head
-        if self.mtp.is_some() {
+        // Keep last hidden state(s) for native sm125 MTP head or PP=3 LmHead2S
+        if self.mtp.is_some() || self.tp.as_ref().is_some_and(|t| t.head_2s.is_some()) {
             self.last_hidden.resize(n * dm, 0.0);
             self.last_hidden.copy_from_slice(&cur);
         }

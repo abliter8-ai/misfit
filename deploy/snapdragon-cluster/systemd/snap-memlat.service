@@ -1,0 +1,12 @@
+[Unit]
+Description=Qualcomm LPDDR5X memory-latency governor (memlat)
+ConditionPathExists=/sys/firmware/devicetree/base/firmware/scmi/protocol@80
+ConditionPathExistsGlob=/lib/modules/%v/kernel/drivers/devfreq/scmi-qcom-memlat-devfreq.ko*
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/sbin/modprobe -a qcom_generic_ext scmi_qcom_memlat_devfreq
+
+[Install]
+WantedBy=multi-user.target

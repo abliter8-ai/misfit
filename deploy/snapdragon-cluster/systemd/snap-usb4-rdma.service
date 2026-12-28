@@ -1,0 +1,13 @@
+[Unit]
+Description=Snapdragon Native USB4 RDMA (thunderbolt_ibverbs)
+After=snap-usb4.service network.target
+Wants=snap-usb4.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/snap-usb4-rdma-up.sh
+ExecStop=/usr/sbin/rmmod thunderbolt_ibverbs
+
+[Install]
+WantedBy=multi-user.target

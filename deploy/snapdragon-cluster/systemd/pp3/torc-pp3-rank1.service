@@ -1,0 +1,35 @@
+[Unit]
+Description=ToRc PP=3 Rank 1 Worker (Layers 14..27, USB4 RDMA <- Rank 0, Wired 1GbE -> Rank 2, Hexagon NPU)
+After=network-online.target snap-memlat.service snap-usb4.service snap-usb4-rdma.service snap-cpu-performance.service
+Wants=network-online.target snap-memlat.service snap-usb4-rdma.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=torc
+Group=torc
+SupplementaryGroups=fastrpc
+WorkingDirectory=/opt/torc
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+EnvironmentFile=/etc/torc/nemochonk-pp3.env
+Environment=TORC_TP_RANK=1
+# Bootstrap TCP address of Rank 0 (used only for initial RDMA QP handshake; all runtime traffic uses USB4 RDMA)
+Environment=TORC_TP_ADDR=192.168.10.11:7778
+# Wired 1GbE listener address for Rank 2 (NEVER use Wi-Fi for this hop)
+Environment=TORC_TP_NEXT_ADDR=192.168.10.12:7779
+Environment=TORC_TP_RDMA=1
+Environment=TORC_RDMA_RAILS=2
+Environment=TORC_RDMA_IP=192.168.4.2
+ExecStartPre=/bin/sh -c 'mkdir -p /var/cache/torc-marks; for _ in $(seq 180); do [ -e /dev/fastrpc-cdsp ] && [ -d /sys/class/infiniband/usb4_rdma0 ] && [ -d /sys/class/infiniband/usb4_rdma1 ] && exit 0; sleep 1; done; echo "cdsp or 2-rail usb4_rdma not ready after 180s" >&2; exit 1'
+ExecStart=/opt/torc/target/release/torc-run /opt/torc-models/nemochonk-fitq2-1p9-s125.torc serve-tp ctx=131072
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStartSec=300
+TimeoutStopSec=45
+SendSIGKILL=no
+
+[Install]
+WantedBy=multi-user.target

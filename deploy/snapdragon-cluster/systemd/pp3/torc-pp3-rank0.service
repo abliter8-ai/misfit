@@ -1,0 +1,34 @@
+[Unit]
+Description=ToRc PP=3 Rank 0 Head (:8091, Layers 0..14, USB4 RDMA -> Rank 1, Hexagon NPU)
+After=network-online.target snap-memlat.service snap-usb4.service snap-usb4-rdma.service snap-cpu-performance.service
+Wants=network-online.target snap-memlat.service snap-usb4-rdma.service
+StartLimitIntervalSec=600
+StartLimitBurst=6
+
+[Service]
+Type=simple
+User=torc
+Group=torc
+SupplementaryGroups=fastrpc
+WorkingDirectory=/opt/torc
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+EnvironmentFile=/etc/torc/nemochonk-pp3.env
+Environment=TORC_TP_RANK=0
+Environment=TORC_TP_ADDR=0.0.0.0:7778
+Environment=TORC_TP_RDMA=1
+Environment=TORC_RDMA_RAILS=2
+Environment=TORC_RDMA_IP=192.168.4.1
+ExecStartPre=/bin/sh -c 'mkdir -p /var/cache/torc-marks; for _ in $(seq 180); do [ -e /dev/fastrpc-cdsp ] && [ -d /sys/class/infiniband/usb4_rdma0 ] && [ -d /sys/class/infiniband/usb4_rdma1 ] && exit 0; sleep 1; done; echo "cdsp or 2-rail usb4_rdma not ready after 180s" >&2; exit 1'
+ExecStart=/opt/torc/target/release/torc-server /opt/torc-models/nemochonk-fitq2-1p9-s125.torc 8091 8 131072 nemochonk-nano-fitq2-torc
+Restart=always
+RestartSec=10
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStartSec=300
+TimeoutStopSec=45
+# CRITICAL: Never SIGKILL a FastRPC process — abrupt kill leaks CDSP SMMU IOVA until reboot.
+SendSIGKILL=no
+
+[Install]
+WantedBy=multi-user.target

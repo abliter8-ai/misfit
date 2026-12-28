@@ -1,0 +1,12 @@
+[Unit]
+Description=Bring up Qualcomm Purwa USB4 host router 0
+After=network-online.target NetworkManager.service snap-memlat.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/snap-usb4-bringup.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

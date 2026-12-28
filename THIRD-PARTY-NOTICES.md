@@ -225,3 +225,7 @@ reference for every string, so the prompt is the one the model was trained on.
 ## At run time
 
 The optional NPU tier loads a ggml build with the Hexagon backend (for example the one GenieX CLI installs) from the user's machine at run time. ToRc does not ship or link it.
+
+## thunderbolt-ibverbs (GPL-2.0)
+
+`vendor/thunderbolt-ibverbs/` vendors `hellas-ai/thunderbolt-ibverbs` (`v0.3.4`, commit `f1e5f48`, https://github.com/hellas-ai/thunderbolt-ibverbs) for Linux USB4 native RDMA (`thunderbolt_ibverbs.ko`, `userspace/usb4_rdma`, `rdma-core` patches, and `thunderbolt.ko` kernel patches). It retains its standalone GNU General Public License v2.0 (`vendor/thunderbolt-ibverbs/LICENSE`). ToRc itself remains dual-licensed under MIT or Apache-2.0 and interacts with RDMA devices solely through the standard `libibverbs` dynamic interface.
