@@ -83,6 +83,10 @@ pub struct TpConfig {
 }
 
 impl TpConfig {
+    fn requires_rdma(&self) -> bool {
+        matches!(self.rdma_mode.as_str(), "1" | "on" | "true")
+    }
+
     /// Selects `wire_prefill` for 32-aligned all-reduces `>= wire_q8_min` and `wire` otherwise.
     #[inline]
     pub fn wire_for(&self, count: usize) -> WireDtype {
@@ -441,9 +445,10 @@ impl TpComm {
             conn.ok_or_else(|| format::Error(format!("tp rank 1 connect {}: {last_err}", cfg.addr)))?
         };
         let _ = tcp.set_nodelay(true);
-        // The hybrid RDMA bootstrap can cross ath12k. Busy polling that control socket
-        // triggered unbalanced IRQ enables. Keep it only on the wired pipeline hop.
-        let busy_poll = cfg.mode != TpMode::HybridPpTp || cfg.world == 2 || cfg.rank == 2;
+        // Polling an ath12k control socket can trigger unbalanced IRQ enables.
+        // A forced RDMA connection uses TCP only for setup and control.
+        let busy_poll = !cfg.requires_rdma()
+            && (cfg.mode != TpMode::HybridPpTp || cfg.world == 2 || cfg.rank == 2);
         tune_tcp_socket(&tcp, busy_poll);
 
         // Exchange bootstrap banner & optional RDMA QP handshake
@@ -630,7 +635,7 @@ impl TpComm {
     fn negotiate_rdma(cfg: &TpConfig, tcp: &mut TcpStream) -> Result<Option<RdmaTransport>> {
         use core::ffi::c_int;
         let want_rdma = cfg.rdma_mode != "0" && cfg.rdma_mode != "off" && cfg.rdma_mode != "false";
-        let force_rdma = cfg.rdma_mode == "1" || cfg.rdma_mode == "on" || cfg.rdma_mode == "true";
+        let force_rdma = cfg.requires_rdma();
 
         let mut local_hs = ffi::Handshake::default();
         let ctx = if want_rdma {

@@ -144,6 +144,37 @@ Unlike the layer pipeline (`MISFIT_PIPE`), `NemoChonk-Nano` supports 2-box Tenso
 - **Linux Hexagon NPU & Memory Settings (Snapdragon X Purwa 32 GB, `128K` ctx):** Leave `GGML_HEXAGON_MBUF` unset for the Linux default of `256,256`. The earlier `64,64` setting can fail during the 1024-token warmup. The historical two-machine run used `MISFIT_NPU_MAX_MB=1750` (falls back to `1380` if needed), `MISFIT_NPU_BUF_MB=128`, `MISFIT_FITQ2_EXP_MAX_MB=15360`, `MISFIT_FITQ2_EXP_PREWARM_MB=15360` (`8,706` top routed experts in `Q4_K+KLAY`), `MISFIT_KLAY_LARGE=1`, `MISFIT_PIN=1`, `MISFIT_KV=8`, `MISFIT_BLOCK=1024`, and pin USB4 controller IRQs off CPU 0 (e.g. `echo 80 > /proc/irq/$irq/smp_affinity`). Leaves `~4.1–5.4 GiB` free per box at full `131,072` context (`VmSwap=0`).
 - **Persistent NVMe Prefix Marks (`MISFIT_NEMO_DISK_MARKS=1`):** Both ranks save and restore matched prefixes (`GDP conv+SSM` + `MQA KV/idx` + `MTP draft MQA` + `last_hidden`) atomically to NVMe (`MISFIT_MARK_DIR`, mode `0700`/`0600`), separating immutable pinned system/tool profiles (`pinned/`, `MISFIT_PROFILE_MARKS=64`, `MISFIT_PROFILE_MAX_MB=6144`) from rotating session marks (`MISFIT_MARKS=16`). Restores `126.6 MiB/rank` in `~0.48 s` (`~0.72 s` cold disk) with synchronized TP rollback on any corruption or missing peer checkpoint (`OP_DISK_MARK_SAVE` / `OP_DISK_MARK_LOAD`).
 
+### Stable two-host decode with the s125 head
+
+For the 40-layer Nano FITQ2 1.90 pack, the following settings gave a repeatable comparison
+on two 32 GB Snapdragon X machines. Start with the two-rank RDMA setup above. Set the
+same routing profile, expert budgets and arithmetic on both hosts. Keep the 8-bit KV
+cache and use a separate mark directory for each configuration.
+
+```sh
+export MISFIT_TP_WORLD=2 MISFIT_TP_MODE=smart MISFIT_TP_RDMA=1 MISFIT_RDMA_RAILS=2
+export MISFIT_TP_WIRE=bf16 MISFIT_TP_WIRE_PREFILL=q8 MISFIT_TP_SHARD_GDP=0
+export MISFIT_BLOCK=1024 MISFIT_DECODE_THREADS=7 MISFIT_PIN=1 MISFIT_KMM_MIN=4
+export MISFIT_FITQ2_DENSE_CACHE=q4_k MISFIT_FITQ2_EXP_CACHE=q4k_lay
+export MISFIT_FITQ2_EXP_PROFILE="${EXPERT_COUNTS_TSV:?Set the local routing profile path}"
+export MISFIT_FITQ2_EXP_MAX_MB=15360 MISFIT_FITQ2_EXP_PREWARM_MB=15360
+export MISFIT_FITQ2_EXP_PROMOTE_MIN_N=4097 MISFIT_FITQ2_EXP_TAIL=none MISFIT_FITQ2_BATCH_EXACT=0
+export MISFIT_MTP=3 MISFIT_MTP_CONF=0.60 MISFIT_MTP_DRAFT_V=65536
+export MISFIT_MTP_SMART_VOCAB=1 MISFIT_MTP_TAIL=2048 MISFIT_SUFFIX_DRAFT=1
+```
+
+Look for 8,706 profile-prewarmed experts per rank and a 108 MiB Tekken draft table on rank 0.
+The promotion threshold exceeds the 4,096-token block limit. This keeps the initial set of
+repacked trunk experts fixed across requests. Prewarming still runs. Later requests can
+otherwise move additional experts from FITQ2 to Q4_K and change greedy output.
+
+The 65,536 entries limit the draft projection. The verifier retains the full 262,144-token
+vocabulary. Test 32,768 entries with the same prompts if draft cost dominates.
+Count accepted tokens per pass as well as the percentage accepted. Shorter proposals can
+raise the percentage while increasing the number of passes. Compare identical cache states.
+These settings trade batch-invariant arithmetic for speed. Check prompt-specific quality
+and available memory before serving long contexts.
+
 ## Three-stage prefill and two-host decode
 
 This experimental mode targets the 40-layer NemoChonk Nano FITQ2 model on three Linux ARM64 hosts.
