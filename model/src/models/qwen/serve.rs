@@ -284,23 +284,59 @@ impl Engine {
         let t_block = std::time::Instant::now();
         let p = self.seen.len();
         let dm = self.m.hidden_width();
-        // the chain: draft g comes from draft g - 1 and the block's last hidden row, at position p - 1 + g
-        let (mut drafts, mut surv) = (vec![d.d0], vec![d.c0]);
-        let mut d1 = Vec::new();
         let room = self.ctx.saturating_sub(p + 1);
-        while drafts.len() < self.mtp_d.min(room) && self.pl.plan(&surv) == drafts.len() {
-            let g = drafts.len();
-            let tc = std::time::Instant::now();
-            d1.resize(self.m.draft_width(), 0.0);
-            let h1 = self.m.mtp(&[drafts[g - 1]], &d.mh_last, (p - 1 + g) as u32, &mut d1)?;
-            surv.push(surv[g - 1] * conf(&d1));
-            drafts.push(self.m.draft_id(argmax(&d1) as usize));
-            d.mh_last = h1;
-            self.pl.time_chain(tc.elapsed().as_secs_f64());
+        let mut drafts: Vec<u32> = Vec::new();
+        let mut surv: Vec<f64> = Vec::new();
+        let mut used_suffix = false;
+        if room > 0 && crate::switches::on("TORC_SUFFIX_DRAFT") {
+            let mut hist_tail = [0u32; 4];
+            for ng in [4usize, 3usize] {
+                if p + 1 < ng || p < ng {
+                    continue;
+                }
+                for j in 0..ng - 1 {
+                    hist_tail[j] = self.seen[p - (ng - 1) + j];
+                }
+                hist_tail[ng - 1] = t;
+                let needle = &hist_tail[..ng];
+                let search_end = p.saturating_sub(ng);
+                let mut found = None;
+                for start in (0..search_end).rev() {
+                    if &self.seen[start..start + ng] == needle {
+                        found = Some(start + ng);
+                        break;
+                    }
+                }
+                if let Some(mpos) = found {
+                    let take = (p - mpos).min(self.mtp_d.max(4)).min(room);
+                    if take > 0 {
+                        drafts.extend_from_slice(&self.seen[mpos..mpos + take]);
+                        used_suffix = true;
+                        break;
+                    }
+                }
+            }
         }
-        let nd = self.pl.pick(&surv).min(room);
-        drafts.truncate(nd);
-        surv.truncate(nd);
+        if !used_suffix {
+            // the chain: draft g comes from draft g - 1 and the block's last hidden row, at position p - 1 + g
+            drafts.push(d.d0);
+            surv.push(d.c0);
+            let mut d1 = Vec::new();
+            while drafts.len() < self.mtp_d.min(room) && self.pl.plan(&surv) == drafts.len() {
+                let g = drafts.len();
+                let tc = std::time::Instant::now();
+                d1.resize(self.m.draft_width(), 0.0);
+                let h1 = self.m.mtp(&[drafts[g - 1]], &d.mh_last, (p - 1 + g) as u32, &mut d1)?;
+                surv.push(surv[g - 1] * conf(&d1));
+                drafts.push(self.m.draft_id(argmax(&d1) as usize));
+                d.mh_last = h1;
+                self.pl.time_chain(tc.elapsed().as_secs_f64());
+            }
+            let nd_plan = self.pl.pick(&surv).min(room);
+            drafts.truncate(nd_plan);
+            surv.truncate(nd_plan);
+        }
+        let nd = drafts.len();
         let mut input = vec![t];
         input.extend_from_slice(&drafts);
         let nv = self.nv;
@@ -341,7 +377,9 @@ impl Engine {
             }
             acc += 1;
         };
-        self.pl.record(&surv, acc, 1 + nd, verify_secs);
+        if !used_suffix {
+            self.pl.record(&surv, acc, 1 + nd, verify_secs);
+        }
         // the MTP rows of the kept positions, run on the main model's own hidden rows
         let vh = self.m.hidden[..(acc + 1) * dm].to_vec();
         let mut rows = drafts[..acc].to_vec();

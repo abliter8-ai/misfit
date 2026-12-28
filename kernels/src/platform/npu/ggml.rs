@@ -511,6 +511,10 @@ pub struct Ggml {
     pub tensor_alloc: Option<unsafe extern "C-unwind" fn(Buffer, T, *mut c_void) -> i32>,
     /// the recurrent layer's extra ops (Xf), when this ggml has them all
     pub x: Option<Xf>,
+    /// optional unary/clamp ops for 2-matrix clamped-ReLU^2 feed-forwards (NemoChonk)
+    pub relu: Option<unsafe extern "C-unwind" fn(Ctx, T) -> T>,
+    pub clamp: Option<unsafe extern "C-unwind" fn(Ctx, T, f32, f32) -> T>,
+    pub abs: Option<unsafe extern "C-unwind" fn(Ctx, T) -> T>,
 }
 
 // SAFETY: one model owns it and calls it from one thread at a time
@@ -575,10 +579,24 @@ impl Ggml {
             let Some(dev) = dev else {
                 return Err(format!("no {name} device in the ggml at {dir}"));
             };
-            let be = load_call("the NPU was opening", || (f.ggml_backend_dev_init)(dev, std::ptr::null()))
-                .map_err(|e| format!("{name} session failed to open: {e}"))?;
+            let mut be: Backend = std::ptr::null_mut();
+            let mut open_err = String::new();
+            for attempt in 1..=8u32 {
+                match load_call("the NPU was opening", || (f.ggml_backend_dev_init)(dev, std::ptr::null())) {
+                    Ok(p) if !p.is_null() => {
+                        be = p;
+                        break;
+                    }
+                    Ok(_) => open_err = "null backend".to_string(),
+                    Err(e) => open_err = e,
+                }
+                if attempt < 8 {
+                    eprintln!("npu: {name} session open attempt {attempt}/8 failed ({open_err}); retrying in 1 s...");
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            }
             if be.is_null() {
-                return Err(format!("{name} session failed to open"));
+                return Err(format!("{name} session failed to open: {open_err}"));
             }
             let buft = (f.ggml_backend_dev_buffer_type)(dev);
             let n = CString::new("ggml_get_data").unwrap();
@@ -594,7 +612,17 @@ impl Ggml {
             });
             // SAFETY: the lookup of this ggml's exports
             let x = Xf::load(&get);
-            Ok(Ggml { f, be, buft, get_data, tensor_alloc, x })
+            let p = get(c"ggml_relu");
+            let relu = (!p.is_null())
+                .then(|| std::mem::transmute::<*const c_void, unsafe extern "C-unwind" fn(Ctx, T) -> T>(p));
+            let p = get(c"ggml_clamp");
+            let clamp = (!p.is_null()).then(|| {
+                std::mem::transmute::<*const c_void, unsafe extern "C-unwind" fn(Ctx, T, f32, f32) -> T>(p)
+            });
+            let p = get(c"ggml_abs");
+            let abs = (!p.is_null())
+                .then(|| std::mem::transmute::<*const c_void, unsafe extern "C-unwind" fn(Ctx, T) -> T>(p));
+            Ok(Ggml { f, be, buft, get_data, tensor_alloc, x, relu, clamp, abs })
         }
     }
 

@@ -4043,14 +4043,12 @@ pub unsafe fn gemm_q45k_lay(
     }
 }
 
-/// Rows laid out by q45k_lay4 against 1-3 vectors by SDOT, 4 rows a pass with one row per lane. Each tile register is
-/// dotted against the vector's 8 bytes twice over ([x0-7, x0-7], with lanes 0-1 for row i and 2-3 for row j), and one
-/// pairwise add leaves the 4 rows' exact sub-block sums. For each (row, vector) and block it forms the same integers
-/// isum and imin and takes the same two fused steps as q45k_matmul, so the bits are the same. The outputs go to
-/// y[v * y_stride + r].
+/// Rows laid out by q45k_lay4 against `nv >= 1` vectors by SDOT, 4 rows a pass with one row per lane (up to 5 vectors
+/// per weight sweep so `MTP=3..4` verify and `B=2..5` batching read weights once with zero register spills and exact
+/// `nv = 1` bit-identical FP32 accumulation). The outputs go to `y[v * y_stride + r]`.
 ///
 /// # Safety
-/// FEAT_DotProd; w holds rows / 4 laid-out quads of x.len() / nv blocks; rows is a multiple of 4; 1 <= nv <= 3; y is
+/// FEAT_DotProd; w holds rows / 4 laid-out quads of x.len() / nv blocks; rows is a multiple of 4; nv >= 1; y is
 /// valid for writes at v * y_stride + r, and nothing else touches those elements during the call.
 #[target_feature(enable = "dotprod")]
 pub unsafe fn q45k_lay_matmul(
@@ -4062,22 +4060,29 @@ pub unsafe fn q45k_lay_matmul(
     y: *mut f32,
     y_stride: usize,
 ) {
+    assert!(nv >= 1 && rows.is_multiple_of(4) && x.len().is_multiple_of(nv));
     let nb = x.len() / nv;
-    assert!(
-        rows.is_multiple_of(4)
-            && (1..=3).contains(&nv)
-            && x.len() == nv * nb
-            && w.len() >= rows / 4 * nb * q45k_lay_bytes(five)
-    );
+    assert!(w.len() >= rows / 4 * nb * q45k_lay_bytes(five));
     // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
-        match (five, nv) {
-            (false, 1) => q45k_lay_pass::<false, 1>(w, rows, x, nb, y, y_stride),
-            (false, 2) => q45k_lay_pass::<false, 2>(w, rows, x, nb, y, y_stride),
-            (false, _) => q45k_lay_pass::<false, 3>(w, rows, x, nb, y, y_stride),
-            (true, 1) => q45k_lay_pass::<true, 1>(w, rows, x, nb, y, y_stride),
-            (true, 2) => q45k_lay_pass::<true, 2>(w, rows, x, nb, y, y_stride),
-            (true, _) => q45k_lay_pass::<true, 3>(w, rows, x, nb, y, y_stride),
+        let mut v0 = 0usize;
+        while v0 < nv {
+            let take = (nv - v0).min(5);
+            let xs = &x[v0 * nb..(v0 + take) * nb];
+            let ys = y.add(v0 * y_stride);
+            match (five, take) {
+                (false, 1) => q45k_lay_pass::<false, 1>(w, rows, xs, nb, ys, y_stride),
+                (false, 2) => q45k_lay_pass::<false, 2>(w, rows, xs, nb, ys, y_stride),
+                (false, 3) => q45k_lay_pass::<false, 3>(w, rows, xs, nb, ys, y_stride),
+                (false, 4) => q45k_lay_pass::<false, 4>(w, rows, xs, nb, ys, y_stride),
+                (false, _) => q45k_lay_pass::<false, 5>(w, rows, xs, nb, ys, y_stride),
+                (true, 1) => q45k_lay_pass::<true, 1>(w, rows, xs, nb, ys, y_stride),
+                (true, 2) => q45k_lay_pass::<true, 2>(w, rows, xs, nb, ys, y_stride),
+                (true, 3) => q45k_lay_pass::<true, 3>(w, rows, xs, nb, ys, y_stride),
+                (true, 4) => q45k_lay_pass::<true, 4>(w, rows, xs, nb, ys, y_stride),
+                (true, _) => q45k_lay_pass::<true, 5>(w, rows, xs, nb, ys, y_stride),
+            }
+            v0 += take;
         }
     }
 }
@@ -4212,7 +4217,7 @@ struct K45<const FIVE: bool> {
 impl<const FIVE: bool> RowSrc for K45<FIVE> {
     const HALVES: bool = false;
     const MIN: bool = true;
-    const KEEP: bool = FIVE;
+    const KEEP: bool = true;
     #[inline(always)]
     unsafe fn group(&self, q: usize, b: usize, k: usize) -> Group {
         // SAFETY: the trait's contract: with k < 8 the operands' loads end by 80 + 15 * 32 + 32 = 592 and Q5_K's fifth
@@ -4422,12 +4427,12 @@ unsafe fn gemm_rows<S: RowSrc, E: RowPack>(
     y: *mut f32,
     y_stride: usize,
 ) {
-    // the blocks kept at a time (a quarter of L1 at most), on the stack unless a row is longer than that
-    const BLOCKS: usize = 16;
+    // the blocks kept at a time (up to 50 KiB < 96 KiB Oryon L1D), on the stack unless a row is longer than that
+    const BLOCKS: usize = 32;
     let np = nv.div_ceil(2);
     assert!(rows.is_multiple_of(4) && pk.len() >= np * nb);
     let keep = S::KEEP && np > 4;
-    let quads = if keep { (16 / nb).clamp(1, 4) } else { 4 };
+    let quads = if keep { (BLOCKS / nb).clamp(1, 4) } else { 4 };
     let mut stack = core::mem::MaybeUninit::<[Quad; BLOCKS]>::uninit();
     let mut heap: Vec<Quad> = Vec::new();
     let buf = if keep && quads * nb > BLOCKS {
@@ -4669,28 +4674,32 @@ unsafe fn gemm_lay16<const Q3: bool>(
     unsafe { gemm_rows(&K6::<Q3> { w: w.as_ptr(), quad }, 1.0, rows, pk, nv, nb, y, y_stride) }
 }
 
-/// Rows laid out by q6_lay4 against 1-3 vectors by SDOT, 4 rows a pass with one row per lane (q45k_lay_matmul's
-/// scheme). For each (row, vector) and block it forms the same exact integer sum and takes the same fused step as
-/// q6k_matmul, so the bits are the same. The outputs go to y[v * y_stride + r].
+/// Rows laid out by q6_lay4 against `nv >= 1` vectors by SDOT, 4 rows a pass with one row per lane (up to 5 vectors per
+/// weight sweep, bit-identical to `q6k_matmul`). The outputs go to `y[v * y_stride + r]`.
 ///
 /// # Safety
-/// FEAT_DotProd; w holds rows / 4 laid-out quads of x.len() / nv blocks; rows is a multiple of 4; 1 <= nv <= 3; y is
+/// FEAT_DotProd; w holds rows / 4 laid-out quads of x.len() / nv blocks; rows is a multiple of 4; nv >= 1; y is
 /// valid for writes at v * y_stride + r, and nothing else touches those elements during the call.
 #[target_feature(enable = "dotprod")]
 pub unsafe fn q6_lay_matmul(w: &[u8], rows: usize, x: &[BlockQ8K], nv: usize, y: *mut f32, y_stride: usize) {
+    assert!(nv >= 1 && rows.is_multiple_of(4) && x.len().is_multiple_of(nv));
     let nb = x.len() / nv;
-    assert!(
-        rows.is_multiple_of(4)
-            && (1..=3).contains(&nv)
-            && x.len() == nv * nb
-            && w.len() >= rows / 4 * nb * Q6_LAY_BYTES
-    );
+    assert!(w.len() >= rows / 4 * nb * Q6_LAY_BYTES);
     // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
-        match nv {
-            1 => q6_lay_pass::<1, false>(w, rows, x, nb, y, y_stride),
-            2 => q6_lay_pass::<2, false>(w, rows, x, nb, y, y_stride),
-            _ => q6_lay_pass::<3, false>(w, rows, x, nb, y, y_stride),
+        let mut v0 = 0usize;
+        while v0 < nv {
+            let take = (nv - v0).min(5);
+            let xs = &x[v0 * nb..(v0 + take) * nb];
+            let ys = y.add(v0 * y_stride);
+            match take {
+                1 => q6_lay_pass::<1, false>(w, rows, xs, nb, ys, y_stride),
+                2 => q6_lay_pass::<2, false>(w, rows, xs, nb, ys, y_stride),
+                3 => q6_lay_pass::<3, false>(w, rows, xs, nb, ys, y_stride),
+                4 => q6_lay_pass::<4, false>(w, rows, xs, nb, ys, y_stride),
+                _ => q6_lay_pass::<5, false>(w, rows, xs, nb, ys, y_stride),
+            }
+            v0 += take;
         }
     }
 }
@@ -4702,19 +4711,24 @@ pub unsafe fn q6_lay_matmul(w: &[u8], rows: usize, x: &[BlockQ8K], nv: usize, y:
 /// As for q6_lay_matmul, with q3k_lay4's layout.
 #[target_feature(enable = "dotprod")]
 pub unsafe fn q3k_lay_matmul(w: &[u8], rows: usize, x: &[BlockQ8K], nv: usize, y: *mut f32, y_stride: usize) {
+    assert!(nv >= 1 && rows.is_multiple_of(4) && x.len().is_multiple_of(nv));
     let nb = x.len() / nv;
-    assert!(
-        rows.is_multiple_of(4)
-            && (1..=3).contains(&nv)
-            && x.len() == nv * nb
-            && w.len() >= rows / 4 * nb * Q3_LAY_BYTES
-    );
+    assert!(w.len() >= rows / 4 * nb * Q3_LAY_BYTES);
     // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
-        match nv {
-            1 => q6_lay_pass::<1, true>(w, rows, x, nb, y, y_stride),
-            2 => q6_lay_pass::<2, true>(w, rows, x, nb, y, y_stride),
-            _ => q6_lay_pass::<3, true>(w, rows, x, nb, y, y_stride),
+        let mut v0 = 0usize;
+        while v0 < nv {
+            let take = (nv - v0).min(5);
+            let xs = &x[v0 * nb..(v0 + take) * nb];
+            let ys = y.add(v0 * y_stride);
+            match take {
+                1 => q6_lay_pass::<1, true>(w, rows, xs, nb, ys, y_stride),
+                2 => q6_lay_pass::<2, true>(w, rows, xs, nb, ys, y_stride),
+                3 => q6_lay_pass::<3, true>(w, rows, xs, nb, ys, y_stride),
+                4 => q6_lay_pass::<4, true>(w, rows, xs, nb, ys, y_stride),
+                _ => q6_lay_pass::<5, true>(w, rows, xs, nb, ys, y_stride),
+            }
+            v0 += take;
         }
     }
 }

@@ -10,8 +10,9 @@ authors = ["Rendeverance"]
 [profile.release]
 opt-level = 3
 codegen-units = 1
-lto = "thin"
-debug = 1
+
+[profile.release.package.torc-kernels]
+codegen-units = 16
 
 # The zips: the release build without its debug info, which on Linux and in a Windows llvm-mingw build sits inside
 # the executables (an MSVC build keeps it in a separate .pdb)

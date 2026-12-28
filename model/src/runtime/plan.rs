@@ -73,13 +73,30 @@ impl DraftPlan {
 
     /// (alpha, beta) of the verify-time line.
     pub fn line(&self) -> (f64, f64) {
+        // Once >= 3 multi-token samples exist, clamp any early cold-start page-fault outlier to STALL * median_rate
+        let mut rates: Vec<f64> = self
+            .samples
+            .iter()
+            .filter(|&&(n, _)| n >= 2)
+            .map(|&(n, t)| t / (1.0 + 0.25 * (n - 1) as f64))
+            .collect();
+        let cap_rate = if rates.len() >= 3 {
+            rates.sort_by(f64::total_cmp);
+            Some(STALL * rates[rates.len() / 2])
+        } else {
+            None
+        };
         let (mut sw, mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
         let mut sizes = 0u32;
         let k = self.samples.len();
-        for (i, &(n, t)) in self.samples.iter().enumerate() {
+        for (i, &(n, raw_t)) in self.samples.iter().enumerate() {
             if n < 2 {
                 continue;
             }
+            let t = match cap_rate {
+                Some(cr) => raw_t.min(cr * (1.0 + 0.25 * (n - 1) as f64)),
+                None => raw_t,
+            };
             let w = FORGET.powi((k - 1 - i) as i32);
             let x = (n - 1) as f64;
             sw += w;
@@ -155,8 +172,14 @@ impl DraftPlan {
     /// Records a pass's outcome: the raw survivals of the drafts it verified, how many were accepted, its block size
     /// and the verify's seconds.
     pub fn record(&mut self, surv: &[f64], acc: usize, n: usize, secs: f64) {
-        // what the planner expects for a block of n, once it has timed one of that kind (plain, or 2 or more)
-        let secs = if self.has(|m| (m >= 2) == (n >= 2)) { secs.min(STALL * self.cost(n)) } else { secs };
+        // what the planner expects for a block of n, once it has timed one of that kind (or plain cost(1) before the first multi-token verify)
+        let secs = if self.has(|m| (m >= 2) == (n >= 2)) {
+            secs.min(STALL * self.cost(n))
+        } else if n >= 2 && self.has(|m| m == 1) {
+            secs.min(STALL * self.cost(1) * (1.0 + 0.35 * (n - 1) as f64))
+        } else {
+            secs
+        };
         if self.samples.len() == SAMPLES {
             self.samples.pop_front();
         }

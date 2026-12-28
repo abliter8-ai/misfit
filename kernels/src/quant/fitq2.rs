@@ -552,6 +552,8 @@ impl Fitq2A8 {
         }
         if build_mm2x8 {
             self.q8_mm2x8.resize(m_pairs * k * 2, 0);
+        } else {
+            self.q8_mm2x8.clear();
         }
     }
 

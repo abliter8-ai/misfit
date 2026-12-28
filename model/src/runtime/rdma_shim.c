@@ -25,10 +25,11 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <time.h>
+#include <unistd.h>
 
 #define TORC_RDMA_MAX_RAILS 4
 #define TORC_RDMA_SLOTS     2
-#define TORC_RDMA_SLOT_SIZE (8u * 1024u * 1024u)
+#define TORC_RDMA_SLOT_SIZE (16u * 1024u * 1024u)
 #define TORC_RDMA_BUF_SIZE  (TORC_RDMA_SLOTS * TORC_RDMA_SLOT_SIZE)
 #define TORC_RDMA_RQ_DEPTH  64
 #define TORC_RDMA_SQ_DEPTH  128
@@ -87,6 +88,7 @@ typedef struct {
 
 typedef struct TorcRdmaCtx {
     int          n_rails;
+    int          decode_dual;
     uint32_t     max_chunk;
     uint32_t     max_inline;
     uint8_t     *tx_buf;
@@ -174,7 +176,7 @@ static int post_dummy_recv(TorcRdmaRail *r) {
 }
 
 TorcRdmaCtx *torc_rdma_open(const char *dev_filter, const char *local_ipv4,
-                            int max_rails, uint32_t max_chunk,
+                            int max_rails, uint32_t max_chunk, int decode_dual,
                             TorcRdmaHandshake *local_hs) {
     int ndev = 0;
     struct ibv_device **list = ibv_get_device_list(&ndev);
@@ -189,6 +191,7 @@ TorcRdmaCtx *torc_rdma_open(const char *dev_filter, const char *local_ipv4,
         ibv_free_device_list(list);
         return NULL;
     }
+    c->decode_dual = decode_dual ? 1 : 0;
     c->max_chunk = (max_chunk >= 4096 && max_chunk <= TORC_RDMA_SLOT_SIZE) ? max_chunk : TORC_RDMA_MAX_CHUNK;
     c->max_inline = 0;
 
@@ -204,6 +207,20 @@ TorcRdmaCtx *torc_rdma_open(const char *dev_filter, const char *local_ipv4,
     memset(c->rx_buf, 0, TORC_RDMA_BUF_SIZE);
     memset(local_hs, 0, sizeof(*local_hs));
     local_hs->magic = 0x5452444Du; /* "TRDM" */
+
+    /* Sort devices alphabetically by name (e.g. usb4_rdma0 before usb4_rdma1) so rank 0 and rank 1
+     * always pair matching physical/NHI rings even when sysfs/readdir order flips across reboots. */
+    for (int a = 0; a < ndev; a++) {
+        for (int b = a + 1; b < ndev; b++) {
+            const char *na = ibv_get_device_name(list[a]);
+            const char *nb = ibv_get_device_name(list[b]);
+            if (na && nb && strcmp(na, nb) > 0) {
+                struct ibv_device *tmp = list[a];
+                list[a] = list[b];
+                list[b] = tmp;
+            }
+        }
+    }
 
     for (int i = 0; i < ndev && c->n_rails < max_rails; i++) {
         const char *dname = ibv_get_device_name(list[i]);
@@ -246,8 +263,12 @@ TorcRdmaCtx *torc_rdma_open(const char *dev_filter, const char *local_ipv4,
         qia.cap.max_recv_wr = TORC_RDMA_RQ_DEPTH;
         qia.cap.max_send_sge = 1;
         qia.cap.max_recv_sge = 1;
-        qia.cap.max_inline_data = 0;
+        qia.cap.max_inline_data = 128;
         struct ibv_qp *qp = rx_mr ? ibv_create_qp(pd, &qia) : NULL;
+        if (rx_mr && !qp) {
+            qia.cap.max_inline_data = 0;
+            qp = ibv_create_qp(pd, &qia);
+        }
         if (rx_mr && !qp) fprintf(stderr, "torc_rdma: %s ibv_create_qp failed: %s\n", dname, strerror(errno));
 
         if (!qp) {
@@ -280,6 +301,9 @@ TorcRdmaCtx *torc_rdma_open(const char *dev_filter, const char *local_ipv4,
         }
 
         int ri = c->n_rails++;
+        if (ri == 0 || qia.cap.max_inline_data < c->max_inline) {
+            c->max_inline = qia.cap.max_inline_data;
+        }
         TorcRdmaRail *r = &c->rails[ri];
         r->ctx = ctx;
         r->pd = pd;
@@ -400,6 +424,10 @@ const char *torc_rdma_rail_name(const TorcRdmaCtx *c, int rail) {
     return c->rails[rail].dev_name;
 }
 
+uint32_t torc_rdma_max_inline(const TorcRdmaCtx *c) {
+    return c ? c->max_inline : 0;
+}
+
 static int drain_scq(TorcRdmaRail *r, int wait_until_below) {
     struct ibv_wc wc[16];
     for (;;) {
@@ -440,7 +468,8 @@ static int post_rail_range(TorcRdmaCtx *c, TorcRdmaRail *r, uint32_t slot,
         wr.sg_list = (take > 0) ? &sge : NULL;
         wr.num_sge = (take > 0) ? 1 : 0;
         wr.opcode = is_last ? IBV_WR_RDMA_WRITE_WITH_IMM : IBV_WR_RDMA_WRITE;
-        wr.send_flags = is_last ? IBV_SEND_SIGNALED : 0;
+        wr.send_flags = (is_last ? IBV_SEND_SIGNALED : 0)
+                      | ((take > 0 && take <= c->max_inline) ? IBV_SEND_INLINE : 0);
         if (is_last) wr.imm_data = htonl(imm_data);
         wr.wr.rdma.remote_addr = r->remote_rx_addr + base_off + off;
         wr.wr.rdma.rkey = r->remote_rkey;
@@ -516,18 +545,69 @@ static int wait_rail_tx_idle(TorcRdmaRail *r) {
     return err;
 }
 
+/* Dedicated Rail-0 RDMA WRITE_WITH_IMM for asymmetric rank-0 -> rank-1 control broadcasts (`send_cmd` / `recv_cmd`),
+ * where rank 1 waits with `rail_mask = 1` regardless of `cmd.tokens` length (safe up to full 8 MiB slot). */
+int torc_rdma_post_write_imm_rail0(TorcRdmaCtx *c, uint32_t slot, uint32_t bytes, uint32_t imm_data) {
+    if (!c || bytes > TORC_RDMA_SLOT_SIZE) return -1;
+    TorcRdmaRail *r = &c->rails[0];
+    if (r->tx_was_async) {
+        int pe = wait_rail_tx_idle(r);
+        if (pe < 0) return pe;
+    }
+    r->parent = c;
+    r->rail_idx = 0;
+    int rc = post_rail_range(c, r, slot, 0, bytes, imm_data);
+    return rc < 0 ? rc : 1;
+}
+
 /* Post RDMA WRITE_WITH_IMM of `bytes` from tx_buf[slot] -> remote rx_buf[slot].
- * Returns bitmask of rails that will deliver `imm_data` on peer (1 for small single-rail,
- * `(1 << used) - 1` for large multi-rail striped writes), or < 0 on error.
- * Large writes (> chunk) dispatch asynchronously across dedicated per-rail TX threads so
- * all rails post simultaneously AND caller returns immediately to overlap CPU/NPU compute!
+ * Returns bitmask of rails that will deliver `imm_data` on peer (`1 << ri` for single-rail,
+ * `(1 << used) - 1` for multi-rail striped writes), or < 0 on error.
+ * - `< 8 KiB` with `decode_dual`: alternates rails by `slot % n_rails` so consecutive `pending_mix` and `pending_lat`
+ *   all-reduces run across separate USB4 NHI rings / CQs without head-of-line queueing.
+ * - `8 KiB ..= chunk` with `decode_dual`: stripes synchronously across all rails directly on caller thread (zero mutex/condvar wake).
+ * - `> chunk`: dispatches asynchronously across dedicated per-rail TX threads to overlap multi-WR prefill posting with compute.
  */
 int torc_rdma_post_write_imm(TorcRdmaCtx *c, uint32_t slot, uint32_t bytes, uint32_t imm_data) {
     if (!c || bytes > TORC_RDMA_SLOT_SIZE) return -1;
     uint32_t chunk = c->max_chunk;
+    int nr = c->n_rails;
 
-    /* Fast path: small message (<= max_chunk, all decode syncs) -> zero-overhead inline WR on rail 0 */
     if (bytes <= chunk) {
+        if (c->decode_dual && nr > 1) {
+            if (bytes < 8192u) {
+                int ri = (int)(slot % (uint32_t)nr);
+                TorcRdmaRail *r = &c->rails[ri];
+                if (r->tx_was_async) {
+                    int pe = wait_rail_tx_idle(r);
+                    if (pe < 0) return pe;
+                }
+                r->parent = c;
+                r->rail_idx = ri;
+                int rc = post_rail_range(c, r, slot, 0, bytes, imm_data);
+                return rc < 0 ? rc : (1 << ri);
+            }
+            uint32_t per_rail = (bytes + (uint32_t)nr - 1u) / (uint32_t)nr;
+            per_rail = (per_rail + 63u) & ~63u;
+            int mask = 0;
+            for (int ri = 0; ri < nr; ri++) {
+                uint32_t r_start = (uint32_t)ri * per_rail;
+                if (r_start >= bytes) break;
+                uint32_t r_end = r_start + per_rail;
+                if (r_end > bytes) r_end = bytes;
+                TorcRdmaRail *r = &c->rails[ri];
+                if (r->tx_was_async) {
+                    int pe = wait_rail_tx_idle(r);
+                    if (pe < 0) return pe;
+                }
+                r->parent = c;
+                r->rail_idx = ri;
+                int rc = post_rail_range(c, r, slot, r_start, r_end, imm_data);
+                if (rc < 0) return rc;
+                mask |= (1 << ri);
+            }
+            return mask;
+        }
         TorcRdmaRail *r = &c->rails[0];
         if (r->tx_was_async) {
             int pe = wait_rail_tx_idle(r);
@@ -540,7 +620,6 @@ int torc_rdma_post_write_imm(TorcRdmaCtx *c, uint32_t slot, uint32_t bytes, uint
     }
 
     /* Async multi-rail striped path for large prefill buffers (> max_chunk) */
-    int nr = c->n_rails;
     uint32_t per_rail = (bytes + (uint32_t)nr - 1u) / (uint32_t)nr;
     /* Align per_rail to 64 bytes */
     per_rail = (per_rail + 63u) & ~63u;
@@ -666,8 +745,22 @@ int torc_rdma_wait_imm(TorcRdmaCtx *c, int rail_mask, uint32_t expected_imm) {
     return torc_rdma_wait_imm_tcp(c, rail_mask, expected_imm, -1);
 }
 
+void torc_rdma_quiesce(TorcRdmaCtx *c) {
+    if (!c) return;
+    struct ibv_qp_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.qp_state = IBV_QPS_ERR;
+    for (int i = 0; i < c->n_rails; i++) {
+        TorcRdmaRail *r = &c->rails[i];
+        if (r->qp) {
+            (void)ibv_modify_qp(r->qp, &attr, IBV_QP_STATE);
+        }
+    }
+}
+
 void torc_rdma_close(TorcRdmaCtx *c) {
     if (!c) return;
+    torc_rdma_quiesce(c);
     for (int i = 0; i < c->n_rails; i++) {
         TorcRdmaRail *r = &c->rails[i];
         if (r->tx_thr_started) {

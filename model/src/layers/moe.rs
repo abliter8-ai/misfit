@@ -562,14 +562,25 @@ fn use_q6(ty: u32, nv: usize) -> bool {
     false
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn kmm_min() -> usize {
+    static MIN: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        if !std::arch::is_aarch64_feature_detected!("i8mm") || crate::switches::is("TORC_KMM", "0") {
+            return usize::MAX;
+        }
+        crate::switches::num("TORC_KMM_MIN").unwrap_or(16).max(2)
+    });
+    *MIN
+}
+
 /// use_q6 for a dense matrix: also true for a Q6_K or Q3_K matrix with a laid-out copy (TORC_KLAY_HEAD=1 for the Q6_K
-/// vocabulary head; each layer's own Q3_K and Q6_K matrices with TORC_KLAY, weights::klay_dense_mats) from 4 vectors,
-/// whose products then go through gemm_q6_lay / gemm_q3_lay (1-3 vectors through q6_lay_matmul / q3k_lay_matmul in
-/// dot_multi_rows), with the same bits.
+/// vocabulary head; each layer's own Q3_K and Q6_K matrices with TORC_KLAY, weights::klay_dense_mats) from TORC_KMM_MIN
+/// vectors (default 16; below that q6_lay_matmul / q3k_lay_matmul run SDOT with exact 1-vector bits).
 fn use_q6m(m: &Mat, nv: usize) -> bool {
     #[cfg(target_arch = "aarch64")]
     if (m.ty == 14 || m.ty == 11)
-        && nv >= 4
+        && nv >= kmm_min()
         && m.rows.is_multiple_of(4)
         && crate::repack::klay_on()
         && crate::repack::find(m.data, m.rows).is_some()
@@ -579,12 +590,12 @@ fn use_q6m(m: &Mat, nv: usize) -> bool {
     use_q6(m.ty, nv)
 }
 
-/// use_q6 for the experts: with their Q6_K or Q3_K laid out (TORC_KLAY=1, repack::klay_type_on), SMMLA from 4 vectors
-/// as for the Q4_K / Q5_K experts (gemm_q6_lay / gemm_q3_lay, which take the vectors packed as gemm_q6k does; 1-3
-/// vectors go through q6_lay_matmul / q3k_lay_matmul), so no product reads the original rows again.
+/// use_q6 for the experts: with their Q6_K or Q3_K laid out (TORC_KLAY=1, repack::klay_type_on), SMMLA from TORC_KMM_MIN
+/// vectors as for the Q4_K / Q5_K experts (below that q6_lay_matmul / q3k_lay_matmul run SDOT), so no product reads the
+/// original rows again.
 fn use_q6e(ty: u32, nv: usize) -> bool {
     #[cfg(target_arch = "aarch64")]
-    if (ty == 14 || ty == 11) && nv >= 4 && crate::repack::klay_on() && crate::repack::klay_type_on(ty) {
+    if (ty == 14 || ty == 11) && nv >= kmm_min() && crate::repack::klay_on() && crate::repack::klay_type_on(ty) {
         return true;
     }
     use_q6(ty, nv)
@@ -597,18 +608,13 @@ pub type Pkk = kernels::neon::PackedK;
 pub type Pkk = u8;
 
 /// Whether Q4_K / Q5_K products over nv vectors go by SMMLA (kernels::neon::gemm_q45k): ARM with FEAT_I8MM, from
-/// TORC_KMM_MIN vectors (default 4); TORC_KMM=0 turns it off.
+/// TORC_KMM_MIN vectors (default 16, keeping MTP verify and small multi-slot batches on bit-identical single-sweep SDOT);
+/// TORC_KMM=0 turns it off.
 #[allow(unused_variables)]
 fn use_kmm(ty: u32, nv: usize) -> bool {
     #[cfg(target_arch = "aarch64")]
     {
-        static MIN: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-            if !std::arch::is_aarch64_feature_detected!("i8mm") || crate::switches::is("TORC_KMM", "0") {
-                return usize::MAX;
-            }
-            crate::switches::num("TORC_KMM_MIN").unwrap_or(4).max(2)
-        });
-        return matches!(ty, 12 | 13) && nv >= *MIN;
+        return matches!(ty, 12 | 13) && nv >= kmm_min();
     }
     #[allow(unreachable_code)]
     false
@@ -1164,8 +1170,9 @@ unsafe fn dot_multi_rows(
 /// As for dot_multi_rows.
 #[cfg(target_arch = "aarch64")]
 unsafe fn klay_matmul(ty: u32, w: &[u8], rows: usize, x: Q8s, nv: usize, y: *mut f32, y_stride: usize) -> bool {
+    let nv_ok = if matches!(ty, 11..=14) { nv >= 1 } else { (1..=3).contains(&nv) };
     if !(matches!(ty, 11..=14 | 18 | 20 | 21)
-        && (1..=3).contains(&nv)
+        && nv_ok
         && rows.is_multiple_of(4)
         && crate::repack::klay_on())
     {

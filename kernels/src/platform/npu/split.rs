@@ -70,8 +70,8 @@ const THREAD_PRIORITY_HIGHEST: i32 = 2;
 pub type ParFor = fn(usize, &(dyn Fn(usize) + Sync));
 
 /// The bytes a piece of a parallel copy moves (set_par), and the fewest bytes a graph's copies need to be split at all.
-const PIECE: usize = 256 << 10;
-pub(super) const PAR_MIN: usize = 1 << 20;
+const PIECE: usize = 64 << 10;
+pub(super) const PAR_MIN: usize = 64 << 10;
 
 /// The nodes a graph may hold (up to 64 SITU FFN groups at 15 nodes each, plus headroom).
 const GRAPH: usize = 1280;
@@ -234,6 +234,14 @@ fn test_fail(how: TestFail) -> bool {
     TEST_FAIL.is_some_and(|s| s.0 == how) && NAMED.load(Ordering::Relaxed)
 }
 
+/// How positive clamping is expressed for a 2-matrix `clamped_relu2` feed-forward on the HTP backend.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Relu2Kind {
+    Relu,
+    Clamp,
+    Abs,
+}
+
 pub struct Npu {
     /// the session. Closed by drop, unless the NPU stopped answering (lost)
     g: ManuallyDrop<Ggml>,
@@ -258,6 +266,8 @@ pub struct Npu {
     wide: usize,
     /// Inkling's SITU instead (set_situ): beta x tanh(g / beta) x sigmoid(g) x lb x tanh(u / lb) (u alone when lb = 0)
     situ: Option<(f32, f32)>,
+    /// NemoChonk's 2-matrix clamped-ReLU^2 instead (set_clamped_relu2): (limit x tanh(max(u, 0) / limit))^2
+    clamped_relu2: Option<(f32, Relu2Kind)>,
     /// the helper that flushes a started graph to the DSP and waits for it, so the caller's thread is free in the
     /// meantime, and is never the one held when the NPU does not answer
     waiter: Waiter,
@@ -427,6 +437,7 @@ impl Npu {
             geglu: false,
             wide: WIDE,
             situ: None,
+            clamped_relu2: None,
             waiter,
             broken: None,
             lost: false,
@@ -719,6 +730,54 @@ impl Npu {
         ok
     }
 
+    /// Configures 2-matrix feed-forward groups (`ffn = [-1, up_id, down_id]`) to use NemoChonk's `clamped_relu2(limit)`:
+    /// `if u <= 0 { 0 } else { (limit * tanh(u / limit))^2 }`. Probes `ggml_relu`, `ggml_clamp`, or `0.5 * (u + abs(u))`.
+    pub fn set_clamped_relu2(&mut self, limit: f32) -> bool {
+        if limit <= 0.0 {
+            self.clamped_relu2 = None;
+            return false;
+        }
+        let f = &self.g.f;
+        let c = self.g.meta_ctx(12, false);
+        if c.is_null() {
+            return false;
+        }
+        // SAFETY: a metadata context made here
+        let kind = unsafe {
+            let a = (f.ggml_new_tensor_2d)(c, ggml::F32, 768, 64);
+            let b = (f.ggml_new_tensor_2d)(c, ggml::F32, 768, 64);
+            let base_ok = (f.ggml_backend_supports_op)(self.g.be, (f.ggml_tanh)(c, a))
+                && (f.ggml_backend_supports_op)(self.g.be, (f.ggml_mul)(c, a, b))
+                && (f.ggml_backend_supports_op)(self.g.be, (f.ggml_scale)(c, a, 0.5));
+            let k = if !base_ok {
+                None
+            } else if let Some(relu) = self.g.relu
+                && (f.ggml_backend_supports_op)(self.g.be, relu(c, a))
+            {
+                Some(Relu2Kind::Relu)
+            } else if let Some(clamp) = self.g.clamp
+                && (f.ggml_backend_supports_op)(self.g.be, clamp(c, a, 0.0, 1e9))
+            {
+                Some(Relu2Kind::Clamp)
+            } else if let Some(abs) = self.g.abs
+                && (f.ggml_backend_supports_op)(self.g.be, abs(c, a))
+                && (f.ggml_backend_supports_op)(self.g.be, (f.ggml_add)(c, a, b))
+            {
+                Some(Relu2Kind::Abs)
+            } else {
+                None
+            };
+            (f.ggml_free)(c);
+            k
+        };
+        if let Some(k) = kind {
+            self.clamped_relu2 = Some((limit, k));
+            true
+        } else {
+            false
+        }
+    }
+
     /// Gives a graph its memory. ggml's allocator keeps the plan of the last graph and gives the next one the same
     /// places when both have as many nodes and leaves and no tensor is larger, whatever the edges between them: two
     /// tensors that are needed at once could then share memory. So a graph whose shape is not the last one's is
@@ -749,7 +808,13 @@ impl Npu {
         if self.busy || g.is_empty() || self.broken.is_some() {
             return false;
         }
-        let ffn_nodes = if self.situ.is_some() { 14 } else { 4 };
+        let ffn_nodes = if self.situ.is_some() {
+            14
+        } else if self.clamped_relu2.is_some() {
+            9
+        } else {
+            4
+        };
         let nodes: usize = g.iter().map(|x| 1 + x.n_mm + if x.ffn_y.is_null() { 0 } else { ffn_nodes }).sum();
         if nodes > GRAPH {
             return false;
@@ -757,7 +822,14 @@ impl Npu {
         // SAFETY: the caller's groups (by this function's contract)
         let mms = |x: &NpuGroup| unsafe { std::slice::from_raw_parts(x.mm, x.n_mm) };
         for x in g {
-            if mms(x).iter().any(|m| !self.ok(m.w)) || !x.ffn_y.is_null() && x.ffn.iter().any(|&id| !self.whole(id)) {
+            let is_relu2 = !x.ffn_y.is_null() && x.ffn[0] < 0 && self.clamped_relu2.is_some();
+            let ffn_bad = !x.ffn_y.is_null()
+                && if is_relu2 {
+                    !self.whole(x.ffn[1]) || !self.whole(x.ffn[2])
+                } else {
+                    x.ffn.iter().any(|&id| !self.whole(id))
+                };
+            if mms(x).iter().any(|m| !self.ok(m.w)) || ffn_bad {
                 return false;
             }
         }
@@ -771,7 +843,12 @@ impl Npu {
         let mut xs = Vec::with_capacity(g.len());
         // each group's sizes, for place. The activation is one choice for the whole run, made before the first graph
         // that uses it, so it takes one number
-        let mut shape = vec![1 + self.situ.map_or(self.geglu as usize, |s| if s.1 > 0.0 { 2 } else { 3 })];
+        let act_tag = if let Some((_, k)) = self.clamped_relu2 {
+            10 + k as usize
+        } else {
+            1 + self.situ.map_or(self.geglu as usize, |s| if s.1 > 0.0 { 2 } else { 3 })
+        };
+        let mut shape = vec![act_tag];
         // SAFETY: tensors of this context over the uploaded weights; the inputs hold n x cols floats
         unsafe {
             let gf = (f.ggml_new_graph_custom)(c, GRAPH, false);
@@ -782,7 +859,7 @@ impl Npu {
                 let ffn = !x.ffn_y.is_null();
                 shape.extend([x.cols, x.n, x.n_mm, ffn as usize]);
                 if ffn {
-                    shape.extend(x.ffn.map(|id| self.w[id as usize].rows));
+                    shape.extend(x.ffn.map(|id| if id < 0 { 0 } else { self.w[id as usize].rows }));
                 }
                 for m in mms(x) {
                     let w = &self.w[m.w as usize];
@@ -800,22 +877,32 @@ impl Npu {
                     });
                 }
                 if ffn {
-                    let gate = (f.ggml_mul_mat)(c, self.w[x.ffn[0] as usize].t, xt);
                     let up = (f.ggml_mul_mat)(c, self.w[x.ffn[1] as usize].t, xt);
-                    let h = if let Some((beta, lb)) = self.situ {
-                        // SITU from tanh alone: sigmoid(g) = (1 + tanh(g / 2)) / 2, so with A = tanh(g / beta) x
-                        // tanh(u / lb) the activation is (beta lb / 2) (A + A tanh(g / 2)) (lb = 0: u in place of lb
-                        // tanh(u / lb), and beta / 2 outside)
-                        let tg = (f.ggml_tanh)(c, (f.ggml_scale)(c, gate, 1.0 / beta));
-                        let tu = if lb > 0.0 { (f.ggml_tanh)(c, (f.ggml_scale)(c, up, 1.0 / lb)) } else { up };
-                        let a = (f.ggml_mul)(c, tg, tu);
-                        let s = (f.ggml_tanh)(c, (f.ggml_scale)(c, gate, 0.5));
-                        let both = (f.ggml_add)(c, a, (f.ggml_mul)(c, a, s));
-                        (f.ggml_scale)(c, both, 0.5 * beta * if lb > 0.0 { lb } else { 1.0 })
-                    } else if self.geglu {
-                        (f.ggml_geglu_split)(c, gate, up)
+                    let h = if let Some((limit, kind)) = self.clamped_relu2.filter(|_| x.ffn[0] < 0) {
+                        let r = match kind {
+                            Relu2Kind::Relu => (self.g.relu.unwrap())(c, up),
+                            Relu2Kind::Clamp => (self.g.clamp.unwrap())(c, up, 0.0, 1e9),
+                            Relu2Kind::Abs => (f.ggml_scale)(c, (f.ggml_add)(c, up, (self.g.abs.unwrap())(c, up)), 0.5),
+                        };
+                        let t = (f.ggml_scale)(c, (f.ggml_tanh)(c, (f.ggml_scale)(c, r, 1.0 / limit)), limit);
+                        (f.ggml_mul)(c, t, t)
                     } else {
-                        (f.ggml_swiglu_split)(c, gate, up)
+                        let gate = (f.ggml_mul_mat)(c, self.w[x.ffn[0] as usize].t, xt);
+                        if let Some((beta, lb)) = self.situ {
+                            // SITU from tanh alone: sigmoid(g) = (1 + tanh(g / 2)) / 2, so with A = tanh(g / beta) x
+                            // tanh(u / lb) the activation is (beta lb / 2) (A + A tanh(g / 2)) (lb = 0: u in place of lb
+                            // tanh(u / lb), and beta / 2 outside)
+                            let tg = (f.ggml_tanh)(c, (f.ggml_scale)(c, gate, 1.0 / beta));
+                            let tu = if lb > 0.0 { (f.ggml_tanh)(c, (f.ggml_scale)(c, up, 1.0 / lb)) } else { up };
+                            let a = (f.ggml_mul)(c, tg, tu);
+                            let s = (f.ggml_tanh)(c, (f.ggml_scale)(c, gate, 0.5));
+                            let both = (f.ggml_add)(c, a, (f.ggml_mul)(c, a, s));
+                            (f.ggml_scale)(c, both, 0.5 * beta * if lb > 0.0 { lb } else { 1.0 })
+                        } else if self.geglu {
+                            (f.ggml_geglu_split)(c, gate, up)
+                        } else {
+                            (f.ggml_swiglu_split)(c, gate, up)
+                        }
                     };
                     let d = &self.w[x.ffn[2] as usize];
                     let y = (f.ggml_mul_mat)(c, d.t, h);

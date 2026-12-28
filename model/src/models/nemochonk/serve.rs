@@ -47,10 +47,35 @@ fn compute_disk_ident(path: &str, m: &Nemo, nv: usize, mtp_on: bool) -> u64 {
         crate::layers::attn::KvFmt::F32 => "f32",
     });
     h.update(kv.as_bytes());
-    for var in ["TORC_TP_WORLD", "TORC_TP_RANK", "TORC_TP_MODE", "TORC_TP_WIRE", "TORC_TP_WIRE_PREFILL", "TORC_MTP_DRAFT_V", "TORC_DRAFT_VOCAB"] {
+    for var in [
+        "TORC_TP_WORLD",
+        "TORC_TP_RANK",
+        "TORC_TP_MODE",
+        "TORC_PIPE_SPLIT",
+        "TORC_TP_WIRE",
+        "TORC_TP_WIRE_PREFILL",
+        "TORC_ATTN_FAST",
+        "TORC_ATTN_Q8",
+        "TORC_MTP_DRAFT_V",
+        "TORC_MTP_SMART_VOCAB",
+        "TORC_DRAFT_VOCAB",
+        "TORC_OVERRIDE_FILE",
+        "TORC_OVERRIDE_HQ",
+    ] {
         h.update(var.as_bytes());
         h.update(crate::switches::get(var).unwrap_or_default().as_bytes());
         h.update(&[0]);
+    }
+    if let Some(ov) = crate::switches::get("TORC_OVERRIDE_FILE").filter(|s| !s.is_empty())
+        && let Ok(meta) = std::fs::metadata(&ov)
+    {
+        h.update(&meta.len().to_le_bytes());
+        let mt = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        h.update(&mt.to_le_bytes());
     }
     u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap())
 }
@@ -214,12 +239,16 @@ impl Serve for Engine {
         let mtp_on = !df_on && self.mtp_d > 0 && self.m.has_mtp() && self.pipe.is_none();
         let keep_raw = self.seen.iter().zip(&ids).take_while(|(a, b)| a == b).count().min(ids.len() - 1);
         let (mut keep, mut h_at_keep) = if df_on {
-            self.m.reset();
-            self.marks.clear();
-            if let Some(d) = self.df.as_mut() {
-                d.reset();
+            if keep_raw > 0 && keep_raw == self.seen.len() {
+                (keep_raw, None)
+            } else {
+                self.m.reset();
+                self.marks.clear();
+                if let Some(d) = self.df.as_mut() {
+                    d.reset();
+                }
+                (0, None)
             }
-            (0, None)
         } else {
             self.rewind(keep_raw)?
         };
@@ -274,6 +303,24 @@ impl Serve for Engine {
         let mut prev_h: Option<Vec<f32>> = h_at_keep;
         let mut last = vec![0.0f32; self.nv];
         let mut recovered = false;
+        let mtp_tail = if mtp_on {
+            let raw = crate::switches::num::<usize>("TORC_MTP_TAIL").unwrap_or(if self.m.is_tp() { 2048 } else { 0 });
+            if raw == 0 { 0 } else { raw.max(self.m.h.idx_top_k) }
+        } else {
+            0
+        };
+        let will_save_pinned = !df_on
+            && self.disk_marks_on
+            && self.pipe.is_none()
+            && crate::markfile::profile_keep() > 0
+            && sys_len.is_some_and(|sl| sl > keep && !self.pinned_index.iter().any(|t| t == &ids[..sl]));
+        let mtp_tail_start = if mtp_tail > 0 && ids.len() > keep + mtp_tail {
+            ids.len() - mtp_tail
+        } else {
+            0
+        };
+        let mut skipped_mtp_kv = false;
+        let mut restarted_mtp_kv = false;
         let mut p0 = keep;
         while p0 < ids.len() && !recovered {
             let mut p1 = (p0 + self.block).min(ids.len());
@@ -286,25 +333,47 @@ impl Serve for Engine {
                 p1 = sl;
                 hit_sys_boundary = true;
             }
+            if mtp_tail_start > p0 && mtp_tail_start < p1 && !(will_save_pinned && p1 <= sys_len.unwrap_or(0)) {
+                p1 = mtp_tail_start;
+            }
             let ids_b = ids[p0..p1].to_vec();
             let is_last = p1 == ids.len();
+            let fill_for_pinned = will_save_pinned && p1 <= sys_len.unwrap_or(0);
+            let skip_this_mtp = mtp_tail_start > 0 && p1 <= mtp_tail_start && !fill_for_pinned;
+            if mtp_on && self.m.is_pp() {
+                self.m.set_pp_mtp_flags(if skip_this_mtp { 32 } else { 16 });
+                if skip_this_mtp {
+                    skipped_mtp_kv = true;
+                }
+            }
             if let Err(e) = self.fwd(&ids_b, p0 as u32, if is_last { Some(&mut last) } else { None }) {
                 self.recover(&ids, &mut last, e)?;
                 recovered = true;
                 prev_h = None;
+                skipped_mtp_kv = false;
             } else {
-                if mtp_on {
+                if mtp_on && !self.m.is_pp() {
                     let dm = self.m.h.d_model;
-                    // Bridge seam across every block/disk-restore boundary (`(ids[p0], h[p0 - 1])` at `p0 - 1`).
-                    if p0 > 0
-                        && let Some(ref ph) = prev_h
-                    {
-                        self.m.mtp_prefill_kv(&ids[p0..p0 + 1], ph, (p0 - 1) as u32)?;
-                    }
-                    if p1 > p0 + 1 {
-                        let n_kv = p1 - p0 - 1;
-                        let h_slice = self.m.last_hidden[..n_kv * dm].to_vec();
-                        self.m.mtp_prefill_kv(&ids[p0 + 1..p1], &h_slice, p0 as u32)?;
+                    if skip_this_mtp {
+                        let _ = self.m.mtp_note_tokens(&ids_b);
+                        skipped_mtp_kv = true;
+                    } else {
+                        if skipped_mtp_kv && !restarted_mtp_kv {
+                            let kv_s = if p0 > 0 && prev_h.is_some() { p0 - 1 } else { p0 };
+                            self.m.mtp_set_kv_start(kv_s);
+                            restarted_mtp_kv = true;
+                        }
+                        // Bridge seam across every block/disk-restore boundary (`(ids[p0], h[p0 - 1])` at `p0 - 1`).
+                        if p0 > 0
+                            && let Some(ref ph) = prev_h
+                        {
+                            self.m.mtp_prefill_kv(&ids[p0..p0 + 1], ph, (p0 - 1) as u32)?;
+                        }
+                        if p1 > p0 + 1 {
+                            let n_kv = p1 - p0 - 1;
+                            let h_slice = self.m.last_hidden[..n_kv * dm].to_vec();
+                            self.m.mtp_prefill_kv(&ids[p0 + 1..p1], &h_slice, p0 as u32)?;
+                        }
                     }
                     let blk_n = p1 - p0;
                     if self.m.last_hidden.len() >= blk_n * dm {
@@ -313,11 +382,12 @@ impl Serve for Engine {
                     }
                 }
                 if hit_sys_boundary && crate::markfile::profile_keep() > 0 {
-                    self.save_checkpoint(p1, mtp_on);
+                    let inc_mtp = mtp_on && !skipped_mtp_kv;
+                    self.save_checkpoint(p1, inc_mtp);
                     let t_sv = std::time::Instant::now();
                     let prefix_toks = ids[..p1].to_vec();
                     let key = prefix_key(self.disk_ident, &prefix_toks);
-                    if let Ok(true) = self.m.save_disk_mark(key, self.disk_ident, p1, mtp_on, true)
+                    if let Ok(true) = self.m.save_disk_mark(key, self.disk_ident, p1, inc_mtp, true)
                         && crate::markfile::save_pinned_tokens(key, self.disk_ident, &prefix_toks).is_ok()
                     {
                         self.pinned_index.push(prefix_toks);
@@ -327,7 +397,8 @@ impl Serve for Engine {
                         );
                     }
                 } else if !df_on && ids.len() > 2048 && p1 < ids.len() && p1 + self.block >= ids.len() {
-                    self.save_checkpoint(p1, mtp_on);
+                    let inc_mtp = mtp_on && !skipped_mtp_kv;
+                    self.save_checkpoint(p1, inc_mtp);
                     if self.disk_marks_on
                         && self.pipe.is_none()
                         && ids.len() >= 8192
@@ -338,7 +409,7 @@ impl Serve for Engine {
                         let t_sv = std::time::Instant::now();
                         let prefix_toks = ids[..p1].to_vec();
                         let key = prefix_key(self.disk_ident, &prefix_toks);
-                        if let Ok(true) = self.m.save_disk_mark(key, self.disk_ident, p1, mtp_on, false)
+                        if let Ok(true) = self.m.save_disk_mark(key, self.disk_ident, p1, inc_mtp, false)
                             && crate::markfile::save_tokens(key, self.disk_ident, &prefix_toks).is_ok()
                         {
                             self.disk_index.push(prefix_toks);
@@ -394,7 +465,10 @@ impl Serve for Engine {
             };
             let fb_calls = super::nemochonk::MM_CPU_FB_CALLS.swap(0, std::sync::atomic::Ordering::Relaxed);
             let fb_s = super::nemochonk::MM_CPU_FB_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9;
-            eprintln!("torc-prof nemo prompt read={read} wall={prompt_s:.2}s {npu_dt}{tp_dt} cpu_fb={fb_calls}({fb_s:.2}s)");
+            let hot_toks = super::nemochonk::NPU_HOT_TOKS.swap(0, std::sync::atomic::Ordering::Relaxed);
+            let tot_toks = super::nemochonk::MOE_TOTAL_TOKS.swap(0, std::sync::atomic::Ordering::Relaxed);
+            let hot_pct = if tot_toks > 0 { 100.0 * hot_toks as f64 / tot_toks as f64 } else { 0.0 };
+            eprintln!("torc-prof nemo prompt read={read} wall={prompt_s:.2}s {npu_dt}{tp_dt} cpu_fb={fb_calls}({fb_s:.2}s) npu_hot={hot_toks}/{tot_toks}({hot_pct:.1}%)");
             eprintln!("torc-prof nemo phases: {}", ph_s.join(" | "));
         }
         self.seen = ids.clone();
@@ -434,6 +508,7 @@ impl Serve for Engine {
             Vec::new()
         };
         let mut t_cur = if max > 0 { Some(sp.pick(&last)) } else { None };
+        let _decode_width = crate::pool::Width::decode();
 
         while n_out < max {
             let t = match t_cur.take() {
@@ -574,16 +649,20 @@ impl Serve for Engine {
                     }
                 }
                 if !used_suffix {
-                    let mut cur_tok = t;
-                    let mut cur_h = h_last.clone();
-                    for step in 0..dmax {
-                        let (dtok, conf, next_h) = self.m.mtp_step(cur_tok, &cur_h, (pos - 1 + step) as u32)?;
-                        if self.mtp_conf > 0.0 && conf < self.mtp_conf {
-                            break;
+                    if self.m.is_pp() {
+                        drafts = self.m.pp_mtp_draft(t, (pos - 1) as u32, dmax, self.mtp_conf)?;
+                    } else {
+                        let mut cur_tok = t;
+                        let mut cur_h = h_last.clone();
+                        for step in 0..dmax {
+                            let (dtok, conf, next_h) = self.m.mtp_step(cur_tok, &cur_h, (pos - 1 + step) as u32)?;
+                            if self.mtp_conf > 0.0 && conf < self.mtp_conf {
+                                break;
+                            }
+                            drafts.push(dtok);
+                            cur_tok = dtok;
+                            cur_h = next_h;
                         }
-                        drafts.push(dtok);
-                        cur_tok = dtok;
-                        cur_h = next_h;
                     }
                 }
                 let k = drafts.len();
@@ -618,18 +697,23 @@ impl Serve for Engine {
                     (a, b)
                 };
                 self.m.verify_commit(acc + 1);
-                // Save hidden state of the last accepted token (`acc`) for next MTP pass
-                let prev_h_last = if used_suffix { Some(h_last.clone()) } else { None };
-                h_last.copy_from_slice(&self.m.last_hidden[acc * dm..(acc + 1) * dm]);
                 sp_tm[1] += tk1.elapsed().as_secs_f64();
-                // Sync MTP KV for accepted tokens (if suffix skipped mtp_step(t), also fill (t, prev_h_last) at pos-1!)
                 let tk2 = std::time::Instant::now();
-                if let Some(ref ph) = prev_h_last {
-                    self.m.mtp_prefill_kv(&[t], ph, (pos - 1) as u32)?;
-                }
-                if acc > 0 {
-                    let h_sync = self.m.last_hidden[..acc * dm].to_vec();
-                    self.m.mtp_prefill_kv(&drafts[..acc], &h_sync, pos as u32)?;
+                if self.m.is_pp() {
+                    self.m.pp_mtp_sync(t, &drafts[..acc], bonus, pos as u32, used_suffix)?;
+                } else {
+                    // Save hidden state of the last accepted token (`acc`) for next MTP pass
+                    let prev_h_last = if used_suffix { Some(h_last.clone()) } else { None };
+                    h_last.copy_from_slice(&self.m.last_hidden[acc * dm..(acc + 1) * dm]);
+                    // Sync MTP KV for accepted tokens (if suffix skipped mtp_step(t), also fill (t, prev_h_last) at pos-1!)
+                    if let Some(ref ph) = prev_h_last {
+                        self.m.mtp_prefill_kv(&[t], ph, (pos - 1) as u32)?;
+                    }
+                    if acc > 0 {
+                        let h_sync = self.m.last_hidden[..acc * dm].to_vec();
+                        self.m.mtp_prefill_kv(&drafts[..acc], &h_sync, pos as u32)?;
+                    }
+                    let _ = self.m.mtp_note_tokens(&[t, bonus]);
                 }
                 sp_tm[2] += tk2.elapsed().as_secs_f64();
                 self.seen.extend_from_slice(&input[..acc + 1]);
@@ -840,4 +924,533 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         e.stops
     );
     Box::new(e)
+}
+
+struct DecodeReq {
+    slot: usize,
+    tok: u32,
+    pos: u32,
+    want_logits: bool,
+}
+
+enum DecodeOut {
+    Pick(u32),
+    Logits(Vec<f32>),
+    Err(String),
+}
+
+struct HubState {
+    busy: bool,
+    active_decoders: usize,
+    prefill_waiters: usize,
+    pending: Vec<DecodeReq>,
+    results: Vec<Option<DecodeOut>>,
+    pinned_index: Vec<Vec<u32>>,
+    disk_index: Vec<Vec<u32>>,
+}
+
+struct NemoBatchHub {
+    m: std::cell::UnsafeCell<Nemo>,
+    state: std::sync::Mutex<HubState>,
+    cv: std::sync::Condvar,
+    nv: usize,
+    slot_ctx: usize,
+    block: usize,
+    disk_marks_on: bool,
+    disk_ident: u64,
+}
+
+// SAFETY: `Nemo` inside `UnsafeCell` is exclusively accessed by the single thread that set `HubState::busy = true`
+// under `state` mutex, with full acquire/release ordering enforced by `Mutex` + `Condvar`.
+unsafe impl Send for NemoBatchHub {}
+unsafe impl Sync for NemoBatchHub {}
+
+struct ActiveDecoderGuard {
+    hub: std::sync::Arc<NemoBatchHub>,
+    armed: bool,
+}
+
+impl Drop for ActiveDecoderGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut g = self.hub.lock();
+            g.active_decoders = g.active_decoders.saturating_sub(1);
+            drop(g);
+            self.hub.cv.notify_all();
+        }
+    }
+}
+
+impl NemoBatchHub {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HubState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn acquire_exclusive(&self, as_prefill: bool) {
+        let mut g = self.lock();
+        if as_prefill {
+            g.prefill_waiters += 1;
+        }
+        while g.busy {
+            g = self.cv.wait(g).unwrap_or_else(|p| p.into_inner());
+        }
+        if as_prefill {
+            g.prefill_waiters = g.prefill_waiters.saturating_sub(1);
+        }
+        g.busy = true;
+    }
+
+    fn release_exclusive(&self, enter_decode: bool) {
+        let mut g = self.lock();
+        g.busy = false;
+        if enter_decode {
+            g.active_decoders += 1;
+        }
+        drop(g);
+        self.cv.notify_all();
+    }
+
+    fn prefill_and_enter_decode(
+        self: &std::sync::Arc<Self>,
+        slot_id: usize,
+        ids: &[u32],
+        prev_seen: &[u32],
+        sys_len: Option<usize>,
+        greedy: bool,
+        enter_decode: bool,
+        sp: &mut crate::models::qwen::sample::Sampling,
+    ) -> format::Result<(usize, f64, Option<u32>, ActiveDecoderGuard)> {
+        let tp = std::time::Instant::now();
+        self.acquire_exclusive(true);
+        // SAFETY: `self.acquire_exclusive` guarantees single-thread exclusive access until `release_exclusive`.
+        let m = unsafe { &mut *self.m.get() };
+        let sc = self.slot_ctx as u32;
+        if let Err(e) = m.swap_slot(slot_id, sc) {
+            self.release_exclusive(false);
+            return Err(e);
+        }
+        let mut swapped_in = true;
+        let res = (|| -> format::Result<(usize, Option<u32>)> {
+            let keep_raw = prev_seen.iter().zip(ids).take_while(|(a, b)| a == b).count().min(ids.len() - 1);
+            let mut keep = if keep_raw > 0 && keep_raw == prev_seen.len() {
+                keep_raw
+            } else {
+                m.reset();
+                0
+            };
+            if self.disk_marks_on {
+                let mut candidates: Vec<(usize, bool, Vec<u32>)> = Vec::new();
+                {
+                    let g = self.lock();
+                    for t in &g.pinned_index {
+                        if t.len() < ids.len() && t.len() >= keep + 512 && ids.starts_with(t) {
+                            candidates.push((t.len(), true, t.clone()));
+                        }
+                    }
+                    for t in &g.disk_index {
+                        if t.len() < ids.len() && t.len() >= keep + 512 && ids.starts_with(t) {
+                            candidates.push((t.len(), false, t.clone()));
+                        }
+                    }
+                }
+                candidates.sort_by_key(|c| std::cmp::Reverse((c.0, c.1)));
+                for (n_tok, is_pinned, tok_prefix) in candidates {
+                    match m.load_disk_mark(prefix_key(self.disk_ident, &tok_prefix), self.disk_ident, n_tok, is_pinned)? {
+                        Some(_) => {
+                            keep = n_tok;
+                            break;
+                        }
+                        None => {
+                            keep = 0;
+                            let mut g = self.lock();
+                            if is_pinned {
+                                g.pinned_index.retain(|x| *x != tok_prefix);
+                            } else {
+                                g.disk_index.retain(|x| *x != tok_prefix);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut first_tok: Option<u32> = None;
+            let mut last = Vec::new();
+            let mut p0 = keep;
+            while p0 < ids.len() {
+                let mut p1 = (p0 + self.block).min(ids.len());
+                let mut hit_sys = false;
+                if self.disk_marks_on
+                    && crate::markfile::profile_keep() > 0
+                    && let Some(sl) = sys_len
+                    && sl > p0 && sl <= p1
+                    && !self.lock().pinned_index.iter().any(|t| t == &ids[..sl])
+                {
+                    p1 = sl;
+                    hit_sys = true;
+                }
+                let is_last = p1 == ids.len();
+                let chunk = &ids[p0..p1];
+                if is_last {
+                    if !enter_decode {
+                        let _ = m.forward_range(chunk, p0 as u32, None, 0, m.h.n_layer, None)?;
+                    } else if greedy && m.is_tp() {
+                        let picks = m.forward_argmax(chunk, p0 as u32, false)?;
+                        first_tok = Some(picks[0]);
+                    } else {
+                        last.resize(self.nv, 0.0);
+                        m.forward(chunk, p0 as u32, &mut last, false)?;
+                        first_tok = Some(sp.pick(&last));
+                    }
+                } else {
+                    let _ = m.forward_range(chunk, p0 as u32, None, 0, m.h.n_layer, None)?;
+                }
+                if hit_sys {
+                    let prefix_toks = ids[..p1].to_vec();
+                    let key = prefix_key(self.disk_ident, &prefix_toks);
+                    if let Ok(true) = m.save_disk_mark(key, self.disk_ident, p1, false, true)
+                        && crate::markfile::save_pinned_tokens(key, self.disk_ident, &prefix_toks).is_ok()
+                    {
+                        let mut g = self.lock();
+                        if !g.pinned_index.iter().any(|t| t == &prefix_toks) {
+                            g.pinned_index.push(prefix_toks);
+                        }
+                    }
+                }
+                p0 = p1;
+                // Cooperative slice yield between 1536-tok prefill blocks if streaming decoders are waiting
+                if p0 < ids.len() && !self.lock().pending.is_empty() {
+                    m.swap_slot(slot_id, sc)?;
+                    swapped_in = false;
+                    self.release_exclusive(false);
+                    {
+                        let mut g = self.lock();
+                        while !g.pending.is_empty() && g.active_decoders > 0 {
+                            let (ng, to) = self
+                                .cv
+                                .wait_timeout(g, std::time::Duration::from_millis(20))
+                                .unwrap_or_else(|p| p.into_inner());
+                            g = ng;
+                            if to.timed_out() {
+                                break;
+                            }
+                        }
+                    }
+                    self.acquire_exclusive(true);
+                    m.swap_slot(slot_id, sc)?;
+                    swapped_in = true;
+                }
+            }
+            Ok((keep, first_tok))
+        })();
+
+        if swapped_in {
+            let _ = m.swap_slot(slot_id, sc);
+        }
+        match res {
+            Ok((keep, first_tok)) => {
+                self.release_exclusive(enter_decode);
+                let guard = ActiveDecoderGuard { hub: std::sync::Arc::clone(self), armed: enter_decode };
+                Ok((keep, tp.elapsed().as_secs_f64(), first_tok, guard))
+            }
+            Err(e) => {
+                self.release_exclusive(false);
+                Err(e)
+            }
+        }
+    }
+
+    fn step_decode(&self, slot_id: usize, tok: u32, pos: u32, want_logits: bool) -> DecodeOut {
+        let batch = {
+            let mut g = self.lock();
+            g.pending.push(DecodeReq { slot: slot_id, tok, pos, want_logits });
+            self.cv.notify_all();
+            let mut waited_coalesce = false;
+            loop {
+                if let Some(out) = g.results[slot_id].take() {
+                    return out;
+                }
+                if !g.busy && g.prefill_waiters == 0 {
+                    let target = g.active_decoders.max(1);
+                    if g.pending.len() >= target || waited_coalesce {
+                        g.busy = true;
+                        break std::mem::take(&mut g.pending);
+                    }
+                    let (ng, to) = self
+                        .cv
+                        .wait_timeout(g, std::time::Duration::from_micros(1500))
+                        .unwrap_or_else(|p| p.into_inner());
+                    g = ng;
+                    if to.timed_out() {
+                        waited_coalesce = true;
+                    }
+                } else {
+                    g = self.cv.wait(g).unwrap_or_else(|p| p.into_inner());
+                }
+            }
+        };
+
+        // Execute coalesced multi-slot forward pass across all `B = batch.len()` active HTTP chats in ONE pass!
+        let b = batch.len();
+        let slot_ids: Vec<usize> = batch.iter().map(|r| r.slot).collect();
+        let toks: Vec<u32> = batch.iter().map(|r| r.tok).collect();
+        let positions: Vec<u32> = batch.iter().map(|r| r.pos).collect();
+        let any_logits = batch.iter().any(|r| r.want_logits);
+        let _decode_width = crate::pool::Width::decode();
+        // SAFETY: `g.busy = true` acquired above gives exclusive access to `self.m`.
+        let m = unsafe { &mut *self.m.get() };
+        let outcomes: Vec<(usize, DecodeOut)> = if any_logits {
+            let mut lg = vec![0.0f32; b * self.nv];
+            match m.forward_batch_slots_logits(&slot_ids, &toks, &positions, self.slot_ctx as u32, &mut lg) {
+                Ok(()) => batch
+                    .iter()
+                    .enumerate()
+                    .map(|(i, req)| {
+                        let row = &lg[i * self.nv..(i + 1) * self.nv];
+                        if req.want_logits {
+                            (req.slot, DecodeOut::Logits(row.to_vec()))
+                        } else {
+                            (req.slot, DecodeOut::Pick(crate::ops::argmax(row) as u32))
+                        }
+                    })
+                    .collect(),
+                Err(e) => batch.iter().map(|req| (req.slot, DecodeOut::Err(e.0.clone()))).collect(),
+            }
+        } else {
+            match m.forward_batch_slots(&slot_ids, &toks, &positions, self.slot_ctx as u32) {
+                Ok(picks) => batch
+                    .iter()
+                    .zip(picks)
+                    .map(|(req, pick)| (req.slot, DecodeOut::Pick(pick)))
+                    .collect(),
+                Err(e) => batch.iter().map(|req| (req.slot, DecodeOut::Err(e.0.clone()))).collect(),
+            }
+        };
+
+        let mut g = self.lock();
+        let mut my_out = None;
+        for (sl, out) in outcomes {
+            if sl == slot_id {
+                my_out = Some(out);
+            } else {
+                g.results[sl] = Some(out);
+            }
+        }
+        g.busy = false;
+        drop(g);
+        self.cv.notify_all();
+        my_out.unwrap_or_else(|| DecodeOut::Err("nemochonk slot batch: missing slot result".into()))
+    }
+}
+
+struct SlotEngine {
+    hub: std::sync::Arc<NemoBatchHub>,
+    slot_id: usize,
+    tok: crate::tok::Tokenizer,
+    stops: Vec<u32>,
+    name: String,
+    slot_ctx: usize,
+    seen: Vec<u32>,
+    kept: usize,
+    timed: (usize, f64, f64, usize, f64),
+    replies: u64,
+}
+
+impl Serve for SlotEngine {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn count(&self, c: &Chat) -> usize {
+        self.tok.encode(&prompt_with_prefix_boundary(c, &self.tok).0, true).map_or(0, |v| v.len())
+    }
+
+    fn reply(&mut self, c: &Chat, emit: &mut dyn FnMut(bool, &str) -> bool) -> format::Result<Reply> {
+        let (prompt_str, prefix_byte_end) = prompt_with_prefix_boundary(c, &self.tok);
+        let ids = self.tok.encode(&prompt_str, true).unwrap_or_default();
+        if ids.is_empty() {
+            return Err(format::Error("the prompt could not be tokenized".into()));
+        }
+        if ids.len() >= self.slot_ctx {
+            return Err(crate::chat::serve::too_long(ids.len(), self.slot_ctx));
+        }
+        let sys_len = prefix_byte_end.and_then(|end| {
+            let st = self.tok.encode(&prompt_str[..end], true).ok()?;
+            (st.len() >= 512 && st.len() < ids.len() && ids[..st.len()] == st[..]).then_some(st.len())
+        });
+        let max = c.max.min(self.slot_ctx - ids.len());
+        let greedy = c.temperature <= 0.0 && c.presence_penalty == 0.0 && c.frequency_penalty == 0.0;
+        let mut sp = crate::chat::serve::sampling(c);
+        let (keep, prompt_s, first_tok, _decode_guard) =
+            self.hub
+                .prefill_and_enter_decode(self.slot_id, &ids, &self.seen, sys_len, greedy, max > 0, &mut sp)?;
+        let read = ids.len() - keep;
+        self.seen = ids.clone();
+
+        let tg = std::time::Instant::now();
+        let (mut pend, mut n_out, mut n_think) = (Vec::<u8>::new(), 0usize, 0usize);
+        let mut finish = "length";
+        let mut reader = Reader::new();
+        let mut pos = ids.len();
+        let mut t_cur = first_tok;
+
+        while n_out < max {
+            let Some(t) = t_cur.take() else { break };
+            n_out += 1;
+            if self.stops.contains(&t) {
+                finish = "stop";
+                break;
+            }
+            pend.extend(self.tok.decode(t));
+            let cut = match std::str::from_utf8(&pend) {
+                Ok(_) => pend.len(),
+                Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                Err(_) => pend.len(),
+            };
+            let piece = String::from_utf8_lossy(&pend[..cut]).into_owned();
+            pend.drain(..cut);
+            n_think += reader.thinking() as usize;
+            if !reader.push(&piece, emit) {
+                break;
+            }
+            if n_out == max || pos + 1 >= self.slot_ctx {
+                break;
+            }
+            self.seen.push(t);
+            match self.hub.step_decode(self.slot_id, t, pos as u32, !greedy) {
+                DecodeOut::Pick(p) => t_cur = Some(p),
+                DecodeOut::Logits(lg) => t_cur = Some(sp.pick(&lg)),
+                DecodeOut::Err(msg) => return Err(format::Error(msg)),
+            }
+            pos += 1;
+        }
+
+        self.kept = keep;
+        self.timed = (read, prompt_s, prompt_s, n_out, tg.elapsed().as_secs_f64());
+        self.replies += 1;
+        reader.finish(emit);
+        let calls: Vec<Call> = reader
+            .calls
+            .iter()
+            .map(|(name, args)| Call {
+                name: name.clone(),
+                args: match serde_json::from_str(args) {
+                    Ok(Value::Object(m)) => m,
+                    _ => Default::default(),
+                },
+            })
+            .collect();
+        if !calls.is_empty() && finish == "stop" {
+            finish = "tool_calls";
+        }
+        Ok(Reply { prompt: ids.len(), output: n_out, reasoning: n_think, finish, stop: None, calls })
+    }
+
+    fn kept(&self) -> usize {
+        self.kept
+    }
+
+    fn timed(&self) -> (usize, f64, f64, usize, f64) {
+        self.timed
+    }
+
+    fn replies(&self) -> u64 {
+        self.replies
+    }
+}
+
+/// Opens `n_slots` concurrent HTTP chat slots on NemoChonk-Nano with coalesced multi-slot continuous batching
+/// (`forward_batch_slots` shares dense/MoE weights and all 57 RDMA syncs across all active slots in one pass).
+pub fn open_slots(path: &str, ctx: usize, name: Option<String>, n_slots: usize) -> Vec<Box<dyn Serve + Send>> {
+    if n_slots < 2 {
+        eprintln!("torc-server: NemoChonk open_slots called with n_slots={n_slots}; use open() for 1 slot");
+    }
+    let t0 = std::time::Instant::now();
+    let slot_ctx = crate::switches::num::<usize>("TORC_SLOT_CTX")
+        .unwrap_or_else(|| (ctx / n_slots.max(1)).max(16384))
+        .min(ctx)
+        .max(2048);
+    let mut m = Nemo::load(path, slot_ctx as u32).unwrap_or_else(|e| {
+        eprintln!("{path}: {}", e.0);
+        std::process::exit(1)
+    });
+    let nv = m.n_vocab();
+    let mut stops = Vec::new();
+    if let Some(eos) =
+        format::meta::Meta::parse(&m.w.file.metadata).ok().and_then(|x| x.u32("tokenizer.ggml.eos_token_id"))
+    {
+        stops.push(eos);
+    }
+    if stops.is_empty() {
+        stops.push(2);
+    }
+    let name = name.unwrap_or_else(|| {
+        std::path::Path::new(path).file_stem().map_or("nemochonk-nano".into(), |s| s.to_string_lossy().into_owned())
+    });
+    // Allocate all `n_slots` independent GDP + MQA KV states upfront & warm up both ranks
+    m.ensure_slots(n_slots, slot_ctx as u32);
+    let mut warm_lg = vec![0.0f32; nv];
+    let _ = m.forward(&[1u32; 4], 0, &mut warm_lg, false);
+    m.reset();
+    let sids: Vec<usize> = (0..n_slots).collect();
+    let wtoks = vec![1u32; n_slots];
+    let wpos = vec![0u32; n_slots];
+    let _ = m.forward_batch_slots(&sids, &wtoks, &wpos, slot_ctx as u32);
+    for s in 0..n_slots {
+        m.reset_slot(s);
+    }
+
+    let disk_marks_on = crate::switches::get("TORC_NEMO_DISK_MARKS").is_none_or(|v| v != "0");
+    let disk_ident = compute_disk_ident(path, &m, nv, false);
+    let pinned_index = if disk_marks_on && crate::markfile::profile_keep() > 0 {
+        crate::markfile::index_pinned(disk_ident)
+    } else {
+        Vec::new()
+    };
+    let disk_index = if disk_marks_on && crate::markfile::keep() > 0 {
+        crate::markfile::index(disk_ident)
+    } else {
+        Vec::new()
+    };
+    let hub = std::sync::Arc::new(NemoBatchHub {
+        m: std::cell::UnsafeCell::new(m),
+        state: std::sync::Mutex::new(HubState {
+            busy: false,
+            active_decoders: 0,
+            prefill_waiters: 0,
+            pending: Vec::with_capacity(n_slots),
+            results: (0..n_slots).map(|_| None).collect(),
+            pinned_index,
+            disk_index,
+        }),
+        cv: std::sync::Condvar::new(),
+        nv,
+        slot_ctx,
+        block: crate::tune::block().min(BLOCK_MAX),
+        disk_marks_on,
+        disk_ident,
+    });
+    eprintln!(
+        "torc-server: NemoChonk multi-slot batch hub ready (slots={n_slots}, slot_ctx={slot_ctx}, total_ctx={ctx}, loaded in {:.1} s)",
+        t0.elapsed().as_secs_f64()
+    );
+    (0..n_slots)
+        .map(|i| {
+            let tok = crate::tok::Tokenizer::open(path).unwrap_or_else(|e| {
+                eprintln!("tokenizer: {}", e.0);
+                std::process::exit(1)
+            });
+            Box::new(SlotEngine {
+                hub: std::sync::Arc::clone(&hub),
+                slot_id: i,
+                tok,
+                stops: stops.clone(),
+                name: name.clone(),
+                slot_ctx,
+                seen: Vec::new(),
+                kept: 0,
+                timed: (0, 0.0, 0.0, 0, 0.0),
+                replies: 0,
+            }) as Box<dyn Serve + Send>
+        })
+        .collect()
 }

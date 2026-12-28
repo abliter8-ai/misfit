@@ -734,12 +734,24 @@ mod imp {
 
     /// Uploads an explicit slice of dense matrices (e.g. TP=2 sharded FITQ2 slabs) onto the Hexagon NPU.
     pub fn load_mats(mats: &[Mat<'_>]) {
+        load_mats_with_hot(mats, &[], None)
+    }
+
+    /// Uploads dense matrices plus optional pre-quantized `Q4_0` hot sharded experts `(synthetic_key, q4_bytes, rows, cols)`
+    /// onto the Hexagon NPU, enabling 2-matrix `clamped_relu2` fused FFN graphs when `relu2_clamp` is `Some`.
+    /// Single-pass session creation (opening a second `ggml-hexagon` session after an IOVA fault aborts in `dspqueue_read`).
+    pub fn load_mats_with_hot(
+        mats: &[Mat<'_>],
+        hot_q4: &[(usize, Vec<u8>, usize, usize)],
+        relu2_clamp: Option<f32>,
+    ) {
         if TIER.get().is_some() || !configure() || mats.is_empty() {
             return;
         }
         let max_mb = crate::switches::num::<usize>("TORC_NPU_MAX_MB").unwrap_or(usize::MAX);
-        let max_bytes = max_mb.saturating_mul(1024 * 1024);
-        let res: Result<Tier, String> = (|| {
+        let limit_bytes = max_mb.saturating_mul(1024 * 1024);
+        let hot_keep = hot_q4.len();
+        let res: Result<Tier, String> = (|| -> Result<Tier, String> {
             let mut npu = match Npu::create() {
                 Ok(Some(p)) => p,
                 Ok(None) => return Err(String::new()),
@@ -749,6 +761,10 @@ mod imp {
             let _ = NATIVE.set(mask);
             if crate::switches::get("TORC_NPU_PARCOPY").is_none_or(|v| v != "0") && !crate::switches::on("TORC_NPU_ASYNC") {
                 npu.set_par(par_copy);
+            }
+            let mut relu2_ok = false;
+            if let Some(clamp) = relu2_clamp {
+                relu2_ok = npu.set_clamped_relu2(clamp);
             }
             let mut pending: Vec<(usize, i32, usize, usize)> = Vec::new();
             let mut conv: Vec<Vec<u8>> = Vec::new();
@@ -765,7 +781,7 @@ mod imp {
                 } else {
                     m.data.len()
                 };
-                if queued_bytes.saturating_add(add_bytes) > max_bytes {
+                if queued_bytes.saturating_add(add_bytes) > limit_bytes {
                     continue;
                 }
                 queued_bytes += add_bytes;
@@ -781,14 +797,38 @@ mod imp {
                     pending.push((m.data.as_ptr() as usize, id, m.rows, m.cols));
                 }
             }
-            let (bytes, secs) = npu.upload().map_err(|()| "upload failed".to_string())?;
+            let dense_pending = pending.len();
+            let mut hot_mats_queued = 0usize;
+            if relu2_ok {
+                let mut i = 0usize;
+                while i + 1 < hot_keep {
+                    let (k_up, ref b_up, r_up, c_up) = hot_q4[i];
+                    let (k_dn, ref b_dn, r_dn, c_dn) = hot_q4[i + 1];
+                    let pair_bytes = b_up.len() + b_dn.len();
+                    if queued_bytes.saturating_add(pair_bytes) > limit_bytes {
+                        break;
+                    }
+                    // SAFETY: `hot_q4` slices stay alive across `npu.upload()`.
+                    let uid = unsafe { npu.weight(2, b_up.as_ptr(), r_up, c_up) };
+                    let did = unsafe { npu.weight(2, b_dn.as_ptr(), r_dn, c_dn) };
+                    if let (Some(u), Some(d)) = (uid, did) {
+                        queued_bytes += pair_bytes;
+                        pending.push((k_up, u, r_up, c_up));
+                        pending.push((k_dn, d, r_dn, c_dn));
+                        hot_mats_queued += 2;
+                    }
+                    i += 2;
+                }
+            }
+            let (bytes, secs) = npu.upload().map_err(|()| format!("upload failed at {:.0} MiB", queued_bytes as f64 / 1048576.0))?;
             drop(conv);
             pending.retain(|&(_, id, ..)| npu.ok(id));
             let ids: HashMap<usize, i32> = pending.iter().map(|&(a, id, ..)| (a, id)).collect();
             let min_tokens = npu.min_tokens();
             eprintln!(
-                "npu: {} sharded dense products on the NPU ({:.0} MiB in {:.2} s), blocks of {min_tokens}+ tokens",
-                ids.len(),
+                "npu: {} sharded dense products + {} hot expert mats on the NPU ({:.0} MiB in {:.2} s, relu2_fuse={relu2_ok}), blocks of {min_tokens}+ tokens",
+                ids.len().min(dense_pending),
+                hot_mats_queued.min(ids.len().saturating_sub(dense_pending)),
                 bytes as f64 / 1048576.0,
                 secs
             );
@@ -821,7 +861,9 @@ mod imp {
         })();
         match res {
             Ok(t) => {
-                let _ = TIER.set(Mutex::new(t));
+                if TIER.set(Mutex::new(t)).is_ok() {
+                    register_atexit_close();
+                }
             }
             Err(e) if e.is_empty() => {}
             Err(e) => {
@@ -921,8 +963,21 @@ mod imp {
         // experts per MiB globally when using TORC_NPU_HOT_MB) before falling back to the dense products alone.
         // Not when it stopped answering: a new session would go to the same DSP.
         let mut cur_mb = mb;
+        let mut waited_unmap = false;
         let t = loop {
             match build(w, n_layer, groups, &pick) {
+                Err(e)
+                    if !waited_unmap
+                        && !kernels::npu::stopped()
+                        && (e.contains("could not take it all")
+                            || e.contains("upload failed")
+                            || e.contains("fastrpc")
+                            || e.contains("buffer")) =>
+                {
+                    waited_unmap = true;
+                    eprintln!("npu: CDSP FastRPC mapping busy ({e}); waiting 1500 ms for async unmap before retry...");
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                }
                 Err(e)
                     if pick.iter().any(|p| !p.is_empty())
                         && !kernels::npu::stopped()
@@ -964,7 +1019,9 @@ mod imp {
         };
         match t {
             Ok(t) => {
-                let _ = TIER.set(Mutex::new(t));
+                if TIER.set(Mutex::new(t)).is_ok() {
+                    register_atexit_close();
+                }
             }
             Err(e) if e.is_empty() => {}
             Err(e) => {
@@ -974,13 +1031,33 @@ mod imp {
         }
     }
 
+    static CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    fn register_atexit_close() {
+        #[cfg(unix)]
+        {
+            static REG: std::sync::Once = std::sync::Once::new();
+            unsafe extern "C" {
+                fn atexit(cb: extern "C" fn()) -> i32;
+            }
+            extern "C" fn on_exit_close() {
+                close();
+            }
+            REG.call_once(|| unsafe {
+                let _ = atexit(on_exit_close);
+            });
+        }
+    }
+
     pub fn close() {
         let Some(t) = TIER.get() else { return };
+        if CLOSED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         let mut t = t.lock().unwrap_or_else(|p| p.into_inner());
         // the prompt being read may have its streams in there
         t.npu.leave_arena();
-        // SAFETY: dropped once: the lock is never given back, so nothing gets at it again, close included. A graph in
-        // flight is waited for by the drop, while whoever started it still holds the buffers it is for
+        // SAFETY: dropped once (`CLOSED` atomic guard above): the lock is never given back, so nothing gets at it again.
         unsafe { ManuallyDrop::drop(&mut t.npu) };
         std::mem::forget(t);
     }
@@ -1414,6 +1491,90 @@ mod imp {
         TIER.get().is_some_and(|t| t.lock().unwrap().npu.set_situ(beta, lb))
     }
 
+    pub fn set_clamped_relu2(limit: f32) -> bool {
+        TIER.get().is_some_and(|t| t.lock().unwrap().npu.set_clamped_relu2(limit))
+    }
+
+    pub fn nemo_hot_ids(layer: usize, expert: usize, n: usize) -> Option<(i32, i32)> {
+        let t = TIER.get()?.lock().unwrap();
+        if n < 8 {
+            return None;
+        }
+        let ku = super::nemo_hot_key(layer, expert, false);
+        let kd = super::nemo_hot_key(layer, expert, true);
+        Some((*t.ids.get(&ku)?, *t.ids.get(&kd)?))
+    }
+
+    pub fn run_ffn2(up: Mat, down: Mat, x: &[f32], n: usize, y: &mut [f32]) -> bool {
+        let Some(t) = TIER.get() else { return false };
+        let mut t = t.lock().unwrap();
+        if n < t.min_tokens || x.len() < n * up.cols || y.len() < n * down.rows || up.rows != down.cols {
+            return false;
+        }
+        let (Some(&uid), Some(&did)) = (
+            t.ids.get(&(up.data.as_ptr() as usize)),
+            t.ids.get(&(down.data.as_ptr() as usize)),
+        ) else {
+            return false;
+        };
+        let g = [NpuGroup {
+            x: x.as_ptr(),
+            cols: up.cols,
+            n,
+            mm: std::ptr::null(),
+            n_mm: 0,
+            ffn: [-1, uid, did],
+            ffn_y: y.as_mut_ptr(),
+        }];
+        // SAFETY: `x` and `y` live across synchronous `run(&g)`.
+        unsafe { t.npu.run(&g) }
+    }
+
+    pub unsafe fn apply_begin_ffn2_multi(
+        dense_shexp: Option<(Mat, Mat, *const f32, usize, *mut f32)>,
+        hot_exps: &[(i32, i32, *const f32, usize, usize, *mut f32)],
+    ) -> bool {
+        let Some(t) = TIER.get() else { return false };
+        let mut t = t.lock().unwrap();
+        let mut g: Vec<NpuGroup> = Vec::with_capacity(usize::from(dense_shexp.is_some()) + hot_exps.len());
+        if let Some((up, down, xp, n, yp)) = dense_shexp {
+            if n < t.min_tokens || up.rows != down.cols {
+                return false;
+            }
+            let (Some(&uid), Some(&did)) = (
+                t.ids.get(&(up.data.as_ptr() as usize)),
+                t.ids.get(&(down.data.as_ptr() as usize)),
+            ) else {
+                return false;
+            };
+            g.push(NpuGroup {
+                x: xp,
+                cols: up.cols,
+                n,
+                mm: std::ptr::null(),
+                n_mm: 0,
+                ffn: [-1, uid, did],
+                ffn_y: yp,
+            });
+        }
+        for &(uid, did, xp, cols, m, yp) in hot_exps {
+            if m < 8 {
+                return false;
+            }
+            g.push(NpuGroup {
+                x: xp,
+                cols,
+                n: m,
+                mm: std::ptr::null(),
+                n_mm: 0,
+                ffn: [-1, uid, did],
+                ffn_y: yp,
+            });
+        }
+        // SAFETY: caller guarantees all output pointers remain valid & untouched until `finish()`.
+        !g.is_empty() && unsafe { t.npu.begin(&g) }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -1564,12 +1725,35 @@ mod imp {
         false
     }
     pub fn load_mats(_: &[Mat<'_>]) {}
+    pub fn load_mats_with_hot(_: &[Mat<'_>], _: &[(usize, Vec<u8>, usize, usize)], _: Option<f32>) {}
     pub fn set_geglu() -> bool {
         false
     }
     pub fn set_situ(_: f32, _: f32) -> bool {
         false
     }
+    pub fn set_clamped_relu2(_: f32) -> bool {
+        false
+    }
+    pub fn nemo_hot_ids(_: usize, _: usize, _: usize) -> Option<(i32, i32)> {
+        None
+    }
+    pub fn run_ffn2(_: Mat, _: Mat, _: &[f32], _: usize, _: &mut [f32]) -> bool {
+        false
+    }
+    pub unsafe fn apply_begin_ffn2_multi(
+        _: Option<(Mat, Mat, *const f32, usize, *mut f32)>,
+        _: &[(i32, i32, *const f32, usize, usize, *mut f32)],
+    ) -> bool {
+        false
+    }
+}
+
+pub const NEMO_HOT_KEY_BIT: usize = 1usize << 62;
+
+#[inline]
+pub fn nemo_hot_key(layer: usize, expert: usize, is_down: bool) -> usize {
+    NEMO_HOT_KEY_BIT | (layer << 16) | (expert << 1) | usize::from(is_down)
 }
 
 /// Uploads the dense products when TORC_NPU is set (ARM64 Windows/Linux), and, with TORC_NPU_PROFILE, the hot experts of each
@@ -1581,6 +1765,38 @@ pub fn load(w: &crate::weights::Weights, n_layer: u32, groups: &[u32]) {
 /// Uploads an explicit slice of dense matrices (e.g. TP=2 sharded FITQ2 slabs) onto the Hexagon NPU.
 pub fn load_mats(mats: &[Mat<'_>]) {
     imp::load_mats(mats)
+}
+
+/// Uploads dense matrices plus optional `Q4_0` hot sharded experts onto the Hexagon NPU and enables `clamped_relu2` fusion.
+pub fn load_mats_with_hot(
+    mats: &[Mat<'_>],
+    hot_q4: &[(usize, Vec<u8>, usize, usize)],
+    relu2_clamp: Option<f32>,
+) {
+    imp::load_mats_with_hot(mats, hot_q4, relu2_clamp)
+}
+
+pub fn set_clamped_relu2(limit: f32) -> bool {
+    imp::set_clamped_relu2(limit)
+}
+
+pub fn nemo_hot_ids(layer: usize, expert: usize, n: usize) -> Option<(i32, i32)> {
+    imp::nemo_hot_ids(layer, expert, n)
+}
+
+pub fn run_ffn2(up: Mat, down: Mat, x: &[f32], n: usize, y: &mut [f32]) -> bool {
+    imp::run_ffn2(up, down, x, n, y)
+}
+
+/// Launches optional fused 2-matrix `shexp` plus `0..K` hot sharded experts in one async Hexagon HTP graph.
+///
+/// # Safety
+/// Every output pointer must remain valid and untouched until [`finish`] returns.
+pub unsafe fn apply_begin_ffn2_multi(
+    dense_shexp: Option<(Mat, Mat, *const f32, usize, *mut f32)>,
+    hot_exps: &[(i32, i32, *const f32, usize, usize, *mut f32)],
+) -> bool {
+    unsafe { imp::apply_begin_ffn2_multi(dense_shexp, hot_exps) }
 }
 
 /// The products y_j = W_j x over n f32 rows x (n x cols, with y_j[t * rows_j + r], as in apply_group_multi), on the

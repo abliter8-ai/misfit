@@ -18,8 +18,18 @@ fn main() {
     let obj = Path::new(&out_dir).join("rdma_shim.o");
     let lib = Path::new(&out_dir).join("libtorc_rdma_shim.a");
 
-    let status = Command::new("cc")
-        .args(["-O3", "-fPIC", "-Wall", "-Wextra", "-c", "src/runtime/rdma_shim.c", "-o"])
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let mut cmd = Command::new("cc");
+    cmd.args(["-O3", "-fPIC", "-Wall", "-Wextra"]);
+    if target_arch == "aarch64" {
+        if env::consts::ARCH == "aarch64" {
+            cmd.arg("-mcpu=native");
+        } else {
+            cmd.arg("-march=armv8.6-a+fp16+i8mm+dotprod+lse");
+        }
+    }
+    let status = cmd
+        .args(["-c", "src/runtime/rdma_shim.c", "-o"])
         .arg(&obj)
         .status()
         .expect("invoke cc for rdma_shim.c");

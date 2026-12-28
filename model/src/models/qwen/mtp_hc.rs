@@ -52,9 +52,9 @@ pub struct MtpHc {
     bufs: HcBufs,
     /// TORC_MTP_HEAD=full: the whole vocabulary; otherwise the draft head (with noted ids, as in mtp.rs)
     full: bool,
-    /// When `output.weight` is `TY_FITQ2`, pre-dequantized Q8_0 rows `0..DRAFT_V` so MTP drafting avoids slicing
-    /// an FTQ2 slab or running all 248K vocab rows per draft step.
-    fitq2_draft_q8: Option<Vec<u8>>,
+    /// When `output.weight` is `TY_FITQ2`, pre-dequantized Q4_K rows `0..DRAFT_V` (36 MiB vs 68 MiB Q8_0, automatic ARM64 KLAY)
+    /// so MTP drafting avoids slicing an FTQ2 slab or running all 248K vocab rows per draft step.
+    fitq2_draft_q4: Option<Vec<u8>>,
     noted: Vec<u32>,
     noted_rows: Vec<u8>,
     is_noted: Vec<bool>,
@@ -160,15 +160,16 @@ impl MtpHc {
         let head = Mixer::nextn_head(&wm, h, l)?;
         let full = crate::switches::is("TORC_MTP_HEAD", "full");
         let head_t = w.head()?;
-        let fitq2_draft_q8 = if !full && head_t.t.ty == kernels::TY_FITQ2 {
+        let fitq2_draft_q4 = if !full && head_t.t.ty == kernels::TY_FITQ2 {
             let t0 = std::time::Instant::now();
-            let q8 = build_fitq2_draft_q8(head_t.data, DRAFT_V, dm)?;
+            let q4 = crate::models::nemochonk::nemochonk::build_fitq2_draft_q4(head_t.data, DRAFT_V, dm)
+                .ok_or_else(|| format::Error(format!("mtp_hc: failed building Q4_K draft head ({DRAFT_V}x{dm})")))?;
             eprintln!(
-                "mtp: built FITQ2 Q8_0 draft head ({DRAFT_V}x{dm}, {:.1} MiB in {:.2} s)",
-                q8.len() as f64 / 1048576.0,
+                "mtp: built FITQ2 Q4_K draft head ({DRAFT_V}x{dm}, {:.1} MiB in {:.2} s)",
+                q4.len() as f64 / 1048576.0,
                 t0.elapsed().as_secs_f64()
             );
-            Some(q8)
+            Some(q4)
         } else {
             None
         };
@@ -189,7 +190,7 @@ impl MtpHc {
             l,
             own: wm,
             full,
-            fitq2_draft_q8,
+            fitq2_draft_q4,
             noted: Vec::new(),
             noted_rows: Vec::new(),
             is_noted: vec![false; head_t.shape().1],
@@ -207,10 +208,13 @@ impl MtpHc {
                 return Ok(());
             };
             let cols = view.cols_k;
-            let ob = (cols / 32) * 34;
+            if !cols.is_multiple_of(256) {
+                return Ok(());
+            }
+            let ob = (cols / 256) * 144;
             let mut gbuf = Vec::new();
             let mut cached_g = usize::MAX;
-            let mut row_q8 = vec![0u8; ob];
+            let mut row_q4 = vec![0u8; ob];
             for &t in ids {
                 let t = t as usize;
                 if t < DRAFT_V || t >= self.is_noted.len() || self.is_noted[t] || self.noted.len() == MAX_NOTED {
@@ -225,11 +229,15 @@ impl MtpHc {
                     cached_g = g;
                 }
                 let rl = t % 128;
-                quantize_row_q8_0(&gbuf[rl * cols..(rl + 1) * cols], &mut row_q8);
-                self.noted_rows.extend_from_slice(&row_q8);
+                crate::models::nemochonk::nemochonk::quantize_row_q4_k_pub(
+                    &gbuf[rl * cols..(rl + 1) * cols],
+                    &mut row_q4,
+                );
+                self.noted_rows.extend_from_slice(&row_q4);
                 self.noted.push(t as u32);
                 self.is_noted[t] = true;
             }
+            let _ = (quantize_row_q8_0 as fn(&[f32], &mut [u8]), build_fitq2_draft_q8 as fn(&[u8], usize, usize) -> Result<Vec<u8>>);
             return Ok(());
         }
         let rb = out.row_bytes();
@@ -448,12 +456,12 @@ impl MtpHc {
             let k = self.noted.len();
             if self.full {
                 Mat::of(&out).apply(last, logits);
-            } else if let Some(ref draft_q8) = self.fitq2_draft_q8 {
-                let head = Mat { ty: 8, rows: DRAFT_V, cols: dm, data: draft_q8 };
+            } else if let Some(ref draft_q4) = self.fitq2_draft_q4 {
+                let head = Mat { ty: 12, rows: DRAFT_V, cols: dm, data: draft_q4 };
                 if k == 0 {
                     apply_group_multi(&mut [(head, logits)], last, 1);
                 } else {
-                    let noted = Mat { ty: 8, rows: k, cols: dm, data: &self.noted_rows };
+                    let noted = Mat { ty: 12, rows: k, cols: dm, data: &self.noted_rows };
                     let (lh, ln) = logits.split_at_mut(DRAFT_V);
                     apply_group_multi(&mut [(head, lh), (noted, ln)], last, 1);
                 }

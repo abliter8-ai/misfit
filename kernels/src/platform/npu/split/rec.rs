@@ -82,7 +82,8 @@ pub(super) fn off_by(got: &[f32], want: &[f32]) -> f32 {
         .collect();
     off.sort_by(f32::total_cmp);
     match (off.get(off.len() / 2), off.last()) {
-        (Some(&mid), Some(&worst)) if worst > 0.0 => worst / mid.max(1e-6),
+        // Ignore sub-0.3% FP16/Q8 rounding noise so a near-zero median never triggers a false NPU re-run
+        (Some(&mid), Some(&worst)) if worst > 0.003 => worst / mid.max(5e-4),
         _ => 0.0,
     }
 }

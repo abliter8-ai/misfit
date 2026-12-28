@@ -2035,8 +2035,10 @@ pub unsafe fn fitq2_i8mm_range(
     unsafe {
         if a8.m == 1 {
             dispatch_code!(view.code_idx, usdot_m1_code, view, a8, dst, &mut dummy, nt_begin, nt_end);
-        } else {
+        } else if a8.q8_mm2x8.len() >= a8.m_pairs * a8.k * 2 {
             dispatch_code!(view.code_idx, usmmla_code, view, a8, dst, y_stride, &mut dummy, nt_begin, nt_end);
+        } else {
+            dispatch_code!(view.code_idx, dotprod_code, view, a8, dst, y_stride, &mut dummy, nt_begin, nt_end);
         }
     }
     apply_output_epilogue(view, a8.m, dst, y_stride, nt_begin, nt_end);
@@ -2072,8 +2074,10 @@ pub unsafe fn fitq2_raw_mac_i8mm_s32(view: &Fitq2View<'_>, a8: &Fitq2A8, out_s32
     unsafe {
         if a8.m == 1 {
             dispatch_code!(RAW view.code_idx, usdot_m1_code, view, a8, &mut dummy, out_s32, 0, view.rows_n / 16);
-        } else {
+        } else if a8.q8_mm2x8.len() >= a8.m_pairs * a8.k * 2 {
             dispatch_code!(RAW view.code_idx, usmmla_code, view, a8, &mut dummy, view.rows_n, out_s32, 0, view.rows_n / 16);
+        } else {
+            dispatch_code!(RAW view.code_idx, dotprod_code, view, a8, &mut dummy, view.rows_n, out_s32, 0, view.rows_n / 16);
         }
     }
 }

@@ -2,3 +2,7 @@
 # them, and without FMA every f32::mul_add would be a call to a software fmaf.
 [target.'cfg(target_arch = "x86_64")']
 rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+# Linux ARM64 (Snapdragon X Oryon / ARMv8.6-A): enables LSE atomics, FEAT_DotProd, FEAT_I8MM, FP16/BF16, and Oryon scheduling.
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=oryon-1"]

@@ -310,9 +310,99 @@ fn dot_dbl_f16_scalar(w: &[u16], x: &[f32]) -> f32 {
     s as f32
 }
 
-/// RMS norm as ggml computes it: the squares in f32, summed in f64, in order.
+/// Whether ARM64 hyper-connection norms, BF16 mixer products and single-token sweeps accumulate in NEON `f32` instead
+/// of widening to `f64` (`TORC_HC_F32=0` restores the `f64` reference sums).
+pub fn hc_f32() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| match crate::switches::get("TORC_HC_F32") {
+        Some(v) => v != "0",
+        None => cfg!(all(target_arch = "aarch64", not(test))),
+    });
+    *ON
+}
+
+/// ARM NEON `f32` BF16 dot product of `R` rows against `T` vectors (`8` columns per step, `vfmaq_f32`).
+#[cfg(target_arch = "aarch64")]
+pub fn dot_bf16_f32_rt<const R: usize, const T: usize>(w: [&[u16]; R], x: [&[f32]; T]) -> [[f32; T]; R] {
+    use core::arch::aarch64::*;
+    let n = x[0].len();
+    assert!(w.iter().all(|r| r.len() >= n) && x.iter().all(|v| v.len() == n));
+    let mut out = [[0.0f32; T]; R];
+    // SAFETY: NEON is baseline on aarch64 and bounds are checked above.
+    unsafe {
+        let mut s = [[[vdupq_n_f32(0.0); 2]; T]; R];
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let x0: [float32x4_t; T] = std::array::from_fn(|t| vld1q_f32(x[t].as_ptr().add(i)));
+            let x1: [float32x4_t; T] = std::array::from_fn(|t| vld1q_f32(x[t].as_ptr().add(i + 4)));
+            for r in 0..R {
+                let h = vld1q_u16(w[r].as_ptr().add(i));
+                let w0 = vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(h)));
+                let w1 = vreinterpretq_f32_u32(vshll_high_n_u16::<16>(h));
+                for t in 0..T {
+                    s[r][t][0] = vfmaq_f32(s[r][t][0], w0, x0[t]);
+                    s[r][t][1] = vfmaq_f32(s[r][t][1], w1, x1[t]);
+                }
+            }
+            i += 8;
+        }
+        for r in 0..R {
+            for t in 0..T {
+                let mut acc = vaddvq_f32(vaddq_f32(s[r][t][0], s[r][t][1]));
+                for k in i..n {
+                    acc += bf(w[r][k]) * x[t][k];
+                }
+                out[r][t] = acc;
+            }
+        }
+    }
+    out
+}
+
+/// RMS norm as ggml computes it: the squares in f32, summed in f64 (or 4-wide NEON f32 when `hc_f32()` is on).
 pub(crate) fn norm_gg(out: &mut [f32], x: &[f32], w: &[f32], eps: f32) {
     let n = x.len();
+    #[cfg(target_arch = "aarch64")]
+    if hc_f32() {
+        // SAFETY: NEON is baseline on aarch64 and slices are bounded by n.
+        unsafe {
+            use core::arch::aarch64::*;
+            assert!(out.len() >= n && w.len() >= n);
+            let (px, pw, po) = (x.as_ptr(), w.as_ptr(), out.as_mut_ptr());
+            let (mut a0, mut a1, mut a2, mut a3) =
+                (vdupq_n_f32(0.0), vdupq_n_f32(0.0), vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+            let mut i = 0usize;
+            while i + 16 <= n {
+                let (v0, v1) = (vld1q_f32(px.add(i)), vld1q_f32(px.add(i + 4)));
+                let (v2, v3) = (vld1q_f32(px.add(i + 8)), vld1q_f32(px.add(i + 12)));
+                a0 = vfmaq_f32(a0, v0, v0);
+                a1 = vfmaq_f32(a1, v1, v1);
+                a2 = vfmaq_f32(a2, v2, v2);
+                a3 = vfmaq_f32(a3, v3, v3);
+                i += 16;
+            }
+            let mut ss = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3))) as f64;
+            while i < n {
+                let v = *px.add(i);
+                ss += (v * v) as f64;
+                i += 1;
+            }
+            let scale = 1.0f32 / ((ss / n as f64) as f32 + eps).sqrt();
+            let vs = vdupq_n_f32(scale);
+            let mut k = 0usize;
+            while k + 16 <= n {
+                vst1q_f32(po.add(k), vmulq_f32(vmulq_f32(vld1q_f32(px.add(k)), vs), vld1q_f32(pw.add(k))));
+                vst1q_f32(po.add(k + 4), vmulq_f32(vmulq_f32(vld1q_f32(px.add(k + 4)), vs), vld1q_f32(pw.add(k + 4))));
+                vst1q_f32(po.add(k + 8), vmulq_f32(vmulq_f32(vld1q_f32(px.add(k + 8)), vs), vld1q_f32(pw.add(k + 8))));
+                vst1q_f32(po.add(k + 12), vmulq_f32(vmulq_f32(vld1q_f32(px.add(k + 12)), vs), vld1q_f32(pw.add(k + 12))));
+                k += 16;
+            }
+            while k < n {
+                *po.add(k) = *px.add(k) * scale * *pw.add(k);
+                k += 1;
+            }
+        }
+        return;
+    }
     let mut ss = 0.0f64;
     for &v in x {
         ss += (v * v) as f64;
@@ -724,9 +814,79 @@ pub fn bf16_mm(m: &[u16], rows: usize, cols: usize, x: &[f32], y: &mut [f32], n:
     bf16_mm_portable(m, rows, cols, x, y, n)
 }
 
+/// ARM NEON `f32` BF16 matrix-matrix multiply (`4` rows x `4` tokens tiled, zero `f64` scratch allocation).
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn bf16_mm_f32(m: &[u16], rows: usize, cols: usize, x: &[f32], y: &mut [f32], n: usize) {
+    let th = crate::pool::get().threads.max(1);
+    let chunk = rows.div_ceil(4 * th).div_ceil(4).max(1) * 4;
+    const TB: usize = 32;
+    let (nrc, nt) = (rows.div_ceil(chunk), n.div_ceil(TB));
+    let yp = SyncPtr::new(y);
+    let one = |it: usize| {
+        let (ci, tj) = (it % nrc, it / nrc);
+        let (r0, r1) = (ci * chunk, ((ci + 1) * chunk).min(rows));
+        let (j0, j1) = (tj * TB, ((tj + 1) * TB).min(n));
+        let mut r = r0;
+        while r + 4 <= r1 {
+            let wr: [&[u16]; 4] = std::array::from_fn(|k| &m[(r + k) * cols..(r + k + 1) * cols]);
+            let mut j = j0;
+            while j + 4 <= j1 {
+                let xs: [&[f32]; 4] = std::array::from_fn(|t| &x[(j + t) * cols..(j + t + 1) * cols]);
+                let v = dot_bf16_f32_rt::<4, 4>(wr, xs);
+                for k in 0..4 {
+                    for t in 0..4 {
+                        // SAFETY: item `it` owns rows `r0..r1` of tokens `j0..j1`.
+                        unsafe { *yp.at((j + t) * rows + r + k) = v[k][t] };
+                    }
+                }
+                j += 4;
+            }
+            while j < j1 {
+                let v = dot_bf16_f32_rt::<4, 1>(wr, [&x[j * cols..(j + 1) * cols]]);
+                for k in 0..4 {
+                    // SAFETY: as above.
+                    unsafe { *yp.at(j * rows + r + k) = v[k][0] };
+                }
+                j += 1;
+            }
+            r += 4;
+        }
+        while r < r1 {
+            let wr = [&m[r * cols..(r + 1) * cols]];
+            let mut j = j0;
+            while j + 4 <= j1 {
+                let xs: [&[f32]; 4] = std::array::from_fn(|t| &x[(j + t) * cols..(j + t + 1) * cols]);
+                let v = dot_bf16_f32_rt::<1, 4>(wr, xs);
+                for t in 0..4 {
+                    // SAFETY: as above.
+                    unsafe { *yp.at((j + t) * rows + r) = v[0][t] };
+                }
+                j += 4;
+            }
+            while j < j1 {
+                let v = dot_bf16_f32_rt::<1, 1>(wr, [&x[j * cols..(j + 1) * cols]]);
+                // SAFETY: as above.
+                unsafe { *yp.at(j * rows + r) = v[0][0] };
+                j += 1;
+            }
+            r += 1;
+        }
+    };
+    let ni = nrc * nt;
+    if ni < 2 {
+        (0..ni).for_each(one);
+    } else {
+        crate::pool::par_for(ni, &one);
+    }
+}
+
 /// bf16_mm without x86's AVX2 form: ARM's tiles for a block of tokens, else a row at a time.
 #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma")))]
 fn bf16_mm_portable(m: &[u16], rows: usize, cols: usize, x: &[f32], y: &mut [f32], n: usize) {
+    #[cfg(target_arch = "aarch64")]
+    if hc_f32() {
+        return bf16_mm_f32(m, rows, cols, x, y, n);
+    }
     // a block of tokens (a prompt) is tiled so each item's rows and tokens stay in cache (TORC_HC_TILE=0 turns it off)
     #[cfg(target_arch = "aarch64")]
     {
@@ -1697,7 +1857,7 @@ fn hc_mix_rows(
         let o = unsafe { mp.slice(j * dm + c0, c1 - c0) };
         let (xj, gj) = (&xn[j * d..(j + 1) * d], &g[j * d..(j + 1) * d]);
         #[cfg(target_arch = "aarch64")]
-        if from_npu && (c1 - c0).is_multiple_of(4) {
+        if (from_npu || hc_f32()) && (c1 - c0).is_multiple_of(4) {
             // SAFETY: NEON is baseline on aarch64; every load and store is inside the slices indexed just below
             unsafe {
                 use std::arch::aarch64::*;
@@ -1783,13 +1943,17 @@ pub fn mix_token(
         Some(m) => (None, Some(m.bf16().get(w))),
         None => (None, None),
     };
+    let use_f32 = hc_f32();
     let mut xb = crate::scratch::buf::<BlockX>("hc.mixq", if qpath { d / 32 } else { 0 });
     let mut lb = crate::scratch::buf::<BlockX>("hc.mixlo", if qpath { rank / 32 } else { 0 });
-    // the bf16 products' inputs, bf16 values held in f64 (dot_bf16_f64_rows)
-    let mut xd = crate::scratch::buf::<f64>("hc.xd1", if qpath { 0 } else { d });
-    let mut ld = crate::scratch::buf::<f64>("hc.ld1", if qpath { 0 } else { rank });
+    // the bf16 products' inputs: f32 when `hc_f32()` is on, else bf16 values held in f64 (dot_bf16_f64_rows)
+    let mut xf = crate::scratch::buf::<f32>("hc.xf1", if qpath || !use_f32 { 0 } else { d });
+    let mut lf = crate::scratch::buf::<f32>("hc.lf1", if qpath || !use_f32 { 0 } else { rank });
+    let mut xd = crate::scratch::buf::<f64>("hc.xd1", if qpath || use_f32 { 0 } else { d });
+    let mut ld = crate::scratch::buf::<f64>("hc.ld1", if qpath || use_f32 { 0 } else { rank });
     let mut scale = vec![0.0f32; hc];
     let (rp, sp, xp) = (SyncPtr::new(res), SyncPtr::new(&mut scale), SyncPtr::new(&mut bufs.xn));
+    let (xfp, lfp) = (SyncPtr::new(&mut xf), SyncPtr::new(&mut lf));
     let (xdp, ldp) = (SyncPtr::new(&mut xd), SyncPtr::new(&mut ld));
     let (lp, gp, ip) = (SyncPtr::new(&mut bufs.lo), SyncPtr::new(&mut bufs.g), SyncPtr::new(&mut bufs.inj));
     let (xbp, lbp) = (SyncPtr::new(&mut xb), SyncPtr::new(&mut lb));
@@ -1801,6 +1965,61 @@ pub fn mix_token(
     let sums = |s: usize| {
         // SAFETY: item s owns stream s and scale[s]
         let (r, sc) = unsafe { (rp.slice(s * dm, dm), sp.slice(s, 1)) };
+        if use_f32 {
+            // SAFETY: NEON is baseline on aarch64 and slices have length dm.
+            unsafe {
+                use core::arch::aarch64::*;
+                let pr = r.as_mut_ptr();
+                let (mut a0, mut a1, mut a2, mut a3) =
+                    (vdupq_n_f32(0.0), vdupq_n_f32(0.0), vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+                let mut k = 0usize;
+                if let Some(b) = prev {
+                    let pb = b.as_ptr();
+                    let vw = vdupq_n_f32(wt[s]);
+                    while k + 16 <= dm {
+                        let r0 = vfmaq_f32(vld1q_f32(pr.add(k)), vld1q_f32(pb.add(k)), vw);
+                        let r1 = vfmaq_f32(vld1q_f32(pr.add(k + 4)), vld1q_f32(pb.add(k + 4)), vw);
+                        let r2 = vfmaq_f32(vld1q_f32(pr.add(k + 8)), vld1q_f32(pb.add(k + 8)), vw);
+                        let r3 = vfmaq_f32(vld1q_f32(pr.add(k + 12)), vld1q_f32(pb.add(k + 12)), vw);
+                        vst1q_f32(pr.add(k), r0);
+                        vst1q_f32(pr.add(k + 4), r1);
+                        vst1q_f32(pr.add(k + 8), r2);
+                        vst1q_f32(pr.add(k + 12), r3);
+                        a0 = vfmaq_f32(a0, r0, r0);
+                        a1 = vfmaq_f32(a1, r1, r1);
+                        a2 = vfmaq_f32(a2, r2, r2);
+                        a3 = vfmaq_f32(a3, r3, r3);
+                        k += 16;
+                    }
+                    let mut ss = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3))) as f64;
+                    while k < dm {
+                        let rv = *pr.add(k) + *pb.add(k) * wt[s];
+                        *pr.add(k) = rv;
+                        ss += (rv * rv) as f64;
+                        k += 1;
+                    }
+                    sc[0] = 1.0f32 / ((ss / dm as f64) as f32 + eps).sqrt();
+                } else {
+                    while k + 16 <= dm {
+                        let (r0, r1) = (vld1q_f32(pr.add(k)), vld1q_f32(pr.add(k + 4)));
+                        let (r2, r3) = (vld1q_f32(pr.add(k + 8)), vld1q_f32(pr.add(k + 12)));
+                        a0 = vfmaq_f32(a0, r0, r0);
+                        a1 = vfmaq_f32(a1, r1, r1);
+                        a2 = vfmaq_f32(a2, r2, r2);
+                        a3 = vfmaq_f32(a3, r3, r3);
+                        k += 16;
+                    }
+                    let mut ss = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3))) as f64;
+                    while k < dm {
+                        let rv = *pr.add(k);
+                        ss += (rv * rv) as f64;
+                        k += 1;
+                    }
+                    sc[0] = 1.0f32 / ((ss / dm as f64) as f32 + eps).sqrt();
+                }
+            }
+            return;
+        }
         if let Some(b) = prev {
             for (r, &b) in r.iter_mut().zip(b) {
                 let p = b * wt[s];
@@ -1827,6 +2046,11 @@ pub fn mix_token(
             if qpath {
                 // SAFETY: as above
                 quantize(xr, unsafe { xbp.slice(o / 32, QK / 32) });
+            } else if use_f32 {
+                // SAFETY: as above
+                for (dst, &x) in unsafe { xfp.slice(o, QK) }.iter_mut().zip(xr.iter()) {
+                    *dst = to_bf16(x);
+                }
             } else {
                 // SAFETY: as above
                 for (b, &x) in unsafe { xdp.slice(o, QK) }.iter_mut().zip(xr.iter()) {
@@ -1844,10 +2068,27 @@ pub fn mix_token(
             kernels::mix::neon::rows(ty, m, rb, r0, r1, x, nb, 1, y.at(0), 0, 0)
         }
     };
-    let bf_rows = |m: &[u16], x: &SyncPtr<f64>, cols: usize, r0: usize, r1: usize, y: &SyncPtr<f32>| {
-        // SAFETY: the item owns rows r0..r1 of y, and x's values are complete
-        let (x, y) = unsafe { (std::slice::from_raw_parts(x.at(0) as *const f64, cols), y.slice(r0, r1 - r0)) };
+    let bf_rows = |m: &[u16], xf_p: &SyncPtr<f32>, xd_p: &SyncPtr<f64>, cols: usize, r0: usize, r1: usize, y: &SyncPtr<f32>| {
         let row = |r: usize| &m[r * cols..(r + 1) * cols];
+        if use_f32 {
+            // SAFETY: the item owns rows r0..r1 of y, and xf's values are complete
+            let (x, y) = unsafe { (std::slice::from_raw_parts(xf_p.at(0) as *const f32, cols), y.slice(r0, r1 - r0)) };
+            let mut off = 0usize;
+            while r0 + off + 4 <= r1 {
+                let v = dot_bf16_f32_rt::<4, 1>([row(r0 + off), row(r0 + off + 1), row(r0 + off + 2), row(r0 + off + 3)], [x]);
+                for k in 0..4 {
+                    y[off + k] = v[k][0];
+                }
+                off += 4;
+            }
+            while r0 + off < r1 {
+                y[off] = dot_bf16_f32_rt::<1, 1>([row(r0 + off)], [x])[0][0];
+                off += 1;
+            }
+            return;
+        }
+        // SAFETY: the item owns rows r0..r1 of y, and x's values are complete
+        let (x, y) = unsafe { (std::slice::from_raw_parts(xd_p.at(0) as *const f64, cols), y.slice(r0, r1 - r0)) };
         for (r, y) in (r0..r1).step_by(2).zip(y.chunks_mut(2)) {
             match y {
                 [a, b] => [*a, *b] = dot_bf16_f64_rows([row(r), row(r + 1)], x),
@@ -1866,12 +2107,20 @@ pub fn mix_token(
                 (Some(m), _) => quant_rows(m, &xbp, d / 32, 0, hc, &ip),
                 // beside quantised products an F32 or BF16 inject takes the normed streams as they are (hc_mix)
                 (_, Some(m)) if qpath => {
-                    for r in 0..hc {
-                        // SAFETY: this item alone writes the inject's outputs
-                        unsafe { *ip.at(r) = dot_bf16_dbl(&m[r * d..(r + 1) * d], all(&xp, d)) };
+                    if use_f32 && hc == 4 {
+                        let v = dot_bf16_f32_rt::<4, 1>([&m[0..d], &m[d..2 * d], &m[2 * d..3 * d], &m[3 * d..4 * d]], [all(&xp, d)]);
+                        for r in 0..4 {
+                            // SAFETY: this item alone writes the inject's outputs
+                            unsafe { *ip.at(r) = v[r][0] };
+                        }
+                    } else {
+                        for r in 0..hc {
+                            // SAFETY: this item alone writes the inject's outputs
+                            unsafe { *ip.at(r) = dot_bf16_dbl(&m[r * d..(r + 1) * d], all(&xp, d)) };
+                        }
                     }
                 }
-                (_, Some(m)) => bf_rows(m, &xdp, d, 0, hc, &ip),
+                (_, Some(m)) => bf_rows(m, &xfp, &xdp, d, 0, hc, &ip),
                 _ => {}
             }
             return;
@@ -1880,7 +2129,7 @@ pub fn mix_token(
         let r1 = (r0 + dc).min(rank);
         match dq {
             Some(m) => quant_rows(m, &xbp, d / 32, r0, r1, &lp),
-            None => bf_rows(db, &xdp, d, r0, r1, &lp),
+            None => bf_rows(db, &xfp, &xdp, d, r0, r1, &lp),
         }
     };
     // 4. lo (one item: a few hundred values, not worth sharing out): the SiLU, and quantised or rounded for up
@@ -1893,6 +2142,11 @@ pub fn mix_token(
         if qpath {
             // SAFETY: as above
             quantize(v, unsafe { lbp.slice(0, rank / 32) });
+        } else if use_f32 {
+            // SAFETY: as above
+            for (o, &v) in unsafe { lfp.slice(0, rank) }.iter_mut().zip(v.iter()) {
+                *o = to_bf16(v);
+            }
         } else {
             // SAFETY: as above
             for (o, &v) in unsafe { ldp.slice(0, rank) }.iter_mut().zip(v.iter()) {
@@ -1905,7 +2159,7 @@ pub fn mix_token(
         let (r0, r1) = (i * uc, ((i + 1) * uc).min(d));
         match uq {
             Some(m) => quant_rows(m, &lbp, rank / 32, r0, r1, &gp),
-            None => bf_rows(ub, &ldp, rank, r0, r1, &gp),
+            None => bf_rows(ub, &lfp, &ldp, rank, r0, r1, &gp),
         }
     };
     // 6. QK positions: the gated streams' mean, then the block's input from it (prep)
@@ -1914,13 +2168,28 @@ pub fn mix_token(
         // SAFETY: item i owns positions c0..c1 of the mix, and Q8 block i
         let (o, q) = unsafe { (mp.slice(c0, QK), qp.slice(i, 1)) };
         let (xj, gj) = (all(&xp, d), all(&gp, d));
-        for k in c0..c1 {
-            let mut acc = xj[k] * sigmoid(gj[k]);
-            for s in 1..hc {
-                let p = xj[s * dm + k] * sigmoid(gj[s * dm + k]);
-                acc += p;
+        if use_f32 {
+            // SAFETY: NEON is baseline on aarch64 and QK is a multiple of 4.
+            unsafe {
+                use std::arch::aarch64::*;
+                for k in (c0..c1).step_by(4) {
+                    let mut acc = vmulq_f32(vld1q_f32(xj[k..].as_ptr()), sigmoid4(vld1q_f32(gj[k..].as_ptr())));
+                    for s in 1..hc {
+                        let (xs, gs) = (&xj[s * dm + k..s * dm + k + 4], &gj[s * dm + k..s * dm + k + 4]);
+                        acc = vfmaq_f32(acc, vld1q_f32(xs.as_ptr()), sigmoid4(vld1q_f32(gs.as_ptr())));
+                    }
+                    vst1q_f32(o[k - c0..k - c0 + 4].as_mut_ptr(), vmulq_n_f32(acc, inv));
+                }
             }
-            o[k - c0] = acc * inv;
+        } else {
+            for k in c0..c1 {
+                let mut acc = xj[k] * sigmoid(gj[k]);
+                for s in 1..hc {
+                    let p = xj[s * dm + k] * sigmoid(gj[s * dm + k]);
+                    acc += p;
+                }
+                o[k - c0] = acc * inv;
+            }
         }
         kops::q8k_quantize_gg(o, q);
         for v in o.iter_mut() {
@@ -2414,6 +2683,33 @@ mod tests {
             x += 0.0537;
         }
         assert!(worst < 3e-7, "worst {worst}");
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn bf16_mm_f32_is_close() {
+        let _one = crate::pool::one_caller();
+        let mut s = 0x4242_2026_1227u64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        for &(rows, cols, n) in &[(260, 8192, 17), (8192, 320, 5), (7, 1030, 1)] {
+            let m: Vec<u16> = (0..rows * cols).map(|_| (to_bf16(rnd() * 0.05).to_bits() >> 16) as u16).collect();
+            let x: Vec<f32> = (0..n * cols).map(|_| to_bf16(rnd() * 2.0)).collect();
+            let mut y = vec![0.0f32; n * rows];
+            bf16_mm_f32(&m, rows, cols, &x, &mut y, n);
+            let mut worst = 0.0f32;
+            for j in 0..n {
+                for r in 0..rows {
+                    let want = dot_bf16_dbl(&m[r * cols..(r + 1) * cols], &x[j * cols..(j + 1) * cols]);
+                    worst = worst.max((y[j * rows + r] - want).abs());
+                }
+            }
+            assert!(worst < 2e-3, "rows {rows} cols {cols} n {n}: worst {worst}");
+        }
     }
 
     /// ARM: a block through bf16_mm (tiled long rows, two-by-three tiles, short rows by pairs) gives every (row, token)
