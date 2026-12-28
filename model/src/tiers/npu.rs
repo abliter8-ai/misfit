@@ -774,7 +774,11 @@ mod imp {
                 let copy_ok = !native
                     && m.cols.is_multiple_of(32)
                     && (m.ty == kernels::TY_FITQ2 || kernels::dequant::block_geometry(m.ty).is_some());
-                let target_ty = if m.ty == kernels::TY_FITQ2 { fitq2_dense_ty() } else { 8 };
+                let target_ty = if m.ty == kernels::TY_FITQ2 || matches!(m.ty, 16..=18 | 21..=23 | 29) {
+                    fitq2_dense_ty()
+                } else {
+                    8
+                };
                 let add_bytes = if copy_ok {
                     let bs = if target_ty == 2 { 18 } else { 34 };
                     m.rows * (m.cols / 32) * bs

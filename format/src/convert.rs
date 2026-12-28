@@ -486,13 +486,17 @@ struct Prepared {
 /// read::Model::open would find them in the converted file (CRCs and hashes zero). For checking a model before
 /// spending the time and the disk on converting it.
 pub fn plan_gguf(src: &str) -> Result<crate::read::Model> {
-    let p = prepare(src, false)?;
+    let p = prepare(src, None, false)?;
     Ok(crate::read::Model::from_plan(src, p.plan))
 }
 
 pub fn convert_gguf(src: &str, dst: &str, hash_source: bool) -> Result<Report> {
+    convert_gguf_with_extra(src, None, dst, hash_source)
+}
+
+pub fn convert_gguf_with_extra(src: &str, extra: Option<&str>, dst: &str, hash_source: bool) -> Result<Report> {
     let t0 = Instant::now();
-    let Prepared { g, plan, sources, piece_src, ftqg_offs, n_tensors, n_layers } = prepare(src, hash_source)?;
+    let Prepared { g, plan, sources, piece_src, ftqg_offs, n_tensors, n_layers } = prepare(src, extra, hash_source)?;
 
     let mut srcs = g.files.iter().map(File::open).collect::<std::io::Result<Vec<_>>>()?;
     let tens: Vec<Tensor> = plan.dir.tensors.clone();
@@ -541,9 +545,13 @@ pub fn convert_gguf(src: &str, dst: &str, hash_source: bool) -> Result<Report> {
     })
 }
 
-/// Reads a GGUF and lays it out: everything convert_gguf does before it writes a byte.
-fn prepare(src: &str, hash_source: bool) -> Result<Prepared> {
-    let g = Gguf::open(src)?;
+/// Reads a GGUF (plus an optional auxiliary GGUF such as a standalone MTP layer) and lays it out: everything
+/// convert_gguf does before it writes a byte.
+fn prepare(src: &str, extra: Option<&str>, hash_source: bool) -> Result<Prepared> {
+    let g = match extra {
+        Some(ep) => Gguf::open_with_extra(src, ep)?,
+        None => Gguf::open(src)?,
+    };
     let mut srcs = g.files.iter().map(File::open).collect::<std::io::Result<Vec<_>>>()?;
     let meta = meta::Meta::parse(&g.metadata)?;
     let n_used = meta.arch_u32("expert_used_count").unwrap_or(0);

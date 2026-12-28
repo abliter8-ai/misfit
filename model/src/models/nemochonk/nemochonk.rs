@@ -3681,6 +3681,100 @@ fn advise_hugepage(buf: &[u8]) {
 #[cfg(not(target_os = "linux"))]
 fn advise_hugepage(_buf: &[u8]) {}
 
+fn slice_ggml_rows(ty: u32, data: &[u8], cols: usize, r0: usize, r1: usize) -> Option<Vec<u8>> {
+    let (bs, qk) = kernels::dequant::block_geometry(ty)?;
+    if !cols.is_multiple_of(qk) || r0 > r1 {
+        return None;
+    }
+    let rb = (cols / qk) * bs;
+    if r1 * rb > data.len() {
+        return None;
+    }
+    Some(data[r0 * rb..r1 * rb].to_vec())
+}
+
+fn slice_ggml_cols(ty: u32, data: &[u8], rows: usize, cols_full: usize, c0: usize, c1: usize) -> Option<Vec<u8>> {
+    let (bs, qk) = kernels::dequant::block_geometry(ty)?;
+    if !cols_full.is_multiple_of(qk) || !c0.is_multiple_of(qk) || !c1.is_multiple_of(qk) || c0 > c1 || c1 > cols_full {
+        return None;
+    }
+    let rb_full = (cols_full / qk) * bs;
+    if rows * rb_full > data.len() {
+        return None;
+    }
+    let b0 = (c0 / qk) * bs;
+    let b1 = (c1 / qk) * bs;
+    let rb_out = b1 - b0;
+    let mut out = vec![0u8; rows * rb_out];
+    for r in 0..rows {
+        out[r * rb_out..(r + 1) * rb_out].copy_from_slice(&data[r * rb_full + b0..r * rb_full + b1]);
+    }
+    Some(out)
+}
+
+fn build_ggml_draft_q4_ids(ty: u32, data: &[u8], rb: usize, ids: &[u32], cols: usize) -> Option<Vec<u8>> {
+    if ty == kernels::TY_FITQ2 || ids.is_empty() || !cols.is_multiple_of(256) || rb == 0 {
+        return None;
+    }
+    kernels::dequant::block_geometry(ty)?;
+    let ob = (cols / 256) * 144;
+    let mut out = vec![0u8; ids.len() * ob];
+    let op = SyncPtr::new(&mut out);
+    crate::pool::par_for(ids.len(), &|i| {
+        let id = ids[i] as usize;
+        let mut row_f = vec![0.0f32; cols];
+        kernels::ops::dequantize(ty, &data[id * rb..(id + 1) * rb], &mut row_f);
+        // SAFETY: each `i` owns disjoint `[i*ob..(i+1)*ob]`.
+        let dst = unsafe { op.slice(i * ob, ob) };
+        quantize_row_q4_k(&row_f, dst);
+    });
+    Some(out)
+}
+
+fn repack_mat_to_q4_0(m: &Mat<'_>) -> Option<OwnedMat> {
+    if m.ty == kernels::TY_FITQ2 {
+        return unpack_fitq2_to_ggml(m, 2);
+    }
+    if m.rows == 0 || m.cols == 0 || !m.cols.is_multiple_of(32) {
+        return None;
+    }
+    if m.ty == 2 {
+        return Some(OwnedMat { ty: 2, rows: m.rows, cols: m.cols, data: m.data.to_vec() });
+    }
+    kernels::dequant::block_geometry(m.ty)?;
+    let rb = m.data.len() / m.rows;
+    let ob = (m.cols / 32) * 18;
+    let mut out = vec![0u8; m.rows * ob];
+    let mut row_f = vec![0.0f32; m.cols];
+    for r in 0..m.rows {
+        kernels::ops::dequantize(m.ty, &m.data[r * rb..(r + 1) * rb], &mut row_f);
+        let o_row = &mut out[r * ob..(r + 1) * ob];
+        for (b, o) in o_row.chunks_exact_mut(18).enumerate() {
+            let v = &row_f[b * 32..b * 32 + 32];
+            let mut amax = 0.0f32;
+            let mut max_s = 0.0f32;
+            for &x in v {
+                let ax = x.abs();
+                if ax > amax {
+                    amax = ax;
+                    max_s = x;
+                }
+            }
+            let d = max_s / -8.0;
+            let dh = kernels::ops::fp32_to_fp16(d);
+            let dq = kernels::f16_to_f32(dh);
+            let id = if dq != 0.0 { 1.0 / dq } else { 0.0 };
+            o[..2].copy_from_slice(&dh.to_le_bytes());
+            for j in 0..16 {
+                let xi0 = (v[j] * id + 8.5).clamp(0.0, 15.0) as u8;
+                let xi1 = (v[j + 16] * id + 8.5).clamp(0.0, 15.0) as u8;
+                o[2 + j] = xi0 | (xi1 << 4);
+            }
+        }
+    }
+    Some(OwnedMat { ty: 2, rows: m.rows, cols: m.cols, data: out })
+}
+
 fn slice_fitq2_owned(t: &crate::weights::TensorRef<'_>, r0: usize, r1: usize, new_flags: Option<u32>) -> Result<OwnedMat> {
     if t.t.ty == kernels::TY_FITQ2 {
         let data = kernels::fitq2::slice_fitq2_rows(t.data, r0, r1, new_flags)
@@ -3699,7 +3793,9 @@ fn slice_fitq2_cols_owned(t: &crate::weights::TensorRef<'_>, c0: usize, c1: usiz
             .ok_or_else(|| format::Error(format!("nemochonk tp: failed col slice {} [{c0}..{c1}]", t.t.name)))?;
         Ok(OwnedMat { ty: kernels::TY_FITQ2, rows: t.shape().1, cols: c1 - c0, data })
     } else {
-        err(format!("nemochonk tp: col slice requires TY_FITQ2 for {} (ty={})", t.t.name, t.t.ty))
+        let data = slice_ggml_cols(t.t.ty, t.data, t.shape().1, t.shape().0, c0, c1)
+            .ok_or_else(|| format::Error(format!("nemochonk tp: failed ggml col slice {} [{c0}..{c1}] (ty={})", t.t.name, t.t.ty)))?;
+        Ok(OwnedMat { ty: t.t.ty, rows: t.shape().1, cols: c1 - c0, data })
     }
 }
 
@@ -3951,8 +4047,16 @@ impl Nemo {
             let smart_vocab = !crate::switches::is("TORC_MTP_SMART_VOCAB", "0");
             let head_t = w.head()?;
             let mut is_noted = vec![false; h.n_vocab];
+            let head_can_draft = head_t.t.ty == kernels::TY_FITQ2 || kernels::dequant::block_geometry(head_t.t.ty).is_some();
+            let build_draft_ids = |ids: &[u32]| -> Option<Vec<u8>> {
+                if head_t.t.ty == kernels::TY_FITQ2 {
+                    build_fitq2_draft_q4_ids(head_t.data, ids, h.d_model)
+                } else {
+                    build_ggml_draft_q4_ids(head_t.t.ty, head_t.data, head_t.row_bytes(), ids, h.d_model)
+                }
+            };
             let (fitq2_draft_q4, fitq2_draft_v, fitq2_draft_ids) =
-                if mtp_enabled && is_mtp_owner && head_t.t.ty == kernels::TY_FITQ2 && (!draft_vocab.is_empty() || want_dv > 0) {
+                if mtp_enabled && is_mtp_owner && head_can_draft && (!draft_vocab.is_empty() || want_dv > 0) {
                     let t0 = std::time::Instant::now();
                     if !draft_vocab.is_empty() {
                         let mut ids = draft_vocab.clone();
@@ -3967,14 +4071,15 @@ impl Nemo {
                         }
                         ids.sort_unstable();
                         ids.truncate((ids.len() / 64) * 64);
-                        if let Some(q4) = build_fitq2_draft_q4_ids(head_t.data, &ids, h.d_model) {
+                        if let Some(q4) = build_draft_ids(&ids) {
                             for &id in &ids {
                                 is_noted[id as usize] = true;
                             }
                             let dv = ids.len();
                             eprintln!(
-                                "nemochonk mtp: built custom FITQ2 Q4_K draft head ({dv}x{}, {:.1} MiB in {:.2} s)",
+                                "nemochonk mtp: built custom Q4_K draft head ({dv}x{}, ty={}, {:.1} MiB in {:.2} s)",
                                 h.d_model,
+                                head_t.t.ty,
                                 q4.len() as f64 / 1048576.0,
                                 t0.elapsed().as_secs_f64()
                             );
@@ -3990,13 +4095,14 @@ impl Nemo {
                             Vec::new()
                         };
                         if ids.len() == dv {
-                            if let Some(q4) = build_fitq2_draft_q4_ids(head_t.data, &ids, h.d_model) {
+                            if let Some(q4) = build_draft_ids(&ids) {
                                 for &id in &ids {
                                     is_noted[id as usize] = true;
                                 }
                                 eprintln!(
-                                    "nemochonk mtp: built Tekken-prioritized FITQ2 Q4_K draft head ({dv}x{}, {:.1} MiB in {:.2} s)",
+                                    "nemochonk mtp: built Tekken-prioritized Q4_K draft head ({dv}x{}, ty={}, {:.1} MiB in {:.2} s)",
                                     h.d_model,
+                                    head_t.t.ty,
                                     q4.len() as f64 / 1048576.0,
                                     t0.elapsed().as_secs_f64()
                                 );
@@ -4004,17 +4110,26 @@ impl Nemo {
                             } else {
                                 (None, 0, Vec::new())
                             }
-                        } else if let Some(q4) = build_fitq2_draft_q4(head_t.data, dv, h.d_model) {
-                            is_noted[..dv].fill(true);
-                            eprintln!(
-                                "nemochonk mtp: built FITQ2 Q4_K draft head ({dv}x{}, {:.1} MiB in {:.2} s)",
-                                h.d_model,
-                                q4.len() as f64 / 1048576.0,
-                                t0.elapsed().as_secs_f64()
-                            );
-                            (Some(q4), dv, Vec::new())
                         } else {
-                            (None, 0, Vec::new())
+                            let prefix_ids: Vec<u32> = (0..dv as u32).collect();
+                            let q4_opt = if head_t.t.ty == kernels::TY_FITQ2 {
+                                build_fitq2_draft_q4(head_t.data, dv, h.d_model)
+                            } else {
+                                build_ggml_draft_q4_ids(head_t.t.ty, head_t.data, head_t.row_bytes(), &prefix_ids, h.d_model)
+                            };
+                            if let Some(q4) = q4_opt {
+                                is_noted[..dv].fill(true);
+                                eprintln!(
+                                    "nemochonk mtp: built Q4_K draft head ({dv}x{}, ty={}, {:.1} MiB in {:.2} s)",
+                                    h.d_model,
+                                    head_t.t.ty,
+                                    q4.len() as f64 / 1048576.0,
+                                    t0.elapsed().as_secs_f64()
+                                );
+                                (Some(q4), dv, Vec::new())
+                            } else {
+                                (None, 0, Vec::new())
+                            }
                         }
                     }
                 } else {
@@ -4108,20 +4223,28 @@ impl Nemo {
                         }
                         let up_raw = shape.up.of(&pack);
                         let dn_raw = shape.down.of(&pack);
+                        let up_ty = shape.up.ty;
+                        let dn_ty = shape.down.ty;
                         let (up_data, dn_data) = if pipe_tp {
                             (up_raw.to_vec(), dn_raw.to_vec())
-                        } else {
+                        } else if up_ty == kernels::TY_FITQ2 && dn_ty == kernels::TY_FITQ2 {
                             let u = kernels::fitq2::slice_fitq2_rows(up_raw, r0, r1, None)
                                 .ok_or_else(|| format::Error(format!("tp slice up l={l} e={e}")))?;
                             let d = kernels::fitq2::slice_fitq2_cols(dn_raw, r0, r1)
                                 .ok_or_else(|| format::Error(format!("tp slice dn l={l} e={e}")))?;
                             (u, d)
+                        } else {
+                            let u = slice_ggml_rows(up_ty, up_raw, lat, r0, r1)
+                                .ok_or_else(|| format::Error(format!("tp ggml slice up l={l} e={e} ty={up_ty}")))?;
+                            let d = slice_ggml_cols(dn_ty, dn_raw, lat, ff_full, r0, r1)
+                                .ok_or_else(|| format::Error(format!("tp ggml slice dn l={l} e={e} ty={dn_ty}")))?;
+                            (u, d)
                         };
                         advise_hugepage(&up_data);
                         advise_hugepage(&dn_data);
                         Ok(ExpSlot::from_fitq2(
-                            OwnedMat { ty: kernels::TY_FITQ2, rows: ff_local, cols: lat, data: up_data },
-                            OwnedMat { ty: kernels::TY_FITQ2, rows: lat, cols: ff_local, data: dn_data },
+                            OwnedMat { ty: up_ty, rows: ff_local, cols: lat, data: up_data },
+                            OwnedMat { ty: dn_ty, rows: lat, cols: ff_local, data: dn_data },
                         ))
                     })();
                     // SAFETY: each expert index `e` owns disjoint slot `e`.
@@ -4672,8 +4795,8 @@ impl Nemo {
                         let (_, l, ei) = picks_ro[pi];
                         if let ExpWeights::Fitq2(ref up_o, ref dn_o) = exps_ro[l][ei].w
                             && let (Some(qu), Some(qd)) = (
-                                unpack_fitq2_to_ggml(&up_o.as_mat(), 2),
-                                unpack_fitq2_to_ggml(&dn_o.as_mat(), 2),
+                                repack_mat_to_q4_0(&up_o.as_mat()),
+                                repack_mat_to_q4_0(&dn_o.as_mat()),
                             )
                         {
                             let ku = crate::npu::nemo_hot_key(l, ei, false);
@@ -4690,6 +4813,79 @@ impl Nemo {
                     }
                 }
                 crate::npu::load_mats_with_hot(&npu_mats, &hot_q4, Some(h.relu_clamp));
+            }
+            // Register native GGML dense, draft-head, and IQ3_S/IQ3_XXS/K-quant routed expert matrices in KLAY after NPU upload!
+            #[cfg(target_arch = "aarch64")]
+            if crate::repack::klay_on() {
+                let mut ggml_klay: Vec<(&[u8], usize, usize, u32)> = Vec::new();
+                let mut drop_exps: Vec<&[u8]> = Vec::new();
+                let want_iq3s = crate::repack::iq3_nibbles() || crate::switches::is("TORC_KLAY_IQ3", "1");
+                let want_iq3xxs = crate::repack::iq3xxs_nibbles();
+                let is_klay_ty = |ty: u32| -> bool {
+                    matches!(ty, 11 | 12 | 13 | 14) || (ty == 21 && want_iq3s) || (ty == 18 && want_iq3xxs)
+                };
+                if let Some(ref mtp_l) = mtp
+                    && let Some(ref dq4) = mtp_l.fitq2_draft_q4
+                    && mtp_l.fitq2_draft_v.is_multiple_of(4)
+                    && crate::repack::find(dq4.as_slice(), mtp_l.fitq2_draft_v).is_none()
+                {
+                    ggml_klay.push((dq4.as_slice(), mtp_l.fitq2_draft_v, h.d_model, 12));
+                }
+                for l in stage_l0..stage_l1 {
+                    let lu = l as u32;
+                    for name in [
+                        "attn_q.weight",
+                        "attn_k.weight",
+                        "attn_v.weight",
+                        "attn_gate.weight",
+                        "attn_output.weight",
+                        "ffn_up.weight",
+                        "ffn_down.weight",
+                        "ffn_latent_down.weight",
+                        "ffn_latent_up.weight",
+                        "ffn_up_shexp.weight",
+                        "ffn_down_shexp.weight",
+                    ] {
+                        if let Some(t) = w.tensor(&format!("blk.{lu}.{name}"))
+                            && is_klay_ty(t.t.ty)
+                            && t.shape().1.is_multiple_of(4)
+                            && crate::repack::find(t.data, t.shape().1).is_none()
+                        {
+                            ggml_klay.push((t.data, t.shape().1, t.shape().0, t.t.ty));
+                        }
+                    }
+                    for slot in &tp_state.experts[l] {
+                        if let ExpWeights::Fitq2(ref u, ref d) = slot.w {
+                            if is_klay_ty(u.ty) && u.rows.is_multiple_of(4) && crate::repack::find(&u.data, u.rows).is_none() {
+                                ggml_klay.push((&u.data, u.rows, u.cols, u.ty));
+                                drop_exps.push(&u.data);
+                            }
+                            if is_klay_ty(d.ty) && d.rows.is_multiple_of(4) && crate::repack::find(&d.data, d.rows).is_none() {
+                                ggml_klay.push((&d.data, d.rows, d.cols, d.ty));
+                                drop_exps.push(&d.data);
+                            }
+                        }
+                    }
+                }
+                if !ggml_klay.is_empty() {
+                    let t_gk = std::time::Instant::now();
+                    let kb = crate::repack::register_many_klay(&ggml_klay);
+                    #[cfg(target_os = "linux")]
+                    let mut dropped = 0usize;
+                    #[cfg(target_os = "linux")]
+                    for buf in drop_exps {
+                        dropped += release_shadow_pages(buf);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let dropped = 0usize;
+                    eprintln!(
+                        "nemochonk ggml-klay: repacked {} matrices ({:.1} MiB, reclaimed {:.1} MiB shadow) in {:.2} s",
+                        ggml_klay.len(),
+                        kb as f64 / 1048576.0,
+                        dropped as f64 / 1048576.0,
+                        t_gk.elapsed().as_secs_f64()
+                    );
+                }
             }
             // Reclaim dead duplicate `Q4_K`/`Q5_K`/`Q6_K` dense source pages on Linux once NPU upload + KLAY repack finished!
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -9212,6 +9408,8 @@ impl Nemo {
         let mut has_q4k = false;
         let mut has_q3k = false;
         let mut has_q4x4 = false;
+        let mut has_ggml_k = false;
+        let mut has_ggml_g = false;
         let mut has_fitq2 = false;
         let mut first_fitq2: Option<usize> = None;
         if let Some(exps) = tp_exps {
@@ -9219,10 +9417,18 @@ impl Nemo {
                 let slot = &exps[e as usize];
                 slot.hits.fetch_add(items.len() as u32, Ordering::Relaxed);
                 match &slot.w {
-                    ExpWeights::Fitq2(..) => {
+                    ExpWeights::Fitq2(u, d) if u.ty == kernels::TY_FITQ2 && d.ty == kernels::TY_FITQ2 => {
                         has_fitq2 = true;
                         if first_fitq2.is_none() {
                             first_fitq2 = Some(e as usize);
+                        }
+                    }
+                    ExpWeights::Fitq2(u, d) => {
+                        if matches!(u.ty, 2 | 3 | 6 | 7 | 8 | 20 | 39) || matches!(d.ty, 2 | 3 | 6 | 7 | 8 | 20 | 39) {
+                            has_ggml_g = true;
+                        }
+                        if !matches!(u.ty, 2 | 3 | 6 | 7 | 8 | 20 | 39) || !matches!(d.ty, 2 | 3 | 6 | 7 | 8 | 20 | 39) {
+                            has_ggml_k = true;
                         }
                     }
                     #[cfg(target_arch = "aarch64")]
@@ -9235,11 +9441,12 @@ impl Nemo {
             }
         }
         let nb_in = lat / QK;
-        let want_q8k = has_q4k || has_q3k;
-        let x_q8_all: Option<Q8> = if want_q8k || has_q4x4 {
+        let want_q8k = has_q4k || has_q3k || has_ggml_k;
+        let want_q8g = has_q4x4 || has_ggml_g;
+        let x_q8_all: Option<Q8> = if want_q8k || want_q8g {
             let mut xq = Q8::new(n * nb_in);
-            let fill_both = want_q8k && has_q4x4;
-            let want_groups = has_q4x4 && !want_q8k;
+            let fill_both = want_q8k && want_q8g;
+            let want_groups = want_q8g && !want_q8k;
             if n < 8 || crate::pool::in_job() {
                 for t in 0..n {
                     let sub = xq.sub_mut(t * nb_in..(t + 1) * nb_in);
@@ -9709,6 +9916,60 @@ impl Nemo {
                             return;
                         }
                         ExpWeights::Fitq2(up_o, dn_o) => {
+                            if up_o.ty != kernels::TY_FITQ2 && dn_o.ty != kernels::TY_FITQ2 && let Some(xq_all) = xq_all_ref {
+                                let nb_h = d_ff_exp / QK;
+                                let need_in_g = matches!(up_o.ty, 2 | 3 | 6 | 7 | 8 | 20 | 39);
+                                let need_dn_g = matches!(dn_o.ty, 2 | 3 | 6 | 7 | 8 | 20 | 39);
+                                thread_local! {
+                                    static TL_GG_IN: core::cell::RefCell<Q8> = core::cell::RefCell::new(Q8::default());
+                                    static TL_GG_H: core::cell::RefCell<Vec<f32>> = const { core::cell::RefCell::new(Vec::new()) };
+                                    static TL_GG_HQ: core::cell::RefCell<Q8> = core::cell::RefCell::new(Q8::default());
+                                }
+                                TL_GG_IN.with(|c_in| {
+                                    TL_GG_H.with(|c_hb| {
+                                        TL_GG_HQ.with(|c_hq| {
+                                            let mut qin = c_in.borrow_mut();
+                                            let mut hb = c_hb.borrow_mut();
+                                            let mut hq = c_hq.borrow_mut();
+                                            if qin.k.len() < m * nb_in {
+                                                qin.k.resize(m * nb_in, kernels::BlockQ8K::default());
+                                                qin.g.resize(m * nb_in, kernels::Groups32::default());
+                                            }
+                                            for (j, &(tok, _)) in items.iter().enumerate() {
+                                                if need_in_g {
+                                                    qin.g[j * nb_in..(j + 1) * nb_in]
+                                                        .copy_from_slice(&xq_all.g[tok * nb_in..(tok + 1) * nb_in]);
+                                                } else {
+                                                    qin.k[j * nb_in..(j + 1) * nb_in]
+                                                        .copy_from_slice(&xq_all.k[tok * nb_in..(tok + 1) * nb_in]);
+                                                }
+                                            }
+                                            if hb.len() < m * d_ff_exp {
+                                                hb.resize(m * d_ff_exp, 0.0);
+                                            }
+                                            let qin_v = kernels::Q8s { k: &qin.k[..m * nb_in], g: &qin.g[..m * nb_in] };
+                                            apply_group_multi(&mut [(up_o.as_mat(), &mut hb[..m * d_ff_exp])], qin_v, m);
+                                            if hq.k.len() < m * nb_h {
+                                                hq.k.resize(m * nb_h, kernels::BlockQ8K::default());
+                                                hq.g.resize(m * nb_h, kernels::Groups32::default());
+                                            }
+                                            for j in 0..m {
+                                                let row_h = &mut hb[j * d_ff_exp..(j + 1) * d_ff_exp];
+                                                #[cfg(target_arch = "aarch64")]
+                                                unsafe {
+                                                    clamped_relu2_slice_neon(row_h, clamp);
+                                                }
+                                                #[cfg(not(target_arch = "aarch64"))]
+                                                clamped_relu2_inplace(row_h, clamp);
+                                                kops::q8k_quantize_one(false, need_dn_g, row_h, hq.sub_mut(j * nb_h..(j + 1) * nb_h));
+                                            }
+                                            let hq_v = kernels::Q8s { k: &hq.k[..m * nb_h], g: &hq.g[..m * nb_h] };
+                                            apply_group_multi(&mut [(dn_o.as_mat(), dst)], hq_v, m);
+                                        });
+                                    });
+                                });
+                                return;
+                            }
                             let mut gx = vec![0.0f32; m * lat];
                             for (j, &(tok, _)) in items.iter().enumerate() {
                                 gx[j * lat..(j + 1) * lat].copy_from_slice(&latent_in[tok * lat..(tok + 1) * lat]);
@@ -10405,8 +10666,16 @@ impl Nemo {
             {
                 let nb_in = lat / QK;
                 let nb_h = d_ff_exp / QK;
-                let has_q4k_mix = active.iter().any(|&(e, _)| matches!(exps[e as usize].w, ExpWeights::Q4KLay { .. } | ExpWeights::Q3KLay { .. }));
-                let has_q4x4_mix = active.iter().any(|&(e, _)| matches!(exps[e as usize].w, ExpWeights::Q4X4 { .. }));
+                let has_ggml_k = active.iter().any(|&(e, _)| {
+                    matches!(&exps[e as usize].w, ExpWeights::Fitq2(u, d) if u.ty != kernels::TY_FITQ2 && (!matches!(u.ty, 2 | 3 | 6 | 7 | 8 | 20 | 39) || !matches!(d.ty, 2 | 3 | 6 | 7 | 8 | 20 | 39)))
+                });
+                let has_ggml_g = active.iter().any(|&(e, _)| {
+                    matches!(&exps[e as usize].w, ExpWeights::Fitq2(u, d) if u.ty != kernels::TY_FITQ2 && (matches!(u.ty, 2 | 3 | 6 | 7 | 8 | 20 | 39) || matches!(d.ty, 2 | 3 | 6 | 7 | 8 | 20 | 39)))
+                });
+                let has_q4k_mix = has_ggml_k
+                    || active.iter().any(|&(e, _)| matches!(exps[e as usize].w, ExpWeights::Q4KLay { .. } | ExpWeights::Q3KLay { .. }));
+                let has_q4x4_mix = has_ggml_g
+                    || active.iter().any(|&(e, _)| matches!(exps[e as usize].w, ExpWeights::Q4X4 { .. }));
                 let up_chunks = d_ff_exp / 512;
                 let dn_chunks = lat / 128;
                 let n_blk_h128 = d_ff_exp / 128;
@@ -10414,6 +10683,7 @@ impl Nemo {
                 let mut a8_in_list: Vec<Option<kernels::fitq2::Fitq2A8>> = (0..n_act).map(|_| None).collect();
                 for (ai, &(e, _)) in active.iter().enumerate() {
                     if let ExpWeights::Fitq2(ref u, _) = exps[e as usize].w
+                        && u.ty == kernels::TY_FITQ2
                         && let Some(uv) = kernels::fitq2::Fitq2View::parse(&u.data)
                     {
                         let mut a8 = kernels::fitq2::Fitq2A8::default();
@@ -10505,6 +10775,22 @@ impl Nemo {
                                 let gd = unsafe { hgp.slice(ai * nb_h + ci * 2, 2) };
                                 kops::q8k_quantize_one(false, true, &hb, kernels::Q8m { k: &mut dk, g: gd });
                             }
+                            ExpWeights::Fitq2(u, d) if u.ty != kernels::TY_FITQ2 => {
+                                let u_rb = u.data.len() / u.rows;
+                                let mut hb = [0.0f32; 512];
+                                let xv = kernels::Q8s { k: xk_ref, g: xg_ref };
+                                crate::moe::dot_rows(u.ty, &u.data[r0 * u_rb..(r0 + 512) * u_rb], u_rb, xv, &mut hb);
+                                clamped_relu2_inplace(&mut hb, clamp);
+                                if matches!(d.ty, 2 | 3 | 6 | 7 | 8 | 20 | 39) {
+                                    let mut dk = [kernels::BlockQ8K::default(); 2];
+                                    let gd = unsafe { hgp.slice(ai * nb_h + ci * 2, 2) };
+                                    kops::q8k_quantize_one(false, true, &hb, kernels::Q8m { k: &mut dk, g: gd });
+                                } else {
+                                    let mut dg = [kernels::Groups32::default(); 2];
+                                    let kd = unsafe { hkp.slice(ai * nb_h + ci * 2, 2) };
+                                    kops::q8k_quantize_one(false, false, &hb, kernels::Q8m { k: kd, g: &mut dg });
+                                }
+                            }
                             ExpWeights::Fitq2(u, d) => {
                                 let uv = kernels::fitq2::Fitq2View::parse(&u.data).expect("FTQ2 up");
                                 let dv = kernels::fitq2::Fitq2View::parse(&d.data).expect("FTQ2 dn");
@@ -10561,6 +10847,17 @@ impl Nemo {
                                 unsafe {
                                     kernels::neon::q4x4_matmul(&dn[q0 * dn_q4x_quad..q1 * dn_q4x_quad], 128, &hg_ref[ai * nb_h..(ai + 1) * nb_h], 1, dst.as_mut_ptr(), 128);
                                 }
+                                for v in dst.iter_mut() { *v *= wt; }
+                            }
+                            ExpWeights::Fitq2(_, d) if d.ty != kernels::TY_FITQ2 => {
+                                let d_rb = d.data.len() / d.rows;
+                                let dst = unsafe { pp.slice(ai * lat + r0, 128) };
+                                let hv = if matches!(d.ty, 2 | 3 | 6 | 7 | 8 | 20 | 39) {
+                                    kernels::Q8s { k: &[], g: &hg_ref[ai * nb_h..(ai + 1) * nb_h] }
+                                } else {
+                                    kernels::Q8s { k: &hk_ref[ai * nb_h..(ai + 1) * nb_h], g: &[] }
+                                };
+                                crate::moe::dot_rows(d.ty, &d.data[r0 * d_rb..(r0 + 128) * d_rb], d_rb, hv, dst);
                                 for v in dst.iter_mut() { *v *= wt; }
                             }
                             ExpWeights::Fitq2(_, d) => {
@@ -10924,6 +11221,23 @@ impl Nemo {
                         cached_g = g;
                     }
                     quantize_row_q4_k(&gbuf[(t % 128) * cols..(t % 128 + 1) * cols], &mut row_q4);
+                    mtp.noted_q4.extend_from_slice(&row_q4);
+                    mtp.noted.push(t as u32);
+                    mtp.is_noted[t] = true;
+                }
+            } else if head_t.t.ty != kernels::TY_FITQ2 && kernels::dequant::block_geometry(head_t.t.ty).is_some() {
+                let cols = head_t.shape().0;
+                let rb = head_t.row_bytes();
+                let ob = (cols / 256) * 144;
+                let mut row_f = vec![0.0f32; cols];
+                let mut row_q4 = vec![0u8; ob];
+                for &t in tokens {
+                    let t = t as usize;
+                    if t >= mtp.is_noted.len() || mtp.is_noted[t] || mtp.noted.len() >= 4096 {
+                        continue;
+                    }
+                    kernels::ops::dequantize(head_t.t.ty, &head_t.data[t * rb..(t + 1) * rb], &mut row_f);
+                    quantize_row_q4_k(&row_f, &mut row_q4);
                     mtp.noted_q4.extend_from_slice(&row_q4);
                     mtp.noted.push(t as u32);
                     mtp.is_noted[t] = true;

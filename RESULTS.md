@@ -162,6 +162,7 @@ Using `torc-run ... bench-batch=1,2,4,8:48` (and cross-checked on `EXP_CACHE=off
   - BreadChonk v4.0 (`Q5_K` 72-tensor BF16 override + `TORC_PP_LOGITS_TOPK=512`): **`23.6–37.7 tok/s`** core greedy (`math 32.5`, `json 37.7`, `code 27.2`, `prose 23.6`), **`23.4–26.1 tok/s`** sampled `temp=0.2` (`code 26.1`, `json 25.2`, `prose 23.4` — **+25–39%** vs full `f32` logit wire transfer), **`20.3 tok/s`** at 46K depth (`611.5 tok/s` cold prefill).
   - Multi-stream (`TORC_SLOTS=4`, `32K/slot`): **`23.25` (`c=1`) / `33.24` (`c=2`) / `41.14` (`c=4`) agg tok/s**.
 - **Quality & Reliability:**
-  - Frozen `16K` `4×10` quality (stock): **`38/40 (95.0%)`** (`LCB 8/10`, `MATH 10/10`, `MMLU 10/10`, `IFEval+Tools 10/10` with `4/4` strict tools).
+  - Frozen `16K` `4×10` quality (stock `1.90bpw`): **`38/40 (95.0%)`** (`LCB 8/10`, `MATH 10/10`, `MMLU 10/10`, `IFEval+Tools 10/10` with `4/4` strict tools).
+  - Frozen `16K` `4×10` quality (BreadChonk v4.0 `Q5_K` sidecar on `1.90bpw` + `TORC_PP_LOGITS_TOPK=512`): **`35/40 (87.5%)`** (`LCB 7/10`, `MATH 9/10`, `MMLU 10/10`, `IFEval+Tools 9/10` with `4/4` strict tools; faster greedy/sampled decode, `-3` pts vs stock due to grafting BF16 trunk overrides onto `1.90bpw` routed experts — keep stock `1.90bpw` + `TORC_PP_LOGITS_TOPK=512` for maximum quality on this pack).
   - **`10/10`** clean start/stop CDSP NPU soak PASS (`26.3–28.0 s` cycle, `0` NPU/fastrpc faults, `0` CMA drift).
   - Full prewarmed production boot **`72.9 s`**, coordinated rank-0-only restart auto-rejoin **`90.5 s`**, post-restart NVMe prefix restore **`12.0×`** (`5.64 s -> 0.47 s`), **`8.58 / 7.17 / 5.26 GiB`** free RAM per box (`VmSwap = 0`).

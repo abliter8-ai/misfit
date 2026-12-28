@@ -291,9 +291,90 @@ impl Gguf {
         Ok(Gguf { files, version, arch, metadata, tensors })
     }
 
+    /// Opens a primary GGUF and merges an auxiliary GGUF (for example a standalone MTP layer such as
+    /// `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`), appending its unique tensors and updating layer-count
+    /// metadata keys (`block_count`, `nextn_predict_layers`, and per-layer geometry arrays) when present.
+    pub fn open_with_extra(path: &str, extra_path: &str) -> Result<Gguf> {
+        let mut base = Self::open(path)?;
+        let extra = Self::open(extra_path)?;
+        if !extra.arch.is_empty() && extra.arch != base.arch {
+            return err(format!("extra GGUF arch {} does not match base arch {}", extra.arch, base.arch));
+        }
+        let file_shift = base.files.len() as u16;
+        base.files.extend(extra.files);
+        let mut seen: std::collections::HashSet<String> = base.tensors.iter().map(|t| t.name.clone()).collect();
+        for mut t in extra.tensors {
+            t.file += file_shift;
+            if seen.insert(t.name.clone()) {
+                base.tensors.push(t);
+            }
+        }
+        base.metadata = merge_layer_metadata(&base.metadata, &extra.metadata, &base.arch)?;
+        Ok(base)
+    }
+
     pub fn tensor(&self, name: &str) -> Option<&GgufTensor> {
         self.tensors.iter().find(|t| t.name == name)
     }
+}
+
+/// Extracts raw `(key, entry_bytes)` pairs from a ToRc-packed GGUF metadata buffer (`u64 count` + raw entries).
+fn split_meta_entries(buf: &[u8]) -> Result<Vec<(String, &[u8])>> {
+    let mut c = Reader { buf, pos: 0 };
+    let n_kv = c.le64()?;
+    let mut out = Vec::with_capacity(n_kv as usize);
+    for _ in 0..n_kv {
+        let start = c.pos;
+        let k = String::from_utf8_lossy(c.string()?).into_owned();
+        let t = c.le32()?;
+        c.pass_over(t)?;
+        out.push((k, &buf[start..c.pos]));
+    }
+    Ok(out)
+}
+
+fn merge_layer_metadata(base: &[u8], extra: &[u8], arch: &str) -> Result<Vec<u8>> {
+    let want: [String; 5] = [
+        format!("{arch}.block_count"),
+        format!("{arch}.nextn_predict_layers"),
+        format!("{arch}.feed_forward_length"),
+        format!("{arch}.attention.head_count_kv"),
+        format!("{arch}.expert_feed_forward_length"),
+    ];
+    let extra_entries = split_meta_entries(extra)?;
+    let mut overrides: std::collections::HashMap<String, (&[u8], bool)> = std::collections::HashMap::new();
+    for (k, raw) in extra_entries {
+        if want.iter().any(|w| w == &k) {
+            overrides.insert(k, (raw, false));
+        }
+    }
+    if overrides.is_empty() {
+        return Ok(base.to_vec());
+    }
+    let base_entries = split_meta_entries(base)?;
+    let mut body = Vec::with_capacity(base.len() + 512);
+    let mut count = 0u64;
+    for (k, raw) in base_entries {
+        if let Some((ov_raw, used)) = overrides.get_mut(&k) {
+            body.extend_from_slice(ov_raw);
+            *used = true;
+        } else {
+            body.extend_from_slice(raw);
+        }
+        count += 1;
+    }
+    for k in &want {
+        if let Some((ov_raw, used)) = overrides.get(k)
+            && !*used
+        {
+            body.extend_from_slice(ov_raw);
+            count += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
 }
 
 #[cfg(test)]

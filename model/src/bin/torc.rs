@@ -78,7 +78,23 @@ fn run(args: &[String]) -> format::Result<()> {
             println!("{path} will run: {}, {} layers, {}", p.arch, p.layers, p.memory_note());
             Ok(())
         }
-        ["convert-gguf", src, dst, rest @ ..] if rest.is_empty() || rest == ["--hash-source"] => {
+        ["convert-gguf", src, dst, rest @ ..] => {
+            let mut extra: Option<&str> = None;
+            let mut hash_source = false;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i] {
+                    "--hash-source" => {
+                        hash_source = true;
+                        i += 1;
+                    }
+                    "--extra" if i + 1 < rest.len() => {
+                        extra = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    other => return format::err(format!("convert-gguf: unexpected argument {other}")),
+                }
+            }
             // the checks the load would make, before the time and the disk go on a file that couldn't run
             // (dflash drafters are allowed through convert-gguf even though preflight refuses them as standalone models)
             let is_dflash = format::gguf::Gguf::open(src).is_ok_and(|g| g.arch == "dflash");
@@ -87,7 +103,7 @@ fn run(args: &[String]) -> format::Result<()> {
                     format::Error(format!("not converting {src}: it won't run in this build of ToRc: {}", e.0))
                 })?;
             }
-            let r = format::convert::convert_gguf(src, dst, !rest.is_empty())?;
+            let r = format::convert::convert_gguf_with_extra(src, extra, dst, hash_source)?;
             println!(
                 "wrote {dst}: {:.2} GiB, {} tensors, {} MoE layers, {:.1} s",
                 r.file_bytes as f64 / 1073741824.0,
