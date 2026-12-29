@@ -1224,6 +1224,116 @@ pub fn fitq2_matmul_range_scalar(
     apply_output_epilogue(view, a8.m, dst, y_stride, nt_begin, nt_end);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ExpandKey {
+    tiles_ptr: usize,
+    tiles_len: usize,
+    code_id: i32,
+    rows_n: usize,
+    cols_k: usize,
+}
+
+struct ExpandCache {
+    budget_bytes: usize,
+    used_bytes: usize,
+    expand_us: u64,
+    entries: std::collections::HashMap<ExpandKey, Option<&'static [u8]>>,
+}
+
+fn expand_budget_bytes() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let mb = crate::switches::num::<usize>("TORC_FITQ2_EXPAND_MB").unwrap_or(0);
+        mb.saturating_mul(1024 * 1024)
+    })
+}
+
+fn expand_cache() -> &'static std::sync::RwLock<ExpandCache> {
+    static CACHE: std::sync::OnceLock<std::sync::RwLock<ExpandCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        std::sync::RwLock::new(ExpandCache {
+            budget_bytes: expand_budget_bytes(),
+            used_bytes: 0,
+            expand_us: 0,
+            entries: std::collections::HashMap::new(),
+        })
+    })
+}
+
+/// Decodes every 16x16 FITQ 2.0 tile in `view` once into a `[N/16, K/16, 256]` `plain8` byte buffer.
+/// Preserving `view.centre_x2`, `view.unit`, `view.srow_f32`, and rotations makes execution 0-bit identical.
+pub fn expand_slab_to_plain8_tiles(view: &Fitq2View<'_>) -> Vec<u8> {
+    let n_tiles = (view.rows_n / 16) * (view.cols_k / 16);
+    let w_words = view.words_per_tile;
+    let tiles = view.tiles_u32();
+    let mut out = vec![0u8; n_tiles * 256];
+    for t in 0..n_tiles {
+        let tw = &tiles[t * w_words..(t + 1) * w_words];
+        let dst: &mut [u8; 256] = (&mut out[t * 256..(t + 1) * 256]).try_into().unwrap();
+        decode_tile_u8(view.code_idx, tw, dst);
+    }
+    out
+}
+
+fn maybe_get_expanded_plain8(view: &Fitq2View<'_>) -> Option<&'static [u8]> {
+    if view.code_id == CODE_PLAIN8 {
+        return None;
+    }
+    let budget = expand_budget_bytes();
+    if budget == 0 {
+        return None;
+    }
+    let ptr = view.tiles_bytes.as_ptr() as usize;
+    thread_local! {
+        static TL_CACHE: std::cell::RefCell<std::collections::HashMap<usize, Option<&'static [u8]>>> =
+            std::cell::RefCell::new(std::collections::HashMap::with_capacity(256));
+    }
+    if let Some(hit) = TL_CACHE.with(|c| c.borrow().get(&ptr).copied()) {
+        return hit;
+    }
+    let key = ExpandKey {
+        tiles_ptr: ptr,
+        tiles_len: view.tiles_bytes.len(),
+        code_id: view.code_id,
+        rows_n: view.rows_n,
+        cols_k: view.cols_k,
+    };
+    let res = {
+        let r = expand_cache().read().unwrap();
+        r.entries.get(&key).copied()
+    };
+    let val = if let Some(v) = res {
+        v
+    } else {
+        let need = view.rows_n.saturating_mul(view.cols_k);
+        let mut w = expand_cache().write().unwrap();
+        if let Some(&entry) = w.entries.get(&key) {
+            entry
+        } else if w.used_bytes.saturating_add(need) > w.budget_bytes {
+            w.entries.insert(key, None);
+            None
+        } else {
+            let t0 = std::time::Instant::now();
+            let leaked: &'static [u8] = Box::leak(expand_slab_to_plain8_tiles(view).into_boxed_slice());
+            w.used_bytes += need;
+            w.expand_us += t0.elapsed().as_micros() as u64;
+            w.entries.insert(key, Some(leaked));
+            Some(leaked)
+        }
+    };
+    TL_CACHE.with(|c| {
+        c.borrow_mut().insert(ptr, val);
+    });
+    val
+}
+
+/// Returns `(expanded_slab_count, expanded_bytes, total_expand_us)` for the CPU plain8 expansion cache.
+pub fn fitq2_expand_stats() -> (usize, usize, u64) {
+    let r = expand_cache().read().unwrap();
+    let slabs = r.entries.values().filter(|v| v.is_some()).count();
+    (slabs, r.used_bytes, r.expand_us)
+}
+
 /// Executes FITQ 2.0 matmul over tile range `nt_begin..nt_end` on the resolved backend, propagating errors.
 pub fn try_fitq2_matmul_range(
     view: &Fitq2View<'_>,
@@ -1239,6 +1349,25 @@ pub fn try_fitq2_matmul_range(
     let backend = match cached_backend() {
         Ok(info) => info.selected,
         Err(msg) => return Err(msg.clone()),
+    };
+    // Optional load-time / first-use lossless FITQ2 -> plain8 CPU expansion (budgeted by MISFIT_FITQ2_EXPAND_MB).
+    // Keeps FITQ2 compact on disk while executing the faster plain8 SIMD kernel with 0-bit identical output.
+    let expanded_view;
+    let view = if backend != Fitq2Backend::Metal && backend != Fitq2Backend::Hip {
+        if let Some(buf) = maybe_get_expanded_plain8(view) {
+            expanded_view = Fitq2View {
+                code_id: CODE_PLAIN8,
+                code_idx: 15,
+                words_per_tile: 64,
+                tiles_bytes: buf,
+                ..*view
+            };
+            &expanded_view
+        } else {
+            view
+        }
+    } else {
+        view
     };
     match backend {
         Fitq2Backend::Scalar => {
@@ -1288,7 +1417,33 @@ pub fn try_fitq2_matmul_range(
         #[cfg(fitq2_hip)]
         Fitq2Backend::Hip => crate::hip::fitq2_hip_matmul_range(view, a8, dst, y_stride, nt_begin, nt_end),
         #[cfg(fitq2_metal)]
-        Fitq2Backend::Metal => crate::metal::matmul_range(view, a8, dst, y_stride, nt_begin, nt_end),
+        Fitq2Backend::Metal => {
+            crate::metal::matmul_range(view, a8, dst, y_stride, nt_begin, nt_end)?;
+            if crate::switches::on("TORC_FITQ2_METAL_AUDIT") {
+                let mut ref_dst = vec![0.0f32; a8.m * y_stride];
+                fitq2_matmul_range_scalar(view, a8, &mut ref_dst, y_stride, nt_begin, nt_end);
+                let mut max_d = 0.0f32;
+                let mut max_at = (0usize, 0usize);
+                for mi in 0..a8.m {
+                    for r in nt_begin * 16..nt_end * 16 {
+                        let d = (dst[mi * y_stride + r] - ref_dst[mi * y_stride + r]).abs();
+                        if d > max_d {
+                            max_d = d;
+                            max_at = (mi, r);
+                        }
+                    }
+                }
+                if max_d > 1e-5 {
+                    eprintln!(
+                        "METAL_AUDIT range DIFF: code={} ({}x{}) m={} y_stride={} nt={}..{} rot=({},{}) flags={} max_diff={:.6} at={:?} got={:.6} ref={:.6}",
+                        view.code_id, view.rows_n, view.cols_k, a8.m, y_stride, nt_begin, nt_end,
+                        view.rot_in, view.rot_out, view.flags, max_d, max_at,
+                        dst[max_at.0 * y_stride + max_at.1], ref_dst[max_at.0 * y_stride + max_at.1]
+                    );
+                }
+            }
+            Ok(())
+        }
         #[allow(unreachable_patterns)]
         other => Err(format!("FITQ2 backend '{}' is not compiled for this target", other.name())),
     }
@@ -1303,6 +1458,31 @@ pub fn fitq2_matmul_batch(jobs: &mut [(&Fitq2View<'_>, &Fitq2A8, &mut [f32], usi
     if matches!(cached_backend(), Ok(info) if info.selected == Fitq2Backend::Metal) {
         if let Err(err) = crate::metal::matmul_batch(jobs) {
             panic!("FITQ2 Metal batch failed: {err}");
+        }
+        if crate::switches::on("TORC_FITQ2_METAL_AUDIT") {
+            for (ji, (view, a8, dst, y_stride)) in jobs.iter_mut().enumerate() {
+                let mut ref_dst = vec![0.0f32; a8.m * *y_stride];
+                fitq2_matmul_range_scalar(view, a8, &mut ref_dst, *y_stride, 0, view.rows_n / 16);
+                let mut max_d = 0.0f32;
+                let mut max_at = (0usize, 0usize);
+                for mi in 0..a8.m {
+                    for r in 0..view.rows_n {
+                        let d = (dst[mi * *y_stride + r] - ref_dst[mi * *y_stride + r]).abs();
+                        if d > max_d {
+                            max_d = d;
+                            max_at = (mi, r);
+                        }
+                    }
+                }
+                if max_d > 1e-5 {
+                    eprintln!(
+                        "METAL_AUDIT batch[{ji}] DIFF: code={} ({}x{}) m={} y_stride={} rot=({},{}) flags={} max_diff={:.6} at={:?} got={:.6} ref={:.6}",
+                        view.code_id, view.rows_n, view.cols_k, a8.m, *y_stride,
+                        view.rot_in, view.rot_out, view.flags, max_d, max_at,
+                        dst[max_at.0 * *y_stride + max_at.1], ref_dst[max_at.0 * *y_stride + max_at.1]
+                    );
+                }
+            }
         }
         return;
     }
@@ -2452,5 +2632,52 @@ mod tests {
         let after = crate::metal::stats();
         assert!(after.dispatches > before.dispatches);
         assert!(after.expand_dispatches >= 16);
+    }
+
+    #[test]
+    fn expand_to_plain8_all_15_codes_bit_exact() {
+        let (n, k) = (128usize, 256usize);
+        for (ci, meta) in CODE_TABLE.iter().enumerate() {
+            let slab = build_test_slab(meta.code_id, n, k, 128, 128, 0x7373 + ci as u64 * 41, true);
+            let view = Fitq2View::parse(&slab).expect("valid slab");
+            if meta.code_id == CODE_PLAIN8 {
+                continue;
+            }
+            let expanded = expand_slab_to_plain8_tiles(&view);
+            let exp_view = Fitq2View {
+                code_id: CODE_PLAIN8,
+                code_idx: 15,
+                words_per_tile: 64,
+                tiles_bytes: &expanded,
+                ..view
+            };
+
+            for &m in &[1usize, 4usize] {
+                let x: Vec<f32> = (0..m * k)
+                    .map(|i| (((i * 61 + ci * 17) % 1009) as f32 / 504.0) - 1.0)
+                    .collect();
+                let mut a8 = Fitq2A8::default();
+                a8.prepare_from_f32(&x, k, m, k, view.rot_in, view.suh_bits, false);
+                let mut y_orig = vec![0.0f32; m * n];
+                let mut y_exp = vec![0.0f32; m * n];
+                fitq2_matmul_range_scalar(&view, &a8, &mut y_orig, n, 0, n / 16);
+                fitq2_matmul_range_scalar(&exp_view, &a8, &mut y_exp, n, 0, n / 16);
+                assert_eq!(
+                    y_orig, y_exp,
+                    "{}: expanded plain8 scalar mismatch m={m}",
+                    meta.name
+                );
+
+                let mut y_cpu_orig = vec![0.0f32; m * n];
+                let mut y_cpu_exp = vec![0.0f32; m * n];
+                fitq2_matmul_range(&view, &a8, &mut y_cpu_orig, n, 0, n / 16);
+                fitq2_matmul_range(&exp_view, &a8, &mut y_cpu_exp, n, 0, n / 16);
+                assert_eq!(
+                    y_cpu_orig, y_cpu_exp,
+                    "{}: expanded plain8 dispatch mismatch m={m}",
+                    meta.name
+                );
+            }
+        }
     }
 }
