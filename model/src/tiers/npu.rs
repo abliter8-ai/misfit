@@ -1165,7 +1165,10 @@ mod imp {
         if CLOSED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        let mut t = t.lock().unwrap_or_else(|p| p.into_inner());
+        let mut t = t.lock().unwrap_or_else(|p| {
+            eprintln!("npu: cleanup warning: tier lock poisoned during close");
+            p.into_inner()
+        });
         // the prompt being read may have its streams in there
         t.npu.leave_arena();
         // SAFETY: dropped once (`CLOSED` atomic guard above): the lock is never given back, so nothing gets at it again.

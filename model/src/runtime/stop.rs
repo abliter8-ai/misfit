@@ -58,7 +58,7 @@ fn stop((reply, all): (Duration, Duration)) -> ! {
     };
     let started = std::thread::Builder::new().name("stop".into()).spawn(closing).is_ok();
     if started && rx.recv_timeout(all.saturating_sub(t0.elapsed())).is_ok() {
-        end(0);
+        clean_exit(0, Duration::from_secs(3));
     }
     let late = move || say("stopping: not everything could be closed in time; ending now\n");
     let _ = std::thread::Builder::new().spawn(late);
@@ -78,6 +78,26 @@ fn end(code: i32) -> ! {
     unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
     // not reached: a process may always end itself
     std::process::abort()
+}
+
+/// Ends the process cleanly so C atexit / ELF `.fini_array` destructors (e.g. `libcdsprpc`) run, bounded by a
+/// watchdog thread that calls `end(1)` if exit handlers stall.
+#[cfg(windows)]
+fn clean_exit(code: i32, _wait_max: Duration) -> ! {
+    end(code)
+}
+
+#[cfg(not(windows))]
+fn clean_exit(code: i32, wait_max: Duration) -> ! {
+    let _ = std::thread::Builder::new().name("exit-watch".into()).spawn(move || {
+        std::thread::sleep(wait_max);
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            b"stopping: exit handlers timed out; ending now\n",
+        );
+        end(1);
+    });
+    std::process::exit(code)
 }
 
 #[cfg(not(windows))]
