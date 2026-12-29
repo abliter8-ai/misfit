@@ -275,7 +275,7 @@ fn npu_room() -> u64 {
 }
 
 /// The physical memory free now, in bytes (None where it is not known).
-fn avail_phys() -> Option<u64> {
+pub(crate) fn avail_phys() -> Option<u64> {
     #[cfg(windows)]
     {
         #[repr(C)]

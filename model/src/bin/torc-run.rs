@@ -58,6 +58,31 @@ pub fn main() {
         std::process::exit(2);
     }
     eprintln!("misfit-run: switches {}", model::switches::listed());
+    match kernels::fitq2::backend_status() {
+        Ok(info) => {
+            if model::switches::given("TORC_HIP")
+                || model::switches::given("TORC_FITQ2_BACKEND")
+                || info.selected == kernels::fitq2::Fitq2Backend::Hip
+                || info.fallback_reason.is_some()
+            {
+                let mut line = format!("misfit-run: fitq2 backend={}", info.selected.name());
+                if let Some(arch) = info.hip_arch.as_deref() {
+                    line.push_str(&format!(" arch={arch}"));
+                }
+                if let Some(dev) = info.hip_device_name.as_deref() {
+                    line.push_str(&format!(" device=\"{dev}\""));
+                }
+                if let Some(why) = info.fallback_reason.as_deref() {
+                    line.push_str(&format!(" fallback=\"{why}\""));
+                }
+                eprintln!("{line}");
+            }
+        }
+        Err(msg) => {
+            eprintln!("misfit-run: fitq2 backend error: {msg}");
+            std::process::exit(2);
+        }
+    }
     let dump = args.iter().find_map(|a| a.strip_prefix("dump="));
     // block=N: read the tokens in blocks of N (Model::prefill, with every position's logits) rather than one by one.
     // Unset, a run that only needs the last row's logits reads the way the server does, with its block (TORC_BLOCK,
@@ -279,6 +304,65 @@ pub fn main() {
             eprintln!("misfit-run: {e}");
             std::process::exit(1);
         }
+        return;
+    }
+    if nemochonk {
+        let mut m = match model::models::nemochonk::nemochonk::Nemo::load(pos[0], n_ctx) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("misfit-run: {e}");
+                std::process::exit(1);
+            }
+        };
+        let nv = m.n_vocab();
+        let blk = if block == 0 { 1 } else { block.min(model::models::nemochonk::nemochonk::BLOCK_MAX) };
+        eprintln!("loaded {} (nemochonk, {} layers, vocab {nv}) in {:.1} s", pos[0], m.h.n_layer, t0.elapsed().as_secs_f64());
+        let mut out = dump.map(|p| {
+            std::io::BufWriter::new(std::fs::File::create(p).unwrap_or_else(|e| {
+                eprintln!("misfit-run: cannot create {p}: {e}");
+                std::process::exit(1);
+            }))
+        });
+        let mut lg = vec![0.0f32; blk * nv];
+        let mut last_row = vec![0.0f32; nv];
+        let tf = Instant::now();
+        let mut pos0 = 0usize;
+        for chunk in tokens.chunks(blk) {
+            let need = chunk.len() * nv;
+            if let Err(e) = m.forward(chunk, pos0 as u32, &mut lg[..need], true) {
+                eprintln!("misfit-run: forward failed at pos {pos0}: {e}");
+                std::process::exit(1);
+            }
+            if let Some(w) = out.as_mut() {
+                w.write_all(bytemuck_cast(&lg[..need])).unwrap_or_else(|e| {
+                    eprintln!("misfit-run: write dump failed: {e}");
+                    std::process::exit(1);
+                });
+            }
+            let off = (chunk.len() - 1) * nv;
+            last_row.copy_from_slice(&lg[off..off + nv]);
+            pos0 += chunk.len();
+        }
+        if let Some(mut w) = out {
+            w.flush().unwrap_or_else(|e| {
+                eprintln!("misfit-run: flush dump failed: {e}");
+                std::process::exit(1);
+            });
+        }
+        let s = tf.elapsed().as_secs_f64();
+        let top = last_row
+            .iter()
+            .enumerate()
+            .fold((0usize, f32::MIN), |b, (i, &v)| if v > b.1 { (i, v) } else { b });
+        eprintln!("last: top {} ({:.4})", top.0, top.1);
+        eprintln!("{} tokens in blocks of {blk}: {s:.2} s = {:.1} tok/s", tokens.len(), tokens.len() as f64 / s.max(1e-9));
+        #[cfg(feature = "hip")]
+        if model::switches::num::<u32>("TORC_HIP_PROF").unwrap_or(0) > 0
+            && let Some(line) = kernels::hip::prof_summary_and_reset()
+        {
+            eprintln!("{line}");
+        }
+        drop(m);
         return;
     }
     let mut m = match model::Model::load(pos[0], n_ctx) {

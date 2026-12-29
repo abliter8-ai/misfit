@@ -1933,6 +1933,8 @@ mod tests {
 
     #[test]
     fn wide_u8_no_maddubs_saturation_all_backends() {
+        #[cfg(fitq2_hip)]
+        let _tg = crate::hip::test_lock();
         let (n, k) = (128usize, 256usize);
         for &cid in &[CODE_FQ5, CODE_FQ5P5, CODE_FQ6, CODE_PLAIN8] {
             let mut slab = build_test_slab(cid, n, k, 128, 128, 0xFACE + cid as u64, false);
@@ -2025,6 +2027,7 @@ mod tests {
     #[cfg(fitq2_hip)]
     #[test]
     fn hip_all_16_codes_gemv_and_wmma_parity() {
+        let _tg = crate::hip::test_lock();
         crate::hip::clear_weight_cache();
         let (n, k) = (128usize, 256usize);
         for (ci, meta) in CODE_TABLE.iter().enumerate() {
@@ -2088,6 +2091,206 @@ mod tests {
         crate::hip::fitq2_hip_matmul_range(&vr, &a8, &mut y_hp, 144, 0, 144 / 16).unwrap();
         let diff = y_sc.iter().zip(&y_hp).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(diff < 1e-4, "hip deltanet reorder diff={diff}");
+        crate::hip::clear_weight_cache();
+    }
+
+    #[cfg(fitq2_hip)]
+    #[test]
+    fn hip_moe_layer_matches_scalar_cpu() {
+        let _tg = crate::hip::test_lock();
+        crate::hip::clear_weight_cache();
+        let (lat, d_ff, clamp) = (256usize, 512usize, 16.0f32);
+        let codes = [CODE_FQ1P5, CODE_FQ1P75, CODE_FQ2, CODE_FQ2P5];
+
+        let run_case = |n_tok: usize, n_act: usize, distinct_suh: bool, seed_base: u64| {
+            let mut up_slabs = Vec::with_capacity(n_act);
+            let mut dn_slabs = Vec::with_capacity(n_act);
+            for ei in 0..n_act {
+                let cu = codes[ei % codes.len()];
+                let cd = codes[(ei + 1) % codes.len()];
+                let mut u = build_test_slab(cu, d_ff, lat, 128, 128, seed_base + ei as u64 * 17, true);
+                let d = build_test_slab(cd, lat, d_ff, 128, 128, seed_base + 1000 + ei as u64 * 19, true);
+                // Force identical up.suh_bits when distinct_suh == false, and distinct patterns otherwise.
+                let off_suh = rd_u32(&u, 32) as usize;
+                let suh_words = lat.div_ceil(32);
+                if off_suh != 0 {
+                    for wi in 0..suh_words {
+                        let pat = if distinct_suh {
+                            (ei as u32 + 1).wrapping_mul(0x9E37_79B9) ^ wi as u32
+                        } else {
+                            0xA55A_33CCu32.wrapping_add(wi as u32 * 0x1111_0001)
+                        };
+                        u[off_suh + wi * 4..off_suh + wi * 4 + 4].copy_from_slice(&pat.to_le_bytes());
+                    }
+                }
+                up_slabs.push(u);
+                dn_slabs.push(d);
+            }
+            let x_in: Vec<f32> = (0..n_tok * lat)
+                .map(|i| (((i * 41 + 13) % 1009) as f32 / 504.0) - 1.0)
+                .collect();
+            let items_vec: Vec<Vec<(usize, f32)>> = (0..n_act)
+                .map(|ei| {
+                    if n_tok == 1 {
+                        vec![(0usize, 0.05 + (ei as f32) * 0.015)]
+                    } else {
+                        let cnt = 2 + (ei * 3) % 9;
+                        (0..cnt)
+                            .map(|j| ((ei * 7 + j * 5) % n_tok, 0.04 + ((ei + j) % 5) as f32 * 0.02))
+                            .collect()
+                    }
+                })
+                .collect();
+
+            // Exact scalar reference (using the exact clamped_relu2 formula)
+            let mut y_ref = vec![0.0f32; n_tok * lat];
+            for ei in 0..n_act {
+                let uv = Fitq2View::parse(&up_slabs[ei]).unwrap();
+                let dv = Fitq2View::parse(&dn_slabs[ei]).unwrap();
+                let items = &items_vec[ei];
+                let m = items.len();
+                let mut gx = vec![0.0f32; m * lat];
+                for (j, &(tok, _)) in items.iter().enumerate() {
+                    gx[j * lat..(j + 1) * lat].copy_from_slice(&x_in[tok * lat..(tok + 1) * lat]);
+                }
+                let mut a8_in = Fitq2A8::default();
+                a8_in.prepare_from_f32(&gx, lat, m, lat, 128, uv.suh_bits, false);
+                let mut h = vec![0.0f32; m * d_ff];
+                fitq2_matmul_range_scalar(&uv, &a8_in, &mut h, d_ff, 0, d_ff / 16);
+                let inv = 1.0 / clamp;
+                for v in &mut h {
+                    let a = *v;
+                    *v = if a <= 0.0 {
+                        0.0
+                    } else {
+                        let t = clamp * (a * inv).tanh();
+                        t * t
+                    };
+                }
+                let mut a8_h = Fitq2A8::default();
+                a8_h.prepare_from_f32(&h, d_ff, m, d_ff, 128, dv.suh_bits, false);
+                let mut out_e = vec![0.0f32; m * lat];
+                fitq2_matmul_range_scalar(&dv, &a8_h, &mut out_e, lat, 0, lat / 16);
+                for (j, &(tok, wt)) in items.iter().enumerate() {
+                    for c in 0..lat {
+                        y_ref[tok * lat + c] += wt * out_e[j * lat + c];
+                    }
+                }
+            }
+
+            let active: Vec<(Fitq2View<'_>, Fitq2View<'_>, &[(usize, f32)])> = (0..n_act)
+                .map(|ei| {
+                    (
+                        Fitq2View::parse(&up_slabs[ei]).unwrap(),
+                        Fitq2View::parse(&dn_slabs[ei]).unwrap(),
+                        items_vec[ei].as_slice(),
+                    )
+                })
+                .collect();
+            let mut y_hip_a8 = vec![0.0f32; n_tok * lat];
+            let ran_a8 = crate::hip::fitq2_hip_moe_layer_with_mode(false, &x_in, lat, d_ff, n_tok, clamp, &active, &mut y_hip_a8).unwrap();
+            assert!(ran_a8, "expected fused HIP A8 MoE path to execute");
+            let max_err_a8 = y_ref.iter().zip(&y_hip_a8).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let cs_a8 = cosine(&y_hip_a8, &y_ref);
+            assert!(
+                cs_a8 > 0.9999 && max_err_a8 < 1e-3,
+                "hip_moe_a8 n_tok={n_tok} n_act={n_act} distinct_suh={distinct_suh}: cs={cs_a8} max_err={max_err_a8}"
+            );
+
+            let mut y_hip_a16 = vec![0.0f32; n_tok * lat];
+            let ran_a16 = crate::hip::fitq2_hip_moe_layer_with_mode(true, &x_in, lat, d_ff, n_tok, clamp, &active, &mut y_hip_a16).unwrap();
+            assert!(ran_a16, "expected fused HIP A16 MoE path to execute");
+            let cs_a16 = cosine(&y_hip_a16, &y_ref);
+            // A16 compares against A8-quantized y_ref (plus independent scalar_f32 oracle tested below).
+            assert!(
+                cs_a16 > 0.9995,
+                "hip_moe_a16 n_tok={n_tok} n_act={n_act} distinct_suh={distinct_suh}: cs={cs_a16}"
+            );
+        };
+
+        run_case(1, 10, false, 0x2001);
+        run_case(1, 10, true, 0x3001);
+        run_case(37, 12, false, 0x4001);
+        run_case(37, 12, true, 0x5001);
+        crate::hip::clear_weight_cache();
+    }
+
+    /// Independent portable FP32 scalar reference (dequant + WHT-128 in/out + suh/svh/svh_zero signs).
+    pub(crate) fn scalar_matmul_f32_ref(view: &Fitq2View<'_>, x: &[f32], m: usize, out: &mut [f32]) {
+        let mut w_f64 = vec![0.0f64; view.rows_n * view.cols_k];
+        fitq2_dequantize_f64(view, &mut w_f64);
+        for mi in 0..m {
+            for r in 0..view.rows_n {
+                let mut acc = 0.0f64;
+                for c in 0..view.cols_k {
+                    acc += w_f64[r * view.cols_k + c] * x[mi * view.cols_k + c] as f64;
+                }
+                out[mi * view.rows_n + r] = acc as f32;
+            }
+        }
+    }
+
+    #[cfg(fitq2_hip)]
+    #[test]
+    fn hip_a16_all_16_codes_gemv_and_wmma_parity() {
+        let _tg = crate::hip::test_lock();
+        crate::hip::clear_weight_cache();
+        let (n, k) = (128usize, 256usize);
+        for (ci, meta) in CODE_TABLE.iter().enumerate() {
+            for &rot_out in &[128u16, 1u16] {
+                let slab = build_test_slab(meta.code_id, n, k, 128, rot_out, 0x7171 + ci as u64 * 43 + rot_out as u64, true);
+                let view = Fitq2View::parse(&slab).expect("valid slab");
+                for &m in &[1usize, 2, 3, 4, 5, 16, 17, 33, 65] {
+                    let x: Vec<f32> = (0..m * k)
+                        .map(|i| (((i * 53 + ci * 19 + 3) % 1009) as f32 / 504.0) - 1.0)
+                        .collect();
+                    let mut y_ref = vec![0.0f32; m * n];
+                    scalar_matmul_f32_ref(&view, &x, m, &mut y_ref);
+                    for &mode in &[1i32, 2i32] {
+                        let ys = n + 32;
+                        let mut y_hip = vec![-555.0f32; m * ys];
+                        crate::hip::fitq2_hip_matmul_f32_mode(&view, &x, k, m, &mut y_hip, ys, 0, n / 16, mode)
+                            .unwrap_or_else(|e| panic!("{} rot_out={rot_out} m={m} mode={mode}: {e}", meta.name));
+                        let mut y_tight = vec![0.0f32; m * n];
+                        for mi in 0..m {
+                            assert_eq!(y_hip[mi * ys + 3], 0.0, "{}: dead row nonzero rot_out={rot_out} m={m} mode={mode}", meta.name);
+                            assert!(y_hip[mi * ys + n..mi * ys + ys].iter().all(|&v| v == -555.0));
+                            y_tight[mi * n..(mi + 1) * n].copy_from_slice(&y_hip[mi * ys..mi * ys + n]);
+                        }
+                        let cs = cosine(&y_tight, &y_ref);
+                        assert!(
+                            cs > 0.9999,
+                            "{}: hip a16 cosine {cs} rot_out={rot_out} m={m} mode={mode}",
+                            meta.name
+                        );
+                    }
+                }
+            }
+        }
+        // Check DeltaNet reorder + row slice [2..6]
+        let slab_s = build_test_slab(CODE_FQ3P5, 128, 256, 128, 128, 0x8899, false);
+        let vs = Fitq2View::parse(&slab_s).unwrap();
+        let x: Vec<f32> = (0..5 * 256).map(|i| (((i * 17) % 97) as f32 / 48.0) - 1.0).collect();
+        let mut y_full = vec![0.0f32; 5 * 128];
+        let mut y_ref = vec![0.0f32; 5 * 128];
+        scalar_matmul_f32_ref(&vs, &x, 5, &mut y_ref);
+        crate::hip::fitq2_hip_matmul_f32_mode(&vs, &x, 256, 5, &mut y_full, 128, 0, 8, 2).unwrap();
+        assert!(cosine(&y_full, &y_ref) > 0.9999);
+        let mut y_slice = vec![0.0f32; 5 * 128];
+        crate::hip::fitq2_hip_matmul_f32_mode(&vs, &x, 256, 5, &mut y_slice, 128, 2, 6, 2).unwrap();
+        assert!(y_slice.iter().any(|&v| v != 0.0));
+        // Also test shared-weight 4-wave (M=100) and 8-wave (M=260) dense prefill WMMA paths with K=1024 (+32B x_pitch pad!)
+        let slab_p = build_test_slab(CODE_FQ2P5, 128, 1024, 128, 128, 0x99AA, true);
+        let vp = Fitq2View::parse(&slab_p).unwrap();
+        for &m in &[100usize, 260usize] {
+            let xp: Vec<f32> = (0..m * 1024).map(|i| (((i * 37 + 11) % 997) as f32 / 498.0) - 1.0).collect();
+            let mut yp_ref = vec![0.0f32; m * 128];
+            let mut yp_hip = vec![0.0f32; m * 128];
+            scalar_matmul_f32_ref(&vp, &xp, m, &mut yp_ref);
+            crate::hip::fitq2_hip_matmul_f32_mode(&vp, &xp, 1024, m, &mut yp_hip, 128, 0, 8, 2).unwrap();
+            let cs = cosine(&yp_hip, &yp_ref);
+            assert!(cs > 0.9999, "shared prefill K=1024 M={m} cosine {cs}");
+        }
         crate::hip::clear_weight_cache();
     }
 }

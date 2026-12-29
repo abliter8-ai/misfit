@@ -229,3 +229,13 @@ The optional NPU tier loads a ggml build with the Hexagon backend (for example t
 ## thunderbolt-ibverbs (GPL-2.0)
 
 `vendor/thunderbolt-ibverbs/` vendors `hellas-ai/thunderbolt-ibverbs` (`v0.3.4`, commit `f1e5f48`, https://github.com/hellas-ai/thunderbolt-ibverbs) for Linux USB4 native RDMA (`thunderbolt_ibverbs.ko`, `userspace/usb4_rdma`, `rdma-core` patches, and `thunderbolt.ko` kernel patches). It retains its standalone GNU General Public License v2.0 (`vendor/thunderbolt-ibverbs/LICENSE`). ToRc itself remains dual-licensed under MIT or Apache-2.0 and interacts with RDMA devices solely through the standard `libibverbs` dynamic interface.
+
+## FITQ 2.0 ROCm HIP kernel design credits (Apache-2.0 / MIT)
+
+`kernels/src/platform/hip/fitq2_hip.hip` (marked with modification notes in its header) incorporates design patterns and adapted helpers from the following permissively licensed projects (no AGPL code is included):
+
+- **Crucible (Apache-2.0)** — `abliter8-ai/crucible-strix-halo`, commit `6e01f7e6f063f5c5ba5b0f73899c0fe8af82b044` (`engine/fitq2/`): single-add `0x60006000` FP16 unpack in `(0,2,1,3)` order, `raw_buffer_load` SLC/DLC streaming policy, `+32 B` `x_pitch` L1 stride pad, register-only `Fitq2TileReader`, and Wave32 A16 `v_wmma_f32_16x16x16_f16` kernel layouts.
+- **BeebroxAI NemoChonk native engine (Apache-2.0)** — `BeebroxAI/nemochonk-engine-fitq2`, commit `0c01f3aaf2cff4eb81332da8ddaad28d5a99c831` (`src/fitq2/`): Copyright 2026 BeebroxAI; split-K GEMV idea (`gemv_splits`) for narrow output matrices, zero-LDS warp-register `fwht128` butterfly pattern, and `M=3` crossover evaluation (adapted to data-driven per-shape thresholds). Upstream NOTICE notes FITQ2 format/codec credits to Morrowmake (`github.com/Morrowmake/fitq`, Copyright 2026, Apache-2.0).
+- **WarpGrid v0.12.1 (Apache-2.0)** — `cglab-public/warpgrid`, commit `85b1c4dfdcb60afbbde892a70452f09ef8c8943d` (`src/rocm/kernels_fitq.hip`, `quant_skeleton.hpp`): single-dispatch mixed-code MoE architecture pattern (`launch_fitq2_nemochonk_moe_bf16` / clamped squared ReLU).
+- **StrixFoldQ (Apache-2.0)** — `akamotaco/StrixFoldQ`, commit `7f9504f38eb1feae561e212413054b69e2883aa2` (`zig/kernels/hip/dsv41/fitq2_moe.hip`): wave-uniform `__builtin_amdgcn_readfirstlane` mixed-code dispatch pattern (mapped strictly by MISFIT semantic code ID, never foreign ordinals). Upstream NOTICE retains TensorFold (Copyright 2026 TensorFold contributors, Apache-2.0) and BertholomusAI (Albert Lee, Copyright 2026) notices.
+- **RDNA Engine Lab (MIT)** — `FeliksMaks/RDNA-Engine-Lab`, commit `e61fffe0b804f8ab40d4eafb33f5ba51f9dafc82` (`engines/vulkan-fitq2-rs/shaders/fitq2_moe_grouped.comp`): grouped-expert `grid.y/grid.z` dispatch and K-split wave reduction design.

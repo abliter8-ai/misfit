@@ -135,6 +135,12 @@ impl Nemo {
                         log_qkv: Vec::new(),
                         log_beta: Vec::new(),
                         log_g: Vec::new(),
+                        #[cfg(feature = "hip")]
+                        hip_state: None,
+                        #[cfg(feature = "hip")]
+                        gpu_ahead: false,
+                        #[cfg(feature = "hip")]
+                        gpu_stale: false,
                     };
                     let sharded = self.tp_mixer_sharded(l);
                     let (my_cv, my_sm) = self.slice_gdp_for_rank(&full_g, sharded.then_some(my_rank));

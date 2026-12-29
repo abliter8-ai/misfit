@@ -504,6 +504,10 @@ impl Serve for Engine {
             let hot_pct = if tot_toks > 0 { 100.0 * hot_toks as f64 / tot_toks as f64 } else { 0.0 };
             eprintln!("torc-prof nemo prompt read={read} wall={prompt_s:.2}s {npu_dt}{tp_dt} cpu_fb={fb_calls}({fb_s:.2}s) npu_hot={hot_toks}/{tot_toks}({hot_pct:.1}%)");
             eprintln!("torc-prof nemo phases: {}", ph_s.join(" | "));
+            #[cfg(feature = "hip")]
+            if let Some(hs) = kernels::hip::prof_summary_and_reset() {
+                eprintln!("torc-prof nemo prompt {hs}");
+            }
         }
         self.seen = ids.clone();
 
@@ -799,6 +803,10 @@ impl Serve for Engine {
             };
             eprintln!("torc-prof nemo decode n_out={n_out} wall={:.2}s{tp_s}", self.timed.4);
             eprintln!("torc-prof nemo decode phases: {}", ph_s.join(" | "));
+            #[cfg(feature = "hip")]
+            if let Some(hs) = kernels::hip::prof_summary_and_reset() {
+                eprintln!("torc-prof nemo decode {hs}");
+            }
             if let Some(h2s) = self.m.lm_head_2s_summary_and_reset() {
                 eprintln!("torc-prof nemo {h2s}");
             }

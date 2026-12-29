@@ -181,6 +181,11 @@ pub unsafe fn quantize_block_avx2_a8(x_rot: &[f32], out_q8: &mut [i8]) -> (f32, 
 #[inline]
 #[target_feature(enable = "avx512f")]
 unsafe fn decode_4rows_zmm<const CODE_IDX: usize>(tw: &[u32], f0: usize) -> __m512i {
+    if CODE_IDX == 15 {
+        debug_assert!(tw.len() >= 4 * f0 + 16);
+        // SAFETY: `plain8` stores 16 contiguous u32 words (4 rows x 4 dwords) starting at `4 * f0`.
+        return unsafe { _mm512_loadu_si512(tw.as_ptr().add(4 * f0).cast()) };
+    }
     let r0 = decode_row_u32_idx::<CODE_IDX>(tw, f0);
     let r1 = decode_row_u32_idx::<CODE_IDX>(tw, f0 + 1);
     let r2 = decode_row_u32_idx::<CODE_IDX>(tw, f0 + 2);
@@ -372,6 +377,11 @@ pub unsafe fn fitq2_raw_mac_avx512vnni_s32(view: &Fitq2View<'_>, a8: &Fitq2A8, o
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn decode_2rows_ymm<const CODE_IDX: usize>(tw: &[u32], f0: usize) -> __m256i {
+    if CODE_IDX == 15 {
+        debug_assert!(tw.len() >= 4 * f0 + 8);
+        // SAFETY: `plain8` stores 8 contiguous u32 words (2 rows x 4 dwords) starting at `4 * f0`.
+        return unsafe { _mm256_loadu_si256(tw.as_ptr().add(4 * f0).cast()) };
+    }
     let r0 = decode_row_u32_idx::<CODE_IDX>(tw, f0);
     let r1 = decode_row_u32_idx::<CODE_IDX>(tw, f0 + 1);
     _mm256_setr_epi32(

@@ -1195,6 +1195,21 @@ fn mm_group_cpu(jobs: &mut [(Mat<'_>, &mut [f32])], x: &[f32], cols: usize, n: u
                 .is_some_and(|v| v.rot_in == v0.rot_in && v.suh_bits == v0.suh_bits && v.cols_k == v0.cols_k)
         });
         let mm2x8 = if fitq2_batch_exact() { n > 8 } else { n > 1 };
+        #[cfg(feature = "hip")]
+        if same_rot
+            && cols.is_multiple_of(128)
+            && kernels::fitq2::active_backend() == kernels::fitq2::Fitq2Backend::Hip
+            && kernels::hip::HipFitq2Mode::from_env().use_a16()
+        {
+            let mode = kernels::hip::HipFitq2Mode::from_env().kind_code();
+            for (m, y) in jobs.iter_mut() {
+                let view = kernels::fitq2::Fitq2View::parse(m.data).expect("FTQ2 view");
+                if let Err(err) = kernels::hip::fitq2_hip_matmul_f32_mode(&view, x, cols, n, y, m.rows, 0, m.rows / 16, mode) {
+                    panic!("HIP A16 FITQ2 matmul failed: {err}");
+                }
+            }
+            return;
+        }
         if same_rot {
             let a8 = prepare_fitq2_a8_from_f32(x, cols, n, &v0, mm2x8);
             if jobs.len() == 1 || crate::pool::in_job() || kernels::fitq2::prefers_whole_matrix_dispatch() {
@@ -1260,6 +1275,43 @@ fn mm_group_cpu(jobs: &mut [(Mat<'_>, &mut [f32])], x: &[f32], cols: usize, n: u
             }
         }
         return;
+    }
+    #[cfg(feature = "hip")]
+    if kernels::fitq2::active_backend() == kernels::fitq2::Fitq2Backend::Hip && kernels::hip::hip_dense_enabled() {
+        let mut gpu_idx: Vec<usize> = Vec::new();
+        let mut cpu_idx: Vec<usize> = Vec::new();
+        for (i, (m, _)) in jobs.iter().enumerate() {
+            let elig = (m.ty == 8 && cols.is_multiple_of(32)) || (m.ty == 14 && cols.is_multiple_of(256));
+            if elig {
+                gpu_idx.push(i);
+            } else {
+                cpu_idx.push(i);
+            }
+        }
+        if !gpu_idx.is_empty() {
+            // Execute GPU-eligible Q8_0 / Q6_K jobs in one HIP batch, leaving any tiny F32/other jobs on CPU.
+            let mut gpu_jobs: Vec<(u32, &[u8], usize, &mut [f32])> = Vec::with_capacity(gpu_idx.len());
+            let mut cpu_jobs: Vec<(Mat<'_>, &mut [f32])> = Vec::with_capacity(cpu_idx.len());
+            for (m, y) in jobs.iter_mut() {
+                let elig = (m.ty == 8 && cols.is_multiple_of(32)) || (m.ty == 14 && cols.is_multiple_of(256));
+                if elig {
+                    gpu_jobs.push((m.ty, m.data, m.rows, &mut y[..]));
+                } else {
+                    cpu_jobs.push((*m, &mut y[..]));
+                }
+            }
+            if let Err(err) = kernels::hip::hip_dense_mm_group(x, n, cols, &mut gpu_jobs) {
+                panic!("HIP dense Q8_0/Q6_K mm_group failed: {err}");
+            }
+            if !cpu_jobs.is_empty() {
+                let mut xq = Q8::new(n * (cols / QK));
+                let need_g = cpu_jobs.iter().any(|(m, _)| matches!(m.ty, 2 | 3 | 6 | 7 | 8 | 20 | 39));
+                let need_k = cpu_jobs.iter().any(|(m, _)| matches!(m.ty, 10..=14 | 16..=18 | 21..=23 | 29));
+                quant_f32_to_q8_mode(x, cols, n, &mut xq, need_k, need_g);
+                apply_group_multi(&mut cpu_jobs, xq.view(), n);
+            }
+            return;
+        }
     }
     let mut xq = Q8::new(n * (cols / QK));
     let need_g = jobs.iter().any(|(m, _)| matches!(m.ty, 2 | 3 | 6 | 7 | 8 | 20 | 39));
@@ -1597,6 +1649,91 @@ unsafe fn gdp_head_step_neon(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn gdp_head_step_avx512(
+    state: &mut [f32],
+    q: &[f32],
+    k_steps: [&[f32]; 3],
+    v_steps: [&[f32]; 3],
+    alpha: f32,
+    betas: [f32; 3],
+    q_scale: f32,
+    out: &mut [f32],
+    v_dim: usize,
+) {
+    use core::arch::x86_64::*;
+    // SAFETY: caller guarantees `avx512f` is available and slices cover `128` (q/k) and `v_dim * 128` (state) floats.
+    unsafe {
+        let va = _mm512_set1_ps(alpha);
+        let k0: [__m512; 8] = core::array::from_fn(|i| _mm512_loadu_ps(k_steps[0].as_ptr().add(i * 16)));
+        let k1: [__m512; 8] = core::array::from_fn(|i| _mm512_loadu_ps(k_steps[1].as_ptr().add(i * 16)));
+        let k2: [__m512; 8] = core::array::from_fn(|i| _mm512_loadu_ps(k_steps[2].as_ptr().add(i * 16)));
+        let qv: [__m512; 8] = core::array::from_fn(|i| _mm512_loadu_ps(q.as_ptr().add(i * 16)));
+        let do_alpha = alpha != 1.0;
+
+        for r in 0..v_dim {
+            let rp = state.as_mut_ptr().add(r * 128);
+            let mut s0 = _mm512_loadu_ps(rp);
+            let mut s1 = _mm512_loadu_ps(rp.add(16));
+            let mut s2 = _mm512_loadu_ps(rp.add(32));
+            let mut s3 = _mm512_loadu_ps(rp.add(48));
+            let mut s4 = _mm512_loadu_ps(rp.add(64));
+            let mut s5 = _mm512_loadu_ps(rp.add(80));
+            let mut s6 = _mm512_loadu_ps(rp.add(96));
+            let mut s7 = _mm512_loadu_ps(rp.add(112));
+            if do_alpha {
+                s0 = _mm512_mul_ps(s0, va); s1 = _mm512_mul_ps(s1, va);
+                s2 = _mm512_mul_ps(s2, va); s3 = _mm512_mul_ps(s3, va);
+                s4 = _mm512_mul_ps(s4, va); s5 = _mm512_mul_ps(s5, va);
+                s6 = _mm512_mul_ps(s6, va); s7 = _mm512_mul_ps(s7, va);
+            }
+            macro_rules! step_k {
+                ($k:ident, $p:expr) => {{
+                    let mut d0 = _mm512_mul_ps(s0, $k[0]);
+                    let mut d1 = _mm512_mul_ps(s1, $k[1]);
+                    d0 = _mm512_fmadd_ps(s2, $k[2], d0);
+                    d1 = _mm512_fmadd_ps(s3, $k[3], d1);
+                    d0 = _mm512_fmadd_ps(s4, $k[4], d0);
+                    d1 = _mm512_fmadd_ps(s5, $k[5], d1);
+                    d0 = _mm512_fmadd_ps(s6, $k[6], d0);
+                    d1 = _mm512_fmadd_ps(s7, $k[7], d1);
+                    let pred = _mm512_reduce_add_ps(_mm512_add_ps(d0, d1));
+                    let delta = _mm512_set1_ps((v_steps[$p][r] - pred) * betas[$p]);
+                    s0 = _mm512_fmadd_ps(delta, $k[0], s0);
+                    s1 = _mm512_fmadd_ps(delta, $k[1], s1);
+                    s2 = _mm512_fmadd_ps(delta, $k[2], s2);
+                    s3 = _mm512_fmadd_ps(delta, $k[3], s3);
+                    s4 = _mm512_fmadd_ps(delta, $k[4], s4);
+                    s5 = _mm512_fmadd_ps(delta, $k[5], s5);
+                    s6 = _mm512_fmadd_ps(delta, $k[6], s6);
+                    s7 = _mm512_fmadd_ps(delta, $k[7], s7);
+                }};
+            }
+            step_k!(k0, 0);
+            step_k!(k1, 1);
+            step_k!(k2, 2);
+            let mut o0 = _mm512_mul_ps(s0, qv[0]);
+            let mut o1 = _mm512_mul_ps(s1, qv[1]);
+            o0 = _mm512_fmadd_ps(s2, qv[2], o0);
+            o1 = _mm512_fmadd_ps(s3, qv[3], o1);
+            o0 = _mm512_fmadd_ps(s4, qv[4], o0);
+            o1 = _mm512_fmadd_ps(s5, qv[5], o1);
+            o0 = _mm512_fmadd_ps(s6, qv[6], o0);
+            o1 = _mm512_fmadd_ps(s7, qv[7], o1);
+            out[r] = _mm512_reduce_add_ps(_mm512_add_ps(o0, o1)) * q_scale;
+            _mm512_storeu_ps(rp, s0);
+            _mm512_storeu_ps(rp.add(16), s1);
+            _mm512_storeu_ps(rp.add(32), s2);
+            _mm512_storeu_ps(rp.add(48), s3);
+            _mm512_storeu_ps(rp.add(64), s4);
+            _mm512_storeu_ps(rp.add(80), s5);
+            _mm512_storeu_ps(rp.add(96), s6);
+            _mm512_storeu_ps(rp.add(112), s7);
+        }
+    }
+}
+
 fn gdp_head_step(
     state: &mut [f32],
     q: &[f32],
@@ -1614,6 +1751,14 @@ fn gdp_head_step(
         // SAFETY: `d == 128`, `v_dim % 4 == 0`, and buffer lengths match.
         unsafe {
             gdp_head_step_neon(state, q, k_steps, v_steps, alpha, betas, q_scale, out, v_dim, d);
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if d == 128 && std::arch::is_x86_feature_detected!("avx512f") {
+        // SAFETY: avx512f detected; d == 128 and slice lengths match caller contract.
+        unsafe {
+            gdp_head_step_avx512(state, q, k_steps, v_steps, alpha, betas, q_scale, out, v_dim);
         }
         return;
     }
@@ -1655,6 +1800,12 @@ struct GdpState {
     log_qkv: Vec<f32>,
     log_beta: Vec<f32>,
     log_g: Vec<f32>,
+    #[cfg(feature = "hip")]
+    hip_state: Option<kernels::hip::HipGdpState>,
+    #[cfg(feature = "hip")]
+    gpu_ahead: bool,
+    #[cfg(feature = "hip")]
+    gpu_stale: bool,
 }
 
 impl GdpState {
@@ -1669,6 +1820,12 @@ impl GdpState {
             log_qkv: Vec::new(),
             log_beta: Vec::new(),
             log_g: Vec::new(),
+            #[cfg(feature = "hip")]
+            hip_state: None,
+            #[cfg(feature = "hip")]
+            gpu_ahead: false,
+            #[cfg(feature = "hip")]
+            gpu_stale: false,
         }
     }
 
@@ -1677,6 +1834,24 @@ impl GdpState {
         self.ssm.fill(0.0);
         self.verifying = false;
         self.log_n = 0;
+        #[cfg(feature = "hip")]
+        {
+            self.gpu_ahead = false;
+            self.gpu_stale = true;
+        }
+    }
+
+    #[cfg(feature = "hip")]
+    fn ensure_host_current(&mut self) -> Result<()> {
+        if self.gpu_ahead {
+            if let Some(ref hs) = self.hip_state
+                && let Err(e) = hs.download(&mut self.conv, &mut self.ssm)
+            {
+                return err(format!("hip gdp download failed: {e}"));
+            }
+            self.gpu_ahead = false;
+        }
+        Ok(())
     }
 }
 
@@ -1687,6 +1862,8 @@ struct MqaState {
     idx_ks: Vec<f32>,
     idx_dim: usize,
     kv_start: usize,
+    #[cfg(feature = "hip")]
+    hip_cache: Option<kernels::hip::HipMqaCache>,
 }
 
 impl MqaState {
@@ -1697,6 +1874,8 @@ impl MqaState {
             idx_ks: vec![0.0f32; cap],
             idx_dim,
             kv_start: 0,
+            #[cfg(feature = "hip")]
+            hip_cache: None,
         }
     }
 
@@ -1710,6 +1889,7 @@ impl MqaState {
     fn put_idx_k(&mut self, pos: usize, k: &[f32]) {
         let d = self.idx_dim;
         self.idx_ks[pos] = quant8(k, &mut self.idx_k[pos * d..(pos + 1) * d]);
+        self.kv.gpu_lo = self.kv.gpu_lo.min(pos);
     }
 }
 
@@ -3906,6 +4086,8 @@ pub struct Nemo {
     output_norm: Vec<f32>,
     layers: Vec<NLayer>,
     gdp: Vec<Option<GdpState>>,
+    #[cfg(feature = "hip")]
+    hip_gdp_weights: Vec<Option<kernels::hip::HipGdpWeights>>,
     mqa: Vec<Option<MqaState>>,
     fattn: Fattn,
     /// Full unsharded head count attention runner (used by rank-0 MTP `blk.40` even under `TpMode::Full`).
@@ -5292,8 +5474,142 @@ impl Nemo {
             }
         }
 
+        // Load-time prewarm of single-host FITQ 2.0 MoE expert slabs onto the selected ROCm HIP device.
+        #[cfg(feature = "hip")]
+        if tp.is_none()
+            && kernels::fitq2::active_backend() == kernels::fitq2::Fitq2Backend::Hip
+            && !crate::switches::is("TORC_HIP_PREWARM", "0")
+        {
+            const MIN_AVAIL_BYTES: u64 = 12 * 1024 * 1024 * 1024;
+            let drop_mmap = !crate::switches::is("TORC_HIP_DROP_MMAP", "0");
+            let avail_before = crate::weights::avail_phys().unwrap_or(0);
+            let t_pw = std::time::Instant::now();
+            let mut uploaded_slabs = 0usize;
+            let mut uploaded_bytes = 0usize;
+            let mut stopped_low_mem = false;
+            for &g in &moe_groups {
+                let x = w.layer_experts(g);
+                let avail_now = crate::weights::avail_phys();
+                if let Some(av) = avail_now
+                    && av < MIN_AVAIL_BYTES
+                {
+                    eprintln!(
+                        "nemochonk hip prewarm: stopping before MoE group {g} (avail={:.2} GiB < 12.00 GiB reserve)",
+                        av as f64 / (1024.0 * 1024.0 * 1024.0)
+                    );
+                    stopped_low_mem = true;
+                    break;
+                }
+                for e in 0..x.n_expert {
+                    let Ok((pack, shape)) = w.expert(g, e) else { continue };
+                    let mut ok_pair = false;
+                    if shape.up.ty == kernels::TY_FITQ2
+                        && let Some(uv) = kernels::fitq2::Fitq2View::parse(shape.up.of(pack))
+                    {
+                        match kernels::hip::prewarm_fitq2_slab(&uv) {
+                            Ok(b) => {
+                                uploaded_slabs += 1;
+                                uploaded_bytes += b;
+                                ok_pair = true;
+                            }
+                            Err(err) => {
+                                eprintln!("nemochonk hip prewarm: group {g} exp {e} up failed: {err}");
+                                stopped_low_mem = true;
+                                break;
+                            }
+                        }
+                    }
+                    if shape.down.ty == kernels::TY_FITQ2
+                        && let Some(dv) = kernels::fitq2::Fitq2View::parse(shape.down.of(pack))
+                    {
+                        match kernels::hip::prewarm_fitq2_slab(&dv) {
+                            Ok(b) => {
+                                uploaded_slabs += 1;
+                                uploaded_bytes += b;
+                            }
+                            Err(err) => {
+                                eprintln!("nemochonk hip prewarm: group {g} exp {e} down failed: {err}");
+                                stopped_low_mem = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        ok_pair = false;
+                    }
+                    if drop_mmap && ok_pair {
+                        release_shadow_pages(pack);
+                    }
+                }
+                if stopped_low_mem {
+                    break;
+                }
+            }
+            let avail_after = crate::weights::avail_phys().unwrap_or(0);
+            eprintln!(
+                "nemochonk hip prewarm: {uploaded_slabs} FITQ2 slabs ({:.2} GiB, drop_mmap={drop_mmap}) in {:.2}s (avail {:.2} -> {:.2} GiB)",
+                uploaded_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                t_pw.elapsed().as_secs_f64(),
+                avail_before as f64 / (1024.0 * 1024.0 * 1024.0),
+                avail_after as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+            if kernels::hip::hip_dense_enabled() && !stopped_low_mem {
+                let t_dw = std::time::Instant::now();
+                let mut d_slabs = 0usize;
+                let mut d_bytes = 0usize;
+                let names: Vec<String> = w
+                    .file
+                    .tensors
+                    .iter()
+                    .filter(|t| {
+                        t.n_dims == 2
+                            && (t.ty == 8 || t.ty == 14)
+                            && t.name != "token_embd.weight"
+                            && t.dims[1] >= 16
+                    })
+                    .map(|t| t.name.clone())
+                    .collect();
+                for name in names {
+                    if let Some(av) = crate::weights::avail_phys()
+                        && av < MIN_AVAIL_BYTES
+                    {
+                        eprintln!("nemochonk hip dense prewarm: stopping at {name} (avail < 12.00 GiB)");
+                        break;
+                    }
+                    let Some(tr) = w.tensor(&name) else { continue };
+                    let (cols, rows) = tr.shape();
+                    match kernels::hip::prewarm_dense_slab(tr.t.ty, tr.data, rows, cols) {
+                        Ok(b) if b > 0 => {
+                            d_slabs += 1;
+                            d_bytes += b;
+                            if drop_mmap && w.is_mapped() {
+                                let mr = w.mapped().as_ptr_range();
+                                let p = tr.data.as_ptr() as usize;
+                                if p >= mr.start as usize && p + tr.data.len() <= mr.end as usize {
+                                    release_shadow_pages(tr.data);
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            eprintln!("nemochonk hip dense prewarm: {name} failed: {err}");
+                            break;
+                        }
+                    }
+                }
+                let avail_dense = crate::weights::avail_phys().unwrap_or(0);
+                eprintln!(
+                    "nemochonk hip dense prewarm: {d_slabs} Q8_0/Q6_K slabs ({:.2} GiB, drop_mmap={drop_mmap}) in {:.2}s (avail {:.2} -> {:.2} GiB)",
+                    d_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    t_dw.elapsed().as_secs_f64(),
+                    avail_after as f64 / (1024.0 * 1024.0 * 1024.0),
+                    avail_dense as f64 / (1024.0 * 1024.0 * 1024.0),
+                );
+            }
+        }
+
         let phase = full_mixers.map(|mixers| three_stage::Layouts::new(h.n_layer, mixers));
         let fattn_full = Fattn::new(h.n_head, 1, h.head_dim, Some(1.0 / (h.head_dim as f32).sqrt()), 0);
+        let n_layer_hip = h.n_layer;
         Ok(Nemo {
             h,
             w,
@@ -5302,6 +5618,8 @@ impl Nemo {
             output_norm,
             layers,
             gdp,
+            #[cfg(feature = "hip")]
+            hip_gdp_weights: (0..n_layer_hip).map(|_| None).collect(),
             mqa,
             fattn,
             fattn_full,
@@ -5777,6 +6095,15 @@ impl Nemo {
     pub fn rec_state(&self) -> Vec<f32> {
         let mut out = Vec::new();
         for g in self.gdp.iter().flatten() {
+            #[cfg(feature = "hip")]
+            if g.gpu_ahead
+                && let Some(ref hs) = g.hip_state
+                && let Ok((c, s)) = hs.download_vecs()
+            {
+                out.extend_from_slice(&c);
+                out.extend_from_slice(&s);
+                continue;
+            }
             out.extend_from_slice(&g.conv);
             out.extend_from_slice(&g.ssm);
         }
@@ -5797,6 +6124,11 @@ impl Nemo {
             at += sl;
             g.verifying = false;
             g.log_n = 0;
+            #[cfg(feature = "hip")]
+            {
+                g.gpu_ahead = false;
+                g.gpu_stale = true;
+            }
         }
         Ok(())
     }
@@ -5805,6 +6137,15 @@ impl Nemo {
     pub fn rec_state_range(&self, l0: usize, l1: usize) -> Vec<f32> {
         let mut out = Vec::new();
         for g in self.gdp[l0..l1].iter().flatten() {
+            #[cfg(feature = "hip")]
+            if g.gpu_ahead
+                && let Some(ref hs) = g.hip_state
+                && let Ok((c, s)) = hs.download_vecs()
+            {
+                out.extend_from_slice(&c);
+                out.extend_from_slice(&s);
+                continue;
+            }
             out.extend_from_slice(&g.conv);
             out.extend_from_slice(&g.ssm);
         }
@@ -5825,6 +6166,11 @@ impl Nemo {
             at += sl;
             g.verifying = false;
             g.log_n = 0;
+            #[cfg(feature = "hip")]
+            {
+                g.gpu_ahead = false;
+                g.gpu_stale = true;
+            }
         }
         Ok(())
     }
@@ -5900,6 +6246,8 @@ impl Nemo {
 
     fn verify_begin_local(&mut self) {
         for g in self.gdp.iter_mut().flatten() {
+            #[cfg(feature = "hip")]
+            let _ = g.ensure_host_current();
             if g.base_conv.len() != g.conv.len() {
                 g.base_conv = vec![0.0; g.conv.len()];
             }
@@ -5970,6 +6318,11 @@ impl Nemo {
             // SAFETY: each `l` in `todo` is distinct so `&mut GdpState` is exclusive.
             let g = unsafe { &mut *(gdp_ptrs[l] as *mut GdpState) };
             g.verifying = false;
+            #[cfg(feature = "hip")]
+            {
+                g.gpu_ahead = false;
+                g.gpu_stale = true;
+            }
             g.conv.copy_from_slice(&g.base_conv);
             g.ssm.copy_from_slice(&g.base_ssm);
             if kept > 0 {
@@ -6815,59 +7168,129 @@ impl Nemo {
             prof_add(1, t0);
 
             let t1 = std::time::Instant::now();
-            for t in 0..n {
-                let row = &mut qkv[t * ch..(t + 1) * ch];
-                row[..d_q].copy_from_slice(&q_buf[t * d_q..(t + 1) * d_q]);
-                row[d_q..d_q + d_k].copy_from_slice(&k_buf[t * d_k..(t + 1) * d_k]);
-                row[d_q + d_k..].copy_from_slice(&v_buf[t * d_v..(t + 1) * d_v]);
-            }
-            for b in beta.iter_mut() {
-                *b = sigmoid(*b);
-            }
-            let MixerWeights::Gdp { conv1d, a, dt_bias, ssm_norm } = &self.layers[l].mixer else { unreachable!() };
-            let decay_min = self.h.ssm_decay_min;
-            for t in 0..n {
-                let gr = &mut g_val[t * ng..(t + 1) * ng];
-                for hi in 0..ng {
-                    let mut gv = softplus(gr[hi] + dt_bias[hi]) * a[hi];
-                    if decay_min < 0.0 {
-                        gv = gv.clamp(decay_min, 0.0);
+            #[cfg(feature = "hip")]
+            let ran_hip_gdp_slots = if kernels::hip::hip_gdp_enabled()
+                && kernels::fitq2::active_backend() == kernels::fitq2::Fitq2Backend::Hip
+                && d == 128
+                && v == 64
+                && r == 3
+                && (ng == 24 || ng == 12)
+            {
+                if self.hip_gdp_weights[l].is_none() {
+                    let MixerWeights::Gdp { conv1d, a, dt_bias, ssm_norm } = &self.layers[l].mixer else { unreachable!() };
+                    match kernels::hip::HipGdpWeights::new(ng, conv1d, a, dt_bias, ssm_norm) {
+                        Ok(w) => self.hip_gdp_weights[l] = Some(w),
+                        Err(e) => return err(format!("hip gdp slot weights alloc failed: {e}")),
                     }
-                    gr[hi] = gv;
                 }
-            }
-            let q_scale = 1.0f32 / (d as f32).sqrt();
-            // Update each independent slot's conv1d + GDP state (each slot `b` has 1 token)
-            for b in 0..n {
-                let state = self.slot_gdp[slot_ids[b]][l].as_mut().expect("slot GDP state");
-                run_conv1d_silu(&mut state.conv, &qkv[b * ch..(b + 1) * ch], conv1d, ch, 1, &mut mixed[b * ch..(b + 1) * ch]);
-                run_gdp_rec(
-                    &mut state.ssm,
-                    None,
-                    &mut mixed[b * ch..(b + 1) * ch],
-                    &beta[b * ng * r..(b + 1) * ng * r],
-                    &g_val[b * ng..(b + 1) * ng],
-                    ng,
-                    d,
-                    v,
-                    r,
-                    ch,
-                    1,
-                    q_scale,
-                    &mut rec_out[b * d_g..(b + 1) * d_g],
-                );
-            }
-            let eps = self.h.rms_eps;
-            let rp = SyncPtr::new(rec_out);
-            let gb_ref = &*gate_buf;
-            each(n, &|t| {
-                let ro = unsafe { rp.slice(t * d_g, d_g) };
-                let ga = &gb_ref[t * d_g..(t + 1) * d_g];
-                mul_silu_inplace(ro, ga);
-                for hi in 0..ng {
-                    rms_norm_inplace(&mut ro[hi * v..(hi + 1) * v], &ssm_norm[hi * v..(hi + 1) * v], eps);
+                let wg = self.hip_gdp_weights[l].as_ref().unwrap();
+                let decay_min = self.h.ssm_decay_min;
+                let rms_eps = self.h.rms_eps;
+                for b in 0..n {
+                    let state = self.slot_gdp[slot_ids[b]][l].as_mut().expect("slot GDP state");
+                    if state.hip_state.is_none() {
+                        match kernels::hip::HipGdpState::new(ng) {
+                            Ok(hs) => state.hip_state = Some(hs),
+                            Err(e) => return err(format!("hip gdp slot state alloc failed: {e}")),
+                        }
+                    }
+                    let hs = state.hip_state.as_ref().unwrap();
+                    if state.gpu_stale {
+                        if let Err(e) = hs.upload(&state.conv, &state.ssm) {
+                            return err(format!("hip gdp slot state upload failed: {e}"));
+                        }
+                        state.gpu_stale = false;
+                    }
+                    if let Err(e) = kernels::hip::hip_gdp_scan(
+                        hs,
+                        wg,
+                        &q_buf[b * d_q..(b + 1) * d_q],
+                        &k_buf[b * d_k..(b + 1) * d_k],
+                        &v_buf[b * d_v..(b + 1) * d_v],
+                        &gate_buf[b * d_g..(b + 1) * d_g],
+                        &beta[b * ng * r..(b + 1) * ng * r],
+                        &g_val[b * ng..(b + 1) * ng],
+                        1,
+                        ng,
+                        decay_min,
+                        rms_eps,
+                        &mut rec_out[b * d_g..(b + 1) * d_g],
+                    ) {
+                        state.gpu_ahead = false;
+                        state.gpu_stale = true;
+                        return err(format!("hip gdp slot scan failed: {e}"));
+                    }
+                    state.gpu_ahead = true;
+                    state.gpu_stale = false;
                 }
-            });
+                true
+            } else {
+                false
+            };
+            #[cfg(not(feature = "hip"))]
+            let ran_hip_gdp_slots = false;
+            if !ran_hip_gdp_slots {
+                for t in 0..n {
+                    let row = &mut qkv[t * ch..(t + 1) * ch];
+                    row[..d_q].copy_from_slice(&q_buf[t * d_q..(t + 1) * d_q]);
+                    row[d_q..d_q + d_k].copy_from_slice(&k_buf[t * d_k..(t + 1) * d_k]);
+                    row[d_q + d_k..].copy_from_slice(&v_buf[t * d_v..(t + 1) * d_v]);
+                }
+                for b in beta.iter_mut() {
+                    *b = sigmoid(*b);
+                }
+                let MixerWeights::Gdp { conv1d, a, dt_bias, ssm_norm } = &self.layers[l].mixer else { unreachable!() };
+                let decay_min = self.h.ssm_decay_min;
+                for t in 0..n {
+                    let gr = &mut g_val[t * ng..(t + 1) * ng];
+                    for hi in 0..ng {
+                        let mut gv = softplus(gr[hi] + dt_bias[hi]) * a[hi];
+                        if decay_min < 0.0 {
+                            gv = gv.clamp(decay_min, 0.0);
+                        }
+                        gr[hi] = gv;
+                    }
+                }
+                let q_scale = 1.0f32 / (d as f32).sqrt();
+                // Update each independent slot's conv1d + GDP state (each slot `b` has 1 token)
+                for b in 0..n {
+                    let state = self.slot_gdp[slot_ids[b]][l].as_mut().expect("slot GDP state");
+                    #[cfg(feature = "hip")]
+                    state.ensure_host_current()?;
+                    run_conv1d_silu(&mut state.conv, &qkv[b * ch..(b + 1) * ch], conv1d, ch, 1, &mut mixed[b * ch..(b + 1) * ch]);
+                    run_gdp_rec(
+                        &mut state.ssm,
+                        None,
+                        &mut mixed[b * ch..(b + 1) * ch],
+                        &beta[b * ng * r..(b + 1) * ng * r],
+                        &g_val[b * ng..(b + 1) * ng],
+                        ng,
+                        d,
+                        v,
+                        r,
+                        ch,
+                        1,
+                        q_scale,
+                        &mut rec_out[b * d_g..(b + 1) * d_g],
+                    );
+                    #[cfg(feature = "hip")]
+                    {
+                        state.gpu_stale = true;
+                        state.gpu_ahead = false;
+                    }
+                }
+                let eps = self.h.rms_eps;
+                let rp = SyncPtr::new(rec_out);
+                let gb_ref = &*gate_buf;
+                each(n, &|t| {
+                    let ro = unsafe { rp.slice(t * d_g, d_g) };
+                    let ga = &gb_ref[t * d_g..(t + 1) * d_g];
+                    mul_silu_inplace(ro, ga);
+                    for hi in 0..ng {
+                        rms_norm_inplace(&mut ro[hi * v..(hi + 1) * v], &ssm_norm[hi * v..(hi + 1) * v], eps);
+                    }
+                });
+            }
             prof_add(2, t1);
 
             let t2 = std::time::Instant::now();
@@ -6949,21 +7372,147 @@ impl Nemo {
                 mm_any(&t_ik, x, ik, n);
             }
             let fa = if use_tp_mqa { &self.fattn } else { &self.fattn_full };
+            #[cfg(feature = "hip")]
+            let hip_mqa_m = kernels::hip::hip_mqa_mode();
+            #[cfg(feature = "hip")]
+            let batch_iq_pre = if max_any > top_k {
+                let mut sp_idx = Vec::new();
+                for b in 0..n {
+                    if positions[b] as usize + 1 > top_k {
+                        sp_idx.push(b);
+                    }
+                }
+                if !sp_idx.is_empty() {
+                    let t_iq = self.w.layer(lu, "indexer.attn_q_b.weight")?;
+                    if sp_idx.len() == n {
+                        for b in 0..n {
+                            layer_norm(&mut x_ln[b * dm..(b + 1) * dm], &x[b * dm..(b + 1) * dm], &iqn, &iqnb, self.h.ln_eps);
+                        }
+                        if t_iq.t.ty != 0 {
+                            mm_group(&mut [(Mat::of(&t_iq), &mut iq[..n * inh * idim])], &x_ln[..n * dm], dm, n);
+                        } else {
+                            mm_any(&t_iq, &x_ln[..n * dm], &mut iq[..n * inh * idim], n);
+                        }
+                    } else {
+                        let sn = sp_idx.len();
+                        let mut sx = vec![0.0f32; sn * dm];
+                        let mut siq = vec![0.0f32; sn * inh * idim];
+                        for (i, &b) in sp_idx.iter().enumerate() {
+                            layer_norm(&mut sx[i * dm..(i + 1) * dm], &x[b * dm..(b + 1) * dm], &iqn, &iqnb, self.h.ln_eps);
+                        }
+                        if t_iq.t.ty != 0 {
+                            mm_group(&mut [(Mat::of(&t_iq), &mut siq)], &sx, dm, sn);
+                        } else {
+                            mm_any(&t_iq, &sx, &mut siq, sn);
+                        }
+                        for (i, &b) in sp_idx.iter().enumerate() {
+                            iq[b * inh * idim..(b + 1) * inh * idim].copy_from_slice(&siq[i * inh * idim..(i + 1) * inh * idim]);
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            #[cfg(not(feature = "hip"))]
+            let batch_iq_pre = false;
             let mut ik_n = [0.0f32; 256];
             for b in 0..n {
                 let pos = positions[b] as usize;
+                let avail = pos + 1;
                 let mqa = self.slot_mqa[slot_ids[b]][l].as_mut().expect("slot MQA state");
                 mqa.kv.put_row(0, pos, hd, &k[b * hd..(b + 1) * hd], &v[b * hd..(b + 1) * hd]);
                 layer_norm(&mut ik_n[..idim], &ik[b * idim..(b + 1) * idim], &ikn, &iknb, self.h.ln_eps);
                 mqa.put_idx_k(pos, &ik_n[..idim]);
+                #[cfg(feature = "hip")]
+                let did_hip_slot = if hip_mqa_m > 0
+                    && kernels::fitq2::active_backend() == kernels::fitq2::Fitq2Backend::Hip
+                    && hd == 256
+                    && nh <= 16
+                    && inh == 4
+                    && idim == 128
+                    && mqa.kv.fmt() == crate::layers::attn::KvFmt::I8
+                    && !mqa.kv.ring
+                    && (hip_mqa_m >= 2 || avail >= 512)
+                {
+                    let kv_s = mqa.kv_start.min(avail);
+                    let sync_lo = mqa.kv.gpu_lo.min(pos);
+                    if mqa.hip_cache.is_none() {
+                        match kernels::hip::HipMqaCache::new(mqa.kv.cap) {
+                            Ok(c) => mqa.hip_cache = Some(c),
+                            Err(e) => return err(format!("hip mqa slot cache alloc failed: {e}")),
+                        }
+                    }
+                    let scale = 1.0f32 / (hd as f32).sqrt();
+                    let res = if avail.saturating_sub(kv_s) <= top_k {
+                        kernels::hip::hip_mqa_forward(
+                            mqa.hip_cache.as_ref().unwrap(),
+                            &mqa.kv.k, &mqa.kv.v, &mqa.kv.k_scale, &mqa.kv.v_scale,
+                            &mqa.idx_k, &mqa.idx_ks,
+                            sync_lo, avail,
+                            &q[b * qd..(b + 1) * qd], &[], &[],
+                            pos, 1, nh, kv_s, top_k, scale,
+                            &mut att[b * qd..(b + 1) * qd],
+                        )
+                    } else {
+                        let iqb = &mut iq[b * inh * idim..(b + 1) * inh * idim];
+                        if !batch_iq_pre {
+                            let xl = &mut x_ln[b * dm..(b + 1) * dm];
+                            layer_norm(xl, &x[b * dm..(b + 1) * dm], &iqn, &iqnb, self.h.ln_eps);
+                            let t_iq = self.w.layer(lu, "indexer.attn_q_b.weight")?;
+                            mm_any(&t_iq, xl, iqb, 1);
+                        }
+                        let iwb = &mut iw[b * inh..(b + 1) * inh];
+                        if !fuse_ip {
+                            mm_any(t_ip.as_ref().unwrap(), &x[b * dm..(b + 1) * dm], iwb, 1);
+                        }
+                        let w_scale = 1.0f32 / ((idim * inh) as f32).sqrt();
+                        let mut qi8 = [0i8; 4 * 128];
+                        let mut qwt = [0.0f32; 4];
+                        for hi in 0..inh {
+                            let qs = quant8(&iqb[hi * idim..(hi + 1) * idim], &mut qi8[hi * idim..(hi + 1) * idim]);
+                            qwt[hi] = qs * (iwb[hi] * w_scale);
+                        }
+                        kernels::hip::hip_mqa_forward(
+                            mqa.hip_cache.as_ref().unwrap(),
+                            &mqa.kv.k, &mqa.kv.v, &mqa.kv.k_scale, &mqa.kv.v_scale,
+                            &mqa.idx_k, &mqa.idx_ks,
+                            sync_lo, avail,
+                            &q[b * qd..(b + 1) * qd], &qi8, &qwt,
+                            pos, 1, nh, kv_s, top_k, scale,
+                            &mut att[b * qd..(b + 1) * qd],
+                        )
+                    };
+                    match res {
+                        Ok(()) => {
+                            mqa.kv.gpu_lo = avail;
+                            true
+                        }
+                        Err(e) => {
+                            mqa.kv.gpu_lo = 0;
+                            return err(format!("hip mqa slot failed: {e}"));
+                        }
+                    }
+                } else {
+                    false
+                };
+                #[cfg(not(feature = "hip"))]
+                let did_hip_slot = false;
+                if did_hip_slot {
+                    continue;
+                }
                 if pos + 1 <= top_k {
                     fa.run_block(&mqa.kv, &q[b * qd..(b + 1) * qd], qd, 1, positions[b], &mut att[b * qd..(b + 1) * qd], None);
                 } else {
-                    let xl = &mut x_ln[b * dm..(b + 1) * dm];
-                    layer_norm(xl, &x[b * dm..(b + 1) * dm], &iqn, &iqnb, self.h.ln_eps);
-                    let t_iq = self.w.layer(lu, "indexer.attn_q_b.weight")?;
                     let iqb = &mut iq[b * inh * idim..(b + 1) * inh * idim];
-                    mm_any(&t_iq, xl, iqb, 1);
+                    if !batch_iq_pre {
+                        let xl = &mut x_ln[b * dm..(b + 1) * dm];
+                        layer_norm(xl, &x[b * dm..(b + 1) * dm], &iqn, &iqnb, self.h.ln_eps);
+                        let t_iq = self.w.layer(lu, "indexer.attn_q_b.weight")?;
+                        mm_any(&t_iq, xl, iqb, 1);
+                    }
                     let iwb = &mut iw[b * inh..(b + 1) * inh];
                     if !fuse_ip {
                         mm_any(t_ip.as_ref().unwrap(), &x[b * dm..(b + 1) * dm], iwb, 1);
@@ -8067,24 +8616,77 @@ impl Nemo {
             let routed_up = &mut routed_up[..n * dm];
 
             let sh_up_ok = if sh_up_npu { crate::npu::finish() } else { false };
-            if !sh_up_ok {
-                // Shared expert up (overlapped with in-flight `pending_lat` RDMA + NPU/CPU split!)
-                if let Some(ref om) = self.dense_cache[l].ffn_up_shexp {
-                    mm_group(&mut [(om.as_mat(), sh_h)], cur, dm, n);
+            #[cfg(feature = "hip")]
+            let sh_hip_fused = if !sh_up_ok
+                && pending_lat.is_none()
+                && kernels::fitq2::active_backend() == kernels::fitq2::Fitq2Backend::Hip
+                && kernels::hip::hip_dense_enabled()
+                && kernels::hip::hip_dense_fast_enabled()
+            {
+                let (tu_r, td_r);
+                let tu = if let Some(ref om) = self.dense_cache[l].ffn_up_shexp {
+                    om.as_mat()
                 } else {
-                    let t_su = self.w.layer(lu, "ffn_up_shexp.weight")?;
-                    mm_group(&mut [(Mat::of(&t_su), sh_h)], cur, dm, n);
+                    tu_r = self.w.layer(lu, "ffn_up_shexp.weight")?;
+                    Mat::of(&tu_r)
+                };
+                let td = if let Some(ref om) = self.dense_cache[l].ffn_down_shexp {
+                    om.as_mat()
+                } else {
+                    td_r = self.w.layer(lu, "ffn_down_shexp.weight")?;
+                    Mat::of(&td_r)
+                };
+                let up_ok = (tu.ty == 8 && dm.is_multiple_of(32)) || (tu.ty == 14 && dm.is_multiple_of(256));
+                let dn_ok_ty =
+                    (td.ty == 8 && d_ff_exp_full.is_multiple_of(32)) || (td.ty == 14 && d_ff_exp_full.is_multiple_of(256));
+                if up_ok && dn_ok_ty {
+                    if let Err(err) = kernels::hip::hip_dense_ffn_relu2(
+                        cur,
+                        n,
+                        dm,
+                        tu.ty,
+                        tu.data,
+                        d_ff_exp_full,
+                        td.ty,
+                        td.data,
+                        dm,
+                        self.h.relu_clamp,
+                        upd,
+                    ) {
+                        panic!("HIP shared expert ffn_relu2 failed: {err}");
+                    }
+                    true
+                } else {
+                    false
                 }
-            }
-            clamped_relu2_inplace(sh_h, self.h.relu_clamp);
-
-            // Launch `ffn_down_shexp` asynchronously on NPU while finishing `pending_lat` + `rms_norm` + CPU `ffn_latent_up`!
-            let dn_npu = if let Some(ref om) = self.dense_cache[l].ffn_down_shexp {
-                // SAFETY: `sh_h` and `upd` stay alive until `npu::finish()` below.
-                unsafe { crate::npu::apply_begin(&mut [(om.as_mat(), upd)], sh_h, n) }
             } else {
-                let t_sd = self.w.layer(lu, "ffn_down_shexp.weight")?;
-                unsafe { crate::npu::apply_begin(&mut [(Mat::of(&t_sd), upd)], sh_h, n) }
+                false
+            };
+            #[cfg(not(feature = "hip"))]
+            let sh_hip_fused = false;
+
+            let dn_npu = if sh_hip_fused {
+                false
+            } else {
+                if !sh_up_ok {
+                    // Shared expert up (overlapped with in-flight `pending_lat` RDMA + NPU/CPU split!)
+                    if let Some(ref om) = self.dense_cache[l].ffn_up_shexp {
+                        mm_group(&mut [(om.as_mat(), sh_h)], cur, dm, n);
+                    } else {
+                        let t_su = self.w.layer(lu, "ffn_up_shexp.weight")?;
+                        mm_group(&mut [(Mat::of(&t_su), sh_h)], cur, dm, n);
+                    }
+                }
+                clamped_relu2_inplace(sh_h, self.h.relu_clamp);
+
+                // Launch `ffn_down_shexp` asynchronously on NPU while finishing `pending_lat` + `rms_norm` + CPU `ffn_latent_up`!
+                if let Some(ref om) = self.dense_cache[l].ffn_down_shexp {
+                    // SAFETY: `sh_h` and `upd` stay alive until `npu::finish()` below.
+                    unsafe { crate::npu::apply_begin(&mut [(om.as_mat(), upd)], sh_h, n) }
+                } else {
+                    let t_sd = self.w.layer(lu, "ffn_down_shexp.weight")?;
+                    unsafe { crate::npu::apply_begin(&mut [(Mat::of(&t_sd), upd)], sh_h, n) }
+                }
             };
 
             if let Some(p) = pending_lat {
@@ -8112,7 +8714,7 @@ impl Nemo {
                     mm_group_cpu(&mut [(Mat::of(&t_lup), routed_up)], &latent_out, lat, n);
                 }
             }
-            let dn_ok = if dn_npu { crate::npu::finish() } else { false };
+            let dn_ok = if sh_hip_fused { true } else if dn_npu { crate::npu::finish() } else { false };
             if !dn_ok {
                 if let Some(ref om) = self.dense_cache[l].ffn_down_shexp {
                     mm_group(&mut [(om.as_mat(), upd)], sh_h, d_ff_exp_full, n);
@@ -8300,6 +8902,87 @@ impl Nemo {
             let ssm_norm_vec;
             let ssm_norm: &[f32];
             let q_scale = 1.0f32 / (d as f32).sqrt();
+
+            #[cfg(feature = "hip")]
+            if kernels::hip::hip_gdp_enabled()
+                && kernels::hip::hip_dense_enabled()
+                && kernels::fitq2::active_backend() == kernels::fitq2::Fitq2Backend::Hip
+                && !use_pipe
+                && !verifying
+                && !defer_out_finish
+                && d == 128
+                && v == 64
+                && r == 3
+                && (ng == 24 || ng == 12)
+                && has_npu_ba
+                && [mq.ty, mk.ty, mv.ty, mg.ty, mb.ty, ma.ty].iter().all(|&ty| ty == 8 || ty == 14)
+            {
+                let to_r_hip;
+                let to_hip = if sharded {
+                    self.tp.as_ref().unwrap().layers[l].attn_output.as_ref().unwrap().as_mat()
+                } else if let Some(ref om) = self.dense_cache[l].attn_output {
+                    om.as_mat()
+                } else {
+                    to_r_hip = self.w.layer(lu, "attn_output.weight")?;
+                    Mat::of(&to_r_hip)
+                };
+                if to_hip.ty == 8 || to_hip.ty == 14 {
+                    let t0 = std::time::Instant::now();
+                    if self.hip_gdp_weights[l].is_none() {
+                        let MixerWeights::Gdp { conv1d, a, dt_bias, ssm_norm: sn } = &self.layers[l].mixer else { unreachable!() };
+                        match kernels::hip::HipGdpWeights::new(ng, conv1d, a, dt_bias, sn) {
+                            Ok(w) => self.hip_gdp_weights[l] = Some(w),
+                            Err(e) => return err(format!("hip gdp weights alloc failed: {e}")),
+                        }
+                    }
+                    let wg = self.hip_gdp_weights[l].as_ref().unwrap();
+                    let state = self.gdp[l].as_mut().expect("GDP state");
+                    if state.hip_state.is_none() {
+                        match kernels::hip::HipGdpState::new(ng) {
+                            Ok(hs) => state.hip_state = Some(hs),
+                            Err(e) => return err(format!("hip gdp state alloc failed: {e}")),
+                        }
+                    }
+                    let hs = state.hip_state.as_ref().unwrap();
+                    if state.gpu_stale {
+                        if let Err(e) = hs.upload(&state.conv, &state.ssm) {
+                            return err(format!("hip gdp state upload failed: {e}"));
+                        }
+                        state.gpu_stale = false;
+                    }
+                    let in_mats: [(u32, &[u8], usize); 6] = [
+                        (mq.ty, mq.data, mq.rows),
+                        (mk.ty, mk.data, mk.rows),
+                        (mv.ty, mv.data, mv.rows),
+                        (mg.ty, mg.data, mg.rows),
+                        (mb.ty, mb.data, mb.rows),
+                        (ma.ty, ma.data, ma.rows),
+                    ];
+                    if let Err(e) = kernels::hip::hip_dense_gdp_layer(
+                        x,
+                        n,
+                        dm,
+                        &in_mats,
+                        hs,
+                        wg,
+                        ng,
+                        self.h.ssm_decay_min,
+                        self.h.rms_eps,
+                        to_hip.ty,
+                        to_hip.data,
+                        to_hip.rows,
+                        out,
+                    ) {
+                        state.gpu_ahead = false;
+                        state.gpu_stale = true;
+                        return err(format!("hip gdp fused layer failed: {e}"));
+                    }
+                    state.gpu_ahead = true;
+                    state.gpu_stale = false;
+                    prof_add(1, t0);
+                    return Ok((false, false));
+                }
+            }
 
             if use_pipe && has_npu_ba {
                 let m = n / 2;
@@ -8523,6 +9206,8 @@ impl Nemo {
                 let decay_min = self.h.ssm_decay_min;
                 prepare_gdp_range(q_buf, k_buf, v_buf, qkv, beta, g_val, a, dt_bias, decay_min, d_q, d_k, d_v, ng, r, ch, n);
                 let state = self.gdp[l].as_mut().expect("GDP state");
+                #[cfg(feature = "hip")]
+                state.ensure_host_current()?;
                 let save_ssm = state.verifying;
                 if save_ssm {
                     state.base_conv.copy_from_slice(&state.conv);
@@ -8547,6 +9232,11 @@ impl Nemo {
                     q_scale,
                     rec_out,
                 );
+                #[cfg(feature = "hip")]
+                {
+                    state.gpu_stale = true;
+                    state.gpu_ahead = false;
+                }
                 prof_add(2, t1);
             }
 
@@ -8801,6 +9491,20 @@ impl Nemo {
 
             let fa = if use_tp_mqa { &self.fattn } else { &self.fattn_full };
             let kv_s = mqa.kv_start.min(max_pos);
+            #[cfg(feature = "hip")]
+            let hip_mqa_m = kernels::hip::hip_mqa_mode();
+            #[cfg(feature = "hip")]
+            let use_hip_mqa = hip_mqa_m > 0
+                && kernels::fitq2::active_backend() == kernels::fitq2::Fitq2Backend::Hip
+                && hd == 256
+                && nh <= 16
+                && inh == 4
+                && idim == 128
+                && mqa.kv.fmt() == crate::layers::attn::KvFmt::I8
+                && !mqa.kv.ring
+                && (hip_mqa_m >= 2 || n >= 4 || max_pos.saturating_sub(kv_s) >= 512);
+            #[cfg(not(feature = "hip"))]
+            let use_hip_mqa = false;
             let mut moe_pending = false;
             if max_pos.saturating_sub(kv_s) <= top_k {
                 // Start async MoE `[ffn_gate_inp, ffn_latent_down]` on NPU while CPU runs dense causal MQA!
@@ -8826,7 +9530,38 @@ impl Nemo {
                         };
                     }
                 }
-                if kv_s == 0 {
+                let mut ran_hip_dense = false;
+                #[cfg(feature = "hip")]
+                if use_hip_mqa {
+                    mqa.kv.gpu_lo = mqa.kv.gpu_lo.min(pos0 as usize);
+                    let sync_lo = mqa.kv.gpu_lo;
+                    if mqa.hip_cache.is_none() {
+                        match kernels::hip::HipMqaCache::new(mqa.kv.cap) {
+                            Ok(c) => mqa.hip_cache = Some(c),
+                            Err(e) => return err(format!("hip mqa cache alloc failed: {e}")),
+                        }
+                    }
+                    let scale = 1.0f32 / (hd as f32).sqrt();
+                    match kernels::hip::hip_mqa_forward(
+                        mqa.hip_cache.as_ref().unwrap(),
+                        &mqa.kv.k, &mqa.kv.v, &mqa.kv.k_scale, &mqa.kv.v_scale,
+                        &mqa.idx_k, &mqa.idx_ks,
+                        sync_lo, max_pos,
+                        q, &[], &[],
+                        pos0 as usize, n, nh, kv_s, top_k, scale,
+                        att,
+                    ) {
+                        Ok(()) => {
+                            mqa.kv.gpu_lo = max_pos;
+                            ran_hip_dense = true;
+                        }
+                        Err(e) => {
+                            mqa.kv.gpu_lo = 0;
+                            return err(format!("hip mqa dense failed: {e}"));
+                        }
+                    }
+                }
+                if !ran_hip_dense && kv_s == 0 {
                     #[cfg(feature = "gpu")]
                     let gpu_hi = {
                         mqa.kv.qsa = false;
@@ -8839,7 +9574,7 @@ impl Nemo {
                     } else {
                         fa.run_block(&mqa.kv, q, qd, n, pos0, att, None);
                     }
-                } else {
+                } else if !ran_hip_dense {
                     let stride = max_pos;
                     let need_sel = n * stride;
                     if sel_rows.len() < need_sel {
@@ -8934,6 +9669,66 @@ impl Nemo {
                         };
                     }
                 }
+                let mut ran_hip_sparse = false;
+                #[cfg(feature = "hip")]
+                if use_hip_mqa && tp_rank_opt.is_none() {
+                    mqa.kv.gpu_lo = mqa.kv.gpu_lo.min(pos0 as usize);
+                    let sync_lo = mqa.kv.gpu_lo;
+                    let mut qi8 = vec![0i8; n * inh * idim];
+                    let mut qwt = vec![0.0f32; n * inh];
+                    let iq_ro = &*iq;
+                    let iw_ro = &*iw;
+                    if n >= 16 {
+                        let qi8_p = SyncPtr::new(&mut qi8);
+                        let qwt_p = SyncPtr::new(&mut qwt);
+                        each(n, &|t| {
+                            for hi in 0..inh {
+                                // SAFETY: disjoint token rows `t`.
+                                unsafe {
+                                    let dst = qi8_p.slice((t * inh + hi) * idim, idim);
+                                    let qs = quant8(&iq_ro[(t * inh + hi) * idim..(t * inh + hi + 1) * idim], dst);
+                                    *qwt_p.at(t * inh + hi) = qs * iw_ro[t * inh + hi];
+                                }
+                            }
+                        });
+                    } else {
+                        for t in 0..n {
+                            for hi in 0..inh {
+                                let qs = quant8(
+                                    &iq_ro[(t * inh + hi) * idim..(t * inh + hi + 1) * idim],
+                                    &mut qi8[(t * inh + hi) * idim..(t * inh + hi + 1) * idim],
+                                );
+                                qwt[t * inh + hi] = qs * iw_ro[t * inh + hi];
+                            }
+                        }
+                    }
+                    if mqa.hip_cache.is_none() {
+                        match kernels::hip::HipMqaCache::new(mqa.kv.cap) {
+                            Ok(c) => mqa.hip_cache = Some(c),
+                            Err(e) => return err(format!("hip mqa cache alloc failed: {e}")),
+                        }
+                    }
+                    let scale = 1.0f32 / (hd as f32).sqrt();
+                    match kernels::hip::hip_mqa_forward(
+                        mqa.hip_cache.as_ref().unwrap(),
+                        &mqa.kv.k, &mqa.kv.v, &mqa.kv.k_scale, &mqa.kv.v_scale,
+                        &mqa.idx_k, &mqa.idx_ks,
+                        sync_lo, max_pos,
+                        q, &qi8, &qwt,
+                        pos0 as usize, n, nh, kv_s, top_k, scale,
+                        att,
+                    ) {
+                        Ok(()) => {
+                            mqa.kv.gpu_lo = max_pos;
+                            ran_hip_sparse = true;
+                        }
+                        Err(e) => {
+                            mqa.kv.gpu_lo = 0;
+                            return err(format!("hip mqa sparse failed: {e}"));
+                        }
+                    }
+                }
+                if !ran_hip_sparse {
                 let stride = max_pos;
                 #[cfg(target_arch = "aarch64")]
                 let fast_idx = inh == 4 && idim == 128 && std::arch::is_aarch64_feature_detected!("dotprod");
@@ -9370,6 +10165,7 @@ impl Nemo {
                         mqa.kv.gpu_lo = hi;
                     }
                 }
+                }
             }
             prof_add(4, t1);
 
@@ -9444,11 +10240,41 @@ impl Nemo {
                     Mat::of(&td_r)
                 };
                 if !(n >= nemo_npu_min_n() && nemo_ffn_fuse() && crate::npu::run_ffn2(tu, td, x, n, out)) {
-                    ensure_f32(&mut sc.dense_h, n * ff);
-                    let h = &mut sc.dense_h[..n * ff];
-                    mm_group(&mut [(tu, h)], x, dm, n);
-                    clamped_relu2_inplace(h, self.h.relu_clamp);
-                    mm_group(&mut [(td, out)], h, ff, n);
+                    #[cfg(feature = "hip")]
+                    let did_hip_ffn = if kernels::fitq2::active_backend() == kernels::fitq2::Fitq2Backend::Hip
+                        && kernels::hip::hip_dense_enabled()
+                        && kernels::hip::hip_dense_fast_enabled()
+                        && ((tu.ty == 8 && dm.is_multiple_of(32)) || (tu.ty == 14 && dm.is_multiple_of(256)))
+                        && ((td.ty == 8 && ff.is_multiple_of(32)) || (td.ty == 14 && ff.is_multiple_of(256)))
+                    {
+                        if let Err(err) = kernels::hip::hip_dense_ffn_relu2(
+                            x,
+                            n,
+                            dm,
+                            tu.ty,
+                            tu.data,
+                            ff,
+                            td.ty,
+                            td.data,
+                            dm,
+                            self.h.relu_clamp,
+                            out,
+                        ) {
+                            panic!("HIP dense_ffn ffn_relu2 failed: {err}");
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    #[cfg(not(feature = "hip"))]
+                    let did_hip_ffn = false;
+                    if !did_hip_ffn {
+                        ensure_f32(&mut sc.dense_h, n * ff);
+                        let h = &mut sc.dense_h[..n * ff];
+                        mm_group(&mut [(tu, h)], x, dm, n);
+                        clamped_relu2_inplace(h, self.h.relu_clamp);
+                        mm_group(&mut [(td, out)], h, ff, n);
+                    }
                 }
             }
             Ok(())
@@ -9689,6 +10515,75 @@ impl Nemo {
         n: usize,
     ) -> Result<Vec<f32>> {
         let lat = self.h.moe_latent;
+        #[cfg(feature = "hip")]
+        if !active.is_empty()
+            && kernels::fitq2::active_backend() == kernels::fitq2::Fitq2Backend::Hip
+            && !crate::switches::is("TORC_HIP_MOE_BATCH", "0")
+        {
+            let t1 = std::time::Instant::now();
+            let is_tp_layer = self.tp.as_ref().is_some_and(|t| (lu as usize) < t.experts.len() && !t.experts[lu as usize].is_empty());
+            let d_ff_exp_full = self.h.ff_exp_len[lu as usize];
+            let d_ff_exp = if is_tp_layer && !self.is_pp_exec() && !self.single_owner(lu as usize) {
+                d_ff_exp_full / 2
+            } else {
+                d_ff_exp_full
+            };
+            let tp_exps: Option<&[ExpSlot]> = if is_tp_layer {
+                Some(&self.tp.as_ref().unwrap().experts[lu as usize])
+            } else if lu as usize == self.h.n_layer && !self.mtp_experts.is_empty() {
+                Some(&self.mtp_experts)
+            } else {
+                None
+            };
+            let mut hip_active: Vec<(kernels::fitq2::Fitq2View<'_>, kernels::fitq2::Fitq2View<'_>, &[(usize, f32)])> =
+                Vec::with_capacity(active.len());
+            let mut all_ok = true;
+            for &(e, ref items) in &active {
+                let pair = if let Some(exps) = tp_exps {
+                    match &exps[e as usize].w {
+                        ExpWeights::Fitq2(u, d) if u.ty == kernels::TY_FITQ2 && d.ty == kernels::TY_FITQ2 => {
+                            kernels::fitq2::Fitq2View::parse(&u.data).zip(kernels::fitq2::Fitq2View::parse(&d.data))
+                        }
+                        _ => None,
+                    }
+                } else if let Ok((pack, shape)) = self.w.expert(group, e) {
+                    if shape.up.ty == kernels::TY_FITQ2 && shape.down.ty == kernels::TY_FITQ2 {
+                        kernels::fitq2::Fitq2View::parse(shape.up.of(pack))
+                            .zip(kernels::fitq2::Fitq2View::parse(shape.down.of(pack)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((uv, dv)) = pair {
+                    hip_active.push((uv, dv, items.as_slice()));
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                let mut latent_out = vec![0.0f32; n * lat];
+                match kernels::hip::fitq2_hip_moe_layer(
+                    latent_in,
+                    lat,
+                    d_ff_exp,
+                    n,
+                    self.h.relu_clamp,
+                    &hip_active,
+                    &mut latent_out,
+                ) {
+                    Ok(true) => {
+                        prof_add(7, t1);
+                        self.maybe_promote_experts(lu, &active, n);
+                        return Ok(latent_out);
+                    }
+                    Ok(false) => {}
+                    Err(e) => return err(format!("hip moe layer {lu}: {e}")),
+                }
+            }
+        }
         let prep = self.prepare_moe_experts(lu, latent_in, &mut active, n);
         let mut latent_out = vec![0.0f32; n * lat];
         self.run_moe_experts_slice(lu, group, latent_in, &active, n, &prep, &mut latent_out);
@@ -10497,6 +11392,59 @@ impl Nemo {
             None
         };
         let n_act = active.len();
+        #[cfg(feature = "hip")]
+        if n_act > 0
+            && kernels::fitq2::active_backend() == kernels::fitq2::Fitq2Backend::Hip
+            && !crate::switches::is("TORC_HIP_MOE_BATCH", "0")
+        {
+            let mut hip_active: Vec<(kernels::fitq2::Fitq2View<'_>, kernels::fitq2::Fitq2View<'_>, &[(usize, f32)])> =
+                Vec::with_capacity(n_act);
+            let mut all_ok = true;
+            for &(e, ref items) in &active {
+                let pair = if let Some(exps) = tp_exps {
+                    match &exps[e as usize].w {
+                        ExpWeights::Fitq2(u, d) if u.ty == kernels::TY_FITQ2 && d.ty == kernels::TY_FITQ2 => {
+                            kernels::fitq2::Fitq2View::parse(&u.data).zip(kernels::fitq2::Fitq2View::parse(&d.data))
+                        }
+                        _ => None,
+                    }
+                } else if let Ok((pack, shape)) = self.w.expert(group, e) {
+                    if shape.up.ty == kernels::TY_FITQ2 && shape.down.ty == kernels::TY_FITQ2 {
+                        kernels::fitq2::Fitq2View::parse(shape.up.of(pack))
+                            .zip(kernels::fitq2::Fitq2View::parse(shape.down.of(pack)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((uv, dv)) = pair {
+                    hip_active.push((uv, dv, items.as_slice()));
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                match kernels::hip::fitq2_hip_moe_layer(
+                    &latent_in,
+                    lat,
+                    d_ff_exp,
+                    1,
+                    clamp,
+                    &hip_active,
+                    &mut latent_out,
+                ) {
+                    Ok(true) => {
+                        prof_add(7, t1);
+                        self.maybe_promote_experts(lu, &active, n);
+                        return Ok(latent_out);
+                    }
+                    Ok(false) => {}
+                    Err(e) => return err(format!("hip moe decode layer {lu}: {e}")),
+                }
+            }
+        }
         #[cfg(target_arch = "aarch64")]
         let (mut all_klay, mut all_q4x4, mut all_fitq2) = (tp_exps.is_some(), tp_exps.is_some(), tp_exps.is_some());
         #[cfg(not(target_arch = "aarch64"))]
@@ -11121,6 +12069,143 @@ impl Nemo {
                 prof_add(7, t1);
                 self.maybe_promote_experts(lu, &active, n);
                 return Ok(latent_out);
+            }
+            // Fast non-TP CPU tile-split path for FITQ2 experts (shared a8_in + TL_MOE_SCRATCH, zero per-expert allocs).
+            if tp_exps.is_none()
+                && !kernels::fitq2::prefers_whole_matrix_dispatch()
+                && n_act > 0
+                && d_ff_exp.is_multiple_of(512)
+                && lat.is_multiple_of(128)
+            {
+                let mut pairs: Vec<(kernels::fitq2::Fitq2View<'_>, kernels::fitq2::Fitq2View<'_>)> =
+                    Vec::with_capacity(n_act);
+                let mut ok = true;
+                for &(e, _) in &active {
+                    if let Ok((pack, shape)) = self.w.expert(group, e)
+                        && shape.up.ty == kernels::TY_FITQ2
+                        && shape.down.ty == kernels::TY_FITQ2
+                        && let (Some(uv), Some(dv)) = (
+                            kernels::fitq2::Fitq2View::parse(shape.up.of(pack)),
+                            kernels::fitq2::Fitq2View::parse(shape.down.of(pack)),
+                        )
+                        && uv.rot_in == 128
+                        && dv.rot_in == 128
+                        && uv.cols_k == lat
+                        && uv.rows_n == d_ff_exp
+                        && dv.cols_k == d_ff_exp
+                        && dv.rows_n == lat
+                    {
+                        pairs.push((uv, dv));
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    let suh0 = pairs[0].0.suh_bits;
+                    let same_up_suh = pairs.iter().all(|(uv, _)| uv.suh_bits == suh0);
+                    let a8_in_list: Vec<kernels::fitq2::Fitq2A8> = if same_up_suh {
+                        let mut a8 = kernels::fitq2::Fitq2A8::default();
+                        a8.prepare_from_f32(&latent_in, lat, 1, lat, 128, suh0, false);
+                        vec![a8]
+                    } else {
+                        let mut list: Vec<kernels::fitq2::Fitq2A8> =
+                            (0..n_act).map(|_| kernels::fitq2::Fitq2A8::default()).collect();
+                        for a8 in &mut list {
+                            a8.prepare_space(1, lat, 128, false);
+                        }
+                        let lp = SyncPtr::new(&mut list);
+                        let li = &latent_in;
+                        crate::pool::par_for_token(n_act, &|ai| {
+                            let a8 = unsafe { &mut *lp.at(ai) };
+                            a8.prepare_from_f32(li, lat, 1, lat, 128, pairs[ai].0.suh_bits, false);
+                        });
+                        list
+                    };
+                    let up_chunks = d_ff_exp / 512;
+                    let dn_chunks = lat / 128;
+                    let n_blk_h = d_ff_exp / 128;
+                    TL_MOE_SCRATCH.with(|cell| {
+                        let mut sc = cell.borrow_mut();
+                        if sc.dec_h_fq8.len() < n_act * d_ff_exp {
+                            sc.dec_h_fq8.resize(n_act * d_ff_exp, 0);
+                        }
+                        if sc.dec_h_fsx.len() < n_act * n_blk_h {
+                            sc.dec_h_fsx.resize(n_act * n_blk_h, 0.0);
+                        }
+                        if sc.dec_h_fsum.len() < n_act * n_blk_h {
+                            sc.dec_h_fsum.resize(n_act * n_blk_h, 0);
+                        }
+                        if sc.dec_partials.len() < n_act * lat {
+                            sc.dec_partials.resize(n_act * lat, 0.0);
+                        }
+                        let MoeScratch { dec_h_fq8, dec_h_fsx, dec_h_fsum, dec_partials, .. } = &mut *sc;
+                        let hqp = SyncPtr::new(dec_h_fq8);
+                        let hsp = SyncPtr::new(dec_h_fsx);
+                        let hmp = SyncPtr::new(dec_h_fsum);
+                        let a8_ref = &a8_in_list;
+                        let pairs_ref = &pairs;
+                        crate::pool::par_for_token(n_act * up_chunks, &|ti| {
+                            let ai = ti / up_chunks;
+                            let ci = ti % up_chunks;
+                            let (uv, dv) = pairs_ref[ai];
+                            let a8_in = &a8_ref[if same_up_suh { 0 } else { ai }];
+                            let r0 = ci * 512;
+                            let dn_suh_chunk = dv.suh_bits.map(|sb| &sb[r0 / 32..(r0 + 512) / 32]);
+                            thread_local! {
+                                static NT_H_SCRATCH: core::cell::RefCell<Vec<f32>> =
+                                    const { core::cell::RefCell::new(Vec::new()) };
+                            }
+                            NT_H_SCRATCH.with(|c| {
+                                let mut hb = c.borrow_mut();
+                                if hb.len() < d_ff_exp {
+                                    hb.resize(d_ff_exp, 0.0);
+                                }
+                                kernels::fitq2::fitq2_matmul_range(&uv, a8_in, &mut hb[..d_ff_exp], d_ff_exp, r0 / 16, (r0 + 512) / 16);
+                                let sub = &mut hb[r0..r0 + 512];
+                                clamped_relu2_inplace(sub, clamp);
+                                let q_dst = unsafe { hqp.slice(ai * d_ff_exp + r0, 512) };
+                                let sx_dst = unsafe { hsp.slice(ai * n_blk_h + ci * 4, 4) };
+                                let sum_dst = unsafe { hmp.slice(ai * n_blk_h + ci * 4, 4) };
+                                kernels::fitq2::Fitq2A8::finish_row_slice(sub, q_dst, sx_dst, sum_dst, 128, 128, dn_suh_chunk);
+                            });
+                        });
+                        let pp = SyncPtr::new(&mut dec_partials[..n_act * lat]);
+                        let (hq_ref, hs_ref, hm_ref) = (&*dec_h_fq8, &*dec_h_fsx, &*dec_h_fsum);
+                        crate::pool::par_for_token(n_act * dn_chunks, &|ti| {
+                            let ai = ti / dn_chunks;
+                            let ci = ti % dn_chunks;
+                            let wt = active[ai].1[0].1;
+                            let dv = pairs_ref[ai].1;
+                            let r0 = ci * 128;
+                            thread_local! {
+                                static NT_DN_A8: core::cell::RefCell<kernels::fitq2::Fitq2A8> =
+                                    core::cell::RefCell::new(kernels::fitq2::Fitq2A8::default());
+                            }
+                            NT_DN_A8.with(|c| {
+                                let mut a8_h = c.borrow_mut();
+                                a8_h.prepare_space(1, d_ff_exp, 128, false);
+                                a8_h.q8_linear.copy_from_slice(&hq_ref[ai * d_ff_exp..(ai + 1) * d_ff_exp]);
+                                a8_h.sx.copy_from_slice(&hs_ref[ai * n_blk_h..(ai + 1) * n_blk_h]);
+                                a8_h.sum_a.copy_from_slice(&hm_ref[ai * n_blk_h..(ai + 1) * n_blk_h]);
+                                let dst_full = unsafe { pp.slice(ai * lat, lat) };
+                                kernels::fitq2::fitq2_matmul_range(&dv, &a8_h, dst_full, lat, r0 / 16, (r0 + 128) / 16);
+                                for v in &mut dst_full[r0..r0 + 128] {
+                                    *v *= wt;
+                                }
+                            });
+                        });
+                        for ai in 0..n_act {
+                            let src = &dec_partials[ai * lat..(ai + 1) * lat];
+                            for i in 0..lat {
+                                latent_out[i] += src[i];
+                            }
+                        }
+                    });
+                    prof_add(7, t1);
+                    self.maybe_promote_experts(lu, &active, n);
+                    return Ok(latent_out);
+                }
             }
             // Fallback non-TP / non-aarch64
             let mut partials = vec![0.0f32; n_act * lat];
@@ -13381,7 +14466,6 @@ fn run_conv1d_silu(conv_hist: &mut [f32], qkv: &[f32], w: &[f32], ch: usize, n: 
 
 /// Precomputed per-(head, 16-token chunk) WY Gram and decay factors (`M = 48` rank-1 Householder steps, `~12.5 KiB`).
 /// Shared across both 32-row halves of a GDP head so Gram inner products run once per head in parallel.
-#[cfg(target_arch = "aarch64")]
 #[inline]
 fn nemo_gdp_bf16() -> bool {
     #[cfg(target_arch = "aarch64")]
@@ -14903,6 +15987,54 @@ mod tests {
         quantize_row_q5_k(&src, &mut buf5k);
         kops::dequantize(13, &buf5k, &mut out);
         assert!(cos(&src, &out) > 0.9996, "q5_k cos={}", cos(&src, &out));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn gdp_head_step_avx512_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("avx512f") {
+            return;
+        }
+        let (v_dim, d) = (64usize, 128usize);
+        for &alpha in &[1.0f32, 0.87f32] {
+            let st0: Vec<f32> = (0..v_dim * d).map(|i| (((i * 31 + 5) % 97) as f32 / 48.0) - 1.0).collect();
+            let q: Vec<f32> = (0..d).map(|i| (((i * 19 + 3) % 89) as f32 / 44.0) - 1.0).collect();
+            let k0: Vec<f32> = (0..d).map(|i| (((i * 17 + 1) % 83) as f32 / 41.0) - 1.0).collect();
+            let k1: Vec<f32> = (0..d).map(|i| (((i * 23 + 7) % 79) as f32 / 39.0) - 1.0).collect();
+            let k2: Vec<f32> = (0..d).map(|i| (((i * 13 + 11) % 73) as f32 / 36.0) - 1.0).collect();
+            let v0: Vec<f32> = (0..v_dim).map(|i| (((i * 7 + 3) % 61) as f32 / 30.0) - 1.0).collect();
+            let v1: Vec<f32> = (0..v_dim).map(|i| (((i * 11 + 5) % 59) as f32 / 29.0) - 1.0).collect();
+            let v2: Vec<f32> = (0..v_dim).map(|i| (((i * 13 + 9) % 53) as f32 / 26.0) - 1.0).collect();
+            let betas = [0.21f32, 0.34, 0.17];
+            let q_scale = 0.08838835f32;
+
+            let mut st_ref = st0.clone();
+            let mut out_ref = vec![0.0f32; v_dim];
+            if alpha != 1.0 { for x in &mut st_ref { *x *= alpha; } }
+            for p in 0..3 {
+                let kp = [&k0[..], &k1[..], &k2[..]][p];
+                let vp = [&v0[..], &v1[..], &v2[..]][p];
+                for r in 0..v_dim {
+                    let row = &mut st_ref[r * d..(r + 1) * d];
+                    let pred = kops::dot_f32(row, kp);
+                    let delta = (vp[r] - pred) * betas[p];
+                    for c in 0..d { row[c] += delta * kp[c]; }
+                }
+            }
+            for r in 0..v_dim {
+                out_ref[r] = kops::dot_f32(&st_ref[r * d..(r + 1) * d], &q) * q_scale;
+            }
+
+            let mut st_avx = st0;
+            let mut out_avx = vec![0.0f32; v_dim];
+            gdp_head_step(
+                &mut st_avx, &q, [&k0, &k1, &k2], [&v0, &v1, &v2],
+                alpha, betas, q_scale, &mut out_avx, v_dim, d,
+            );
+            let ds = st_ref.iter().zip(&st_avx).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let do_ = out_ref.iter().zip(&out_avx).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(ds < 1e-5 && do_ < 1e-5, "alpha={alpha} ds={ds} do={do_}");
+        }
     }
 
     #[cfg(target_arch = "aarch64")]

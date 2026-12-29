@@ -5,6 +5,9 @@ fn main() {
     println!("cargo:rerun-if-changed=src/platform/npu/guard.cpp");
     println!("cargo:rerun-if-changed=src/platform/npu/guard_win.c");
     println!("cargo:rerun-if-changed=src/platform/hip/fitq2_hip.hip");
+    println!("cargo:rerun-if-changed=src/platform/hip/dense_hip.hip");
+    println!("cargo:rerun-if-changed=src/platform/hip/mqa_hip.hip");
+    println!("cargo:rerun-if-changed=src/platform/hip/gdp_hip.hip");
     println!("cargo:rustc-check-cfg=cfg(npu_guard)");
     println!("cargo:rustc-check-cfg=cfg(fitq2_hip)");
     let var = |name: &str| std::env::var(name).unwrap_or_default();
@@ -72,23 +75,36 @@ fn build_hip() {
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set"));
     let obj_path = out_dir.join("fitq2_hip.o");
+    let dense_obj_path = out_dir.join("dense_hip.o");
+    let mqa_obj_path = out_dir.join("mqa_hip.o");
+    let gdp_obj_path = out_dir.join("gdp_hip.o");
     let lib_path = out_dir.join("libtorc_fitq2_hip.a");
 
-    let mut cmd = Command::new(&hipcc);
-    cmd.args(["-O3", "-std=c++17", "-fPIC"]);
-    for arch in targets.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).filter(|s| !s.is_empty()) {
-        cmd.arg(format!("--offload-arch={arch}"));
-    }
-    cmd.args(["-c", "src/platform/hip/fitq2_hip.hip", "-o"]).arg(&obj_path);
-    let status = cmd.status().expect("failed to invoke hipcc");
-    if !status.success() {
-        panic!("hipcc failed to compile fitq2_hip.hip (status: {status})");
+    for (src, obj) in [
+        ("src/platform/hip/fitq2_hip.hip", &obj_path),
+        ("src/platform/hip/dense_hip.hip", &dense_obj_path),
+        ("src/platform/hip/mqa_hip.hip", &mqa_obj_path),
+        ("src/platform/hip/gdp_hip.hip", &gdp_obj_path),
+    ] {
+        let mut cmd = Command::new(&hipcc);
+        cmd.args(["-O3", "-std=c++17", "-fPIC"]);
+        for arch in targets.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).filter(|s| !s.is_empty()) {
+            cmd.arg(format!("--offload-arch={arch}"));
+        }
+        cmd.args(["-c", src, "-o"]).arg(obj);
+        let status = cmd.status().expect("failed to invoke hipcc");
+        if !status.success() {
+            panic!("hipcc failed to compile {src} (status: {status})");
+        }
     }
 
     let ar_status = Command::new("ar")
         .args(["rcs"])
         .arg(&lib_path)
         .arg(&obj_path)
+        .arg(&dense_obj_path)
+        .arg(&mqa_obj_path)
+        .arg(&gdp_obj_path)
         .status()
         .expect("failed to invoke ar");
     if !ar_status.success() {
