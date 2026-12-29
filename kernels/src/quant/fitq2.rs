@@ -470,6 +470,7 @@ pub enum Fitq2Backend {
     X86AvxVnni,
     X86Avx512Vnni,
     Hip,
+    Metal,
 }
 
 impl Fitq2Backend {
@@ -482,6 +483,7 @@ impl Fitq2Backend {
             Fitq2Backend::X86AvxVnni => "x86-avx-vnni",
             Fitq2Backend::X86Avx512Vnni => "x86-avx512-vnni",
             Fitq2Backend::Hip => "hip",
+            Fitq2Backend::Metal => "metal",
         }
     }
 }
@@ -669,8 +671,26 @@ pub fn resolve_backend(requested: Option<&str>) -> Result<Fitq2BackendInfo, Stri
                 Err("requested FITQ2 backend 'hip' is unavailable: binary was built without --features hip".to_string())
             }
         }
+        "metal" => {
+            #[cfg(fitq2_metal)]
+            {
+                let info = crate::metal::device_info()?;
+                Ok(Fitq2BackendInfo {
+                    selected: Fitq2Backend::Metal,
+                    compiled_hip,
+                    hip_available: false,
+                    hip_device_name: Some(info.name),
+                    hip_arch: Some("apple-metal".to_string()),
+                    fallback_reason: None,
+                })
+            }
+            #[cfg(not(fitq2_metal))]
+            {
+                Err("requested FITQ2 backend 'metal' is unavailable: binary was built without --features metal".to_string())
+            }
+        }
         _ => Err(format!(
-            "unknown FITQ2 backend '{raw}'; expected auto, scalar, neon-dotprod, neon-i8mm, x86-avx2, x86-avx-vnni, x86-avx512-vnni, or hip"
+            "unknown FITQ2 backend '{raw}'; expected auto, scalar, neon-dotprod, neon-i8mm, x86-avx2, x86-avx-vnni, x86-avx512-vnni, hip, or metal"
         )),
     }
 }
@@ -711,7 +731,7 @@ pub fn active_backend() -> Fitq2Backend {
 /// Returns `true` when callers should dispatch full matrices in one call rather than splitting row tiles across CPU threads.
 #[inline]
 pub fn prefers_whole_matrix_dispatch() -> bool {
-    matches!(cached_backend(), Ok(info) if info.selected == Fitq2Backend::Hip)
+    matches!(cached_backend(), Ok(info) if matches!(info.selected, Fitq2Backend::Hip | Fitq2Backend::Metal))
 }
 
 #[inline]
@@ -1267,8 +1287,27 @@ pub fn try_fitq2_matmul_range(
         }
         #[cfg(fitq2_hip)]
         Fitq2Backend::Hip => crate::hip::fitq2_hip_matmul_range(view, a8, dst, y_stride, nt_begin, nt_end),
+        #[cfg(fitq2_metal)]
+        Fitq2Backend::Metal => crate::metal::matmul_range(view, a8, dst, y_stride, nt_begin, nt_end),
         #[allow(unreachable_patterns)]
         other => Err(format!("FITQ2 backend '{}' is not compiled for this target", other.name())),
+    }
+}
+
+/// Executes a batch of whole-matrix FITQ 2.0 matmuls. On Metal, submits all matrices in a single command buffer.
+pub fn fitq2_matmul_batch(jobs: &mut [(&Fitq2View<'_>, &Fitq2A8, &mut [f32], usize)]) {
+    if jobs.is_empty() {
+        return;
+    }
+    #[cfg(fitq2_metal)]
+    if matches!(cached_backend(), Ok(info) if info.selected == Fitq2Backend::Metal) {
+        if let Err(err) = crate::metal::matmul_batch(jobs) {
+            panic!("FITQ2 Metal batch failed: {err}");
+        }
+        return;
+    }
+    for (view, a8, dst, y_stride) in jobs.iter_mut() {
+        fitq2_matmul_range(view, a8, dst, *y_stride, 0, view.rows_n / 16);
     }
 }
 
@@ -2357,5 +2396,61 @@ mod tests {
             }
         }
         crate::hip::clear_weight_cache();
+    }
+
+    #[cfg(fitq2_metal)]
+    #[test]
+    fn metal_all_16_codes_raw_mac_packed_and_expanded_parity() {
+        let info = crate::metal::device_info().expect("Metal device init");
+        assert!(!info.name.is_empty());
+        let before = crate::metal::stats();
+        let (n, k) = (128usize, 256usize);
+        for (ci, meta) in CODE_TABLE.iter().enumerate() {
+            let slab = build_test_slab(meta.code_id, n, k, 128, 128, 0x5151 + ci as u64 * 37, true);
+            let view = Fitq2View::parse(&slab).expect("valid slab");
+            for &m in &[1usize, 4usize, 17usize] {
+                let a_s8: Vec<i8> = (0..m * k).map(|i| (((i * 37 + ci * 13 + 7) % 251) as i32 - 125) as i8).collect();
+                let a8_raw = Fitq2A8::from_raw_int8(&a_s8, m, k, 128);
+                let mut ref_s32 = vec![0i32; m * n];
+                fitq2_raw_mac_scalar_s32(&view, &a8_raw, &mut ref_s32);
+
+                let mut got_s32 = vec![0i32; m * n];
+                crate::metal::raw_mac_s32(&view, &a8_raw, &mut got_s32).unwrap();
+                assert_eq!(got_s32, ref_s32, "{}: metal raw MAC mismatch m={m}", meta.name);
+
+                let x: Vec<f32> = (0..m * k)
+                    .map(|i| (((i * 53 + ci * 19) % 1009) as f32 / 504.0) - 1.0)
+                    .collect();
+                let mut a8 = Fitq2A8::default();
+                a8.prepare_from_f32(&x, k, m, k, view.rot_in, view.suh_bits, false);
+                let ys = n + 32;
+                let mut y_sc = vec![-555.0f32; m * ys];
+                let mut y_pk = vec![-555.0f32; m * ys];
+                let mut y_ex = vec![-555.0f32; m * ys];
+                fitq2_matmul_range_scalar(&view, &a8, &mut y_sc, ys, 0, n / 16);
+                crate::metal::matmul_range_mode(&view, &a8, &mut y_pk, ys, 0, n / 16, false).unwrap();
+                crate::metal::matmul_range_mode(&view, &a8, &mut y_ex, ys, 0, n / 16, true).unwrap();
+
+                for mi in 0..m {
+                    assert!(y_pk[mi * ys + n..mi * ys + ys].iter().all(|&v| v == -555.0));
+                    assert!(y_ex[mi * ys + n..mi * ys + ys].iter().all(|&v| v == -555.0));
+                    let d_pk = y_sc[mi * ys..mi * ys + n]
+                        .iter()
+                        .zip(&y_pk[mi * ys..mi * ys + n])
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    let d_ex = y_pk[mi * ys..mi * ys + n]
+                        .iter()
+                        .zip(&y_ex[mi * ys..mi * ys + n])
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(d_pk < 1e-4, "{}: metal packed vs scalar diff={d_pk} m={m}", meta.name);
+                    assert_eq!(d_ex, 0.0, "{}: metal expanded vs packed not bit-exact diff={d_ex} m={m}", meta.name);
+                }
+            }
+        }
+        let after = crate::metal::stats();
+        assert!(after.dispatches > before.dispatches);
+        assert!(after.expand_dispatches >= 16);
     }
 }

@@ -117,6 +117,17 @@ ENVELOPES: list[tuple[int, int, int]] = [
     (GGML_TYPE_F32,   1024,   1),
 ]
 
+# Manifest v2 (qwen35 etc.) envelope table matching Agent C's proven Q4_K..F32 contract
+FTQ2_ENVELOPES: list[tuple[int, int, int]] = [
+    (GGML_TYPE_Q4_K,   144, 256),
+    (GGML_TYPE_Q5_K,   176, 256),
+    (GGML_TYPE_Q6_K,   210, 256),
+    (GGML_TYPE_Q8_0,   272,  32),
+    (GGML_TYPE_Q8_K,   292, 256),
+    (GGML_TYPE_F16,    512,   1),
+    (GGML_TYPE_F32,   1024,   1),
+]
+
 # GGUF v3 metadata value types
 GGUF_UINT8 = 0
 GGUF_INT8 = 1
@@ -237,6 +248,10 @@ def align_up(x: int, a: int) -> int:
     return (x + a - 1) & ~(a - 1)
 
 
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 def sha256_file(path: pathlib.Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -319,6 +334,11 @@ def quantize_q8_0(arr_f32: np.ndarray) -> bytes:
     return out.tobytes()
 
 
+def v_head_group_perm(nk: int, nv_per_k: int) -> np.ndarray:
+    """Permutation from HF GDN V-head order to llama.cpp/MISFIT interleaved order."""
+    return np.arange(nk * nv_per_k, dtype=np.int64).reshape(nk, nv_per_k).T.reshape(-1)
+
+
 def int8row_to_q8_0(q_u8: np.ndarray, scales_f16: np.ndarray) -> bytes:
     """Lossless conversion of FITQ2 ``int8row`` [R, K] -> GGML ``Q8_0``."""
     r, k = q_u8.shape
@@ -352,23 +372,45 @@ def ftq2_slab_size(rows_n: int, cols_k: int, words_u32: int, has_suh: bool, has_
     return pos
 
 
+def _coerce_u32_bits(bits: bytes | np.ndarray | None, expected_elems: int, label: str) -> bytes | None:
+    if bits is None:
+        return None
+    need_words = (expected_elems + 31) // 32
+    need_bytes = need_words * 4
+    if isinstance(bits, (bytes, bytearray, memoryview)):
+        raw = bytes(bits)
+        if len(raw) != need_bytes:
+            raise ValueError(f"FTQ2 {label} byte length {len(raw)} != expected {need_bytes}")
+        return raw
+    arr = np.ascontiguousarray(bits, dtype="<u4")
+    if arr.shape != (need_words,):
+        raise ValueError(f"FTQ2 {label} shape {arr.shape} != expected ({need_words},)")
+    return arr.tobytes()
+
+
 def build_ftq2_slab(
-    code_id: int,
+    code_id: int | str,
     rows_n: int,
     cols_k: int,
     rot_in: int,
     rot_out: int,
     s_row_f32: np.ndarray,
     tiles_nt_kt_w_u32: np.ndarray,
-    suh_bits: bytes | None,
-    svh_bits: bytes | None,
-    svh_zero_bits: bytes | None,
+    suh_bits: bytes | np.ndarray | None,
+    svh_bits: bytes | np.ndarray | None,
+    svh_zero_bits: bytes | np.ndarray | None = None,
     flags: int = 0,
 ) -> bytes:
     """Build a 64-byte-header ``FTQ2`` v2 slab matching ``Fitq2View::parse``."""
-    if code_id not in CODE_BY_ID:
-        raise ValueError(f"Unknown FITQ2 wire code_id: {code_id}")
-    _name, _kx4, words_u32, centre_x2, unit_bits = CODE_BY_ID[code_id]
+    if isinstance(code_id, str):
+        if code_id not in CODE_BY_NAME:
+            raise ValueError(f"Unsupported FITQ2 code: {code_id!r}")
+        cid = CODE_BY_NAME[code_id][0]
+    else:
+        cid = int(code_id)
+        if cid not in CODE_BY_ID:
+            raise ValueError(f"Unknown FITQ2 wire code_id: {cid}")
+    _name, _kx4, words_u32, centre_x2, unit_bits = CODE_BY_ID[cid]
     if rows_n <= 0 or cols_k <= 0 or rows_n % 16 != 0 or cols_k % 16 != 0:
         raise ValueError(f"FTQ2 dims must be positive multiples of 16, got ({rows_n}, {cols_k})")
     if rot_in > 1 and cols_k % rot_in != 0:
@@ -384,6 +426,10 @@ def build_ftq2_slab(
     if not np.isfinite(srow).all() or np.any(srow <= 0.0):
         raise ValueError("FTQ2 s_row must contain only finite positive values")
 
+    suh_b = _coerce_u32_bits(suh_bits, cols_k, "suh")
+    svh_b = _coerce_u32_bits(svh_bits, rows_n, "svh")
+    zero_b = _coerce_u32_bits(svh_zero_bits, rows_n, "svh_zero")
+
     raw = bytearray(64)
     pos = 64
 
@@ -396,9 +442,9 @@ def build_ftq2_slab(
         pos = q + len(data)
         return q
 
-    off_suh = put(suh_bits) if suh_bits is not None else 0
-    off_svh = put(svh_bits) if svh_bits is not None else 0
-    off_zero = put(svh_zero_bits) if svh_zero_bits is not None else 0
+    off_suh = put(suh_b) if suh_b is not None else 0
+    off_svh = put(svh_b) if svh_b is not None else 0
+    off_zero = put(zero_b) if zero_b is not None else 0
     off_srow = put(srow.tobytes())
     off_tiles = put(np.ascontiguousarray(tiles_nt_kt_w_u32, dtype="<u4").tobytes(), 64)
     total = len(raw)
@@ -408,7 +454,7 @@ def build_ftq2_slab(
         FITQ2_MAGIC,
         FITQ2_VERSION,
         FITQ2_SWIZZLE_ORYON_NT_KT_V1,
-        code_id,
+        cid,
         rows_n,
         cols_k,
         words_u32,
@@ -665,12 +711,26 @@ def read_template_meta(path: pathlib.Path, *, include_mtp: bool) -> tuple[list[b
 # ── Two-pass streaming GGUF v3 writer ─────────────────────────────────────────
 
 class StreamingTensorPlan:
-    def __init__(self, name: str, shape_c: list[int], ggml_type: int, nbytes: int, producer: Callable[[], bytes]):
+    def __init__(
+        self,
+        name: str,
+        shape_c: list[int],
+        ggml_type: int,
+        nbytes: int,
+        producer: Callable[[], bytes],
+        *,
+        provenance: dict[str, Any] | None = None,
+        hash_key: str | None = None,
+        hash_len: int | None = None,
+    ):
         self.name = name
         self.shape_c = shape_c
         self.ggml_type = ggml_type
         self.nbytes = nbytes
         self.producer = producer
+        self.provenance = provenance
+        self.hash_key = hash_key
+        self.hash_len = hash_len
 
 
 def write_gguf_streaming(
@@ -727,6 +787,9 @@ def write_gguf_streaming(
                 payload = p.producer()
                 if len(payload) != p.nbytes:
                     raise ValueError(f"Tensor {p.name!r}: produced {len(payload)} bytes != planned {p.nbytes}")
+                if p.provenance is not None and p.hash_key is not None:
+                    hlen = p.hash_len if p.hash_len is not None else len(payload)
+                    p.provenance[p.hash_key] = sha256_bytes(payload[:hlen])
                 emit(f, payload)
                 cur += len(payload)
         os.replace(tmp_path, out_path)
@@ -1281,14 +1344,16 @@ def import_manifest_v2(
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Missing fitq_manifest.json in {pack_dir}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    fmt = str(manifest.get("format") or manifest.get("fitq_format") or "").lower()
     ver = str(manifest.get("version") or manifest.get("fitq_format") or "")
-    fmt = str(manifest.get("format") or "")
-    if ver != "2.0" and not fmt.startswith("fitq"):
+    if ver not in ("2", "2.0") and not fmt.startswith("fitq"):
         raise ValueError(f"Unsupported manifest format={fmt!r} version={ver!r}")
     if manifest.get("tile_order", "input_major") != "input_major":
         raise ValueError(f"Unsupported tile_order={manifest.get('tile_order')!r}")
 
-    raw_recs = manifest.get("records")
+    raw_recs = manifest.get("tensors")
+    if raw_recs is None:
+        raw_recs = manifest.get("records")
     records: dict[str, dict[str, Any]] = {}
     if isinstance(raw_recs, list):
         for r in raw_recs:
@@ -1299,7 +1364,7 @@ def import_manifest_v2(
     elif isinstance(raw_recs, dict):
         records = raw_recs
     else:
-        raise ValueError("Manifest missing 'records'")
+        raise ValueError("Manifest missing 'tensors'/'records'")
 
     cfg = json.loads((pack_dir / "config.json").read_text(encoding="utf-8"))
     tcfg = cfg.get("text_config", cfg)
@@ -1328,6 +1393,8 @@ def import_manifest_v2(
         "full_attention" if (l + 1) % full_attn_interval == 0 else "linear_attention"
         for l in range(n_layers)
     ]
+    if len(layer_types) != n_layers:
+        raise ValueError(f"layer_types length {len(layer_types)} != num_hidden_layers {n_layers}")
     if nv // nk != 1:
         raise NotImplementedError(f"nv_per_k={nv // nk} != 1 requires tile-level V-head permutation")
 
@@ -1354,6 +1421,7 @@ def import_manifest_v2(
                     raise ValueError(f"{src}: unknown FITQ2 code {cname!r}")
                 cid, _kx4, words, _c, _u = CODE_BY_NAME[cname]
             elif kind == "plain8":
+                cname = "plain8"
                 cid, _kx4, words, _c, _u = CODE_BY_NAME["plain8"]
             else:
                 raise ValueError(f"{src}: unsupported kind={kind!r}")
@@ -1361,8 +1429,22 @@ def import_manifest_v2(
             has_suh = bool(rot_in > 1 and sign_in_key)
             has_svh = pool.has(f"{src}.out_signs")
             sz = ftq2_slab_size(n, k, words, has_suh, has_svh, False)
-            ggml_ty, env_len = pick_envelope(n, k, sz)
+            ggml_ty, env_len = pick_envelope(n, k, sz, block_table=FTQ2_ENVELOPES)
             hist[str(cid)] = hist.get(str(cid), 0) + 1
+            prov: dict[str, Any] = {
+                "dst": dst,
+                "dims": [k, n],
+                "ggml_type": ggml_ty,
+                "src": src,
+                "kind": kind,
+                "code": cname,
+                "code_id": cid,
+                "shape_nk": [n, k],
+                "rot_in": rot_in,
+                "rot_out": rot_out,
+                "slab_bytes": sz,
+                "env_bytes": env_len,
+            }
 
             def prod(s: str = src, c_id: int = cid, kd: str = kind, rn: int = n, ck: int = k,
                      ri: int = rot_in, ro: int = rot_out, sik: str | None = sign_in_key,
@@ -1384,7 +1466,12 @@ def import_manifest_v2(
                 slab = build_ftq2_slab(c_id, rn, ck, ri, ro, srow, tiles, suh_b, svh_b, None, flags=0)
                 return slab + b"\x00" * (el - len(slab))
 
-            plans.append(StreamingTensorPlan(dst, [n, k], ggml_ty, env_len, prod))
+            plans.append(
+                StreamingTensorPlan(
+                    dst, [n, k], ggml_ty, env_len, prod,
+                    provenance=prov, hash_key="slab_sha256", hash_len=sz,
+                )
+            )
 
         def add_f32(src: str, dst: str, transform: str = "identity") -> None:
             if src not in records:
@@ -1395,6 +1482,16 @@ def import_manifest_v2(
             _dt, sh = pool.meta(src)
             out_sh = [sh[0], sh[2]] if (transform == "squeeze_conv1d" and len(sh) == 3 and sh[1] == 1) else list(sh)
             nbytes = math.prod(out_sh) * 4
+            prov: dict[str, Any] = {
+                "dst": dst,
+                "dims": list(reversed(out_sh)),
+                "ggml_type": GGML_TYPE_F32,
+                "src": src,
+                "kind": "exact",
+                "transform": transform,
+                "shape": out_sh,
+                "bytes": nbytes,
+            }
 
             def prod(s: str = src, tr: str = transform) -> bytes:
                 a = pool.array_f32(s)
@@ -1404,26 +1501,53 @@ def import_manifest_v2(
                     a = -np.exp(a)
                 elif tr == "squeeze_conv1d" and a.ndim == 3 and a.shape[1] == 1:
                     a = a[:, 0, :]
+                elif tr != "identity":
+                    raise ValueError(f"Unknown transform {tr!r}")
                 if not np.isfinite(a).all():
                     raise ValueError(f"{s}: non-finite values")
                 return np.ascontiguousarray(a, dtype="<f4").tobytes()
 
-            plans.append(StreamingTensorPlan(dst, out_sh, GGML_TYPE_F32, nbytes, prod))
+            plans.append(
+                StreamingTensorPlan(
+                    dst, out_sh, GGML_TYPE_F32, nbytes, prod,
+                    provenance=prov, hash_key="sha256",
+                )
+            )
 
         emb_src = "model.language_model.embed_tokens.weight"
         if emb_src not in records:
             raise KeyError(f"Missing embedding record {emb_src!r}")
         used.add(emb_src)
-        if records[emb_src]["kind"] == "int8row":
+        emb_kind = records[emb_src]["kind"]
+        if emb_kind == "int8row":
+            emb_bytes = (vocab_size * d_model // 32) * 34
+            emb_prov: dict[str, Any] = {
+                "dst": "token_embd.weight",
+                "dims": [d_model, vocab_size],
+                "ggml_type": GGML_TYPE_Q8_0,
+                "src": emb_src,
+                "kind": "int8row->Q8_0_lossless",
+                "shape_nk": [vocab_size, d_model],
+                "bytes": emb_bytes,
+            }
+
             def prod_emb() -> bytes:
                 return int8row_to_q8_0(
                     np.ascontiguousarray(pool.array(f"{emb_src}.q"), dtype=np.uint8),
                     np.ascontiguousarray(pool.array(f"{emb_src}.scales"), dtype="<f2"),
                 )
-            plans.append(StreamingTensorPlan("token_embd.weight", [vocab_size, d_model], GGML_TYPE_Q8_0, (vocab_size * d_model // 32) * 34, prod_emb))
-        else:
+
+            plans.append(
+                StreamingTensorPlan(
+                    "token_embd.weight", [vocab_size, d_model], GGML_TYPE_Q8_0, emb_bytes, prod_emb,
+                    provenance=emb_prov, hash_key="sha256",
+                )
+            )
+        elif emb_kind == "exact":
             used.remove(emb_src)
             add_f32(emb_src, "token_embd.weight")
+        else:
+            raise ValueError(f"Unsupported embedding kind={emb_kind!r}")
 
         add_f32("model.language_model.norm.weight", "output_norm.weight", transform="plus_one")
         if "lm_head.weight" in records:
@@ -1455,6 +1579,22 @@ def import_manifest_v2(
             add_fitq(f"{p}.mlp.gate_proj.weight", f"blk.{l}.ffn_gate.weight")
             add_fitq(f"{p}.mlp.up_proj.weight", f"blk.{l}.ffn_up.weight")
             add_fitq(f"{p}.mlp.down_proj.weight", f"blk.{l}.ffn_down.weight")
+
+        # Account for every unused source record (signs, vision, mtp) before writing
+        excluded: dict[str, list[str]] = {"signs": [], "vision": [], "mtp": [], "other": []}
+        for name, rec in records.items():
+            if name in used:
+                continue
+            if rec.get("kind") == "signs":
+                excluded["signs"].append(name)
+            elif name.startswith("model.visual.") or name.startswith("vision_tower."):
+                excluded["vision"].append(name)
+            elif name.startswith("mtp.") or name.startswith("language_model.mtp."):
+                excluded["mtp"].append(name)
+            else:
+                excluded["other"].append(name)
+        if excluded["other"]:
+            raise RuntimeError(f"Unaccounted source records in FITQ2 manifest: {excluded['other'][:10]}")
 
         tok_json = json.loads((pack_dir / "tokenizer.json").read_text(encoding="utf-8"))
         tok_cfg = json.loads((pack_dir / "tokenizer_config.json").read_text(encoding="utf-8"))
@@ -1531,12 +1671,19 @@ def import_manifest_v2(
             "out_gguf_sha256": out_sha256,
             "n_tensors": len(plans),
             "code_histogram": hist,
+            "excluded_counts": {k: len(v) for k, v in excluded.items()},
+            "excluded_scope_note": "Vision and MTP tensors remain intact in the canonical FITQ2 pack; text-only .torc derivative omits them.",
             "elapsed_s": round(time.time() - t0, 2),
+            "tensors": [p.provenance for p in plans if p.provenance is not None],
         }
         receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         return receipt
     finally:
         pool.close()
+
+
+# Backwards-compatible alias for Qwen3.5 manifest_v2 callers
+import_qwen35 = import_manifest_v2
 
 
 def main() -> int:

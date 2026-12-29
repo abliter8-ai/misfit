@@ -8,8 +8,11 @@ fn main() {
     println!("cargo:rerun-if-changed=src/platform/hip/dense_hip.hip");
     println!("cargo:rerun-if-changed=src/platform/hip/mqa_hip.hip");
     println!("cargo:rerun-if-changed=src/platform/hip/gdp_hip.hip");
+    println!("cargo:rerun-if-changed=src/platform/metal/fitq2_metal.mm");
+    println!("cargo:rerun-if-changed=src/platform/metal/fitq2_metal.metal");
     println!("cargo:rustc-check-cfg=cfg(npu_guard)");
     println!("cargo:rustc-check-cfg=cfg(fitq2_hip)");
+    println!("cargo:rustc-check-cfg=cfg(fitq2_metal)");
     let var = |name: &str| std::env::var(name).unwrap_or_default();
     let (os, arch, env) = (var("CARGO_CFG_TARGET_OS"), var("CARGO_CFG_TARGET_ARCH"), var("CARGO_CFG_TARGET_ENV"));
     if os == "linux" && (arch == "aarch64" || arch == "x86_64") {
@@ -33,6 +36,35 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_HIP").is_some() {
         build_hip();
     }
+    if std::env::var_os("CARGO_FEATURE_METAL").is_some() && os == "macos" {
+        build_metal();
+    }
+}
+
+fn build_metal() {
+    use std::fs;
+    use std::path::PathBuf;
+
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set"));
+    let metal_src = fs::read_to_string("src/platform/metal/fitq2_metal.metal")
+        .expect("failed to read src/platform/metal/fitq2_metal.metal");
+    let inc_path = out_dir.join("fitq2_metal_src.inc");
+    let inc_content = format!("static const char* kFitq2MetalSource = R\"MISFIT_MSL(\n{metal_src}\n)MISFIT_MSL\";\n");
+    fs::write(&inc_path, inc_content).expect("failed to write fitq2_metal_src.inc");
+
+    cc::Build::new()
+        .cpp(true)
+        .file("src/platform/metal/fitq2_metal.mm")
+        .include(&out_dir)
+        .flag("-ObjC++")
+        .flag("-fobjc-arc")
+        .flag("-std=c++17")
+        .flag("-O3")
+        .compile("torc_fitq2_metal");
+
+    println!("cargo:rustc-link-lib=framework=Metal");
+    println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rustc-cfg=fitq2_metal");
 }
 
 fn build_hip() {

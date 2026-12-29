@@ -270,6 +270,171 @@ class Fitq2ImportTests(unittest.TestCase):
                 imp._pack_exl3_fitq_blob(pool, "p")
             pool.close()
 
+    # ── Preserved Agent C test suite + manifest_v2 end-to-end coverage ────────
+
+    def test_agentc_int8row_to_q8_0_bit_exact(self) -> None:
+        rng = np.random.default_rng(42)
+        r_rows, d_cols = 17, 128
+        q_u8 = rng.integers(1, 256, size=(r_rows, d_cols), dtype=np.uint8)
+        scales_f16 = rng.uniform(0.001, 0.5, size=(r_rows,)).astype(np.float16)
+        raw = imp.int8row_to_q8_0(q_u8, scales_f16)
+        nb = d_cols // 32
+        self.assertEqual(len(raw), r_rows * nb * 34)
+        recon = np.empty((r_rows, d_cols), dtype=np.float32)
+        off = 0
+        for r in range(r_rows):
+            for b in range(nb):
+                s_val = np.frombuffer(raw[off:off + 2], dtype="<f2")[0].astype(np.float32)
+                qs = np.frombuffer(raw[off + 2:off + 34], dtype=np.int8).astype(np.float32)
+                recon[r, b * 32:(b + 1) * 32] = qs * s_val
+                off += 34
+        ref = (q_u8.astype(np.int32) - 128).astype(np.float32) * scales_f16.astype(np.float32)[:, None]
+        self.assertTrue(np.array_equal(recon, ref))
+
+    def test_agentc_ftq2_slab_all_16_codes_by_name(self) -> None:
+        n_rows, k_cols = 32, 64
+        for cname, (cid, _kx4, w, cx2, ubits) in imp.CODE_BY_NAME.items():
+            s_row = np.ones((n_rows,), dtype=np.float32) * 0.25
+            tiles = np.arange((n_rows // 16) * (k_cols // 16) * w, dtype="<u4").reshape(n_rows // 16, k_cols // 16, w)
+            suh = np.array([0xA5A5A5A5, 0x5A5A5A5A], dtype="<u4")
+            svh = np.array([0xDEADBEEF], dtype="<u4")
+            slab = imp.build_ftq2_slab(cname, n_rows, k_cols, 16, 16, s_row, tiles, suh, svh)
+            hdr = parse_ftq2_header(slab)
+            self.assertEqual(hdr["magic"], imp.FITQ2_MAGIC)
+            self.assertEqual(hdr["version"], 2)
+            self.assertEqual(hdr["swizzle"], 1)
+            self.assertEqual(hdr["code_id"], cid)
+            self.assertEqual((hdr["rows_n"], hdr["cols_k"], hdr["words_u32"]), (n_rows, k_cols, w))
+            self.assertEqual((hdr["centre_x2"], hdr["unit_bits"]), (cx2, ubits))
+            self.assertEqual((hdr["rot_in"], hdr["rot_out"]), (16, 16))
+            self.assertEqual(hdr["off_tiles"] % 64, 0)
+            self.assertEqual(hdr["total_bytes"], len(slab))
+            self.assertEqual((hdr["off_svh_zero"], hdr["reserved"], hdr["flags"]), (0, 0, 0))
+            got_tiles = np.frombuffer(slab[hdr["off_tiles"]:hdr["off_tiles"] + tiles.nbytes], dtype="<u4").reshape(tiles.shape)
+            self.assertTrue(np.array_equal(got_tiles, tiles))
+            _ty, env_len = imp.pick_envelope(n_rows, k_cols, len(slab), block_table=imp.FTQ2_ENVELOPES)
+            self.assertGreaterEqual(env_len, len(slab))
+
+    def test_agentc_reject_bad_dims_and_v_head_perm(self) -> None:
+        with self.assertRaises(ValueError):
+            imp.build_ftq2_slab("fq4", 15, 64, 1, 1, np.ones(15, np.float32), np.zeros((1, 4, 32), "<u4"), None, None)
+        np.testing.assert_array_equal(imp.v_head_group_perm(4, 1), np.array([0, 1, 2, 3]))
+        np.testing.assert_array_equal(imp.v_head_group_perm(2, 3), np.array([0, 3, 1, 4, 2, 5]))
+
+    def test_manifest_v2_streaming_roundtrip_and_unaccounted_rejection(self) -> None:
+        rng = np.random.default_rng(99)
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            pack = root / "qwen_synth"
+            pack.mkdir()
+            d, d_ff, vocab = 256, 256, 64
+            (pack / "config.json").write_text(json.dumps({
+                "text_config": {
+                    "num_hidden_layers": 2,
+                    "hidden_size": d,
+                    "intermediate_size": d_ff,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 2,
+                    "head_dim": 64,
+                    "vocab_size": vocab,
+                    "rms_norm_eps": 1e-6,
+                    "full_attention_interval": 2,
+                    "linear_num_key_heads": 4,
+                    "linear_num_value_heads": 4,
+                    "linear_key_head_dim": 64,
+                    "linear_value_head_dim": 64,
+                    "linear_conv_kernel_dim": 4,
+                    "layer_types": ["linear_attention", "full_attention"],
+                }
+            }), encoding="utf-8")
+            (pack / "tokenizer.json").write_text(json.dumps({
+                "model": {"vocab": {f"t{i}": i for i in range(vocab - 1)}, "merges": []},
+                "added_tokens": [{"id": vocab - 1, "content": "<|im_end|>", "special": True}],
+            }), encoding="utf-8")
+            (pack / "tokenizer_config.json").write_text(json.dumps({
+                "eos_token": "<|im_end|>",
+                "pad_token": "<|im_end|>",
+            }), encoding="utf-8")
+
+            tensors: dict[str, np.ndarray] = {}
+            recs: list[dict[str, object]] = []
+            tensors["sign_in.signs"] = np.full((d // 32,), 0x55AA55AA, dtype="<u4")
+            recs.append({"name": "sign_in", "kind": "signs"})
+            recs.append({"name": "model.visual.dummy", "kind": "exact"})
+            recs.append({"name": "mtp.dummy", "kind": "exact"})
+
+            def add_pack_mat(name: str, n: int, k: int, kind: str = "packed", code: str = "fq4") -> None:
+                recs.append({
+                    "name": name, "kind": kind, "shape": [n, k],
+                    "rot_in": 128, "rot_out": 1, "signs_in": "sign_in",
+                    **({"code": code} if kind == "packed" else {}),
+                })
+                tensors[f"{name}.s_row"] = np.ones((n,), dtype=np.float32) * 0.5
+                if kind == "packed":
+                    w = imp.CODE_BY_NAME[code][2]
+                    tensors[f"{name}.streams"] = rng.integers(0, 1 << 30, size=(k // 16, n // 16, w), dtype="<u4")
+                else:
+                    tensors[f"{name}.q"] = rng.integers(0, 256, size=(n, k), dtype=np.uint8)
+
+            def add_ex(name: str, arr: np.ndarray) -> None:
+                recs.append({"name": name, "kind": "exact", "shape": list(arr.shape)})
+                tensors[name] = arr.astype(np.float32)
+
+            recs.append({"name": "model.language_model.embed_tokens.weight", "kind": "int8row", "shape": [vocab, d]})
+            tensors["model.language_model.embed_tokens.weight.q"] = rng.integers(1, 255, size=(vocab, d), dtype=np.uint8)
+            tensors["model.language_model.embed_tokens.weight.scales"] = np.ones((vocab,), dtype=np.float16) * np.float16(0.1)
+            add_ex("model.language_model.norm.weight", np.zeros((d,), dtype=np.float32))
+            add_pack_mat("lm_head.weight", vocab, d, kind="plain8")
+
+            # Layer 0: linear_attention
+            p0 = "model.language_model.layers.0"
+            add_ex(f"{p0}.input_layernorm.weight", np.ones((d,), dtype=np.float32))
+            add_ex(f"{p0}.post_attention_layernorm.weight", np.ones((d,), dtype=np.float32))
+            add_pack_mat(f"{p0}.linear_attn.in_proj_qkv.weight", 3 * d, d, code="fq4p5")
+            add_pack_mat(f"{p0}.linear_attn.in_proj_z.weight", d, d, code="fq5")
+            add_pack_mat(f"{p0}.linear_attn.out_proj.weight", d, d, code="fq5p5")
+            add_ex(f"{p0}.linear_attn.in_proj_b.weight", np.ones((4, d), dtype=np.float32))
+            add_ex(f"{p0}.linear_attn.in_proj_a.weight", np.ones((4, d), dtype=np.float32))
+            add_ex(f"{p0}.linear_attn.conv1d.weight", np.ones((3 * d, 1, 4), dtype=np.float32))
+            add_ex(f"{p0}.linear_attn.dt_bias", np.ones((4,), dtype=np.float32))
+            add_ex(f"{p0}.linear_attn.A_log", np.zeros((4,), dtype=np.float32))
+            add_ex(f"{p0}.linear_attn.norm.weight", np.ones((64,), dtype=np.float32))
+            for role in ("gate", "up", "down"):
+                add_pack_mat(f"{p0}.mlp.{role}_proj.weight", d_ff, d, code="fq4")
+
+            # Layer 1: full_attention
+            p1 = "model.language_model.layers.1"
+            add_ex(f"{p1}.input_layernorm.weight", np.ones((d,), dtype=np.float32))
+            add_ex(f"{p1}.post_attention_layernorm.weight", np.ones((d,), dtype=np.float32))
+            for role in ("q", "k", "v", "o"):
+                add_pack_mat(f"{p1}.self_attn.{role}_proj.weight", d, d, code="fq6")
+            add_ex(f"{p1}.self_attn.q_norm.weight", np.ones((64,), dtype=np.float32))
+            add_ex(f"{p1}.self_attn.k_norm.weight", np.ones((64,), dtype=np.float32))
+            for role in ("gate", "up", "down"):
+                add_pack_mat(f"{p1}.mlp.{role}_proj.weight", d_ff, d, code="fq4")
+
+            write_safetensors(pack / "model.safetensors", tensors)
+            (pack / "fitq_manifest.json").write_text(json.dumps({
+                "format": "fitq2", "version": "2.0", "tile_order": "input_major", "tensors": recs,
+            }), encoding="utf-8")
+
+            out_gguf = root / "qwen_synth.gguf"
+            receipt_p = root / "receipt.json"
+            rec = imp.import_manifest_v2(pack, out_gguf, receipt_p)
+            self.assertEqual(rec["source_format"], "manifest_v2")
+            self.assertEqual(rec["excluded_counts"], {"signs": 1, "vision": 1, "mtp": 1, "other": 0})
+            self.assertEqual(len(rec["tensors"]), rec["n_tensors"])
+            self.assertTrue(all(("slab_sha256" in t or "sha256" in t) for t in rec["tensors"]))
+            self.assertTrue(out_gguf.is_file())
+
+            # Unaccounted record must fail before writing
+            recs.append({"name": "unexpected.stray.tensor", "kind": "exact"})
+            (pack / "fitq_manifest.json").write_text(json.dumps({
+                "format": "fitq2", "version": "2.0", "tile_order": "input_major", "tensors": recs,
+            }), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                imp.import_manifest_v2(pack, root / "should_fail.gguf", root / "fail.json")
+
 
 if __name__ == "__main__":
     unittest.main()

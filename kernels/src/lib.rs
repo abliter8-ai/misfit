@@ -38,6 +38,8 @@ pub use platform::cpu::{x86, x86_fitq2, x86_gemm};
 pub use platform::cpu::{x86_512, x86_512hc, x86dot, x86mm};
 #[cfg(fitq2_hip)]
 pub use platform::hip;
+#[cfg(fitq2_metal)]
+pub use platform::metal;
 pub use quant::bf16::*;
 pub use quant::f16::*;
 pub use quant::fitq2::{self, TY_FITQ2};
