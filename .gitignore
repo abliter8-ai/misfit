@@ -9,4 +9,5 @@ desktop/gen/
 docs/h-handoffs/
 docs/reference/strix-kernels/
 internal-only/
+GEMINI.md
 .DS_Store
