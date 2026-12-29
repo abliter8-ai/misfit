@@ -238,30 +238,36 @@ kernel void fitq2_matmul_packed(
     const int blk_row_off = mi * n_blocks;
     const int tile_row_base = nt * kt_total;
 
-    float acc = 0.0f;
-    for (int blk = kp; blk < n_blocks; blk += 8) {
+    threadgroup int32_t sh_raw[8][16];
+    float tot = 0.0f;
+    for (int b0 = 0; b0 < n_blocks; b0 += 8) {
+        const int blk = b0 + kp;
         int32_t raw_blk = 0;
-        const int kt0 = blk * kt_per_blk;
-        const int kt1 = kt0 + kt_per_blk;
-        for (int kt = kt0; kt < kt1; ++kt) {
-            device const uint32_t* tw = tiles + size_t(tile_row_base + kt) * size_t(w_words);
-            uint32_t q[4];
-            decode_row_u32(p.code_idx, tw, f, q);
-            raw_blk += dot16_u32x4_i8(q, a8_lin + act_row_off + (kt << 2));
+        if (blk < n_blocks) {
+            const int kt0 = blk * kt_per_blk;
+            const int kt1 = kt0 + kt_per_blk;
+            for (int kt = kt0; kt < kt1; ++kt) {
+                device const uint32_t* tw = tiles + size_t(tile_row_base + kt) * size_t(w_words);
+                uint32_t q[4];
+                decode_row_u32(p.code_idx, tw, f, q);
+                raw_blk += dot16_u32x4_i8(q, a8_lin + act_row_off + (kt << 2));
+            }
         }
-        const float corr = float(raw_blk) - centre * float(sum_a[blk_row_off + blk]);
-        acc += corr * sx[blk_row_off + blk];
+        sh_raw[kp][f] = raw_blk;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (kp == 0) {
+            const int cnt = min(8, n_blocks - b0);
+            for (int j = 0; j < cnt; ++j) {
+                const int b = blk_row_off + b0 + j;
+                tot = fma(float(2 * sh_raw[j][f] - p.centre_x2 * sum_a[b]), sx[b], tot);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    threadgroup float sh[8][16];
-    sh[kp][f] = acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
     if (kp == 0) {
-        float tot = (sh[0][f] + sh[1][f]) + (sh[2][f] + sh[3][f])
-                  + (sh[4][f] + sh[5][f]) + (sh[6][f] + sh[7][f]);
         const int row = nt * 16 + f;
-        dst[size_t(mi) * size_t(p.y_stride) + size_t(row)] = tot * p.unit * srow[row];
+        dst[size_t(mi) * size_t(p.y_stride) + size_t(row)] = tot * (0.5f * p.unit * srow[row]);
     }
 }
 
@@ -315,28 +321,34 @@ kernel void fitq2_matmul_expanded(
     const int act_row_off = (mi * p.cols_k) >> 2;
     const int blk_row_off = mi * n_blocks;
 
-    float acc = 0.0f;
-    for (int blk = kp; blk < n_blocks; blk += 8) {
+    threadgroup int32_t sh_raw[8][16];
+    float tot = 0.0f;
+    for (int b0 = 0; b0 < n_blocks; b0 += 8) {
+        const int blk = b0 + kp;
         int32_t raw_blk = 0;
-        const int kt0 = blk * kt_per_blk;
-        const int kt1 = kt0 + kt_per_blk;
-        for (int kt = kt0; kt < kt1; ++kt) {
-            device const uint32_t* wp = expanded + w_row_off + size_t(kt << 2);
-            uint32_t q[4] = { wp[0], wp[1], wp[2], wp[3] };
-            raw_blk += dot16_u32x4_i8(q, a8_lin + act_row_off + (kt << 2));
+        if (blk < n_blocks) {
+            const int kt0 = blk * kt_per_blk;
+            const int kt1 = kt0 + kt_per_blk;
+            for (int kt = kt0; kt < kt1; ++kt) {
+                device const uint32_t* wp = expanded + w_row_off + size_t(kt << 2);
+                uint32_t q[4] = { wp[0], wp[1], wp[2], wp[3] };
+                raw_blk += dot16_u32x4_i8(q, a8_lin + act_row_off + (kt << 2));
+            }
         }
-        const float corr = float(raw_blk) - centre * float(sum_a[blk_row_off + blk]);
-        acc += corr * sx[blk_row_off + blk];
+        sh_raw[kp][f] = raw_blk;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (kp == 0) {
+            const int cnt = min(8, n_blocks - b0);
+            for (int j = 0; j < cnt; ++j) {
+                const int b = blk_row_off + b0 + j;
+                tot = fma(float(2 * sh_raw[j][f] - p.centre_x2 * sum_a[b]), sx[b], tot);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    threadgroup float sh[8][16];
-    sh[kp][f] = acc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
     if (kp == 0) {
-        float tot = (sh[0][f] + sh[1][f]) + (sh[2][f] + sh[3][f])
-                  + (sh[4][f] + sh[5][f]) + (sh[6][f] + sh[7][f]);
-        dst[size_t(mi) * size_t(p.y_stride) + size_t(row)] = tot * p.unit * srow[row];
+        dst[size_t(mi) * size_t(p.y_stride) + size_t(row)] = tot * (0.5f * p.unit * srow[row]);
     }
 }
 
@@ -365,39 +377,44 @@ kernel void fitq2_matmul_packed_bm8(
     const float centre = 0.5f * float(p.centre_x2);
     const int tile_row_base = nt * kt_total;
 
-    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-    for (int blk = kp; blk < n_blocks; blk += 8) {
+    threadgroup int32_t sh_raw[8][16];
+    float tot[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int b0 = 0; b0 < n_blocks; b0 += 8) {
+        const int blk = b0 + kp;
         int32_t raw_blk[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-        const int kt0 = blk * kt_per_blk;
-        const int kt1 = kt0 + kt_per_blk;
-        for (int kt = kt0; kt < kt1; ++kt) {
-            device const uint32_t* tw = tiles + size_t(tile_row_base + kt) * size_t(w_words);
-            uint32_t q[4];
-            decode_row_u32(p.code_idx, tw, f, q);
-            for (int bi = 0; bi < m_cnt; ++bi) {
-                const int act_off = (((m0 + bi) * p.cols_k) >> 2) + (kt << 2);
-                raw_blk[bi] += dot16_u32x4_i8(q, a8_lin + act_off);
+        if (blk < n_blocks) {
+            const int kt0 = blk * kt_per_blk;
+            const int kt1 = kt0 + kt_per_blk;
+            for (int kt = kt0; kt < kt1; ++kt) {
+                device const uint32_t* tw = tiles + size_t(tile_row_base + kt) * size_t(w_words);
+                uint32_t q[4];
+                decode_row_u32(p.code_idx, tw, f, q);
+                for (int bi = 0; bi < m_cnt; ++bi) {
+                    const int act_off = (((m0 + bi) * p.cols_k) >> 2) + (kt << 2);
+                    raw_blk[bi] += dot16_u32x4_i8(q, a8_lin + act_off);
+                }
             }
         }
+        const int cnt = min(8, n_blocks - b0);
         for (int bi = 0; bi < m_cnt; ++bi) {
-            const int b_off = (m0 + bi) * n_blocks + blk;
-            const float corr = float(raw_blk[bi]) - centre * float(sum_a[b_off]);
-            acc[bi] += corr * sx[b_off];
+            sh_raw[kp][f] = raw_blk[bi];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (kp == 0) {
+                const int b_base = (m0 + bi) * n_blocks + b0;
+                for (int j = 0; j < cnt; ++j) {
+                    tot[bi] = fma(float(2 * sh_raw[j][f] - p.centre_x2 * sum_a[b_base + j]), sx[b_base + j], tot[bi]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 
-    threadgroup float sh[8][16];
-    const int row = nt * 16 + f;
-    const float scale = p.unit * srow[row];
-    for (int bi = 0; bi < m_cnt; ++bi) {
-        sh[kp][f] = acc[bi];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (kp == 0) {
-            float tot = (sh[0][f] + sh[1][f]) + (sh[2][f] + sh[3][f])
-                      + (sh[4][f] + sh[5][f]) + (sh[6][f] + sh[7][f]);
-            dst[size_t(m0 + bi) * size_t(p.y_stride) + size_t(row)] = tot * scale;
+    if (kp == 0) {
+        const int row = nt * 16 + f;
+        const float scale = 0.5f * p.unit * srow[row];
+        for (int bi = 0; bi < m_cnt; ++bi) {
+            dst[size_t(m0 + bi) * size_t(p.y_stride) + size_t(row)] = tot[bi] * scale;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -425,37 +442,42 @@ kernel void fitq2_matmul_expanded_bm8(
     const float centre = 0.5f * float(p.centre_x2);
     const size_t w_row_off = size_t(row) * size_t(p.cols_k >> 2);
 
-    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-    for (int blk = kp; blk < n_blocks; blk += 8) {
+    threadgroup int32_t sh_raw[8][16];
+    float tot[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int b0 = 0; b0 < n_blocks; b0 += 8) {
+        const int blk = b0 + kp;
         int32_t raw_blk[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-        const int kt0 = blk * kt_per_blk;
-        const int kt1 = kt0 + kt_per_blk;
-        for (int kt = kt0; kt < kt1; ++kt) {
-            device const uint32_t* wp = expanded + w_row_off + size_t(kt << 2);
-            uint32_t q[4] = { wp[0], wp[1], wp[2], wp[3] };
-            for (int bi = 0; bi < m_cnt; ++bi) {
-                const int act_off = (((m0 + bi) * p.cols_k) >> 2) + (kt << 2);
-                raw_blk[bi] += dot16_u32x4_i8(q, a8_lin + act_off);
+        if (blk < n_blocks) {
+            const int kt0 = blk * kt_per_blk;
+            const int kt1 = kt0 + kt_per_blk;
+            for (int kt = kt0; kt < kt1; ++kt) {
+                device const uint32_t* wp = expanded + w_row_off + size_t(kt << 2);
+                uint32_t q[4] = { wp[0], wp[1], wp[2], wp[3] };
+                for (int bi = 0; bi < m_cnt; ++bi) {
+                    const int act_off = (((m0 + bi) * p.cols_k) >> 2) + (kt << 2);
+                    raw_blk[bi] += dot16_u32x4_i8(q, a8_lin + act_off);
+                }
             }
         }
+        const int cnt = min(8, n_blocks - b0);
         for (int bi = 0; bi < m_cnt; ++bi) {
-            const int b_off = (m0 + bi) * n_blocks + blk;
-            const float corr = float(raw_blk[bi]) - centre * float(sum_a[b_off]);
-            acc[bi] += corr * sx[b_off];
+            sh_raw[kp][f] = raw_blk[bi];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (kp == 0) {
+                const int b_base = (m0 + bi) * n_blocks + b0;
+                for (int j = 0; j < cnt; ++j) {
+                    tot[bi] = fma(float(2 * sh_raw[j][f] - p.centre_x2 * sum_a[b_base + j]), sx[b_base + j], tot[bi]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 
-    threadgroup float sh[8][16];
-    const float scale = p.unit * srow[row];
-    for (int bi = 0; bi < m_cnt; ++bi) {
-        sh[kp][f] = acc[bi];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (kp == 0) {
-            float tot = (sh[0][f] + sh[1][f]) + (sh[2][f] + sh[3][f])
-                      + (sh[4][f] + sh[5][f]) + (sh[6][f] + sh[7][f]);
-            dst[size_t(m0 + bi) * size_t(p.y_stride) + size_t(row)] = tot * scale;
+    if (kp == 0) {
+        const float scale = 0.5f * p.unit * srow[row];
+        for (int bi = 0; bi < m_cnt; ++bi) {
+            dst[size_t(m0 + bi) * size_t(p.y_stride) + size_t(row)] = tot[bi] * scale;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 

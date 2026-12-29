@@ -1288,7 +1288,33 @@ pub fn try_fitq2_matmul_range(
         #[cfg(fitq2_hip)]
         Fitq2Backend::Hip => crate::hip::fitq2_hip_matmul_range(view, a8, dst, y_stride, nt_begin, nt_end),
         #[cfg(fitq2_metal)]
-        Fitq2Backend::Metal => crate::metal::matmul_range(view, a8, dst, y_stride, nt_begin, nt_end),
+        Fitq2Backend::Metal => {
+            crate::metal::matmul_range(view, a8, dst, y_stride, nt_begin, nt_end)?;
+            if crate::switches::on("TORC_FITQ2_METAL_AUDIT") {
+                let mut ref_dst = vec![0.0f32; a8.m * y_stride];
+                fitq2_matmul_range_scalar(view, a8, &mut ref_dst, y_stride, nt_begin, nt_end);
+                let mut max_d = 0.0f32;
+                let mut max_at = (0usize, 0usize);
+                for mi in 0..a8.m {
+                    for r in nt_begin * 16..nt_end * 16 {
+                        let d = (dst[mi * y_stride + r] - ref_dst[mi * y_stride + r]).abs();
+                        if d > max_d {
+                            max_d = d;
+                            max_at = (mi, r);
+                        }
+                    }
+                }
+                if max_d > 1e-5 {
+                    eprintln!(
+                        "METAL_AUDIT range DIFF: code={} ({}x{}) m={} y_stride={} nt={}..{} rot=({},{}) flags={} max_diff={:.6} at={:?} got={:.6} ref={:.6}",
+                        view.code_id, view.rows_n, view.cols_k, a8.m, y_stride, nt_begin, nt_end,
+                        view.rot_in, view.rot_out, view.flags, max_d, max_at,
+                        dst[max_at.0 * y_stride + max_at.1], ref_dst[max_at.0 * y_stride + max_at.1]
+                    );
+                }
+            }
+            Ok(())
+        }
         #[allow(unreachable_patterns)]
         other => Err(format!("FITQ2 backend '{}' is not compiled for this target", other.name())),
     }
@@ -1303,6 +1329,31 @@ pub fn fitq2_matmul_batch(jobs: &mut [(&Fitq2View<'_>, &Fitq2A8, &mut [f32], usi
     if matches!(cached_backend(), Ok(info) if info.selected == Fitq2Backend::Metal) {
         if let Err(err) = crate::metal::matmul_batch(jobs) {
             panic!("FITQ2 Metal batch failed: {err}");
+        }
+        if crate::switches::on("TORC_FITQ2_METAL_AUDIT") {
+            for (ji, (view, a8, dst, y_stride)) in jobs.iter_mut().enumerate() {
+                let mut ref_dst = vec![0.0f32; a8.m * *y_stride];
+                fitq2_matmul_range_scalar(view, a8, &mut ref_dst, *y_stride, 0, view.rows_n / 16);
+                let mut max_d = 0.0f32;
+                let mut max_at = (0usize, 0usize);
+                for mi in 0..a8.m {
+                    for r in 0..view.rows_n {
+                        let d = (dst[mi * *y_stride + r] - ref_dst[mi * *y_stride + r]).abs();
+                        if d > max_d {
+                            max_d = d;
+                            max_at = (mi, r);
+                        }
+                    }
+                }
+                if max_d > 1e-5 {
+                    eprintln!(
+                        "METAL_AUDIT batch[{ji}] DIFF: code={} ({}x{}) m={} y_stride={} rot=({},{}) flags={} max_diff={:.6} at={:?} got={:.6} ref={:.6}",
+                        view.code_id, view.rows_n, view.cols_k, a8.m, *y_stride,
+                        view.rot_in, view.rot_out, view.flags, max_d, max_at,
+                        dst[max_at.0 * *y_stride + max_at.1], ref_dst[max_at.0 * *y_stride + max_at.1]
+                    );
+                }
+            }
         }
         return;
     }
