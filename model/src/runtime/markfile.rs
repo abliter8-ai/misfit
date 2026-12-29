@@ -14,7 +14,7 @@ const MAGIC: &[u8; 8] = b"TORCMRK1";
 
 /// The switches that change the numbers a state holds, so that the same tokens read with another value of one leave
 /// another state. A new switch of that kind (SWITCHES.md: "not bit-identical", "changes the bits") belongs here.
-const NUMERICS: [&str; 37] = [
+const NUMERICS: [&str; 39] = [
     // the fast modes and what each of them turns on, which can also be set alone (lib.rs set_modes)
     "TORC_CPU_FAST",
     "TORC_QSA_IX",
@@ -35,6 +35,8 @@ const NUMERICS: [&str; 37] = [
     // the GPU and NPU tiers, and which rows the NPU computes and in what form
     "TORC_QWEN3VL_ROPE",
     "TORC_GPU_ATTN",
+    "TORC_FITQ2_BACKEND",
+    "TORC_METAL_GRAPH",
     "TORC_NPU",
     "TORC_NPU_HOT",
     "TORC_NPU_HOT_MB",
