@@ -1245,10 +1245,10 @@ impl Ink {
     pub fn load(path: &str, n_ctx: u32) -> Result<Ink> {
         let dense_cache_ty = parse_ink_cache_ty("TORC_INK_DENSE_CACHE", 13);
         let exp_cache_ty = parse_ink_cache_ty("TORC_INK_EXP_CACHE", 12);
-        // ARM: the experts on large pages by default (TORC_EXPERTS_LARGE=0 turns it off) when keeping raw FITQ2 experts.
-        // When `TORC_INK_EXP_CACHE` repacks all experts into KLAY, skip the duplicate 8.6 GiB raw THP copy.
+        // Keep raw FITQ2 experts mmap-backed by default on Linux ARM64 (avoiding an 8.64 GiB anonymous THP duplicate
+        // that slows 16K decode and causes swap at 4x32K). Callers can still opt in via MISFIT_EXPERTS_LARGE=1.
         if exp_cache_ty.is_none()
-            && cfg!(target_arch = "aarch64")
+            && cfg!(all(target_arch = "aarch64", not(target_os = "linux")))
             && !crate::switches::given("TORC_EXPERTS_LARGE")
         {
             crate::switches::set("TORC_EXPERTS_LARGE", "1");
@@ -1665,6 +1665,114 @@ impl Ink {
         }
         #[cfg(not(target_arch = "aarch64"))]
         let _ = (dense_cache_ty, exp_cache_ty, exp_filter);
+        // Optional load-time lossless FITQ2 -> plain8 CPU expansion (MISFIT_FITQ2_EXPAND_PRELOAD=dense|hot:<N>|all).
+        // Expands ONLY locally owned slabs (respecting TP=2 sharding) in parallel at load time, preserving 0-bit exact
+        // FITQ2 semantics without secondary quantisation.
+        if let Some(mode) = crate::switches::get(concat!("TORC_", "FITQ2_EXPAND_PRELOAD")) {
+            let mode_s = mode.trim().to_ascii_lowercase();
+            let (do_dense, hot_k, do_all) = if mode_s == "dense" {
+                (true, 0usize, false)
+            } else if mode_s == "all" {
+                (true, h.n_expert, true)
+            } else if let Some(rest) = mode_s.strip_prefix("hot:") {
+                (true, rest.parse::<usize>().unwrap_or(16), false)
+            } else {
+                (false, 0, false)
+            };
+            if do_dense {
+                let te = std::time::Instant::now();
+                let mut slabs: Vec<&[u8]> = Vec::new();
+                if dense_cache.is_empty() {
+                    if let Some(ref tp_st) = tp {
+                        for s in &tp_st.dense {
+                            for m in [&s.q, &s.k, &s.v, &s.gate, &s.out] {
+                                if m.ty == kernels::TY_FITQ2 {
+                                    slabs.push(&m.data);
+                                }
+                            }
+                        }
+                    } else {
+                        for l in 0..h.n_layer {
+                            let lw = l as u32;
+                            for name in [
+                                "attn_q.weight",
+                                "attn_k.weight",
+                                "attn_v.weight",
+                                "attn_gate.weight",
+                                "attn_output.weight",
+                            ] {
+                                if let Ok(t) = w.layer(lw, name)
+                                    && t.t.ty == kernels::TY_FITQ2
+                                {
+                                    slabs.push(t.data);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (do_all || hot_k > 0) && exp_cache.is_empty() {
+                    // Optional hot-expert ordering from MISFIT_NPU_PROFILE / TORC_NPU_PROFILE (u32 counts [n_layer * n_expert]).
+                    let usage_counts: Option<Vec<u32>> = crate::switches::get("TORC_NPU_PROFILE")
+                        .and_then(|p| std::fs::read(p).ok())
+                        .and_then(|b| {
+                            let need = h.n_layer * h.n_expert * 4;
+                            if b.len() >= need {
+                                Some(
+                                    b[..need]
+                                        .chunks_exact(4)
+                                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                        .collect(),
+                                )
+                            } else {
+                                None
+                            }
+                        });
+                    for (l_idx, ly) in layers.iter().enumerate() {
+                        let mut local_exps: Vec<usize> = (0..h.n_expert)
+                            .filter(|&e| !exp_filter.is_some_and(|(r, world)| e % world != r))
+                            .collect();
+                        if !do_all {
+                            if let Some(ref cnts) = usage_counts {
+                                let base = l_idx * h.n_expert;
+                                local_exps.sort_by(|&a, &b| cnts[base + b].cmp(&cnts[base + a]).then(a.cmp(&b)));
+                            }
+                            local_exps.truncate(hot_k);
+                        }
+                        for e in local_exps {
+                            if let Ok((slot, lay)) = w.expert(ly.group, e as u32) {
+                                for m in crate::moe::mats_of(slot, lay) {
+                                    if m.ty == kernels::TY_FITQ2 {
+                                        slabs.push(m.data);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let n_workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                std::thread::scope(|s| {
+                    for _ in 0..n_workers {
+                        s.spawn(|| loop {
+                            let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= slabs.len() {
+                                break;
+                            }
+                            kernels::fitq2::pre_expand_fitq2_slab(slabs[i]);
+                        });
+                    }
+                });
+                kernels::fitq2::lock_fitq2_expand_cache();
+                let (cnt, bytes, _) = kernels::fitq2::fitq2_expand_stats();
+                eprintln!(
+                    "inkling fitq2-expand: mode={mode_s} requested={} expanded={} ({:.1} MiB) in {:.2} s",
+                    slabs.len(),
+                    cnt,
+                    bytes as f64 / 1048576.0,
+                    te.elapsed().as_secs_f64()
+                );
+            }
+        }
         Ok(Ink {
             h,
             w,

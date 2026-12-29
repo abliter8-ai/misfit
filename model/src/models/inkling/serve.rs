@@ -46,6 +46,8 @@ struct Engine {
     df_k: usize,
     df_conf: f32,
     df_snaps: Vec<f32>,
+    /// DFlash/DFlash2 KV snapshots aligned to `marks` positions for exact multi-turn prefix reuse.
+    df_marks: Vec<(usize, crate::models::qwen::dflash::DflashSnap)>,
 }
 
 /// What saving a chat needs (chat/saved.rs): the model and the marks, since Inkling's state after a prompt is its
@@ -185,12 +187,32 @@ impl Serve for Engine {
         let keep = if df_on {
             let synced = self.df.as_ref().is_some_and(|d| d.total_rows() == self.seen.len())
                 && keep_raw == self.seen.len();
+            let rewind_disabled = std::env::var("MISFIT_DFLASH_REWIND")
+                .or_else(|_| std::env::var(concat!("TORC_", "DFLASH_REWIND")))
+                .is_ok_and(|v| v == "0");
+            let snap_pos = if !synced && !rewind_disabled {
+                self.marks
+                    .iter()
+                    .filter(|(p, _, _)| *p <= keep_raw && self.df_marks.iter().any(|(dp, _)| *dp == *p))
+                    .map(|(p, _, _)| *p)
+                    .max()
+            } else {
+                None
+            };
             if synced {
                 keep_raw
+            } else if let Some(sp) = snap_pos {
+                self.m.dflash_clear();
+                self.df_marks.retain(|(dp, _)| *dp <= sp);
+                if let (Some(d), Some((_, snap))) = (self.df.as_mut(), self.df_marks.iter().rev().find(|(dp, _)| *dp == sp)) {
+                    d.restore(snap);
+                }
+                sp
             } else {
                 self.m.reset();
                 self.m.dflash_clear();
                 self.marks.clear();
+                self.df_marks.clear();
                 if let Some(d) = self.df.as_mut() {
                     d.reset();
                 }
@@ -330,6 +352,10 @@ impl Serve for Engine {
         };
         if saved {
             self.marks.push((ids.len(), self.m.conv_state(), slot));
+            if df_on && let Some(d) = self.df.as_ref() {
+                self.df_marks.retain(|(dp, _)| self.marks.iter().any(|(p, _, _)| p == dp));
+                self.df_marks.push((ids.len(), d.snapshot()));
+            }
         }
         self.saved.read(&ids);
         let dec_ink0: [u64; 9] = std::array::from_fn(|i| super::inkling::PROF[i].load(std::sync::atomic::Ordering::Relaxed));
@@ -633,6 +659,7 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         df_k: 0,
         df_conf: 0.0,
         df_snaps: Vec::new(),
+        df_marks: Vec::new(),
     };
     // a warm-up turn, so the first request does not pay the first-use costs
     {
