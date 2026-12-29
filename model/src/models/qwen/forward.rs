@@ -377,7 +377,8 @@ impl Model {
             (if h.mla.is_some() { None } else { crate::mtp::MtpBlock::load(&w, &h, n_ctx as usize)? }, None)
         };
         say("mtp");
-        Ok(Model {
+        #[allow(unused_mut)]
+        let mut model = Model {
             prof: Prof::default(),
             h,
             w,
@@ -426,7 +427,16 @@ impl Model {
             metal_dirty_from_gpu: false,
             #[cfg(all(target_os = "macos", feature = "metal"))]
             metal_gpu_pos_hi: 0,
-        })
+        };
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        if kernels::fitq2::backend_info().selected == kernels::fitq2::Fitq2Backend::Metal
+            && crate::switches::get("TORC_METAL_GRAPH").is_none_or(|v| v != "0")
+            && model.pipe().is_none()
+        {
+            model.metal_graph_tried = true;
+            model.metal_graph = model.try_build_metal_graph();
+        }
+        Ok(model)
     }
 
     /// A revertible block (MTP verification): a prefill of `tokens` at pos0 (with all their logits when `logits` is not

@@ -65,6 +65,8 @@ struct MetalState {
     id<MTLComputePipelineState> p_dn_gdn = nil;
     id<MTLComputePipelineState> p_attn_prep = nil;
     id<MTLComputePipelineState> p_attn_gqa = nil;
+    id<MTLComputePipelineState> p_attn_gqa_split = nil;
+    id<MTLComputePipelineState> p_attn_gqa_merge = nil;
     id<MTLComputePipelineState> p_swiglu = nil;
 
     // Reusable scratch buffers (MTLStorageModeShared for zero-copy Apple Silicon UMA)
@@ -167,6 +169,8 @@ bool ensure_init_locked(MetalState& st, char* err_buf, int err_cap) {
             !make_pipe("qwen_deltanet_gdn_norm_f32", st.p_dn_gdn) ||
             !make_pipe("qwen_attn_prep_f32", st.p_attn_prep) ||
             !make_pipe("qwen_attn_gqa_f32", st.p_attn_gqa) ||
+            !make_pipe("qwen_attn_gqa_split_f32", st.p_attn_gqa_split) ||
+            !make_pipe("qwen_attn_gqa_merge_f32", st.p_attn_gqa_merge) ||
             !make_pipe("qwen_swiglu_f32", st.p_swiglu)) {
             return false;
         }
@@ -748,6 +752,7 @@ struct EpilogueParams { int32_t rows_n; int32_t rot_out; int32_t has_svh; int32_
 struct BetaAlphaParams { int32_t dm; int32_t nv; };
 struct DeltaNetParams { int32_t ds; int32_t nkh; int32_t nv; int32_t dc; int32_t cc; float eps; };
 struct AttnStepParams { int32_t hd; int32_t nh; int32_t nkv; int32_t n_rot; int32_t gated; int32_t pos; int32_t cap; float eps; };
+struct AttnSplitParams { int32_t hd; int32_t nh; int32_t nkv; int32_t gated; int32_t pos; int32_t cap; int32_t n_splits; };
 struct SwigluParams { int32_t n; };
 
 struct GpuMat {
@@ -823,6 +828,9 @@ struct MetalQwenGraph {
     id<MTLBuffer> ffn_up_buf = nil;
     id<MTLBuffer> ffn_mid_buf = nil;
     id<MTLBuffer> logits_buf = nil;
+    id<MTLBuffer> attn_part_m = nil;
+    id<MTLBuffer> attn_part_l = nil;
+    id<MTLBuffer> attn_part_o = nil;
 };
 
 id<MTLBuffer> upload_bytes(id<MTLDevice> dev, const void* ptr, size_t nbytes) {
@@ -1021,6 +1029,10 @@ int misfit_qwen_metal_create(
         g->ffn_up_buf = alloc_f32(n_ff);
         g->ffn_mid_buf = alloc_f32(n_ff);
         g->logits_buf = alloc_f32(static_cast<size_t>(cfg->vocab));
+        constexpr size_t kMaxSplits = 32;
+        g->attn_part_m = alloc_f32(nh * kMaxSplits);
+        g->attn_part_l = alloc_f32(nh * kMaxSplits);
+        g->attn_part_o = alloc_f32(nh * kMaxSplits * hd);
 
         *out_graph = g;
         return 0;
@@ -1176,16 +1188,42 @@ int misfit_qwen_metal_step(
                 [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nh + c.nkv), 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                [enc setComputePipelineState:st.p_attn_gqa];
-                [enc setBuffer:g->q_buf offset:0 atIndex:0];
-                [enc setBuffer:g->gate_buf offset:0 atIndex:1];
-                [enc setBuffer:gl.kv_k offset:0 atIndex:2];
-                [enc setBuffer:gl.kv_v offset:0 atIndex:3];
-                [enc setBuffer:g->att_buf offset:0 atIndex:4];
-                [enc setBytes:&asp length:sizeof(asp) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nh), 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                disp += 2;
+                if (pos >= 256) {
+                    const int32_t n_splits = (pos >= 4096) ? 32 : 16;
+                    AttnSplitParams sp{c.hd, c.nh, c.nkv, gl.gated, pos, c.cap, n_splits};
+                    [enc setComputePipelineState:st.p_attn_gqa_split];
+                    [enc setBuffer:g->q_buf offset:0 atIndex:0];
+                    [enc setBuffer:gl.kv_k offset:0 atIndex:1];
+                    [enc setBuffer:gl.kv_v offset:0 atIndex:2];
+                    [enc setBuffer:g->attn_part_m offset:0 atIndex:3];
+                    [enc setBuffer:g->attn_part_l offset:0 atIndex:4];
+                    [enc setBuffer:g->attn_part_o offset:0 atIndex:5];
+                    [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nh), static_cast<NSUInteger>(n_splits), 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                    [enc setComputePipelineState:st.p_attn_gqa_merge];
+                    [enc setBuffer:g->gate_buf offset:0 atIndex:0];
+                    [enc setBuffer:g->attn_part_m offset:0 atIndex:1];
+                    [enc setBuffer:g->attn_part_l offset:0 atIndex:2];
+                    [enc setBuffer:g->attn_part_o offset:0 atIndex:3];
+                    [enc setBuffer:g->att_buf offset:0 atIndex:4];
+                    [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nh), 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    disp += 3;
+                } else {
+                    [enc setComputePipelineState:st.p_attn_gqa];
+                    [enc setBuffer:g->q_buf offset:0 atIndex:0];
+                    [enc setBuffer:g->gate_buf offset:0 atIndex:1];
+                    [enc setBuffer:gl.kv_k offset:0 atIndex:2];
+                    [enc setBuffer:gl.kv_v offset:0 atIndex:3];
+                    [enc setBuffer:g->att_buf offset:0 atIndex:4];
+                    [enc setBytes:&asp length:sizeof(asp) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nh), 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    disp += 2;
+                }
 
                 encode_fitq2_proj(enc, st, g, gl.attn_out, g->att_buf, g->out_tmp, g->x_buf, true, use_exp, disp, bytes);
             }

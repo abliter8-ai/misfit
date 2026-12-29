@@ -992,7 +992,9 @@ kernel void qwen_attn_gqa_f32(
     device float*            att    [[buffer(4)]],
     constant AttnStepParams& p      [[buffer(5)]],
     uint tgid [[threadgroup_position_in_grid]],
-    uint tid  [[thread_index_in_threadgroup]]
+    uint tid  [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
 ) {
     const int h = int(tgid);
     const int hd = p.hd;
@@ -1003,19 +1005,18 @@ kernel void qwen_attn_gqa_f32(
     float m_cur = -INFINITY;
     float l_cur = 0.0f;
     float acc = 0.0f;
-    threadgroup float sh[256];
+    threadgroup float sh_sg[8];
 
     const size_t kv_base = size_t(kvh * p.cap) * size_t(hd);
     for (int pos = 0; pos <= p.pos; ++pos) {
         const size_t at = kv_base + size_t(pos) * size_t(hd);
         float prod = (int(tid) < hd) ? (qi * float(kv_k[at + size_t(tid)])) : 0.0f;
-        sh[tid] = prod;
+        float sg_sum = simd_sum(prod);
+        if (lane == 0u) sh_sg[simd_gid] = sg_sum;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint s = 128u; s > 0u; s >>= 1) {
-            if (tid < s) sh[tid] += sh[tid + s];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        const float score = sh[0] * scale;
+        float dot_qk = (sh_sg[0] + sh_sg[1]) + (sh_sg[2] + sh_sg[3])
+                     + (sh_sg[4] + sh_sg[5]) + (sh_sg[6] + sh_sg[7]);
+        const float score = dot_qk * scale;
         const float m_new = fmax(m_cur, score);
         const float e_old = exp(m_cur - m_new);
         const float e_new = exp(score - m_new);
@@ -1034,6 +1035,126 @@ kernel void qwen_attn_gqa_f32(
         }
         att[h * hd + int(tid)] = out_v;
     }
+}
+
+struct AttnSplitParams {
+    int32_t hd;
+    int32_t nh;
+    int32_t nkv;
+    int32_t gated;
+    int32_t pos;
+    int32_t cap;
+    int32_t n_splits;
+};
+
+// Flash-Decoding split-K pass 1: grid = (nh, n_splits, 1), threadgroup = (256, 1, 1)
+kernel void qwen_attn_gqa_split_f32(
+    device const float*       q       [[buffer(0)]],
+    device const half*        kv_k    [[buffer(1)]],
+    device const half*        kv_v    [[buffer(2)]],
+    device float*             part_m  [[buffer(3)]],
+    device float*             part_l  [[buffer(4)]],
+    device float*             part_o  [[buffer(5)]],
+    constant AttnSplitParams& p       [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  simd_gid [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]]
+) {
+    const int h = int(tgid.x);
+    const int sp = int(tgid.y);
+    const int hd = p.hd;
+    const int total = p.pos + 1;
+    const int chunk = (total + p.n_splits - 1) / p.n_splits;
+    const int p0 = sp * chunk;
+    const int p1 = min(total, p0 + chunk);
+    const int slot = h * p.n_splits + sp;
+
+    if (p0 >= p1) {
+        if (tid == 0u) {
+            part_m[slot] = -INFINITY;
+            part_l[slot] = 0.0f;
+        }
+        if (int(tid) < hd) {
+            part_o[size_t(slot) * size_t(hd) + size_t(tid)] = 0.0f;
+        }
+        return;
+    }
+
+    const int kvh = h / (p.nh / p.nkv);
+    const float scale = rsqrt(float(hd));
+    const float qi = (int(tid) < hd) ? q[h * hd + int(tid)] : 0.0f;
+
+    float m_cur = -INFINITY;
+    float l_cur = 0.0f;
+    float acc = 0.0f;
+    threadgroup float sh_sg[8];
+
+    const size_t kv_base = size_t(kvh * p.cap) * size_t(hd);
+    for (int pos = p0; pos < p1; ++pos) {
+        const size_t at = kv_base + size_t(pos) * size_t(hd);
+        float prod = (int(tid) < hd) ? (qi * float(kv_k[at + size_t(tid)])) : 0.0f;
+        float sg_sum = simd_sum(prod);
+        if (lane == 0u) sh_sg[simd_gid] = sg_sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float dot_qk = (sh_sg[0] + sh_sg[1]) + (sh_sg[2] + sh_sg[3])
+                     + (sh_sg[4] + sh_sg[5]) + (sh_sg[6] + sh_sg[7]);
+        const float score = dot_qk * scale;
+        const float m_new = fmax(m_cur, score);
+        const float e_old = exp(m_cur - m_new);
+        const float e_new = exp(score - m_new);
+        l_cur = l_cur * e_old + e_new;
+        if (int(tid) < hd) {
+            acc = acc * e_old + e_new * float(kv_v[at + size_t(tid)]);
+        }
+        m_cur = m_new;
+    }
+
+    if (tid == 0u) {
+        part_m[slot] = m_cur;
+        part_l[slot] = l_cur;
+    }
+    if (int(tid) < hd) {
+        part_o[size_t(slot) * size_t(hd) + size_t(tid)] = acc;
+    }
+}
+
+// Flash-Decoding split-K pass 2 (merge): grid = (nh, 1, 1), threadgroup = (256, 1, 1)
+kernel void qwen_attn_gqa_merge_f32(
+    device const float*       gate    [[buffer(0)]],
+    device const float*       part_m  [[buffer(1)]],
+    device const float*       part_l  [[buffer(2)]],
+    device const float*       part_o  [[buffer(3)]],
+    device float*             att     [[buffer(4)]],
+    constant AttnSplitParams& p       [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]
+) {
+    const int h = int(tgid);
+    const int hd = p.hd;
+    if (int(tid) >= hd) return;
+
+    float m_max = -INFINITY;
+    for (int sp = 0; sp < p.n_splits; ++sp) {
+        m_max = fmax(m_max, part_m[h * p.n_splits + sp]);
+    }
+    float l_tot = 0.0f;
+    float o_tot = 0.0f;
+    for (int sp = 0; sp < p.n_splits; ++sp) {
+        const int slot = h * p.n_splits + sp;
+        const float l_s = part_l[slot];
+        if (l_s > 0.0f) {
+            const float w = exp(part_m[slot] - m_max);
+            l_tot += l_s * w;
+            o_tot += part_o[size_t(slot) * size_t(hd) + size_t(tid)] * w;
+        }
+    }
+    float out_v = o_tot / l_tot;
+    if (p.gated != 0) {
+        const float gv = gate[h * hd + int(tid)];
+        out_v *= 1.0f / (1.0f + exp(-gv));
+    }
+    att[h * hd + int(tid)] = out_v;
 }
 
 struct SwigluParams {
