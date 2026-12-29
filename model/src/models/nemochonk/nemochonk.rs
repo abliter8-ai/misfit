@@ -7435,7 +7435,7 @@ impl Nemo {
                     && idim == 128
                     && mqa.kv.fmt() == crate::layers::attn::KvFmt::I8
                     && !mqa.kv.ring
-                    && (hip_mqa_m >= 2 || avail >= 512)
+                    && (hip_mqa_m >= 2 || avail >= kernels::hip::hip_mqa_min_avail())
                 {
                     let kv_s = mqa.kv_start.min(avail);
                     let sync_lo = mqa.kv.gpu_lo.min(pos);
@@ -8623,7 +8623,7 @@ impl Nemo {
                 && kernels::hip::hip_dense_enabled()
                 && kernels::hip::hip_dense_fast_enabled()
             {
-                let (tu_r, td_r);
+                let (tu_r, td_r, tl_r);
                 let tu = if let Some(ref om) = self.dense_cache[l].ffn_up_shexp {
                     om.as_mat()
                 } else {
@@ -8636,10 +8636,40 @@ impl Nemo {
                     td_r = self.w.layer(lu, "ffn_down_shexp.weight")?;
                     Mat::of(&td_r)
                 };
+                let tl = if let Some(ref om) = self.dense_cache[l].ffn_latent_up {
+                    om.as_mat()
+                } else {
+                    tl_r = self.w.layer(lu, "ffn_latent_up.weight")?;
+                    Mat::of(&tl_r)
+                };
                 let up_ok = (tu.ty == 8 && dm.is_multiple_of(32)) || (tu.ty == 14 && dm.is_multiple_of(256));
                 let dn_ok_ty =
                     (td.ty == 8 && d_ff_exp_full.is_multiple_of(32)) || (td.ty == 14 && d_ff_exp_full.is_multiple_of(256));
-                if up_ok && dn_ok_ty {
+                let lup_ok_ty = (tl.ty == 8 && lat.is_multiple_of(32)) || (tl.ty == 14 && lat.is_multiple_of(256));
+                if kernels::hip::hip_moe_sh_fuse_enabled() && up_ok && dn_ok_ty && lup_ok_ty {
+                    if let Err(err) = kernels::hip::hip_dense_moe_shared_and_up(
+                        cur,
+                        &latent_out,
+                        &r_norm,
+                        n,
+                        dm,
+                        lat,
+                        d_ff_exp_full,
+                        tu.ty,
+                        tu.data,
+                        td.ty,
+                        td.data,
+                        tl.ty,
+                        tl.data,
+                        self.h.relu_clamp,
+                        self.h.rms_eps,
+                        upd,
+                    ) {
+                        panic!("HIP fused moe_shared_and_up failed: {err}");
+                    }
+                    prof_add(6, t_sh);
+                    return Ok(());
+                } else if up_ok && dn_ok_ty {
                     if let Err(err) = kernels::hip::hip_dense_ffn_relu2(
                         cur,
                         n,
@@ -9502,7 +9532,7 @@ impl Nemo {
                 && idim == 128
                 && mqa.kv.fmt() == crate::layers::attn::KvFmt::I8
                 && !mqa.kv.ring
-                && (hip_mqa_m >= 2 || n >= 4 || max_pos.saturating_sub(kv_s) >= 512);
+                && (hip_mqa_m >= 2 || n >= 4 || max_pos.saturating_sub(kv_s) >= kernels::hip::hip_mqa_min_avail());
             #[cfg(not(feature = "hip"))]
             let use_hip_mqa = false;
             let mut moe_pending = false;
@@ -12279,6 +12309,58 @@ impl Nemo {
         };
 
         TL_MOE_SCRATCH.with(|cell| -> Result<()> {
+            #[cfg(feature = "hip")]
+            if pending_ar.is_none()
+                && kernels::fitq2::active_backend() == kernels::fitq2::Fitq2Backend::Hip
+                && kernels::hip::hip_dense_enabled()
+                && kernels::hip::hip_moe_sh_fuse_enabled()
+            {
+                let (tu_r, td_r, tl_r);
+                let tu = if let Some(ref om) = self.dense_cache[lu as usize].ffn_up_shexp {
+                    om.as_mat()
+                } else {
+                    tu_r = self.w.layer(lu, "ffn_up_shexp.weight")?;
+                    Mat::of(&tu_r)
+                };
+                let td = if let Some(ref om) = self.dense_cache[lu as usize].ffn_down_shexp {
+                    om.as_mat()
+                } else {
+                    td_r = self.w.layer(lu, "ffn_down_shexp.weight")?;
+                    Mat::of(&td_r)
+                };
+                let tl = if let Some(ref om) = self.dense_cache[lu as usize].ffn_latent_up {
+                    om.as_mat()
+                } else {
+                    tl_r = self.w.layer(lu, "ffn_latent_up.weight")?;
+                    Mat::of(&tl_r)
+                };
+                let up_ok = (tu.ty == 8 && dm.is_multiple_of(32)) || (tu.ty == 14 && dm.is_multiple_of(256));
+                let dn_ok = (td.ty == 8 && d_ff_exp_full.is_multiple_of(32)) || (td.ty == 14 && d_ff_exp_full.is_multiple_of(256));
+                let lup_ok = (tl.ty == 8 && lat.is_multiple_of(32)) || (tl.ty == 14 && lat.is_multiple_of(256));
+                if up_ok && dn_ok && lup_ok {
+                    if let Err(err) = kernels::hip::hip_dense_moe_shared_and_up(
+                        x_shared,
+                        latent_out,
+                        routed_norm,
+                        n,
+                        dm,
+                        lat,
+                        d_ff_exp_full,
+                        tu.ty,
+                        tu.data,
+                        td.ty,
+                        td.data,
+                        tl.ty,
+                        tl.data,
+                        clamp,
+                        self.h.rms_eps,
+                        out,
+                    ) {
+                        panic!("HIP fused moe_shared_and_up failed: {err}");
+                    }
+                    return Ok(());
+                }
+            }
             let mut sc = cell.borrow_mut();
             ensure_f32(&mut sc.sh_h, n * d_ff_exp_full);
             ensure_f32(&mut sc.routed_up, n * dm);

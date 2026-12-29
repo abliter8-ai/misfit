@@ -16,6 +16,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cmath>
@@ -25,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <vector>
 
 namespace {
 
@@ -2441,6 +2443,22 @@ void launch_moe_prefill_a16_grouped_code(
 }
 
 template <int CODE_IDX>
+void launch_moe_prefill_a16_grouped_b2_code(
+    const MoePrefillTile* d_tiles,
+    int count,
+    const uint16_t* d_xh,
+    int x_pitch,
+    float* d_dst,
+    int rows_n,
+    int cols_k,
+    hipStream_t stream) {
+    const int n_tiles = rows_n / 16;
+    const int gx = (n_tiles + 1) / 2;
+    fitq2_moe_prefill_a16_grouped_kernel<CODE_IDX, 2, 2><<<dim3(gx, count, 1), dim3(32, 1, 1), 0, stream>>>(
+        d_tiles, d_xh, x_pitch, d_dst, rows_n, cols_k);
+}
+
+template <int CODE_IDX>
 void launch_moe_gemv_a16_m1_code(
     const MoeExpertDesc* d_descs,
     int count,
@@ -2608,6 +2626,24 @@ struct Scratch {
     size_t h_moe_meta_cap = 0;
     int uma_checked = 0;
     bool use_uma = false;
+    int moe_fast_checked = 0;
+    bool use_moe_fast = false;
+    // Persistent host staging vectors for single-sync expert-aligned MoE prefill (zero per-call malloc/free).
+    std::vector<const uint32_t*> h_vec_ptrs;
+    std::vector<int32_t> h_vec_row_exp;
+    std::vector<MoePrefillTile> h_vec_up_b1;
+    std::vector<MoePrefillTile> h_vec_up_b2;
+    std::vector<MoePrefillTile> h_vec_dn_b1;
+    std::vector<MoePrefillTile> h_vec_dn_b2;
+    struct MoeChunkPlan {
+        int row_start;
+        int row_end;
+        int up_b1_off[16], up_b1_cnt[16];
+        int up_b2_off[16], up_b2_cnt[16];
+        int dn_b1_off[16], dn_b1_cnt[16];
+        int dn_b2_off[16], dn_b2_cnt[16];
+    };
+    std::vector<MoeChunkPlan> h_vec_chunks;
     // Batched A16 MoE & linear device workspace.
     uint16_t* d_x_f16 = nullptr;
     size_t x_f16_cap = 0;
@@ -2762,6 +2798,21 @@ bool uma_enabled() {
         g_scratch.use_uma = false;
     }
     return g_scratch.use_uma;
+}
+
+bool moe_fast_enabled() {
+    if (g_scratch.moe_fast_checked) return g_scratch.use_moe_fast;
+    g_scratch.moe_fast_checked = 1;
+    const char* env_m = std::getenv("MISFIT_HIP_MOE_FAST");
+    const char* env_t = std::getenv("TORC_HIP_MOE_FAST");
+    if (env_m && env_m[0] != '\0') {
+        g_scratch.use_moe_fast = (env_m[0] == '1');
+    } else if (env_t && env_t[0] != '\0') {
+        g_scratch.use_moe_fast = (env_t[0] == '1');
+    } else {
+        g_scratch.use_moe_fast = false;
+    }
+    return g_scratch.use_moe_fast;
 }
 
 template <typename T>
@@ -4327,6 +4378,300 @@ int misfit_fitq2_hip_moe_layer_a16(
     if (!ensure_buf(&g_scratch.d_moe_i32, &g_scratch.moe_i32_cap, i32_n, err_buf, err_cap)) return -3;
     if (!ensure_buf(&g_scratch.d_moe_wt, &g_scratch.moe_wt_cap, static_cast<size_t>(total_rows), err_buf, err_cap)) return -3;
 
+    // Optional single-sync expert-aligned prefill path (`TORC_HIP_MOE_FAST=1`, default `0`):
+    // - Zero per-call malloc/free (persistent host vectors in g_scratch)
+    // - Zero mid-loop hipStreamSynchronize
+    // - Expert-aligned <= 1024-row chunks (never splits an expert unless m_rows > 1024)
+    // - 32-row kBlocks=2 grouped WMMA for tiles with 17..32 rows, kBlocks=1 for 1..16 rows
+    // - Persistent UMA-mapped metadata buffer covering ALL chunks in one shot
+    if (moe_fast_enabled()) {
+        const size_t ptr_n = static_cast<size_t>(5 * n_act);
+        auto& h_ptrs = g_scratch.h_vec_ptrs;
+        auto& h_row_exp = g_scratch.h_vec_row_exp;
+        auto& h_up_b1 = g_scratch.h_vec_up_b1;
+        auto& h_up_b2 = g_scratch.h_vec_up_b2;
+        auto& h_dn_b1 = g_scratch.h_vec_dn_b1;
+        auto& h_dn_b2 = g_scratch.h_vec_dn_b2;
+        auto& chunks = g_scratch.h_vec_chunks;
+        h_ptrs.resize(ptr_n);
+        h_row_exp.resize(static_cast<size_t>(total_rows));
+        h_up_b1.clear();
+        h_up_b2.clear();
+        h_dn_b1.clear();
+        h_dn_b2.clear();
+        chunks.clear();
+
+        for (int i = 0; i < n_act; ++i) {
+            auto* up_s = static_cast<HipSlab*>(experts[i].up_slab);
+            auto* dn_s = static_cast<HipSlab*>(experts[i].dn_slab);
+            h_ptrs[i] = up_s->d_svh_bits;
+            h_ptrs[n_act + i] = up_s->d_svh_zero;
+            h_ptrs[2 * n_act + i] = dn_s->d_suh_bits;
+            h_ptrs[3 * n_act + i] = dn_s->d_svh_bits;
+            h_ptrs[4 * n_act + i] = dn_s->d_svh_zero;
+            for (int r = 0; r < experts[i].m_rows; ++r) {
+                h_row_exp[experts[i].row_off + r] = i;
+            }
+        }
+
+        // Partition experts into expert-aligned <= kChunkRows ranges (splitting only experts > kChunkRows at multiples of 32).
+        int cur_s = 0;
+        int cur_e = 0;
+        auto push_chunk = [&](int cs, int ce) {
+            if (cs >= ce) return;
+            Scratch::MoeChunkPlan cp{};
+            cp.row_start = cs;
+            cp.row_end = ce;
+            // Count per code for b1 (1..16) and b2 (17..32)
+            for (int i = 0; i < n_act; ++i) {
+                const auto& e = experts[i];
+                const int s0 = (e.row_off > cs) ? e.row_off : cs;
+                const int s1 = (e.row_off + e.m_rows < ce) ? (e.row_off + e.m_rows) : ce;
+                if (s0 >= s1) continue;
+                for (int r = s0; r < s1; r += 32) {
+                    const int cnt = (s1 - r > 32) ? 32 : (s1 - r);
+                    if (cnt <= 16) {
+                        ++cp.up_b1_cnt[e.up_code_idx];
+                        ++cp.dn_b1_cnt[e.dn_code_idx];
+                    } else {
+                        ++cp.up_b2_cnt[e.up_code_idx];
+                        ++cp.dn_b2_cnt[e.dn_code_idx];
+                    }
+                }
+            }
+            int up1_base = static_cast<int>(h_up_b1.size());
+            int up2_base = static_cast<int>(h_up_b2.size());
+            int dn1_base = static_cast<int>(h_dn_b1.size());
+            int dn2_base = static_cast<int>(h_dn_b2.size());
+            int u1p[16], u2p[16], d1p[16], d2p[16];
+            int u1t = 0, u2t = 0, d1t = 0, d2t = 0;
+            for (int c = 0; c < 16; ++c) {
+                cp.up_b1_off[c] = up1_base + u1t; u1p[c] = u1t; u1t += cp.up_b1_cnt[c];
+                cp.up_b2_off[c] = up2_base + u2t; u2p[c] = u2t; u2t += cp.up_b2_cnt[c];
+                cp.dn_b1_off[c] = dn1_base + d1t; d1p[c] = d1t; d1t += cp.dn_b1_cnt[c];
+                cp.dn_b2_off[c] = dn2_base + d2t; d2p[c] = d2t; d2t += cp.dn_b2_cnt[c];
+            }
+            h_up_b1.resize(static_cast<size_t>(up1_base + u1t));
+            h_up_b2.resize(static_cast<size_t>(up2_base + u2t));
+            h_dn_b1.resize(static_cast<size_t>(dn1_base + d1t));
+            h_dn_b2.resize(static_cast<size_t>(dn2_base + d2t));
+            for (int i = 0; i < n_act; ++i) {
+                const auto& e = experts[i];
+                const int s0 = (e.row_off > cs) ? e.row_off : cs;
+                const int s1 = (e.row_off + e.m_rows < ce) ? (e.row_off + e.m_rows) : ce;
+                if (s0 >= s1) continue;
+                auto* up_s = static_cast<HipSlab*>(e.up_slab);
+                auto* dn_s = static_cast<HipSlab*>(e.dn_slab);
+                for (int r = s0; r < s1; r += 32) {
+                    const int cnt = (s1 - r > 32) ? 32 : (s1 - r);
+                    const int local_off = r - cs;
+                    if (cnt <= 16) {
+                        h_up_b1[static_cast<size_t>(up1_base + u1p[e.up_code_idx]++)] = MoePrefillTile{up_s->d_tiles, up_s->d_srow, local_off, local_off, cnt};
+                        h_dn_b1[static_cast<size_t>(dn1_base + d1p[e.dn_code_idx]++)] = MoePrefillTile{dn_s->d_tiles, dn_s->d_srow, local_off, r, cnt};
+                    } else {
+                        h_up_b2[static_cast<size_t>(up2_base + u2p[e.up_code_idx]++)] = MoePrefillTile{up_s->d_tiles, up_s->d_srow, local_off, local_off, cnt};
+                        h_dn_b2[static_cast<size_t>(dn2_base + d2p[e.dn_code_idx]++)] = MoePrefillTile{dn_s->d_tiles, dn_s->d_srow, local_off, r, cnt};
+                    }
+                }
+            }
+            chunks.push_back(cp);
+        };
+        for (int i = 0; i < n_act; ++i) {
+            const auto& e = experts[i];
+            if (e.m_rows <= 0) continue;
+            if (e.m_rows > kChunkRows) {
+                if (cur_e > cur_s) push_chunk(cur_s, cur_e);
+                for (int r = e.row_off; r < e.row_off + e.m_rows; r += kChunkRows) {
+                    const int end = (e.row_off + e.m_rows - r > kChunkRows) ? (r + kChunkRows) : (e.row_off + e.m_rows);
+                    push_chunk(r, end);
+                }
+                cur_s = cur_e = e.row_off + e.m_rows;
+            } else {
+                if (cur_e == cur_s) cur_s = e.row_off;
+                if (e.row_off + e.m_rows - cur_s > kChunkRows) {
+                    push_chunk(cur_s, cur_e);
+                    cur_s = e.row_off;
+                }
+                cur_e = e.row_off + e.m_rows;
+            }
+        }
+        if (cur_e > cur_s) push_chunk(cur_s, cur_e);
+
+        auto align16 = [](size_t v) { return (v + 15u) & ~size_t(15u); };
+        const size_t ptrs_b = ptr_n * sizeof(uint32_t*);
+        const size_t idx_b = static_cast<size_t>(total_rows) * sizeof(int32_t);
+        const size_t offs_b = static_cast<size_t>(n_tok + 1) * sizeof(int32_t);
+        const size_t wt_b = static_cast<size_t>(total_rows) * sizeof(float);
+        const size_t up1_b = h_up_b1.size() * sizeof(MoePrefillTile);
+        const size_t up2_b = h_up_b2.size() * sizeof(MoePrefillTile);
+        const size_t dn1_b = h_dn_b1.size() * sizeof(MoePrefillTile);
+        const size_t dn2_b = h_dn_b2.size() * sizeof(MoePrefillTile);
+        const size_t o_ptrs = 0;
+        const size_t o_tidx = align16(o_ptrs + ptrs_b);
+        const size_t o_rexp = align16(o_tidx + idx_b);
+        const size_t o_tsrc = align16(o_rexp + idx_b);
+        const size_t o_toff = align16(o_tsrc + idx_b);
+        const size_t o_wt = align16(o_toff + offs_b);
+        const size_t o_up1 = align16(o_wt + wt_b);
+        const size_t o_up2 = align16(o_up1 + up1_b);
+        const size_t o_dn1 = align16(o_up2 + up2_b);
+        const size_t o_dn2 = align16(o_dn1 + dn1_b);
+        const size_t meta_bytes = align16(o_dn2 + dn2_b);
+
+        const float* d_lat_in_p = g_scratch.d_moe_lat_in;
+        float* d_lat_out_p = g_scratch.d_moe_lat_out;
+        hipError_t st = hipSuccess;
+        bool use_pin_in = false;
+        if (uma_in_p) {
+            std::memcpy(g_scratch.h_x_f32, latent_in, lat_in_n * sizeof(float));
+            d_lat_in_p = g_scratch.h_x_f32_dev;
+        } else {
+            use_pin_in = !want_uma_p && ensure_pinned(&g_scratch.h_y, &g_scratch.h_y_cap, lat_in_n);
+            if (use_pin_in) std::memcpy(g_scratch.h_y, latent_in, lat_in_n * sizeof(float));
+            st = hipMemcpyAsync(g_scratch.d_moe_lat_in, use_pin_in ? g_scratch.h_y : latent_in,
+                                lat_in_n * sizeof(float), hipMemcpyHostToDevice, stream);
+        }
+        if (uma_out_p) d_lat_out_p = g_scratch.h_uma_y_dev;
+
+        const bool uma_meta = want_uma_p && ensure_mapped(&g_scratch.h_moe_meta, &g_scratch.h_moe_meta_dev, &g_scratch.h_moe_meta_cap, meta_bytes);
+        const uint32_t** d_ptrs = nullptr;
+        int32_t* d_tok_idx = nullptr;
+        int32_t* d_row_exp = nullptr;
+        int32_t* d_tok_src = nullptr;
+        int32_t* d_tok_offs = nullptr;
+        float* d_wt = nullptr;
+        MoePrefillTile* d_up1 = nullptr;
+        MoePrefillTile* d_up2 = nullptr;
+        MoePrefillTile* d_dn1 = nullptr;
+        MoePrefillTile* d_dn2 = nullptr;
+
+        if (uma_meta) {
+            uint8_t* hm = g_scratch.h_moe_meta;
+            uint8_t* dm = g_scratch.h_moe_meta_dev;
+            if (ptrs_b) std::memcpy(hm + o_ptrs, h_ptrs.data(), ptrs_b);
+            if (idx_b) std::memcpy(hm + o_tidx, tok_idx, idx_b);
+            if (idx_b) std::memcpy(hm + o_rexp, h_row_exp.data(), idx_b);
+            if (idx_b) std::memcpy(hm + o_tsrc, tok_src, idx_b);
+            if (offs_b) std::memcpy(hm + o_toff, tok_offs, offs_b);
+            if (wt_b) std::memcpy(hm + o_wt, tok_wt, wt_b);
+            if (up1_b) std::memcpy(hm + o_up1, h_up_b1.data(), up1_b);
+            if (up2_b) std::memcpy(hm + o_up2, h_up_b2.data(), up2_b);
+            if (dn1_b) std::memcpy(hm + o_dn1, h_dn_b1.data(), dn1_b);
+            if (dn2_b) std::memcpy(hm + o_dn2, h_dn_b2.data(), dn2_b);
+            d_ptrs = reinterpret_cast<const uint32_t**>(dm + o_ptrs);
+            d_tok_idx = reinterpret_cast<int32_t*>(dm + o_tidx);
+            d_row_exp = reinterpret_cast<int32_t*>(dm + o_rexp);
+            d_tok_src = reinterpret_cast<int32_t*>(dm + o_tsrc);
+            d_tok_offs = reinterpret_cast<int32_t*>(dm + o_toff);
+            d_wt = reinterpret_cast<float*>(dm + o_wt);
+            d_up1 = reinterpret_cast<MoePrefillTile*>(dm + o_up1);
+            d_up2 = reinterpret_cast<MoePrefillTile*>(dm + o_up2);
+            d_dn1 = reinterpret_cast<MoePrefillTile*>(dm + o_dn1);
+            d_dn2 = reinterpret_cast<MoePrefillTile*>(dm + o_dn2);
+        } else {
+            const size_t total_tiles = h_up_b1.size() + h_up_b2.size() + h_dn_b1.size() + h_dn_b2.size();
+            if (!ensure_buf(&g_scratch.d_moe_prefill_tiles, &g_scratch.moe_prefill_tiles_cap, total_tiles > 0 ? total_tiles : 1, err_buf, err_cap)) {
+                return -3;
+            }
+            d_ptrs = g_scratch.d_moe_ptrs;
+            d_tok_idx = g_scratch.d_moe_i32;
+            d_row_exp = d_tok_idx + total_rows;
+            d_tok_src = d_row_exp + total_rows;
+            d_tok_offs = d_tok_src + total_rows;
+            d_wt = g_scratch.d_moe_wt;
+            d_up1 = g_scratch.d_moe_prefill_tiles;
+            d_up2 = d_up1 + h_up_b1.size();
+            d_dn1 = d_up2 + h_up_b2.size();
+            d_dn2 = d_dn1 + h_dn_b1.size();
+            if (st == hipSuccess && ptrs_b) st = hipMemcpyAsync(d_ptrs, h_ptrs.data(), ptrs_b, hipMemcpyHostToDevice, stream);
+            if (st == hipSuccess && idx_b) st = hipMemcpyAsync(d_tok_idx, tok_idx, idx_b, hipMemcpyHostToDevice, stream);
+            if (st == hipSuccess && idx_b) st = hipMemcpyAsync(d_row_exp, h_row_exp.data(), idx_b, hipMemcpyHostToDevice, stream);
+            if (st == hipSuccess && idx_b) st = hipMemcpyAsync(d_tok_src, tok_src, idx_b, hipMemcpyHostToDevice, stream);
+            if (st == hipSuccess && offs_b) st = hipMemcpyAsync(d_tok_offs, tok_offs, offs_b, hipMemcpyHostToDevice, stream);
+            if (st == hipSuccess && wt_b) st = hipMemcpyAsync(d_wt, tok_wt, wt_b, hipMemcpyHostToDevice, stream);
+            if (st == hipSuccess && up1_b) st = hipMemcpyAsync(d_up1, h_up_b1.data(), up1_b, hipMemcpyHostToDevice, stream);
+            if (st == hipSuccess && up2_b) st = hipMemcpyAsync(d_up2, h_up_b2.data(), up2_b, hipMemcpyHostToDevice, stream);
+            if (st == hipSuccess && dn1_b) st = hipMemcpyAsync(d_dn1, h_dn_b1.data(), dn1_b, hipMemcpyHostToDevice, stream);
+            if (st == hipSuccess && dn2_b) st = hipMemcpyAsync(d_dn2, h_dn_b2.data(), dn2_b, hipMemcpyHostToDevice, stream);
+        }
+        if (st != hipSuccess) return fail_sync("moe a16 fast prefill H2D failed", st, -4);
+
+        if (want_events) (void)hipEventRecord(g_scratch.ev_start, stream);
+        if (shared_up_suh) {
+            auto* up0 = static_cast<HipSlab*>(experts[0].up_slab);
+            fitq2_prepare_f16_0213_kernel<<<dim3(n_blk_in, n_tok, 1), dim3(32, 1, 1), 0, stream>>>(
+                d_lat_in_p, up0->d_suh_bits, g_scratch.d_moe_x_f16_tok, lat, x_pitch, 128);
+        }
+        for (const auto& cp : chunks) {
+            const int chunk_rows = cp.row_end - cp.row_start;
+            if (shared_up_suh) {
+                fitq2_gather_f16_kernel<<<dim3(chunk_rows, 1, 1), dim3(128, 1, 1), 0, stream>>>(
+                    g_scratch.d_moe_x_f16_tok, d_tok_idx + cp.row_start, g_scratch.d_x_f16, chunk_rows, x_pitch);
+            } else {
+                fitq2_gather_f32_kernel<<<dim3(chunk_rows, 1, 1), dim3(128, 1, 1), 0, stream>>>(
+                    d_lat_in_p, d_tok_idx + cp.row_start, g_scratch.d_moe_x_exp, chunk_rows, lat);
+                for (int i = 0; i < n_act; ++i) {
+                    const auto& e = experts[i];
+                    const int s0 = (e.row_off > cp.row_start) ? e.row_off : cp.row_start;
+                    const int s1 = (e.row_off + e.m_rows < cp.row_end) ? (e.row_off + e.m_rows) : cp.row_end;
+                    if (s0 >= s1) continue;
+                    const int local_off = s0 - cp.row_start;
+                    auto* up_s = static_cast<HipSlab*>(e.up_slab);
+                    fitq2_prepare_f16_0213_kernel<<<dim3(n_blk_in, s1 - s0, 1), dim3(32, 1, 1), 0, stream>>>(
+                        g_scratch.d_moe_x_exp + static_cast<size_t>(local_off) * lat,
+                        up_s->d_suh_bits,
+                        g_scratch.d_x_f16 + static_cast<size_t>(local_off) * x_pitch, lat, x_pitch, 128);
+                }
+            }
+            for (int c = 0; c < 16; ++c) {
+                if (cp.up_b1_cnt[c] > 0) {
+                    DISPATCH_CODE_16(c, launch_moe_prefill_a16_grouped_code,
+                        d_up1 + cp.up_b1_off[c], cp.up_b1_cnt[c], g_scratch.d_x_f16, x_pitch, g_scratch.d_moe_h, d_ff, lat, stream);
+                }
+                if (cp.up_b2_cnt[c] > 0) {
+                    DISPATCH_CODE_16(c, launch_moe_prefill_a16_grouped_b2_code,
+                        d_up2 + cp.up_b2_off[c], cp.up_b2_cnt[c], g_scratch.d_x_f16, x_pitch, g_scratch.d_moe_h, d_ff, lat, stream);
+                }
+            }
+            fitq2_up_epilogue_relu2_f16_0213_kernel<<<dim3(n_blk_h, chunk_rows, 1), dim3(32, 1, 1), 0, stream>>>(
+                g_scratch.d_moe_h, d_ptrs, d_ptrs + n_act, d_ptrs + 2 * n_act, d_row_exp + cp.row_start,
+                g_scratch.d_moe_h_f16, d_ff, h_pitch, relu_clamp, inv_clamp);
+            for (int c = 0; c < 16; ++c) {
+                if (cp.dn_b1_cnt[c] > 0) {
+                    DISPATCH_CODE_16(c, launch_moe_prefill_a16_grouped_code,
+                        d_dn1 + cp.dn_b1_off[c], cp.dn_b1_cnt[c], g_scratch.d_moe_h_f16, h_pitch, g_scratch.d_moe_exp_out, lat, d_ff, stream);
+                }
+                if (cp.dn_b2_cnt[c] > 0) {
+                    DISPATCH_CODE_16(c, launch_moe_prefill_a16_grouped_b2_code,
+                        d_dn2 + cp.dn_b2_off[c], cp.dn_b2_cnt[c], g_scratch.d_moe_h_f16, h_pitch, g_scratch.d_moe_exp_out, lat, d_ff, stream);
+                }
+            }
+            fitq2_down_epilogue_wht128_batch_kernel<<<dim3(n_blk_in, chunk_rows, 1), dim3(32, 1, 1), 0, stream>>>(
+                g_scratch.d_moe_exp_out + static_cast<size_t>(cp.row_start) * lat,
+                d_ptrs + 3 * n_act, d_ptrs + 4 * n_act, d_row_exp + cp.row_start, lat);
+        }
+        fitq2_moe_scatter_reduce_kernel<<<dim3((lat + 31) / 32, n_tok, 1), dim3(32, 1, 1), 0, stream>>>(
+            g_scratch.d_moe_exp_out, d_tok_offs, d_tok_src, d_wt, d_lat_out_p, lat);
+        st = hipGetLastError();
+        if (st != hipSuccess) return fail_sync("moe a16 fast prefill launch failed", st, -5);
+        if (want_events) (void)hipEventRecord(g_scratch.ev_stop, stream);
+        if (!uma_out_p) {
+            st = hipMemcpyAsync(use_pin_in ? g_scratch.h_y : latent_out, g_scratch.d_moe_lat_out,
+                                lat_in_n * sizeof(float), hipMemcpyDeviceToHost, stream);
+            if (st != hipSuccess) return fail_sync("moe a16 fast prefill D2H failed", st, -6);
+        }
+        st = hipStreamSynchronize(stream);
+        if (st != hipSuccess) return fail_sync("moe a16 fast prefill sync failed", st, -7);
+        if (uma_out_p || use_pin_in) std::memcpy(latent_out, uma_out_p ? g_scratch.h_uma_y : g_scratch.h_y, lat_in_n * sizeof(float));
+        if (want_events) {
+            float ms = 0.0f;
+            if (hipEventElapsedTime(&ms, g_scratch.ev_start, g_scratch.ev_stop) == hipSuccess && ms >= 0.0f) {
+                *out_gpu_ns = static_cast<uint64_t>(ms * 1e6f);
+            }
+        }
+        return 0;
+    }
+
     const size_t ptr_n = static_cast<size_t>(5 * n_act);
     const uint32_t** h_ptrs = static_cast<const uint32_t**>(std::malloc(ptr_n * sizeof(uint32_t*)));
     int32_t* h_row_exp = static_cast<int32_t*>(std::malloc(static_cast<size_t>(total_rows) * sizeof(int32_t)));
@@ -4574,6 +4919,8 @@ void misfit_fitq2_hip_reset_scratch() {
     if (g_scratch.h_moe_meta) { (void)hipHostFree(g_scratch.h_moe_meta); g_scratch.h_moe_meta = nullptr; g_scratch.h_moe_meta_dev = nullptr; g_scratch.h_moe_meta_cap = 0; }
     g_scratch.uma_checked = 0;
     g_scratch.use_uma = false;
+    g_scratch.moe_fast_checked = 0;
+    g_scratch.use_moe_fast = false;
     if (g_scratch.ev_start) { (void)hipEventDestroy(g_scratch.ev_start); g_scratch.ev_start = nullptr; }
     if (g_scratch.ev_stop) { (void)hipEventDestroy(g_scratch.ev_stop); g_scratch.ev_stop = nullptr; }
     if (g_scratch.stream) { (void)hipStreamDestroy(g_scratch.stream); g_scratch.stream = nullptr; }

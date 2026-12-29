@@ -347,6 +347,28 @@ unsafe extern "C" {
         err_cap: i32,
     ) -> i32;
 
+    fn misfit_dense_hip_moe_shared_and_up(
+        x_shared: *const f32,
+        latent_out: *const f32,
+        routed_norm: *const f32,
+        m: i32,
+        dm: i32,
+        lat: i32,
+        hidden_n: i32,
+        up_slab: *mut c_void,
+        up_ty: u32,
+        down_slab: *mut c_void,
+        down_ty: u32,
+        lup_slab: *mut c_void,
+        lup_ty: u32,
+        relu_clamp: f32,
+        rms_eps: f32,
+        y_out: *mut f32,
+        out_gpu_ns: *mut u64,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
+
     fn misfit_dense_hip_reset_scratch();
 
     fn misfit_mqa_hip_alloc_cache(
@@ -548,6 +570,26 @@ pub fn hip_dense_fast_enabled() -> bool {
     !crate::switches::is("TORC_HIP_DENSE_FAST", "0")
 }
 
+/// Returns `true` when bank-conflict-free `128x64` / `64x64` dense WMMA prefill tiling is enabled (`TORC_HIP_DENSE_WMMA256`, default `1`).
+pub fn hip_dense_wmma256_enabled() -> bool {
+    !crate::switches::is("TORC_HIP_DENSE_WMMA256", "0")
+}
+
+/// Returns `true` when lossless contiguous 224-byte `Q6_K` row-block upload layout is enabled (`TORC_HIP_Q6K_CONTIG`, default `1`).
+pub fn hip_q6k_contig_enabled() -> bool {
+    !crate::switches::is("TORC_HIP_Q6K_CONTIG", "0")
+}
+
+/// Returns `true` when fused single-host MoE `shared + rms_norm + latent_up + add` on GPU is enabled (`TORC_HIP_MOE_SH_FUSE`, default `1`).
+pub fn hip_moe_sh_fuse_enabled() -> bool {
+    !crate::switches::is("TORC_HIP_MOE_SH_FUSE", "0")
+}
+
+/// Returns `true` when experimental Wave 3B-4 MoE prefill optimisations are enabled (`TORC_HIP_MOE_FAST`, default `0`: rejected after measuring +1.09s slower on 21.4K cold prefill).
+pub fn hip_moe_fast_enabled() -> bool {
+    crate::switches::is("TORC_HIP_MOE_FAST", "1")
+}
+
 /// Returns the native HIP MQA + Lightning Indexer mode (`TORC_HIP_MQA`): `0` off, `1` auto (default), `2` force all calls.
 pub fn hip_mqa_mode() -> u8 {
     match crate::switches::get("TORC_HIP_MQA").as_deref() {
@@ -555,6 +597,11 @@ pub fn hip_mqa_mode() -> u8 {
         Some("2") | Some("force") => 2,
         _ => 1,
     }
+}
+
+/// Returns the minimum available context length for `TORC_HIP_MQA=1` auto dispatch (`TORC_HIP_MQA_MIN_AVAIL`, default `0`).
+pub fn hip_mqa_min_avail() -> usize {
+    crate::switches::num::<usize>("TORC_HIP_MQA_MIN_AVAIL").unwrap_or(0)
 }
 
 /// Returns `true` when fused device-resident HIP GDP layer execution is enabled (`TORC_HIP_GDP`, default `1`).
@@ -1123,6 +1170,86 @@ pub fn hip_dense_ffn_relu2(
         if q8 > 0 { PROF.q8_0_calls.fetch_add(q8, Ordering::Relaxed); }
         PROF.h2d_bytes.fetch_add((m * cols_k * 4) as u64, Ordering::Relaxed);
         PROF.d2h_bytes.fetch_add((m * rows_out * 4) as u64, Ordering::Relaxed);
+        PROF.wall_ns.fetch_add(st.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if pl >= 2 {
+            PROF.gpu_ns.fetch_add(gpu_ns, Ordering::Relaxed);
+        }
+    }
+    Ok(())
+}
+
+/// Fused single-host MoE tail:
+/// `y_out = down_shexp(clamped_relu2(up_shexp(x_shared), relu_clamp)) + latent_up(rms_norm(latent_out, routed_norm, rms_eps))`
+/// Runs all 3 projections, activations, RMSNorm, and residual add in ONE stream sync with zero intermediate D2H/H2D.
+#[allow(clippy::too_many_arguments)]
+pub fn hip_dense_moe_shared_and_up(
+    x_shared: &[f32],
+    latent_out: &[f32],
+    routed_norm: &[f32],
+    m: usize,
+    dm: usize,
+    lat: usize,
+    hidden_n: usize,
+    up_ty: u32,
+    up_data: &[u8],
+    down_ty: u32,
+    down_data: &[u8],
+    lup_ty: u32,
+    lup_data: &[u8],
+    relu_clamp: f32,
+    rms_eps: f32,
+    y_out: &mut [f32],
+) -> Result<(), String> {
+    if m == 0 || dm == 0 || lat == 0 || hidden_n == 0 {
+        return Ok(());
+    }
+    let pl = prof_level();
+    let t0 = (pl > 0).then(Instant::now);
+    let up_h = get_or_upload_dense_slab(up_ty, up_data, hidden_n, dm)?;
+    let dn_h = get_or_upload_dense_slab(down_ty, down_data, dm, hidden_n)?;
+    let lup_h = get_or_upload_dense_slab(lup_ty, lup_data, dm, lat)?;
+    let mut gpu_ns = 0u64;
+    let mut err_buf = [0 as c_char; 512];
+    let gpu_ns_ptr = if pl >= 2 { &mut gpu_ns as *mut u64 } else { core::ptr::null_mut() };
+    let rc = unsafe {
+        misfit_dense_hip_moe_shared_and_up(
+            x_shared.as_ptr(),
+            latent_out.as_ptr(),
+            routed_norm.as_ptr(),
+            m as i32,
+            dm as i32,
+            lat as i32,
+            hidden_n as i32,
+            up_h.ptr,
+            up_ty,
+            dn_h.ptr,
+            down_ty,
+            lup_h.ptr,
+            lup_ty,
+            relu_clamp,
+            rms_eps,
+            y_out.as_mut_ptr(),
+            gpu_ns_ptr,
+            err_buf.as_mut_ptr(),
+            err_buf.len() as i32,
+        )
+    };
+    drop(lup_h);
+    drop(dn_h);
+    drop(up_h);
+    if rc != 0 {
+        return Err(err_str(&err_buf));
+    }
+    if let Some(st) = t0 {
+        let mut q6 = 0u64;
+        let mut q8 = 0u64;
+        for ty in [up_ty, down_ty, lup_ty] {
+            if ty == 14 { q6 += 1; } else if ty == 8 { q8 += 1; }
+        }
+        if q6 > 0 { PROF.q6k_calls.fetch_add(q6, Ordering::Relaxed); }
+        if q8 > 0 { PROF.q8_0_calls.fetch_add(q8, Ordering::Relaxed); }
+        PROF.h2d_bytes.fetch_add(((m * dm + m * lat + lat) * 4) as u64, Ordering::Relaxed);
+        PROF.d2h_bytes.fetch_add((m * dm * 4) as u64, Ordering::Relaxed);
         PROF.wall_ns.fetch_add(st.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if pl >= 2 {
             PROF.gpu_ns.fetch_add(gpu_ns, Ordering::Relaxed);
@@ -2821,5 +2948,209 @@ mod tests {
             assert!(cs > 0.9998, "fused gdp_layer m={m}: cs={cs}");
         }
         clear_weight_cache();
+    }
+
+    #[test]
+    fn hip_dense_wmma256_and_contig_q6k_parity() {
+        let _tg = test_lock();
+        let shapes: &[(usize, usize)] = &[(72, 3072), (256, 768), (512, 256)];
+        let ms: &[usize] = &[1, 2, 4, 8, 9, 17, 60, 64, 65, 128, 133];
+        for &(wmma256, q6contig) in &[("1", "1"), ("1", "0"), ("0", "1"), ("0", "0")] {
+            unsafe {
+                std::env::set_var("MISFIT_HIP_DENSE_WMMA256", wmma256);
+                std::env::set_var("MISFIT_HIP_Q6K_CONTIG", q6contig);
+                std::env::set_var("TORC_HIP_DENSE_WMMA256", wmma256);
+                std::env::set_var("TORC_HIP_Q6K_CONTIG", q6contig);
+            }
+            clear_weight_cache();
+            for &(rows_n, cols_k) in shapes {
+                let q8_raw = make_q8_0_raw(rows_n, cols_k, 0xA100 + rows_n as u64);
+                let q6_raw = make_q6_k_raw(rows_n, cols_k, 0xB200 + rows_n as u64);
+                let mut w8 = vec![0.0f32; rows_n * cols_k];
+                let mut w6 = vec![0.0f32; rows_n * cols_k];
+                assert!(crate::dequant::dequantize(8, &q8_raw, &mut w8));
+                assert!(crate::dequant::dequantize(14, &q6_raw, &mut w6));
+                for &m in ms {
+                    let x: Vec<f32> = (0..m * cols_k)
+                        .map(|i| (((i * 31 + 13 + m) % 997) as f32 / 498.0) - 1.0)
+                        .collect();
+                    let mut ref8 = vec![0.0f32; m * rows_n];
+                    let mut ref6 = vec![0.0f32; m * rows_n];
+                    for mi in 0..m {
+                        for r in 0..rows_n {
+                            let (mut s8, mut s6) = (0.0f64, 0.0f64);
+                            for c in 0..cols_k {
+                                let xv = x[mi * cols_k + c] as f64;
+                                s8 += w8[r * cols_k + c] as f64 * xv;
+                                s6 += w6[r * cols_k + c] as f64 * xv;
+                            }
+                            ref8[mi * rows_n + r] = s8 as f32;
+                            ref6[mi * rows_n + r] = s6 as f32;
+                        }
+                    }
+                    let mut y8 = vec![0.0f32; m * rows_n];
+                    let mut y6 = vec![0.0f32; m * rows_n];
+                    let mut jobs: Vec<(u32, &[u8], usize, &mut [f32])> = vec![
+                        (8, &q8_raw, rows_n, &mut y8),
+                        (14, &q6_raw, rows_n, &mut y6),
+                    ];
+                    hip_dense_mm_group(&x, m, cols_k, &mut jobs).expect("hip_dense_mm_group");
+                    let cs8 = cosine_f32(&y8, &ref8);
+                    let cs6 = cosine_f32(&y6, &ref6);
+                    let err8 = y8.iter().zip(&ref8).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    let err6 = y6.iter().zip(&ref6).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    assert!(cs8 > 0.99999 && (m > 8 || err8 < 2e-3),
+                        "wmma256={wmma256} q6c={q6contig} Q8_0 {rows_n}x{cols_k} m={m}: cs={cs8} err={err8}");
+                    assert!(cs6 > 0.99999 && (m > 8 || err6 < 2e-3),
+                        "wmma256={wmma256} q6c={q6contig} Q6_K {rows_n}x{cols_k} m={m}: cs={cs6} err={err6}");
+                }
+            }
+        }
+        unsafe {
+            std::env::remove_var("MISFIT_HIP_DENSE_WMMA256");
+            std::env::remove_var("MISFIT_HIP_Q6K_CONTIG");
+            std::env::remove_var("TORC_HIP_DENSE_WMMA256");
+            std::env::remove_var("TORC_HIP_Q6K_CONTIG");
+        }
+        clear_weight_cache();
+    }
+
+    #[test]
+    fn hip_dense_moe_shared_and_up_parity() {
+        let _tg = test_lock();
+        clear_weight_cache();
+        let (dm, lat, hidden) = (512usize, 256usize, 512usize);
+        let relu_clamp = 20.0f32;
+        let rms_eps = 1e-5f32;
+        let rn: Vec<f32> = (0..lat).map(|i| 0.75 + ((i % 19) as f32) * 0.02).collect();
+        for &(up_ty, dn_ty, lup_ty) in &[(14u32, 14u32, 14u32), (8u32, 14u32, 8u32)] {
+            let up_raw = if up_ty == 8 { make_q8_0_raw(hidden, dm, 0xC101) } else { make_q6_k_raw(hidden, dm, 0xC101) };
+            let dn_raw = if dn_ty == 8 { make_q8_0_raw(dm, hidden, 0xC202) } else { make_q6_k_raw(dm, hidden, 0xC202) };
+            let lup_raw = if lup_ty == 8 { make_q8_0_raw(dm, lat, 0xC303) } else { make_q6_k_raw(dm, lat, 0xC303) };
+            let mut up_f = vec![0.0f32; hidden * dm];
+            let mut dn_f = vec![0.0f32; dm * hidden];
+            let mut lup_f = vec![0.0f32; dm * lat];
+            assert!(crate::dequant::dequantize(up_ty, &up_raw, &mut up_f));
+            assert!(crate::dequant::dequantize(dn_ty, &dn_raw, &mut dn_f));
+            assert!(crate::dequant::dequantize(lup_ty, &lup_raw, &mut lup_f));
+            for &m in &[1usize, 4, 17, 65, 129] {
+                let xs: Vec<f32> = (0..m * dm).map(|i| (((i * 23 + 7 + m) % 997) as f32 / 498.0) - 1.0).collect();
+                let lo: Vec<f32> = (0..m * lat).map(|i| (((i * 17 + 5 + m) % 991) as f32 / 495.0) - 1.0).collect();
+                let mut mid_ref = vec![0.0f32; m * hidden];
+                for mi in 0..m {
+                    for r in 0..hidden {
+                        let mut s = 0.0f64;
+                        for c in 0..dm { s += up_f[r * dm + c] as f64 * xs[mi * dm + c] as f64; }
+                        let v = s as f32;
+                        mid_ref[mi * hidden + r] = if v <= 0.0 {
+                            0.0
+                        } else {
+                            let t = relu_clamp * (v / relu_clamp).tanh();
+                            t * t
+                        };
+                    }
+                }
+                let mut sh_ref = vec![0.0f32; m * dm];
+                for mi in 0..m {
+                    for r in 0..dm {
+                        let mut s = 0.0f64;
+                        for c in 0..hidden { s += dn_f[r * hidden + c] as f64 * mid_ref[mi * hidden + c] as f64; }
+                        sh_ref[mi * dm + r] = s as f32;
+                    }
+                }
+                let mut lo_n = vec![0.0f32; m * lat];
+                for mi in 0..m {
+                    let row = &lo[mi * lat..(mi + 1) * lat];
+                    let ss: f32 = row.iter().map(|&v| v * v).sum();
+                    let inv = 1.0f32 / (ss / lat as f32 + rms_eps).sqrt();
+                    for c in 0..lat { lo_n[mi * lat + c] = row[c] * inv * rn[c]; }
+                }
+                let mut y_ref = vec![0.0f32; m * dm];
+                for mi in 0..m {
+                    for r in 0..dm {
+                        let mut s = 0.0f64;
+                        for c in 0..lat { s += lup_f[r * lat + c] as f64 * lo_n[mi * lat + c] as f64; }
+                        y_ref[mi * dm + r] = sh_ref[mi * dm + r] + s as f32;
+                    }
+                }
+                let mut y_got = vec![0.0f32; m * dm];
+                hip_dense_moe_shared_and_up(
+                    &xs, &lo, &rn, m, dm, lat, hidden,
+                    up_ty, &up_raw, dn_ty, &dn_raw, lup_ty, &lup_raw,
+                    relu_clamp, rms_eps, &mut y_got,
+                ).expect("hip_dense_moe_shared_and_up");
+                let cs = cosine_f32(&y_got, &y_ref);
+                let err = y_got.iter().zip(&y_ref).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                let max_mag = y_ref.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+                let rel = err / max_mag;
+                assert!(cs > 0.9999 && (m > 8 || (cs > 0.999999 && rel < 1e-5)),
+                    "moe_shared_and_up ({up_ty},{dn_ty},{lup_ty}) m={m}: cs={cs} err={err} rel={rel} max_mag={max_mag}");
+            }
+        }
+        clear_weight_cache();
+    }
+
+    #[test]
+    fn hip_moe_prefill_a16_fast_parity() {
+        let _tg = test_lock();
+        clear_weight_cache();
+        let (lat, d_ff, n_tok) = (128usize, 256usize, 64usize);
+        let relu_clamp = 20.0f32;
+        let codes: &[usize] = &[4, 5, 6, 7, 8, 9, 10, 4];
+        let counts: &[usize] = &[1, 5, 16, 17, 25, 32, 33, 45];
+        let total_assign: usize = counts.iter().sum();
+        let blobs: Vec<(Vec<u8>, Vec<u8>)> = codes
+            .iter()
+            .enumerate()
+            .map(|(i, &ci)| {
+                let code_id = crate::fitq2::CODE_TABLE[ci].code_id;
+                (
+                    build_test_slab(code_id, d_ff, lat, 128, 128, 0x5100 + i as u64, true),
+                    build_test_slab(code_id, lat, d_ff, 128, 128, 0x6200 + i as u64, true),
+                )
+            })
+            .collect();
+        let mut item_vecs: Vec<Vec<(usize, f32)>> = Vec::new();
+        for (ei, &cnt) in counts.iter().enumerate() {
+            let mut v = Vec::with_capacity(cnt);
+            for j in 0..cnt {
+                let tok = (ei * 7 + j * 3) % n_tok;
+                let wt = 0.1 + ((j % 5) as f32) * 0.05;
+                v.push((tok, wt));
+            }
+            item_vecs.push(v);
+        }
+        assert!(total_assign > n_tok);
+        let active: Vec<(Fitq2View<'_>, Fitq2View<'_>, &[(usize, f32)])> = blobs
+            .iter()
+            .zip(item_vecs.iter())
+            .map(|((ub, db), iv)| (Fitq2View::parse(ub).unwrap(), Fitq2View::parse(db).unwrap(), iv.as_slice()))
+            .collect();
+        let latent_in: Vec<f32> = (0..n_tok * lat).map(|i| (((i * 29 + 3) % 997) as f32 / 498.0) - 1.0).collect();
+
+        let mut out_fast = vec![0.0f32; n_tok * lat];
+        let mut out_slow = vec![0.0f32; n_tok * lat];
+        unsafe {
+            std::env::set_var("MISFIT_HIP_MOE_FAST", "1");
+            std::env::set_var("TORC_HIP_MOE_FAST", "1");
+        }
+        clear_weight_cache();
+        assert!(fitq2_hip_moe_layer_with_mode(true, &latent_in, lat, d_ff, n_tok, relu_clamp, &active, &mut out_fast).unwrap());
+
+        unsafe {
+            std::env::set_var("MISFIT_HIP_MOE_FAST", "0");
+            std::env::set_var("TORC_HIP_MOE_FAST", "0");
+        }
+        clear_weight_cache();
+        assert!(fitq2_hip_moe_layer_with_mode(true, &latent_in, lat, d_ff, n_tok, relu_clamp, &active, &mut out_slow).unwrap());
+
+        unsafe {
+            std::env::remove_var("MISFIT_HIP_MOE_FAST");
+            std::env::remove_var("TORC_HIP_MOE_FAST");
+        }
+        clear_weight_cache();
+        let cs = cosine_f32(&out_fast, &out_slow);
+        let err = out_fast.iter().zip(&out_slow).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(cs > 0.99999 && err < 1e-4, "moe_prefill fast vs slow: cs={cs} err={err}");
     }
 }
