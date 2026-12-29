@@ -6,3 +6,5 @@ target-*/
 __pycache__/
 node_modules/
 desktop/gen/
+docs/h-handoffs/
+docs/reference/strix-kernels/

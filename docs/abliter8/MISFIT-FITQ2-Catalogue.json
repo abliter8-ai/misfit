@@ -1,0 +1,4040 @@
+{
+  "schema": "misfit.catalogue.seed.v1",
+  "as_of": "2026-12-28",
+  "scope": "Public abliter8-ai model repositories with FITQ2 in the name, including distinct exports and adaptations. Excludes buckets, private assets and other authors.",
+  "source": "https://huggingface.co/api/models?author=abliter8-ai&search=FITQ2&expand=sha&limit=100",
+  "file_source_pattern": "https://huggingface.co/api/models/{repo_id}/revision/{revision}?blobs=true",
+  "config_source_pattern": "https://huggingface.co/{repo_id}/raw/{revision}/config.json",
+  "notes": [
+    "Metadata snapshot only. No weights downloaded or benchmarked. Verify downloaded bytes, local provenance and applicable licences before use. Hub LFS SHA-256 values are expected digests. A git_blob_id identifies a Git object, not a raw-file SHA-256.",
+    "Pack, architecture and variant labels are routing hints. Read actual headers and metadata. Nominal bpw comes from the repository name. Compatibility and per-device qualification are separate.",
+    "Primary byte totals count main model shards or the main engine container only. Additional weight files include possible alternative full packages, draft, overlay and adapter files. Inspect each recipe before selecting. No total estimates runtime memory.",
+    "Selected metadata, reference and weight filenames only. Scripts, executables, libraries, illustrations and archives are excluded. Never execute remote files automatically.",
+    "Matching primary digest groups compare only sorted primary file digests and sizes. Verify metadata, tokenizer, semantics and companions separately. Do not equate models based on shared shards."
+  ],
+  "repository_count": 37,
+  "matching_primary_groups": [
+    [
+      "abliter8-ai/Gemma-4-12B-it-FITQ2-2.5bpw",
+      "abliter8-ai/Gemma-4-12B-it-FITQ2-2.5bpw-FLARE"
+    ],
+    [
+      "abliter8-ai/Gemma-4-12B-it-FITQ2-3.5bpw",
+      "abliter8-ai/Gemma-4-12B-it-FITQ2-3.5bpw-FLARE"
+    ],
+    [
+      "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-CRUCIBLE",
+      "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-FLARE"
+    ],
+    [
+      "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-CRUCIBLE",
+      "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-FLARE"
+    ],
+    [
+      "abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-2.5bpw",
+      "abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-2.5bpw-FLARE"
+    ],
+    [
+      "abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-3.5bpw",
+      "abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-3.5bpw-FLARE"
+    ]
+  ],
+  "repositories": [
+    {
+      "repo_id": "abliter8-ai/Gemma-4-12B-it-FITQ2-2.5bpw",
+      "revision": "37f14c1d000fe0d5fd5e5cfa886278071d8db701",
+      "url": "https://huggingface.co/abliter8-ai/Gemma-4-12B-it-FITQ2-2.5bpw/tree/37f14c1d000fe0d5fd5e5cfa886278071d8db701",
+      "family": "gemma-4-12b",
+      "variant": "unsuffixed",
+      "nominal_bpw": "2.5",
+      "packaging_hint": "exl3_fitq_safetensors",
+      "card_base_model": "google/gemma-4-12B-it",
+      "card_license": "apache-2.0",
+      "library": "exllamav3",
+      "architecture_hint": "gemma4_unified",
+      "config_fields": {
+        "text_model_type": "gemma4_unified_text",
+        "layer_count": 48,
+        "enable_moe_block": false,
+        "quant_method": "exl3",
+        "codebook": "fitq",
+        "version": "1.7.5"
+      },
+      "primary_files": 2,
+      "primary_bytes": 5249462778,
+      "primary_gib": 4.889,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 23953,
+          "git_blob_id": "ebe0c7d26fd6c287b3867cd6b2661d2c3494bc7a"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 1405,
+          "git_blob_id": "7bbea0e1134f25c9fa67f821c12c8eeebec9af2e"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 4749,
+          "git_blob_id": "33b8d5c75f55a07e6aeaf5ff906eb3934add967d"
+        },
+        {
+          "path": "chat_template.jinja",
+          "role": "metadata",
+          "bytes": 18683,
+          "git_blob_id": "4741bf6e4132ba23a5537f9d6e74e9a6d613d7cd"
+        },
+        {
+          "path": "config.json",
+          "role": "metadata",
+          "bytes": 5521,
+          "git_blob_id": "42fc88ca8957bdda0145f169685903cb9fd6adb1"
+        },
+        {
+          "path": "generation_config.json",
+          "role": "metadata",
+          "bytes": 260,
+          "git_blob_id": "d09dccf1b9aee197ef72a6e88a1ceff74b842ff3"
+        },
+        {
+          "path": "measurements.json",
+          "role": "reference",
+          "bytes": 922,
+          "git_blob_id": "36cf1e7ad1b12f26541f800321c568024621de0c"
+        },
+        {
+          "path": "model-00001-of-00002.safetensors",
+          "role": "primary",
+          "bytes": 4265970481,
+          "lfs_sha256": "6b63a55be092705b96c275243d6dab61716b262a432d4e29933bb43d87b16e59"
+        },
+        {
+          "path": "model-00002-of-00002.safetensors",
+          "role": "primary",
+          "bytes": 983492297,
+          "lfs_sha256": "2d69b7a4e7c63cec28524cfb127b5ebd219484466e80db9ffee026859685b28b"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "role": "metadata",
+          "bytes": 200225,
+          "git_blob_id": "e9c9bd25c8a122ece8241580cd29b566ded4349c"
+        },
+        {
+          "path": "processor_config.json",
+          "role": "metadata",
+          "bytes": 1382,
+          "git_blob_id": "b889adcd78015bf5a0139438c5fb0b7067529a61"
+        },
+        {
+          "path": "quantization_config.json",
+          "role": "metadata",
+          "bytes": 677160,
+          "git_blob_id": "217496d786dc51677c7c6cfebce32af1bfe0db7a"
+        },
+        {
+          "path": "recipe_fitq2_gemma_12b_25.yaml",
+          "role": "metadata",
+          "bytes": 17170,
+          "git_blob_id": "02716db2ffca928fd1821b094024fd8b6ad9a5a5"
+        },
+        {
+          "path": "sensitivity.json",
+          "role": "metadata",
+          "bytes": 133117,
+          "git_blob_id": "9c8f5a90e7770485e7fdb1bf21b9157ee5de1b84"
+        },
+        {
+          "path": "tokenizer.json",
+          "role": "metadata",
+          "bytes": 32157161,
+          "lfs_sha256": "9788bdb6a021b3170357cd3587b5d622b1177561ad3c5bf43d73728fd71aeacb"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "role": "metadata",
+          "bytes": 3089,
+          "git_blob_id": "6520cdc25462a5eba96fdac6d8cf3caa461feb35"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Gemma-4-12B-it-FITQ2-2.5bpw-BASALT",
+      "revision": "fe06105db0f7c0f901c710516d93e97c84e4fd8b",
+      "url": "https://huggingface.co/abliter8-ai/Gemma-4-12B-it-FITQ2-2.5bpw-BASALT/tree/fe06105db0f7c0f901c710516d93e97c84e4fd8b",
+      "family": "gemma-4-12b",
+      "variant": "BASALT",
+      "nominal_bpw": "2.5",
+      "packaging_hint": "basalt",
+      "card_base_model": "abliter8-ai/Gemma-4-12B-it-FITQ2-2.5bpw",
+      "card_license": "apache-2.0",
+      "library": "basalt",
+      "architecture_hint": null,
+      "primary_files": 1,
+      "primary_bytes": 6669085871,
+      "primary_gib": 6.211,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "Gemma-4-12B-it-FITQ2-2.5bpw-BASALT.basalt",
+          "role": "primary",
+          "bytes": 6669085871,
+          "lfs_sha256": "9584613419e9be37761586b308ab5dd7fe28db05cfd1cd70a58933b1b7cd54df"
+        },
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 37946,
+          "git_blob_id": "bcb3eaee13be0e7b521f3ac825a760994ecd1136"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 108,
+          "git_blob_id": "3e37843f65f7bcaa1db1dc5a17c88b841ac254b7"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 13727,
+          "git_blob_id": "add53989d18ff2ffcfb991a8653169d189582b35"
+        },
+        {
+          "path": "measurements.json",
+          "role": "reference",
+          "bytes": 357,
+          "git_blob_id": "deb7bc2706ee326cb83cb88b91ec70eef41ec49b"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Gemma-4-12B-it-FITQ2-2.5bpw-FLARE",
+      "revision": "03f0d8f8ac66be67ca14cbcbb8eadfc2a80294ae",
+      "url": "https://huggingface.co/abliter8-ai/Gemma-4-12B-it-FITQ2-2.5bpw-FLARE/tree/03f0d8f8ac66be67ca14cbcbb8eadfc2a80294ae",
+      "family": "gemma-4-12b",
+      "variant": "FLARE",
+      "nominal_bpw": "2.5",
+      "packaging_hint": "exl3_fitq_safetensors",
+      "card_base_model": "abliter8-ai/Gemma-4-12B-it-FITQ2-2.5bpw",
+      "card_license": "apache-2.0",
+      "library": "fitq2",
+      "architecture_hint": "gemma4_unified",
+      "config_fields": {
+        "text_model_type": "gemma4_unified_text",
+        "layer_count": 48,
+        "enable_moe_block": false,
+        "quant_method": "exl3",
+        "codebook": "fitq",
+        "version": "1.7.5"
+      },
+      "primary_files": 2,
+      "primary_bytes": 5249462778,
+      "primary_gib": 4.889,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 27251,
+          "git_blob_id": "0a0eee59bca2ffde1d49b52a2cfa9ae001c2ec29"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 2926,
+          "git_blob_id": "6bd7b247b314c427b34d9bc714b6179c283aa377"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 6785,
+          "git_blob_id": "e5660d5339441197d5c56bbc96363185bbcf09e0"
+        },
+        {
+          "path": "chat_template.jinja",
+          "role": "metadata",
+          "bytes": 18683,
+          "git_blob_id": "4741bf6e4132ba23a5537f9d6e74e9a6d613d7cd"
+        },
+        {
+          "path": "config.json",
+          "role": "metadata",
+          "bytes": 5521,
+          "git_blob_id": "42fc88ca8957bdda0145f169685903cb9fd6adb1"
+        },
+        {
+          "path": "fitq2-embedding-bf16.safetensors",
+          "role": "additional_weights",
+          "bytes": 2013266072,
+          "lfs_sha256": "9f03a94948aff954d9fd3fbab81758b5d233e56ea52346ea884838527bfa307c"
+        },
+        {
+          "path": "generation_config.json",
+          "role": "metadata",
+          "bytes": 260,
+          "git_blob_id": "d09dccf1b9aee197ef72a6e88a1ceff74b842ff3"
+        },
+        {
+          "path": "measurements.json",
+          "role": "reference",
+          "bytes": 948,
+          "git_blob_id": "3b560a4e9bd88657816d441a74fce8eb483ce0a8"
+        },
+        {
+          "path": "model-00001-of-00002.safetensors",
+          "role": "primary",
+          "bytes": 4265970481,
+          "lfs_sha256": "6b63a55be092705b96c275243d6dab61716b262a432d4e29933bb43d87b16e59"
+        },
+        {
+          "path": "model-00002-of-00002.safetensors",
+          "role": "primary",
+          "bytes": 983492297,
+          "lfs_sha256": "2d69b7a4e7c63cec28524cfb127b5ebd219484466e80db9ffee026859685b28b"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "role": "metadata",
+          "bytes": 200225,
+          "git_blob_id": "e9c9bd25c8a122ece8241580cd29b566ded4349c"
+        },
+        {
+          "path": "processor_config.json",
+          "role": "metadata",
+          "bytes": 1382,
+          "git_blob_id": "b889adcd78015bf5a0139438c5fb0b7067529a61"
+        },
+        {
+          "path": "quantization_config.json",
+          "role": "metadata",
+          "bytes": 677160,
+          "git_blob_id": "217496d786dc51677c7c6cfebce32af1bfe0db7a"
+        },
+        {
+          "path": "recipe_fitq2_gemma_12b_25.yaml",
+          "role": "metadata",
+          "bytes": 17170,
+          "git_blob_id": "02716db2ffca928fd1821b094024fd8b6ad9a5a5"
+        },
+        {
+          "path": "sensitivity.json",
+          "role": "metadata",
+          "bytes": 133117,
+          "git_blob_id": "9c8f5a90e7770485e7fdb1bf21b9157ee5de1b84"
+        },
+        {
+          "path": "tokenizer.json",
+          "role": "metadata",
+          "bytes": 32157161,
+          "lfs_sha256": "9788bdb6a021b3170357cd3587b5d622b1177561ad3c5bf43d73728fd71aeacb"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "role": "metadata",
+          "bytes": 3089,
+          "git_blob_id": "6520cdc25462a5eba96fdac6d8cf3caa461feb35"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Gemma-4-12B-it-FITQ2-2.5bpw-SNAP-GGUF",
+      "revision": "e5d1fa0d390f1fc0e46731fe4ba6730245f7815f",
+      "url": "https://huggingface.co/abliter8-ai/Gemma-4-12B-it-FITQ2-2.5bpw-SNAP-GGUF/tree/e5d1fa0d390f1fc0e46731fe4ba6730245f7815f",
+      "family": "gemma-4-12b",
+      "variant": "SNAP-GGUF",
+      "nominal_bpw": "2.5",
+      "packaging_hint": "gguf",
+      "card_base_model": "abliter8-ai/Gemma-4-12B-it-FITQ2-2.5bpw",
+      "card_license": "apache-2.0",
+      "library": "llama.cpp",
+      "architecture_hint": "gemma4",
+      "primary_files": 4,
+      "primary_bytes": 13739189504,
+      "primary_gib": 12.796,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "Gemma-4-12B-it-FITQ2-2.5bpw-SNAP-GGUF-00001-of-00004.gguf",
+          "role": "primary",
+          "bytes": 3966470880,
+          "lfs_sha256": "914d59af083bfe690cbe7758653594fe1b05b00bdde22c118a66e9741b7e48cd"
+        },
+        {
+          "path": "Gemma-4-12B-it-FITQ2-2.5bpw-SNAP-GGUF-00002-of-00004.gguf",
+          "role": "primary",
+          "bytes": 3980568864,
+          "lfs_sha256": "c2569ee3d58ceaf2dde96d84d8c317c10754b8924b3b80637eeacac9c3145c60"
+        },
+        {
+          "path": "Gemma-4-12B-it-FITQ2-2.5bpw-SNAP-GGUF-00003-of-00004.gguf",
+          "role": "primary",
+          "bytes": 3974235872,
+          "lfs_sha256": "9c01cb91ad9ac5fff0df90e5ecce700bea1ca92ec0c84dd46e5d59659ef9ed48"
+        },
+        {
+          "path": "Gemma-4-12B-it-FITQ2-2.5bpw-SNAP-GGUF-00004-of-00004.gguf",
+          "role": "primary",
+          "bytes": 1817913888,
+          "lfs_sha256": "24b93a1f44461ecbf42dd65596c0530f46ec6548f008d34af96af3c8d6c5e752"
+        },
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 33984,
+          "git_blob_id": "242635ced22356a6c602ed266ee1c7f69e6034c3"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 656,
+          "git_blob_id": "acb2d5a398f3d3796edad7945e7b227693d7ed0c"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 12999,
+          "git_blob_id": "75f14fdbfe2d6edf2c4769833804f51ac12322c4"
+        },
+        {
+          "path": "measurements.json",
+          "role": "reference",
+          "bytes": 433,
+          "git_blob_id": "06fff54732d760a84396b0dbe593fa0c8d73d19c"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Gemma-4-12B-it-FITQ2-3.5bpw",
+      "revision": "54e0469e2f92731daa35ffd08ed7c87b8c60c7b8",
+      "url": "https://huggingface.co/abliter8-ai/Gemma-4-12B-it-FITQ2-3.5bpw/tree/54e0469e2f92731daa35ffd08ed7c87b8c60c7b8",
+      "family": "gemma-4-12b",
+      "variant": "unsuffixed",
+      "nominal_bpw": "3.5",
+      "packaging_hint": "exl3_fitq_safetensors",
+      "card_base_model": "google/gemma-4-12B-it",
+      "card_license": "apache-2.0",
+      "library": "exllamav3",
+      "architecture_hint": "gemma4_unified",
+      "config_fields": {
+        "text_model_type": "gemma4_unified_text",
+        "layer_count": 48,
+        "enable_moe_block": false,
+        "quant_method": "exl3",
+        "codebook": "fitq",
+        "version": "1.7.5"
+      },
+      "primary_files": 2,
+      "primary_bytes": 6611217991,
+      "primary_gib": 6.157,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 24167,
+          "git_blob_id": "e5011007af2da4a6a7f44dff144a77cf440d6e5a"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 1402,
+          "git_blob_id": "6fa224bb11fd46a895e9d6da622f1c033f51df13"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 4750,
+          "git_blob_id": "8c77d9bd9f2731402259da31b226e7a9e2954109"
+        },
+        {
+          "path": "chat_template.jinja",
+          "role": "metadata",
+          "bytes": 18683,
+          "git_blob_id": "4741bf6e4132ba23a5537f9d6e74e9a6d613d7cd"
+        },
+        {
+          "path": "config.json",
+          "role": "metadata",
+          "bytes": 5521,
+          "git_blob_id": "8280223e267354bdbe03af10784dcd18f6555e6a"
+        },
+        {
+          "path": "generation_config.json",
+          "role": "metadata",
+          "bytes": 260,
+          "git_blob_id": "d09dccf1b9aee197ef72a6e88a1ceff74b842ff3"
+        },
+        {
+          "path": "measurements.json",
+          "role": "reference",
+          "bytes": 929,
+          "git_blob_id": "7d7aedd61be6b9e6dac69d819773c9b25ae26893"
+        },
+        {
+          "path": "model-00001-of-00002.safetensors",
+          "role": "primary",
+          "bytes": 4266135019,
+          "lfs_sha256": "05651a00ae28f4e716a481aea794f6a1515bb557fcd66509d7c90edfc48fdb0f"
+        },
+        {
+          "path": "model-00002-of-00002.safetensors",
+          "role": "primary",
+          "bytes": 2345082972,
+          "lfs_sha256": "1ceccedba7dbf4c73ee923d03cd7af5c43f9ebcc54c729b8c7e7f9d6f5536574"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "role": "metadata",
+          "bytes": 200225,
+          "git_blob_id": "d957109c2150c83c605e66062cb9a6343880ec63"
+        },
+        {
+          "path": "processor_config.json",
+          "role": "metadata",
+          "bytes": 1382,
+          "git_blob_id": "b889adcd78015bf5a0139438c5fb0b7067529a61"
+        },
+        {
+          "path": "quantization_config.json",
+          "role": "metadata",
+          "bytes": 677231,
+          "git_blob_id": "0ec184241569e09eb4012213bcaee057d600bd09"
+        },
+        {
+          "path": "recipe_fitq2_gemma_12b.yaml",
+          "role": "metadata",
+          "bytes": 17117,
+          "git_blob_id": "2aadbdd69f4f458dbdbce04d23d3e98d2c34feac"
+        },
+        {
+          "path": "sensitivity.json",
+          "role": "metadata",
+          "bytes": 133117,
+          "git_blob_id": "9c8f5a90e7770485e7fdb1bf21b9157ee5de1b84"
+        },
+        {
+          "path": "tokenizer.json",
+          "role": "metadata",
+          "bytes": 32157161,
+          "lfs_sha256": "9788bdb6a021b3170357cd3587b5d622b1177561ad3c5bf43d73728fd71aeacb"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "role": "metadata",
+          "bytes": 3089,
+          "git_blob_id": "6520cdc25462a5eba96fdac6d8cf3caa461feb35"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Gemma-4-12B-it-FITQ2-3.5bpw-BASALT",
+      "revision": "de751f23173ebf616bd4d1348e92ff0e143c3012",
+      "url": "https://huggingface.co/abliter8-ai/Gemma-4-12B-it-FITQ2-3.5bpw-BASALT/tree/de751f23173ebf616bd4d1348e92ff0e143c3012",
+      "family": "gemma-4-12b",
+      "variant": "BASALT",
+      "nominal_bpw": "3.5",
+      "packaging_hint": "basalt",
+      "card_base_model": "abliter8-ai/Gemma-4-12B-it-FITQ2-3.5bpw",
+      "card_license": "apache-2.0",
+      "library": "basalt",
+      "architecture_hint": null,
+      "primary_files": 1,
+      "primary_bytes": 8030137498,
+      "primary_gib": 7.479,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "Gemma-4-12B-it-FITQ2-3.5bpw-BASALT.basalt",
+          "role": "primary",
+          "bytes": 8030137498,
+          "lfs_sha256": "5bbf9f8218a8b969f3af1a80a3a35d7ab090f89e057cb0a1be6107e3b8ae8eee"
+        },
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 41883,
+          "git_blob_id": "27f779198c674d81b71071be8c53c38bd45b73a3"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 108,
+          "git_blob_id": "431fd94969d14a1656d2fc62d3e3c5444e996cdf"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 16356,
+          "git_blob_id": "57708e4805bc77c21b458b52c0d4c39f07d5c870"
+        },
+        {
+          "path": "measurements.json",
+          "role": "reference",
+          "bytes": 357,
+          "git_blob_id": "28cbf5093c559c97586b6dc067bdd7817a23d80f"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Gemma-4-12B-it-FITQ2-3.5bpw-FLARE",
+      "revision": "ac93c8450e116b9fc610ee6cadcccdad7e868e65",
+      "url": "https://huggingface.co/abliter8-ai/Gemma-4-12B-it-FITQ2-3.5bpw-FLARE/tree/ac93c8450e116b9fc610ee6cadcccdad7e868e65",
+      "family": "gemma-4-12b",
+      "variant": "FLARE",
+      "nominal_bpw": "3.5",
+      "packaging_hint": "exl3_fitq_safetensors",
+      "card_base_model": "abliter8-ai/Gemma-4-12B-it-FITQ2-3.5bpw",
+      "card_license": "apache-2.0",
+      "library": "fitq2",
+      "architecture_hint": "gemma4_unified",
+      "config_fields": {
+        "text_model_type": "gemma4_unified_text",
+        "layer_count": 48,
+        "enable_moe_block": false,
+        "quant_method": "exl3",
+        "codebook": "fitq",
+        "version": "1.7.5"
+      },
+      "primary_files": 2,
+      "primary_bytes": 6611217991,
+      "primary_gib": 6.157,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 27463,
+          "git_blob_id": "03e636f3e8b64e0fca8c689051cabca8421a6ca1"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 2923,
+          "git_blob_id": "b60d8e2db3b06af2ecc78e882c2de0d6d2b7c45e"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 6786,
+          "git_blob_id": "db598f41a04c584c5d84a0a36dcf1aefe85035e0"
+        },
+        {
+          "path": "chat_template.jinja",
+          "role": "metadata",
+          "bytes": 18683,
+          "git_blob_id": "4741bf6e4132ba23a5537f9d6e74e9a6d613d7cd"
+        },
+        {
+          "path": "config.json",
+          "role": "metadata",
+          "bytes": 5521,
+          "git_blob_id": "8280223e267354bdbe03af10784dcd18f6555e6a"
+        },
+        {
+          "path": "fitq2-embedding-bf16.safetensors",
+          "role": "additional_weights",
+          "bytes": 2013266072,
+          "lfs_sha256": "9f03a94948aff954d9fd3fbab81758b5d233e56ea52346ea884838527bfa307c"
+        },
+        {
+          "path": "generation_config.json",
+          "role": "metadata",
+          "bytes": 260,
+          "git_blob_id": "d09dccf1b9aee197ef72a6e88a1ceff74b842ff3"
+        },
+        {
+          "path": "measurements.json",
+          "role": "reference",
+          "bytes": 947,
+          "git_blob_id": "e364c593c56ccf78d0bce6a03fa29202b44bd504"
+        },
+        {
+          "path": "model-00001-of-00002.safetensors",
+          "role": "primary",
+          "bytes": 4266135019,
+          "lfs_sha256": "05651a00ae28f4e716a481aea794f6a1515bb557fcd66509d7c90edfc48fdb0f"
+        },
+        {
+          "path": "model-00002-of-00002.safetensors",
+          "role": "primary",
+          "bytes": 2345082972,
+          "lfs_sha256": "1ceccedba7dbf4c73ee923d03cd7af5c43f9ebcc54c729b8c7e7f9d6f5536574"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "role": "metadata",
+          "bytes": 200225,
+          "git_blob_id": "d957109c2150c83c605e66062cb9a6343880ec63"
+        },
+        {
+          "path": "processor_config.json",
+          "role": "metadata",
+          "bytes": 1382,
+          "git_blob_id": "b889adcd78015bf5a0139438c5fb0b7067529a61"
+        },
+        {
+          "path": "quantization_config.json",
+          "role": "metadata",
+          "bytes": 677231,
+          "git_blob_id": "0ec184241569e09eb4012213bcaee057d600bd09"
+        },
+        {
+          "path": "recipe_fitq2_gemma_12b.yaml",
+          "role": "metadata",
+          "bytes": 17117,
+          "git_blob_id": "2aadbdd69f4f458dbdbce04d23d3e98d2c34feac"
+        },
+        {
+          "path": "sensitivity.json",
+          "role": "metadata",
+          "bytes": 133117,
+          "git_blob_id": "9c8f5a90e7770485e7fdb1bf21b9157ee5de1b84"
+        },
+        {
+          "path": "tokenizer.json",
+          "role": "metadata",
+          "bytes": 32157161,
+          "lfs_sha256": "9788bdb6a021b3170357cd3587b5d622b1177561ad3c5bf43d73728fd71aeacb"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "role": "metadata",
+          "bytes": 3089,
+          "git_blob_id": "6520cdc25462a5eba96fdac6d8cf3caa461feb35"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Gemma-4-12B-it-FITQ2-3.5bpw-SNAP-GGUF",
+      "revision": "74b8d1969e67ebcd8a3c1441df5d8e50d568a2a4",
+      "url": "https://huggingface.co/abliter8-ai/Gemma-4-12B-it-FITQ2-3.5bpw-SNAP-GGUF/tree/74b8d1969e67ebcd8a3c1441df5d8e50d568a2a4",
+      "family": "gemma-4-12b",
+      "variant": "SNAP-GGUF",
+      "nominal_bpw": "3.5",
+      "packaging_hint": "gguf",
+      "card_base_model": "abliter8-ai/Gemma-4-12B-it-FITQ2-3.5bpw",
+      "card_license": "apache-2.0",
+      "library": "llama.cpp",
+      "architecture_hint": "gemma4",
+      "primary_files": 4,
+      "primary_bytes": 13739189504,
+      "primary_gib": 12.796,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "Gemma-4-12B-it-SNAP-GGUF-00001-of-00004.gguf",
+          "role": "primary",
+          "bytes": 3966470880,
+          "lfs_sha256": "c19f8721d8fb46a165b95de5ef5911ea4c510fa6444d9e29f68ef31dfd1d05d2"
+        },
+        {
+          "path": "Gemma-4-12B-it-SNAP-GGUF-00002-of-00004.gguf",
+          "role": "primary",
+          "bytes": 3980568864,
+          "lfs_sha256": "677b50951ab7864961e09ec54276ba222c4bc71f2ffefcbbfdaefc5b31cad88b"
+        },
+        {
+          "path": "Gemma-4-12B-it-SNAP-GGUF-00003-of-00004.gguf",
+          "role": "primary",
+          "bytes": 3974235872,
+          "lfs_sha256": "5d0777d7ffcf4201cb1f94c3614e071eff9e4fe5e2d73cf10f998b107e43716d"
+        },
+        {
+          "path": "Gemma-4-12B-it-SNAP-GGUF-00004-of-00004.gguf",
+          "role": "primary",
+          "bytes": 1817913888,
+          "lfs_sha256": "90a6c926ec823bebb30de7858b3c63e9feb94d7e0199c76bfa0bd13b1c36e265"
+        },
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 34010,
+          "git_blob_id": "cddb9664652127fb5e41c3533bbdd87f78c49414"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 604,
+          "git_blob_id": "4aad2ddbf1d0db2578d5d1758c2e6f2f034fc2ef"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 13078,
+          "git_blob_id": "897fee57184b9ad1f2ef28a2eb50cef6ff91b414"
+        },
+        {
+          "path": "measurements.json",
+          "role": "reference",
+          "bytes": 433,
+          "git_blob_id": "d60f099566f8cdbec27dc7cd0d1fd84bfae1c100"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Gemma-4-12B-it-FITQ2-4.5bpw",
+      "revision": "61574d8060872309f55357c75a73bca9bbfd1014",
+      "url": "https://huggingface.co/abliter8-ai/Gemma-4-12B-it-FITQ2-4.5bpw/tree/61574d8060872309f55357c75a73bca9bbfd1014",
+      "family": "gemma-4-12b",
+      "variant": "unsuffixed",
+      "nominal_bpw": "4.5",
+      "packaging_hint": "exl3_fitq_safetensors",
+      "card_base_model": "google/gemma-4-12B-it",
+      "card_license": "apache-2.0",
+      "library": "exllamav3",
+      "architecture_hint": "gemma4_unified",
+      "config_fields": {
+        "text_model_type": "gemma4_unified_text",
+        "layer_count": 48,
+        "enable_moe_block": false,
+        "quant_method": "exl3",
+        "codebook": "fitq",
+        "version": "1.7.5"
+      },
+      "primary_files": 2,
+      "primary_bytes": 7973712145,
+      "primary_gib": 7.426,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 41009,
+          "git_blob_id": "eafe045e617e790eb0003bb0dcef5537ddd80a25"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 1405,
+          "git_blob_id": "0a494e415b23853b567dee1842acb42b8266d8d6"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 15909,
+          "git_blob_id": "e1c81491d41e5a1a6ad7f52c09cfd38d73fe13c9"
+        },
+        {
+          "path": "chat_template.jinja",
+          "role": "metadata",
+          "bytes": 18683,
+          "git_blob_id": "4741bf6e4132ba23a5537f9d6e74e9a6d613d7cd"
+        },
+        {
+          "path": "config.json",
+          "role": "metadata",
+          "bytes": 5521,
+          "git_blob_id": "464e6ce16e87517f3db9781c9cd4fd642ddc7f73"
+        },
+        {
+          "path": "generation_config.json",
+          "role": "metadata",
+          "bytes": 260,
+          "git_blob_id": "d09dccf1b9aee197ef72a6e88a1ceff74b842ff3"
+        },
+        {
+          "path": "measurements.json",
+          "role": "reference",
+          "bytes": 888,
+          "git_blob_id": "1b8cd72135ca2b547e92c54a04d95dd9bd6a5b8f"
+        },
+        {
+          "path": "model-00001-of-00002.safetensors",
+          "role": "primary",
+          "bytes": 4255711847,
+          "lfs_sha256": "ee7c3eae824518b66c100c290de0f000db1ca437f03a68927eb7f0a344fe2a61"
+        },
+        {
+          "path": "model-00002-of-00002.safetensors",
+          "role": "primary",
+          "bytes": 3718000298,
+          "lfs_sha256": "6ff3e3b6f25d50e94702e1a8c194f55c3f6fce0163b576512bd82afcabf1b735"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "role": "metadata",
+          "bytes": 200225,
+          "git_blob_id": "91542cccbf58e5ab71a96ba4f1b53403b1636467"
+        },
+        {
+          "path": "processor_config.json",
+          "role": "metadata",
+          "bytes": 1382,
+          "git_blob_id": "b889adcd78015bf5a0139438c5fb0b7067529a61"
+        },
+        {
+          "path": "quantization_config.json",
+          "role": "metadata",
+          "bytes": 677225,
+          "git_blob_id": "d622d0163f354b5dcd8eca481ba921da8469289e"
+        },
+        {
+          "path": "recipe_fitq2_gemma_12b_45.yaml",
+          "role": "metadata",
+          "bytes": 17113,
+          "git_blob_id": "ffee1c4000f67c3769da96d826594f7914e3adbc"
+        },
+        {
+          "path": "sensitivity.json",
+          "role": "metadata",
+          "bytes": 133117,
+          "git_blob_id": "9c8f5a90e7770485e7fdb1bf21b9157ee5de1b84"
+        },
+        {
+          "path": "tokenizer.json",
+          "role": "metadata",
+          "bytes": 32157161,
+          "lfs_sha256": "9788bdb6a021b3170357cd3587b5d622b1177561ad3c5bf43d73728fd71aeacb"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "role": "metadata",
+          "bytes": 3089,
+          "git_blob_id": "6520cdc25462a5eba96fdac6d8cf3caa461feb35"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Gemma-4-12B-it-Heretic-FITQ2-4.5bpw",
+      "revision": "54777d74e4e8526cd46d7661b224749dae12b91a",
+      "url": "https://huggingface.co/abliter8-ai/Gemma-4-12B-it-Heretic-FITQ2-4.5bpw/tree/54777d74e4e8526cd46d7661b224749dae12b91a",
+      "family": "gemma-4-12b",
+      "variant": "unsuffixed",
+      "nominal_bpw": "4.5",
+      "packaging_hint": "exl3_fitq_safetensors",
+      "card_base_model": "saidutta69/gemma-4-12B-it-heretic",
+      "card_license": "apache-2.0",
+      "library": "exllamav3",
+      "architecture_hint": "gemma4_unified",
+      "config_fields": {
+        "text_model_type": "gemma4_unified_text",
+        "layer_count": 48,
+        "enable_moe_block": false,
+        "quant_method": "exl3",
+        "codebook": "fitq",
+        "version": "1.7.5"
+      },
+      "primary_files": 2,
+      "primary_bytes": 7974449425,
+      "primary_gib": 7.427,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 33498,
+          "git_blob_id": "a2698cd0d2ac9b9210899c514c73b28066fad2cd"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 1410,
+          "git_blob_id": "0a28aa5cdc3f10cc8e5c6b59c9c534613fdabcfd"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 10935,
+          "git_blob_id": "44c7f7592ec12ab6e4c49b07d88af1be9266d81f"
+        },
+        {
+          "path": "chat_template.jinja",
+          "role": "metadata",
+          "bytes": 18683,
+          "git_blob_id": "4741bf6e4132ba23a5537f9d6e74e9a6d613d7cd"
+        },
+        {
+          "path": "config.json",
+          "role": "metadata",
+          "bytes": 6469,
+          "git_blob_id": "b8eb2338caead3ef0e226a6b7b49cd83ce812f6e"
+        },
+        {
+          "path": "generation_config.json",
+          "role": "metadata",
+          "bytes": 255,
+          "git_blob_id": "176f5ef77c3a8df2a1fa98519d20348ec2ad9723"
+        },
+        {
+          "path": "measurements.json",
+          "role": "reference",
+          "bytes": 907,
+          "git_blob_id": "5780d339d441333fe048ec08e39f37adf0f22d5e"
+        },
+        {
+          "path": "model-00001-of-00002.safetensors",
+          "role": "primary",
+          "bytes": 4255711847,
+          "lfs_sha256": "08a5cda45b11a889117e321dfd86862c13f41322968699483ea6e0afd999824c"
+        },
+        {
+          "path": "model-00002-of-00002.safetensors",
+          "role": "primary",
+          "bytes": 3718737578,
+          "lfs_sha256": "e8013c4e3022a5c171af45e571d65a90d8cef40459fc15a3d78b09c4daea2876"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "role": "metadata",
+          "bytes": 200225,
+          "git_blob_id": "2926c90bc82b31b01406b38f831c041b9d820bfc"
+        },
+        {
+          "path": "processor_config.json",
+          "role": "metadata",
+          "bytes": 1382,
+          "git_blob_id": "b889adcd78015bf5a0139438c5fb0b7067529a61"
+        },
+        {
+          "path": "quantization_config.json",
+          "role": "metadata",
+          "bytes": 677139,
+          "git_blob_id": "f7f60d4ffd0a468d54635b58b33e7e1768a9a8e0"
+        },
+        {
+          "path": "recipe_fitq2_gemma_12b_heretic.yaml",
+          "role": "metadata",
+          "bytes": 17102,
+          "git_blob_id": "0400fbe8e8ff2742f75b75790bf874e13324165d"
+        },
+        {
+          "path": "sensitivity.json",
+          "role": "metadata",
+          "bytes": 133122,
+          "git_blob_id": "5fae2645291ce3363c431d2449fdff2c072560dd"
+        },
+        {
+          "path": "tokenizer.json",
+          "role": "metadata",
+          "bytes": 32169626,
+          "lfs_sha256": "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "role": "metadata",
+          "bytes": 3736,
+          "git_blob_id": "bc3271eddabd38c982a63cb086d858430150a828"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Gemma-4-31B-it-Heretic-FITQ2-3.0bpw",
+      "revision": "2827d2fd6f285ba3514f695cac2ad684fbf38701",
+      "url": "https://huggingface.co/abliter8-ai/Gemma-4-31B-it-Heretic-FITQ2-3.0bpw/tree/2827d2fd6f285ba3514f695cac2ad684fbf38701",
+      "family": "gemma-4-31b",
+      "variant": "unsuffixed",
+      "nominal_bpw": "3.0",
+      "packaging_hint": "exl3_fitq_safetensors",
+      "card_base_model": "pitcany/gemma-4-31B-it-heretic",
+      "card_license": "apache-2.0",
+      "library": "exllamav3",
+      "architecture_hint": "gemma4",
+      "config_fields": {
+        "text_model_type": "gemma4_text",
+        "layer_count": 60,
+        "enable_moe_block": false,
+        "quant_method": "exl3",
+        "codebook": "fitq",
+        "version": "1.7.5"
+      },
+      "primary_files": 4,
+      "primary_bytes": 13963513226,
+      "primary_gib": 13.005,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "LICENSE",
+          "role": "reference",
+          "bytes": 11358,
+          "git_blob_id": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+        },
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 52760,
+          "git_blob_id": "881081c6ac13e543c9c8a9432ac2ab29fbf589f5"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 1773,
+          "git_blob_id": "98c51eade318a4095de5baf2e32e1c7fbf2d10b1"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 22858,
+          "git_blob_id": "e67a261c292a19f7ca539cdfc80c4ce2a6926dc9"
+        },
+        {
+          "path": "chat_template.jinja",
+          "role": "metadata",
+          "bytes": 16433,
+          "git_blob_id": "1db0e6d43396ff32b29a7c2bda7261e307cba570"
+        },
+        {
+          "path": "config.json",
+          "role": "metadata",
+          "bytes": 5779,
+          "git_blob_id": "89d9be05714bfba876fb2c227e69557fe30ba24e"
+        },
+        {
+          "path": "generation_config.json",
+          "role": "metadata",
+          "bytes": 208,
+          "git_blob_id": "e605bb4523b1462ea9d9a3810b9e3ecf7ab7b1f6"
+        },
+        {
+          "path": "measurements.json",
+          "role": "reference",
+          "bytes": 929,
+          "git_blob_id": "679bb1e0fd136486c53a50e0a56fefb9578188dc"
+        },
+        {
+          "path": "model-00001-of-00004.safetensors",
+          "role": "primary",
+          "bytes": 4224479710,
+          "lfs_sha256": "19eb720c24df8c570af1fbde1cd2fdc01a5054b646e2f5eb07a94f6ca2c32937"
+        },
+        {
+          "path": "model-00002-of-00004.safetensors",
+          "role": "primary",
+          "bytes": 4219864422,
+          "lfs_sha256": "deb5e55983b780fa4eb34028eeff58d98dc2d3dee70f248235f7b6e0d150b302"
+        },
+        {
+          "path": "model-00003-of-00004.safetensors",
+          "role": "primary",
+          "bytes": 3992649872,
+          "lfs_sha256": "a5f4b1618e438f7df931902fecb69fb99ee082d0269e9bcc7311afcd88db58d1"
+        },
+        {
+          "path": "model-00004-of-00004.safetensors",
+          "role": "primary",
+          "bytes": 1526519222,
+          "lfs_sha256": "33fc5ff576b3055259e1730c046e73145a48af8e812139eb28164924b53d0fc9"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "role": "metadata",
+          "bytes": 373570,
+          "git_blob_id": "5e2fd8b2efcf1ab70715cb213253caa53fe9ad59"
+        },
+        {
+          "path": "preprocessor_config.json",
+          "role": "metadata",
+          "bytes": 1689,
+          "git_blob_id": "5465974d23e1eca2c46c2809b26c997946ce0d90"
+        },
+        {
+          "path": "processor_config.json",
+          "role": "metadata",
+          "bytes": 1689,
+          "git_blob_id": "5465974d23e1eca2c46c2809b26c997946ce0d90"
+        },
+        {
+          "path": "quantization_config.json",
+          "role": "metadata",
+          "bytes": 848282,
+          "git_blob_id": "123a177a596c96588572dedfecf5fa066d07dba4"
+        },
+        {
+          "path": "recipe_fitq2_gemma_31b_heretic.yaml",
+          "role": "metadata",
+          "bytes": 21854,
+          "git_blob_id": "2657647a2542f8b4e98a274c3ae4338e17b86b53"
+        },
+        {
+          "path": "sensitivity.json",
+          "role": "metadata",
+          "bytes": 166829,
+          "git_blob_id": "1e3bf3ffa203e083d5a986e212ae1cc422ac3d6d"
+        },
+        {
+          "path": "tokenizer.json",
+          "role": "metadata",
+          "bytes": 32169626,
+          "lfs_sha256": "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "role": "metadata",
+          "bytes": 2094,
+          "git_blob_id": "59bb6fd5faeef78fb713b45af55dd271596ac57b"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Gemma-4-31B-it-Heretic-FITQ2-3.0bpw-BASALT",
+      "revision": "620a6369a81429b174dfc5ae3cbd4ad239001132",
+      "url": "https://huggingface.co/abliter8-ai/Gemma-4-31B-it-Heretic-FITQ2-3.0bpw-BASALT/tree/620a6369a81429b174dfc5ae3cbd4ad239001132",
+      "family": "gemma-4-31b",
+      "variant": "BASALT",
+      "nominal_bpw": "3.0",
+      "packaging_hint": "basalt",
+      "card_base_model": "abliter8-ai/Gemma-4-31B-it-Heretic-FITQ2-3.0bpw",
+      "card_license": "apache-2.0",
+      "library": "basalt",
+      "architecture_hint": null,
+      "primary_files": 1,
+      "primary_bytes": 15405341162,
+      "primary_gib": 14.347,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "Gemma-4-31B-it-Heretic-FITQ2-3.0bpw-BASALT.basalt",
+          "role": "primary",
+          "bytes": 15405341162,
+          "lfs_sha256": "96f3ee58c7e25ffbeb2decc5c7a1f0d23fefa4e4823c5dfed026adc29cf08be6"
+        },
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 42471,
+          "git_blob_id": "cd434650d7eda92eea20c5331aa7a24cd0ee1068"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 116,
+          "git_blob_id": "1c01d0d2325ad22c0c2ef32f102e4cc7def1d6e1"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 16632,
+          "git_blob_id": "f5d34dc2e72bb0ceb9fc13975c5c0e202babe6df"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Inkling-2-Mini-abliterated-FITQ2-3.5bpw",
+      "revision": "70402522f9e3703fad72c6908bf718bad528e8d8",
+      "url": "https://huggingface.co/abliter8-ai/Inkling-2-Mini-abliterated-FITQ2-3.5bpw/tree/70402522f9e3703fad72c6908bf718bad528e8d8",
+      "family": "inkling-2-mini",
+      "variant": "unsuffixed",
+      "nominal_bpw": "3.5",
+      "packaging_hint": "exl3_fitq_safetensors",
+      "card_base_model": "3MPER0RR/Inkling-2-mini-BF16-3MPER0RR-Abliterated",
+      "card_license": "apache-2.0",
+      "library": "exllamav3",
+      "architecture_hint": "inkling2_loop",
+      "config_fields": {
+        "text_model_type": "inkling2_loop_text",
+        "layer_count": 24,
+        "quant_method": "exl3",
+        "codebook": "fitq",
+        "version": "1.7.5"
+      },
+      "primary_files": 2,
+      "primary_bytes": 11492171259,
+      "primary_gib": 10.703,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 23628,
+          "git_blob_id": "7311455b4d6717f5242eee84fb9107a9d6469668"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 1600,
+          "git_blob_id": "a3f66b91e81a78ab95d1eb7efaaea5654190d5db"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 5485,
+          "git_blob_id": "9d9c4177243c9e7be6e9a339bea87f559091bbd3"
+        },
+        {
+          "path": "chat_template.jinja",
+          "role": "metadata",
+          "bytes": 6868,
+          "git_blob_id": "cae99e08917fe3d9ff21551a7c9a835981c69032"
+        },
+        {
+          "path": "config.json",
+          "role": "metadata",
+          "bytes": 5185,
+          "git_blob_id": "d85ca231d1e2a6bb8ef83d91612c3735b03d2575"
+        },
+        {
+          "path": "generation_config.json",
+          "role": "metadata",
+          "bytes": 134,
+          "git_blob_id": "0b486999690b1882ffef807270c0a520a386e3f6"
+        },
+        {
+          "path": "measurements.json",
+          "role": "reference",
+          "bytes": 1242,
+          "git_blob_id": "a0706568a1a3c4a1f1d3a7c3df7e57202e23ed82"
+        },
+        {
+          "path": "model-00001-of-00002.safetensors",
+          "role": "primary",
+          "bytes": 8458925224,
+          "lfs_sha256": "d05d7ed7fe996d7da5cec66f9570508dfa8872f53869c79c9779e5df6f4eeed1"
+        },
+        {
+          "path": "model-00002-of-00002.safetensors",
+          "role": "primary",
+          "bytes": 3033246035,
+          "lfs_sha256": "88ec27c4afe67927ee296909a99155eef466f44405cfce36c687490aaff6c8e0"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "role": "metadata",
+          "bytes": 4687862,
+          "git_blob_id": "8280fb486fe54667952475387586ac874c36edea"
+        },
+        {
+          "path": "processor_config.json",
+          "role": "metadata",
+          "bytes": 461,
+          "git_blob_id": "0e6df76a75a15f8af795dc08346dad6741f6421e"
+        },
+        {
+          "path": "quantization_config.json",
+          "role": "metadata",
+          "bytes": 15880280,
+          "lfs_sha256": "b3e4461ae00a72bb7e6ce8386186354944b7d62e4bda4deb20b9320db5070a3e"
+        },
+        {
+          "path": "recipe_fitq2_inkling_mini.json",
+          "role": "metadata",
+          "bytes": 34441,
+          "git_blob_id": "de51404d4240d27e0cba1138eb554970cb6a8347"
+        },
+        {
+          "path": "recipe_fitq2_inkling_mini.yaml",
+          "role": "metadata",
+          "bytes": 9010,
+          "git_blob_id": "0c7696249bc99cb47cd0dbcca7873486413e8955"
+        },
+        {
+          "path": "special_tokens_map.json",
+          "role": "metadata",
+          "bytes": 529,
+          "git_blob_id": "e4fe9735b528be1c630eb832d655fc8c4c2c309f"
+        },
+        {
+          "path": "tokenizer.json",
+          "role": "metadata",
+          "bytes": 26178678,
+          "lfs_sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "role": "metadata",
+          "bytes": 2924,
+          "git_blob_id": "47bb66b386d5523a11eef5edf89aba2de198945e"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Inkling-2-Mini-abliterated-FITQ2-3.5bpw-BASALT",
+      "revision": "ea2052480297de43170fff68511edb1074f6dff0",
+      "url": "https://huggingface.co/abliter8-ai/Inkling-2-Mini-abliterated-FITQ2-3.5bpw-BASALT/tree/ea2052480297de43170fff68511edb1074f6dff0",
+      "family": "inkling-2-mini",
+      "variant": "BASALT",
+      "nominal_bpw": "3.5",
+      "packaging_hint": "basalt",
+      "card_base_model": "abliter8-ai/Inkling-2-Mini-abliterated-FITQ2-3.5bpw",
+      "card_license": "apache-2.0",
+      "library": "basalt",
+      "architecture_hint": null,
+      "primary_files": 1,
+      "primary_bytes": 13636471972,
+      "primary_gib": 12.7,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "Inkling-2-Mini-abliterated-FITQ2-3.5bpw-BASALT.basalt",
+          "role": "primary",
+          "bytes": 13636471972,
+          "lfs_sha256": "65ba6771249af97b401e352b44bede2ce38cf0abb4f1a5a5d320164d61a09873"
+        },
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 45123,
+          "git_blob_id": "4b2970b9d6f4820abe36757fe9d1153cb2c34f09"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 120,
+          "git_blob_id": "98b1e5a7ca031a8e5acfd7dd9d0384623fe24ab7"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 19584,
+          "git_blob_id": "b9fb20914fc6e35c0e608bd47bfdf80c3d065fd3"
+        },
+        {
+          "path": "measurements.json",
+          "role": "reference",
+          "bytes": 1192,
+          "git_blob_id": "732245e9dba813d44a145e835e684738cf91f219"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Inkling-2-Mini-abliterated-FITQ2-3.5bpw-SNAP-GGUF",
+      "revision": "604e1d322696d056cc59957a402487ad6d5e3f50",
+      "url": "https://huggingface.co/abliter8-ai/Inkling-2-Mini-abliterated-FITQ2-3.5bpw-SNAP-GGUF/tree/604e1d322696d056cc59957a402487ad6d5e3f50",
+      "family": "inkling-2-mini",
+      "variant": "SNAP-GGUF",
+      "nominal_bpw": "3.5",
+      "packaging_hint": "gguf",
+      "card_base_model": "abliter8-ai/Inkling-2-Mini-abliterated-FITQ2-3.5bpw",
+      "card_license": "apache-2.0",
+      "library": "llama.cpp",
+      "architecture_hint": "inkling2_loop",
+      "primary_files": 8,
+      "primary_bytes": 27820100096,
+      "primary_gib": 25.909,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "Inkling-2-Mini-abliterated-FITQ2-3.5bpw-SNAP-GGUF-00001-of-00008.gguf",
+          "role": "primary",
+          "bytes": 3890958592,
+          "lfs_sha256": "2f46e2989508c68312f48412b6067d1c4269a45ea4328e02c3e100d7202004f2"
+        },
+        {
+          "path": "Inkling-2-Mini-abliterated-FITQ2-3.5bpw-SNAP-GGUF-00002-of-00008.gguf",
+          "role": "primary",
+          "bytes": 3727932096,
+          "lfs_sha256": "74acba0425444cb3a7ff0b3db7fb720611ae00ae82788196498f705d17eb171e"
+        },
+        {
+          "path": "Inkling-2-Mini-abliterated-FITQ2-3.5bpw-SNAP-GGUF-00003-of-00008.gguf",
+          "role": "primary",
+          "bytes": 3367098016,
+          "lfs_sha256": "8920344a731a07e00b60740bf74f535ed92247b7dcf52dd7b9ed4929318705d3"
+        },
+        {
+          "path": "Inkling-2-Mini-abliterated-FITQ2-3.5bpw-SNAP-GGUF-00004-of-00008.gguf",
+          "role": "primary",
+          "bytes": 3338645632,
+          "lfs_sha256": "cc991da689ba3802acd9d0758378a34e206c213b80eaec31a202f544c5038ae2"
+        },
+        {
+          "path": "Inkling-2-Mini-abliterated-FITQ2-3.5bpw-SNAP-GGUF-00005-of-00008.gguf",
+          "role": "primary",
+          "bytes": 3338627072,
+          "lfs_sha256": "904f8c24fff30c14d3bae91a152c05bae3dea38b5efdbcd00e734876ef0a3f39"
+        },
+        {
+          "path": "Inkling-2-Mini-abliterated-FITQ2-3.5bpw-SNAP-GGUF-00006-of-00008.gguf",
+          "role": "primary",
+          "bytes": 3338802432,
+          "lfs_sha256": "6bee0d5d529286890ad343610dff96c2f8357b3b324f36b4a7bd4a3ebc3cd861"
+        },
+        {
+          "path": "Inkling-2-Mini-abliterated-FITQ2-3.5bpw-SNAP-GGUF-00007-of-00008.gguf",
+          "role": "primary",
+          "bytes": 3357678432,
+          "lfs_sha256": "071aaca94f450628af37c733c70ff52803b1d160743aaa6672ce4b00b470762e"
+        },
+        {
+          "path": "Inkling-2-Mini-abliterated-FITQ2-3.5bpw-SNAP-GGUF-00008-of-00008.gguf",
+          "role": "primary",
+          "bytes": 3460357824,
+          "lfs_sha256": "22e79de1030b1c1a1940eb401063c818645d5c7d4967ec24568d4577fea25d4b"
+        },
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 35299,
+          "git_blob_id": "7589ba11020c158322480c293ec729bf87380aff"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 1248,
+          "git_blob_id": "f5c68a272ceab3c7d4533bd9f44bdb1ccb2ed932"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 14254,
+          "git_blob_id": "df610abbc9b1fefb59a8f9d00cc55633423ec806"
+        },
+        {
+          "path": "measurements.json",
+          "role": "reference",
+          "bytes": 452,
+          "git_blob_id": "ec9c963921877861ef426d744c0fdeb9f6d5566d"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw",
+      "revision": "2baace73b45305724131f2d9170f3e6b3d935877",
+      "url": "https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw/tree/2baace73b45305724131f2d9170f3e6b3d935877",
+      "family": "nemochonk-nano-95b",
+      "variant": "unsuffixed",
+      "nominal_bpw": "1.9",
+      "packaging_hint": "fitq_manifest_safetensors",
+      "card_base_model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "card_license": "other",
+      "library": "exllamav3",
+      "architecture_hint": "nemochonk",
+      "config_fields": {
+        "text_model_type": "nemochonk_text",
+        "layer_count": 40,
+        "quant_method": "fitq",
+        "version": "2.0-dev",
+        "tile_order": "input_major",
+        "manifest": "fitq_manifest.json"
+      },
+      "primary_files": 10,
+      "primary_bytes": 26943946752,
+      "primary_gib": 25.094,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 33014,
+          "git_blob_id": "de528b06613f96f5bf7fa3bb7314f0db0422fcd9"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 2258,
+          "git_blob_id": "bdb953b494f827042256736c6a10eeca3420a7e0"
+        },
+        {
+          "path": "abliteration-lora/abliteration_lora_metrics.json",
+          "role": "metadata",
+          "bytes": 16174,
+          "git_blob_id": "8cb454e5c9a010272fa55b436c442b1bc3f46ff3"
+        },
+        {
+          "path": "abliteration-lora/adapter_config.json",
+          "role": "metadata",
+          "bytes": 316,
+          "git_blob_id": "72e601dac00d3727eb1b66c3b2a4f7ee7c89742b"
+        },
+        {
+          "path": "abliteration-lora/adapter_model.safetensors",
+          "role": "additional_weights",
+          "bytes": 2325184,
+          "lfs_sha256": "171ce885b43cd6a02b5aa472fd449574263f5bc43fbab50add5e961d46ded79c"
+        },
+        {
+          "path": "abliteration_edit.safetensors",
+          "role": "additional_weights",
+          "bytes": 1036800,
+          "lfs_sha256": "29b6c8b38d933396b2500a77ba1e0b3b6dd9c976b20017ec9aa3bc589165466b"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 7968,
+          "git_blob_id": "dd20b047fd763a022ad1d8f1ba7c2e3748be2d6d"
+        },
+        {
+          "path": "chat_template.jinja",
+          "role": "metadata",
+          "bytes": 3117,
+          "git_blob_id": "f07a64140aa07b4d8fcda82c761b0e02de5848df"
+        },
+        {
+          "path": "config.json",
+          "role": "metadata",
+          "bytes": 3819,
+          "git_blob_id": "aaf55f5db69386d735c00e3b242e35530e82e98f"
+        },
+        {
+          "path": "fitq_manifest.json",
+          "role": "metadata",
+          "bytes": 23607364,
+          "lfs_sha256": "21e3acf0e5bb4594f4f8f726bb999cf4c8f2587dd407c619c493690d6d461b69"
+        },
+        {
+          "path": "model-00001-of-00010.safetensors",
+          "role": "primary",
+          "bytes": 1953906688,
+          "lfs_sha256": "bf6fb02bf95c05bb289696d6eb6c0f11341d4abd11a97a1794ea11d8488a2938"
+        },
+        {
+          "path": "model-00002-of-00010.safetensors",
+          "role": "primary",
+          "bytes": 8469676032,
+          "lfs_sha256": "8f30a4f10c4cbca959511d9fa002119c048a387e3d6d6effa9401f4d19686306"
+        },
+        {
+          "path": "model-00003-of-00010.safetensors",
+          "role": "primary",
+          "bytes": 8037941248,
+          "lfs_sha256": "92eb8410b29a49af638db40050fbc92c4167d7b5bf063ecc6de512cc939f05b5"
+        },
+        {
+          "path": "model-00004-of-00010.safetensors",
+          "role": "primary",
+          "bytes": 4057169920,
+          "lfs_sha256": "4556299cbe28f56ce1aeeedc41e2ebf20534e2c4f3e82c21e0e47e9925aa344a"
+        },
+        {
+          "path": "model-00005-of-00010.safetensors",
+          "role": "primary",
+          "bytes": 605077504,
+          "lfs_sha256": "5256293b6028a32bdea745a1d983c78163f666db0bb779ee471ece8b2ff02181"
+        },
+        {
+          "path": "model-00006-of-00010.safetensors",
+          "role": "primary",
+          "bytes": 1258635264,
+          "lfs_sha256": "2945c3892e661e7bc0bced37bff7824717a61401e74781c24a506a886bdb7117"
+        },
+        {
+          "path": "model-00007-of-00010.safetensors",
+          "role": "primary",
+          "bytes": 873791488,
+          "lfs_sha256": "459375175566320dbaef230db3a4a1c22f7e54e951a23da2100d5b8e758ee2b8"
+        },
+        {
+          "path": "model-00008-of-00010.safetensors",
+          "role": "primary",
+          "bytes": 45383680,
+          "lfs_sha256": "52cfcb4870bf94d03221f7c23c03e6272088aa5811f53f25f9f48c5405d2463a"
+        },
+        {
+          "path": "model-00009-of-00010.safetensors",
+          "role": "primary",
+          "bytes": 409944064,
+          "lfs_sha256": "6bddcc9dd8d61183058c472641e66d16e2fa403e2ef0324e052008f400703818"
+        },
+        {
+          "path": "model-00010-of-00010.safetensors",
+          "role": "primary",
+          "bytes": 1232420864,
+          "lfs_sha256": "3aa263c781cf9830120c1ff884d380d5daa07b90a0854008417e52c00e1c312a"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "role": "metadata",
+          "bytes": 10075696,
+          "git_blob_id": "a39be793b6b19a4f505612663c38332ea81ec51e"
+        },
+        {
+          "path": "qualification.json",
+          "role": "reference",
+          "bytes": 3148,
+          "git_blob_id": "2ef1e75cf6898014fa0c79a778fe1de50db2aedb"
+        },
+        {
+          "path": "tekken.json",
+          "role": "metadata",
+          "bytes": 33528416,
+          "lfs_sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
+        },
+        {
+          "path": "tokenizer.json",
+          "role": "metadata",
+          "bytes": 22176222,
+          "lfs_sha256": "d1a79d6979bfe8037c6ef5cb42812ce9e0740261cdcdcd3e42e6e0d7d81547e3"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "role": "metadata",
+          "bytes": 237,
+          "git_blob_id": "4a0d25c093ade2d1dd70155156cda2705b915e59"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-BASALT",
+      "revision": "d901d4a794dbdbc6ffdd5b89681b441920b96a9e",
+      "url": "https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-BASALT/tree/d901d4a794dbdbc6ffdd5b89681b441920b96a9e",
+      "family": "nemochonk-nano-95b",
+      "variant": "BASALT",
+      "nominal_bpw": "1.9",
+      "packaging_hint": "basalt",
+      "card_base_model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "card_license": "other",
+      "library": "basalt",
+      "architecture_hint": null,
+      "primary_files": 1,
+      "primary_bytes": 31118775534,
+      "primary_gib": 28.982,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-vision.basalt",
+          "role": "primary",
+          "bytes": 31118775534,
+          "lfs_sha256": "b5041dcc3c09ee73116816d6de355d47935500dd1ebb95f9e70d48c10ae7d01e"
+        },
+        {
+          "path": "Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-vision.basalt.json",
+          "role": "metadata",
+          "bytes": 342,
+          "git_blob_id": "8d5807356c7c7782274a881eb7894e0b3b70bd29"
+        },
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 37979,
+          "git_blob_id": "eb2e26a2afbf2116ff34c7462c1662140c11774c"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 581,
+          "git_blob_id": "0e4eaf28f16a7486fd3b419fdd6780b2346b220d"
+        },
+        {
+          "path": "abliteration_edit.safetensors",
+          "role": "additional_weights",
+          "bytes": 1036800,
+          "lfs_sha256": "29b6c8b38d933396b2500a77ba1e0b3b6dd9c976b20017ec9aa3bc589165466b"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 11445,
+          "git_blob_id": "58cc6c0f6596c9c764c8bb8fd35bad2db914ea09"
+        },
+        {
+          "path": "qualification.json",
+          "role": "reference",
+          "bytes": 3148,
+          "git_blob_id": "2ef1e75cf6898014fa0c79a778fe1de50db2aedb"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-CRUCIBLE",
+      "revision": "bbcc75552baf2adfa3278a45b7fc856e8617cc37",
+      "url": "https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-CRUCIBLE/tree/bbcc75552baf2adfa3278a45b7fc856e8617cc37",
+      "family": "nemochonk-nano-95b",
+      "variant": "CRUCIBLE",
+      "nominal_bpw": "1.9",
+      "packaging_hint": "exl3_fitq_safetensors",
+      "card_base_model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "card_license": "other",
+      "library": "fitq2",
+      "architecture_hint": "nemochonk",
+      "config_fields": {
+        "text_model_type": "nemochonk_text",
+        "layer_count": 40,
+        "quant_method": "exl3",
+        "codebook": "fitq",
+        "version": "1.7.5"
+      },
+      "primary_files": 4,
+      "primary_bytes": 27208709860,
+      "primary_gib": 25.34,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "LICENSE.md",
+          "role": "reference",
+          "bytes": 3010,
+          "git_blob_id": "a0e01412ef0def8fae1dc2772b80685783f19c87"
+        },
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 50050,
+          "git_blob_id": "8025681400d36351fb251f7f3c946a06031175c5"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 2315,
+          "git_blob_id": "5e27cd7be642c0859ee38eba252d22d08d5a4bb3"
+        },
+        {
+          "path": "abliteration-lora/abliteration_lora_metrics.json",
+          "role": "metadata",
+          "bytes": 16174,
+          "git_blob_id": "8cb454e5c9a010272fa55b436c442b1bc3f46ff3"
+        },
+        {
+          "path": "abliteration-lora/adapter_config.json",
+          "role": "metadata",
+          "bytes": 316,
+          "git_blob_id": "72e601dac00d3727eb1b66c3b2a4f7ee7c89742b"
+        },
+        {
+          "path": "abliteration-lora/adapter_model.safetensors",
+          "role": "additional_weights",
+          "bytes": 2325184,
+          "lfs_sha256": "171ce885b43cd6a02b5aa472fd449574263f5bc43fbab50add5e961d46ded79c"
+        },
+        {
+          "path": "abliteration_edit.safetensors",
+          "role": "additional_weights",
+          "bytes": 1036800,
+          "lfs_sha256": "29b6c8b38d933396b2500a77ba1e0b3b6dd9c976b20017ec9aa3bc589165466b"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 19936,
+          "git_blob_id": "157848c91fb351ff9adaa06cb30e9a603d5a3f8c"
+        },
+        {
+          "path": "chat_template.jinja",
+          "role": "metadata",
+          "bytes": 3117,
+          "git_blob_id": "f07a64140aa07b4d8fcda82c761b0e02de5848df"
+        },
+        {
+          "path": "config.json",
+          "role": "metadata",
+          "bytes": 4590,
+          "git_blob_id": "cddcb72e7508f5bc8ca40da937ec68b191abfe71"
+        },
+        {
+          "path": "generation_config.json",
+          "role": "metadata",
+          "bytes": 168,
+          "git_blob_id": "86d6ec8731f4b5dd6f63128ab945ddc9e8165a1c"
+        },
+        {
+          "path": "model-00001-of-00004.safetensors",
+          "role": "primary",
+          "bytes": 8540863234,
+          "lfs_sha256": "8e313440fd78d32d4ed7add7215a3c2cdd98f65ef8a7a336ac571d25cac1e841"
+        },
+        {
+          "path": "model-00002-of-00004.safetensors",
+          "role": "primary",
+          "bytes": 8221700142,
+          "lfs_sha256": "34ec61df4dbb5d079e26eaacaa015607dbaa93ca162f704eab1e447b20e40e11"
+        },
+        {
+          "path": "model-00003-of-00004.safetensors",
+          "role": "primary",
+          "bytes": 8282677884,
+          "lfs_sha256": "8c94880f5ce6933d89ce05ecb23946d2f251b78bc760dade79fcb43fb28087ac"
+        },
+        {
+          "path": "model-00004-of-00004.safetensors",
+          "role": "primary",
+          "bytes": 2163468600,
+          "lfs_sha256": "2990e9dfc15613ffa0712403c8f1766043f96f00386c33f12abcdfc74c806a46"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "role": "metadata",
+          "bytes": 15508551,
+          "lfs_sha256": "ed3a3692b028d5a7413098d358a69669a2ff2d2ffa51bb1e0cce1593f2c5727f"
+        },
+        {
+          "path": "mtp-s125-bf16-overlay.safetensors",
+          "role": "additional_weights",
+          "bytes": 154183096,
+          "lfs_sha256": "f592a88a876e62ede9e4c6746e5d4e63eb07b89de5059cea25d99f399231c488"
+        },
+        {
+          "path": "preprocessor_config.json",
+          "role": "metadata",
+          "bytes": 424,
+          "git_blob_id": "931a3a32dfa61961cd201df7e27c76584a3840cf"
+        },
+        {
+          "path": "qualification.json",
+          "role": "reference",
+          "bytes": 3148,
+          "git_blob_id": "2ef1e75cf6898014fa0c79a778fe1de50db2aedb"
+        },
+        {
+          "path": "quantization_config.json",
+          "role": "metadata",
+          "bytes": 50075273,
+          "lfs_sha256": "aeada6b54b1c1b9b4ab15e965cb86a8f29f89df9171b11ad45ce82b41c1eafa0"
+        },
+        {
+          "path": "tekken.json",
+          "role": "metadata",
+          "bytes": 33528416,
+          "lfs_sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
+        },
+        {
+          "path": "tokenizer.json",
+          "role": "metadata",
+          "bytes": 22176222,
+          "lfs_sha256": "d1a79d6979bfe8037c6ef5cb42812ce9e0740261cdcdcd3e42e6e0d7d81547e3"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "role": "metadata",
+          "bytes": 237,
+          "git_blob_id": "4a0d25c093ade2d1dd70155156cda2705b915e59"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-FLARE",
+      "revision": "abcb0a519eaee67dde78cfb48176976d7937ae41",
+      "url": "https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-FLARE/tree/abcb0a519eaee67dde78cfb48176976d7937ae41",
+      "family": "nemochonk-nano-95b",
+      "variant": "FLARE",
+      "nominal_bpw": "1.9",
+      "packaging_hint": "exl3_fitq_safetensors",
+      "card_base_model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "card_license": "other",
+      "library": "fitq2",
+      "architecture_hint": "nemochonk",
+      "config_fields": {
+        "text_model_type": "nemochonk_text",
+        "layer_count": 40,
+        "quant_method": "exl3",
+        "codebook": "fitq",
+        "version": "1.7.5"
+      },
+      "primary_files": 4,
+      "primary_bytes": 27208709860,
+      "primary_gib": 25.34,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "LICENSE.md",
+          "role": "reference",
+          "bytes": 3010,
+          "git_blob_id": "a0e01412ef0def8fae1dc2772b80685783f19c87"
+        },
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 33980,
+          "git_blob_id": "143d3a2f65849beac157e4a95804b4b21dee161d"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 2583,
+          "git_blob_id": "f243c50bd3b8265f9f7052a48869155063d279e8"
+        },
+        {
+          "path": "abliteration-lora/abliteration_lora_metrics.json",
+          "role": "metadata",
+          "bytes": 16174,
+          "git_blob_id": "8cb454e5c9a010272fa55b436c442b1bc3f46ff3"
+        },
+        {
+          "path": "abliteration-lora/adapter_config.json",
+          "role": "metadata",
+          "bytes": 316,
+          "git_blob_id": "72e601dac00d3727eb1b66c3b2a4f7ee7c89742b"
+        },
+        {
+          "path": "abliteration-lora/adapter_model.safetensors",
+          "role": "additional_weights",
+          "bytes": 2325184,
+          "lfs_sha256": "171ce885b43cd6a02b5aa472fd449574263f5bc43fbab50add5e961d46ded79c"
+        },
+        {
+          "path": "abliteration_edit.safetensors",
+          "role": "additional_weights",
+          "bytes": 1036800,
+          "lfs_sha256": "29b6c8b38d933396b2500a77ba1e0b3b6dd9c976b20017ec9aa3bc589165466b"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 10678,
+          "git_blob_id": "5d0f77eab6607a2be4c0600e614c37b352761c76"
+        },
+        {
+          "path": "chat_template.jinja",
+          "role": "metadata",
+          "bytes": 3117,
+          "git_blob_id": "f07a64140aa07b4d8fcda82c761b0e02de5848df"
+        },
+        {
+          "path": "config.json",
+          "role": "metadata",
+          "bytes": 4590,
+          "git_blob_id": "cddcb72e7508f5bc8ca40da937ec68b191abfe71"
+        },
+        {
+          "path": "flare_fitq2_stage.json",
+          "role": "metadata",
+          "bytes": 310,
+          "git_blob_id": "e0a36b2613ede4d8201c6481758337832784ad40"
+        },
+        {
+          "path": "generation_config.json",
+          "role": "metadata",
+          "bytes": 168,
+          "git_blob_id": "86d6ec8731f4b5dd6f63128ab945ddc9e8165a1c"
+        },
+        {
+          "path": "model-00001-of-00004.safetensors",
+          "role": "primary",
+          "bytes": 8540863234,
+          "lfs_sha256": "8e313440fd78d32d4ed7add7215a3c2cdd98f65ef8a7a336ac571d25cac1e841"
+        },
+        {
+          "path": "model-00002-of-00004.safetensors",
+          "role": "primary",
+          "bytes": 8221700142,
+          "lfs_sha256": "34ec61df4dbb5d079e26eaacaa015607dbaa93ca162f704eab1e447b20e40e11"
+        },
+        {
+          "path": "model-00003-of-00004.safetensors",
+          "role": "primary",
+          "bytes": 8282677884,
+          "lfs_sha256": "8c94880f5ce6933d89ce05ecb23946d2f251b78bc760dade79fcb43fb28087ac"
+        },
+        {
+          "path": "model-00004-of-00004.safetensors",
+          "role": "primary",
+          "bytes": 2163468600,
+          "lfs_sha256": "2990e9dfc15613ffa0712403c8f1766043f96f00386c33f12abcdfc74c806a46"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "role": "metadata",
+          "bytes": 15508551,
+          "lfs_sha256": "ed3a3692b028d5a7413098d358a69669a2ff2d2ffa51bb1e0cce1593f2c5727f"
+        },
+        {
+          "path": "mtp-s125-bf16-overlay.safetensors",
+          "role": "additional_weights",
+          "bytes": 154183096,
+          "lfs_sha256": "f592a88a876e62ede9e4c6746e5d4e63eb07b89de5059cea25d99f399231c488"
+        },
+        {
+          "path": "preprocessor_config.json",
+          "role": "metadata",
+          "bytes": 424,
+          "git_blob_id": "931a3a32dfa61961cd201df7e27c76584a3840cf"
+        },
+        {
+          "path": "qualification.json",
+          "role": "reference",
+          "bytes": 3148,
+          "git_blob_id": "2ef1e75cf6898014fa0c79a778fe1de50db2aedb"
+        },
+        {
+          "path": "quantization_config.json",
+          "role": "metadata",
+          "bytes": 50075273,
+          "lfs_sha256": "aeada6b54b1c1b9b4ab15e965cb86a8f29f89df9171b11ad45ce82b41c1eafa0"
+        },
+        {
+          "path": "tekken.json",
+          "role": "metadata",
+          "bytes": 33528416,
+          "lfs_sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
+        },
+        {
+          "path": "tokenizer.json",
+          "role": "metadata",
+          "bytes": 22176222,
+          "lfs_sha256": "d1a79d6979bfe8037c6ef5cb42812ce9e0740261cdcdcd3e42e6e0d7d81547e3"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "role": "metadata",
+          "bytes": 237,
+          "git_blob_id": "4a0d25c093ade2d1dd70155156cda2705b915e59"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-loaf",
+      "revision": "091f65877c95b71bb90bb65974688feb8b55d96c",
+      "url": "https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-loaf/tree/091f65877c95b71bb90bb65974688feb8b55d96c",
+      "family": "nemochonk-nano-95b",
+      "variant": "loaf",
+      "nominal_bpw": "1.9",
+      "packaging_hint": "exl3_fitq_safetensors",
+      "card_base_model": [
+        "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        "chleba/breadchonk-nano-95b-lora"
+      ],
+      "card_license": "other",
+      "library": "exllamav3",
+      "architecture_hint": "nemochonk",
+      "config_fields": {
+        "text_model_type": "nemochonk_text",
+        "layer_count": 40,
+        "quant_method": "exl3",
+        "codebook": "fitq",
+        "version": "1.7.5"
+      },
+      "primary_files": 4,
+      "primary_bytes": 26658752842,
+      "primary_gib": 24.828,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "LICENSE.md",
+          "role": "reference",
+          "bytes": 3010,
+          "git_blob_id": "a0e01412ef0def8fae1dc2772b80685783f19c87"
+        },
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 45317,
+          "git_blob_id": "70cd908c191b3aa84040153af0d5de4188d792b9"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 1774,
+          "git_blob_id": "b925ed374284b07e03d41c69f18743a719ce6a9d"
+        },
+        {
+          "path": "breadchonk-merged-bf16.safetensors",
+          "role": "additional_weights",
+          "bytes": 1837116424,
+          "lfs_sha256": "7acd58b97080a08e9064120449fb5d7038252cd330d2d9cd98fb1e29f60c8b78"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 17419,
+          "git_blob_id": "83bc34df8d1e90e3fe01f333372f6679a4d3aa62"
+        },
+        {
+          "path": "chat_template.jinja",
+          "role": "metadata",
+          "bytes": 3117,
+          "git_blob_id": "f07a64140aa07b4d8fcda82c761b0e02de5848df"
+        },
+        {
+          "path": "config.json",
+          "role": "metadata",
+          "bytes": 4590,
+          "git_blob_id": "cddcb72e7508f5bc8ca40da937ec68b191abfe71"
+        },
+        {
+          "path": "generation_config.json",
+          "role": "metadata",
+          "bytes": 168,
+          "git_blob_id": "86d6ec8731f4b5dd6f63128ab945ddc9e8165a1c"
+        },
+        {
+          "path": "measurements.json",
+          "role": "reference",
+          "bytes": 8544,
+          "git_blob_id": "56581f1fcedd27fa00fb494417a2b0999f6a0684"
+        },
+        {
+          "path": "model-00001-of-00004.safetensors",
+          "role": "primary",
+          "bytes": 8358336630,
+          "lfs_sha256": "4f83df6eeb11d626024c0312a5ece3cedd60be9224523d0cc6a1d57a1d16e86d"
+        },
+        {
+          "path": "model-00002-of-00004.safetensors",
+          "role": "primary",
+          "bytes": 8033994240,
+          "lfs_sha256": "d856db31d82a2a6a220c500487b1601f9f2aa1b2dd6e9e82d03d8c42719a80e2"
+        },
+        {
+          "path": "model-00003-of-00004.safetensors",
+          "role": "primary",
+          "bytes": 8102953372,
+          "lfs_sha256": "85a75bf54d3f27c1cf66a556089bc1f190544821f3e241e8ac532360720e69d7"
+        },
+        {
+          "path": "model-00004-of-00004.safetensors",
+          "role": "primary",
+          "bytes": 2163468600,
+          "lfs_sha256": "2990e9dfc15613ffa0712403c8f1766043f96f00386c33f12abcdfc74c806a46"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "role": "metadata",
+          "bytes": 14868343,
+          "lfs_sha256": "728d5c347e406fb56f73dbb1628701dc0a6977d33e27a731b1e79d2961d281fd"
+        },
+        {
+          "path": "preprocessor_config.json",
+          "role": "metadata",
+          "bytes": 424,
+          "git_blob_id": "931a3a32dfa61961cd201df7e27c76584a3840cf"
+        },
+        {
+          "path": "quantization_config.json",
+          "role": "metadata",
+          "bytes": 37248511,
+          "lfs_sha256": "4c583251ca8d55c4e3b9df83735ae3fbbcecc9e4218b6799d85ac9476216a31e"
+        },
+        {
+          "path": "recipe_fitq2_1.90bpw.yaml",
+          "role": "metadata",
+          "bytes": 1633432,
+          "git_blob_id": "5ed934c7359df465edd3701152ee2fb2eccce2fe"
+        },
+        {
+          "path": "tekken.json",
+          "role": "metadata",
+          "bytes": 33528416,
+          "lfs_sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
+        },
+        {
+          "path": "tokenizer.json",
+          "role": "metadata",
+          "bytes": 22176222,
+          "lfs_sha256": "d1a79d6979bfe8037c6ef5cb42812ce9e0740261cdcdcd3e42e6e0d7d81547e3"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "role": "metadata",
+          "bytes": 237,
+          "git_blob_id": "4a0d25c093ade2d1dd70155156cda2705b915e59"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-SNAP-GGUF",
+      "revision": "edfed8cae395c09bbcb9825dd58aaffefcca9ba3",
+      "url": "https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-SNAP-GGUF/tree/edfed8cae395c09bbcb9825dd58aaffefcca9ba3",
+      "family": "nemochonk-nano-95b",
+      "variant": "SNAP-GGUF",
+      "nominal_bpw": "1.9",
+      "packaging_hint": "gguf",
+      "card_base_model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "card_license": "other",
+      "library": "llama.cpp",
+      "architecture_hint": "nemochonk",
+      "primary_files": 1,
+      "primary_bytes": 26657021964,
+      "primary_gib": 24.826,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 38779,
+          "git_blob_id": "3d807d430bccb3e91aaf0c85025710e24223901e"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 693,
+          "git_blob_id": "a6cf963eb4d831133b8192c1d6d26e3947796be6"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 14778,
+          "git_blob_id": "76b0c541c98faa7ab9f63ac30d62b4afa94f906f"
+        },
+        {
+          "path": "nemochonk-nano-fitq2-1.90bpw-snap.gguf",
+          "role": "primary",
+          "bytes": 26657021964,
+          "lfs_sha256": "d1f31991d5d0435bfa7c84a1492fd319660126f45bdae823ea5a84893ab11d4c"
+        },
+        {
+          "path": "qualification.json",
+          "role": "reference",
+          "bytes": 3148,
+          "git_blob_id": "2ef1e75cf6898014fa0c79a778fe1de50db2aedb"
+        },
+        {
+          "path": "snap_fitq2_manifest.json",
+          "role": "metadata",
+          "bytes": 384,
+          "git_blob_id": "f1a27ecd01c64b7da338c4d548fe74bbddab0ef8"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-STRATA",
+      "revision": "aef617758bb631b70077ab68498e728fc8a1fa3d",
+      "url": "https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-1.9bpw-STRATA/tree/aef617758bb631b70077ab68498e728fc8a1fa3d",
+      "family": "nemochonk-nano-95b",
+      "variant": "STRATA",
+      "nominal_bpw": "1.9",
+      "packaging_hint": "strata",
+      "card_base_model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "card_license": "other",
+      "library": "strata",
+      "architecture_hint": null,
+      "primary_files": 1,
+      "primary_bytes": 26309402624,
+      "primary_gib": 24.503,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "Mistral5-Nemochonk-Nano-FITQ2-1.9bpw.strata",
+          "role": "primary",
+          "bytes": 26309402624,
+          "lfs_sha256": "fe38ab2389ec689bd13c676d784db2e777ce7516032b863af14a39c76d47926f"
+        },
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 40816,
+          "git_blob_id": "4431b424e10afbaefdff63ee4d6427ea53397a3f"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 188,
+          "git_blob_id": "532a70ba8f58d11f28081ff9233f19c4051cbab1"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 13513,
+          "git_blob_id": "9565683b7ced4c48db35ac82864c0dd7277aca9e"
+        },
+        {
+          "path": "qualification.json",
+          "role": "reference",
+          "bytes": 3148,
+          "git_blob_id": "2ef1e75cf6898014fa0c79a778fe1de50db2aedb"
+        },
+        {
+          "path": "s125.strata",
+          "role": "additional_weights",
+          "bytes": 882741248,
+          "lfs_sha256": "3b307897943b386ec759bdb42173e443d60fc9a0dc2a27c47c4a90370fb9c945"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw",
+      "revision": "5635400964cc8f278d1d2ea9c03d441e66a5d241",
+      "url": "https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw/tree/5635400964cc8f278d1d2ea9c03d441e66a5d241",
+      "family": "nemochonk-nano-95b",
+      "variant": "unsuffixed",
+      "nominal_bpw": "3.15",
+      "packaging_hint": "fitq_manifest_safetensors",
+      "card_base_model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "card_license": "other",
+      "library": "exllamav3",
+      "architecture_hint": "nemochonk",
+      "config_fields": {
+        "text_model_type": "nemochonk_text",
+        "layer_count": 40,
+        "quant_method": "fitq",
+        "version": "2.0-dev",
+        "tile_order": "input_major",
+        "manifest": "fitq_manifest.json"
+      },
+      "primary_files": 12,
+      "primary_bytes": 42111074304,
+      "primary_gib": 39.219,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 48586,
+          "git_blob_id": "26ffc4785988d2bbfa3fbcc7fdba3ad85a793d89"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 2456,
+          "git_blob_id": "3c23f33c38a86f3c76ed34e6e557dc3a21634af4"
+        },
+        {
+          "path": "abliteration-lora/abliteration_lora_metrics.json",
+          "role": "metadata",
+          "bytes": 16178,
+          "git_blob_id": "55def234d6b8d2c13e4bb0f98c9bed099fe8ca57"
+        },
+        {
+          "path": "abliteration-lora/adapter_config.json",
+          "role": "metadata",
+          "bytes": 317,
+          "git_blob_id": "b9c5e8e9f05c5fe08ec2e0d95a683939a5b02b37"
+        },
+        {
+          "path": "abliteration-lora/adapter_model.safetensors",
+          "role": "additional_weights",
+          "bytes": 2325184,
+          "lfs_sha256": "19cd94d7681be58103cc15f89264810352fc6cb1c4752c856e96f053194e617f"
+        },
+        {
+          "path": "abliteration_edit.safetensors",
+          "role": "additional_weights",
+          "bytes": 1036800,
+          "lfs_sha256": "29b6c8b38d933396b2500a77ba1e0b3b6dd9c976b20017ec9aa3bc589165466b"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 18063,
+          "git_blob_id": "22e5663f535173304992d8f0076dd8a994ef68fe"
+        },
+        {
+          "path": "chat_template.jinja",
+          "role": "metadata",
+          "bytes": 3117,
+          "git_blob_id": "f07a64140aa07b4d8fcda82c761b0e02de5848df"
+        },
+        {
+          "path": "config.json",
+          "role": "metadata",
+          "bytes": 3819,
+          "git_blob_id": "aaf55f5db69386d735c00e3b242e35530e82e98f"
+        },
+        {
+          "path": "fitq_manifest.json",
+          "role": "metadata",
+          "bytes": 23593032,
+          "lfs_sha256": "83c5a57e15e3bfe04ede2fc30b0b198b511477ad6367eb32b8e6f2fb097dad04"
+        },
+        {
+          "path": "model-00001-of-00012.safetensors",
+          "role": "primary",
+          "bytes": 2023505920,
+          "lfs_sha256": "69bff61bc61e0c6fb8883657349cb1a9e1f22a370db33018e44ed8d0d7e34401"
+        },
+        {
+          "path": "model-00002-of-00012.safetensors",
+          "role": "primary",
+          "bytes": 7968489472,
+          "lfs_sha256": "447baf14c6a6eb889fb6b87f77367422e98918cd1e2cc5fc696a1c277bf063ea"
+        },
+        {
+          "path": "model-00003-of-00012.safetensors",
+          "role": "primary",
+          "bytes": 7828357120,
+          "lfs_sha256": "3c407cf70b9e63a82f80ea8b93e29052417a877f64eb02dffcfefaf95f1f3eff"
+        },
+        {
+          "path": "model-00004-of-00012.safetensors",
+          "role": "primary",
+          "bytes": 7583383552,
+          "lfs_sha256": "293acc61c02190c0453551610e340f072e198d1dada6b92a3204dec3cfaec726"
+        },
+        {
+          "path": "model-00005-of-00012.safetensors",
+          "role": "primary",
+          "bytes": 8101412864,
+          "lfs_sha256": "0e414ac13f7f2a13e45bd21a9f37a67278aae204b8f03d61c611a50defc111ce"
+        },
+        {
+          "path": "model-00006-of-00012.safetensors",
+          "role": "primary",
+          "bytes": 3345088512,
+          "lfs_sha256": "ac6c42b0d1b3fe6404ce6218fe334ac87433e863070bd23d0c0a6e06b6d5fb43"
+        },
+        {
+          "path": "model-00007-of-00012.safetensors",
+          "role": "primary",
+          "bytes": 605077504,
+          "lfs_sha256": "dfde0b75f1b6c1060974d898899e67de3e9f471f9d6100e96568f5d570c30bf5"
+        },
+        {
+          "path": "model-00008-of-00012.safetensors",
+          "role": "primary",
+          "bytes": 1502822400,
+          "lfs_sha256": "c0f1a0215116e3164710613ff4680b83a7322bc19cf620609a247b10d6cf2152"
+        },
+        {
+          "path": "model-00009-of-00012.safetensors",
+          "role": "primary",
+          "bytes": 1377107968,
+          "lfs_sha256": "8e09c5427aa665b364626cad2f82221e1d56a7a54b4770e5f497ba6087365525"
+        },
+        {
+          "path": "model-00010-of-00012.safetensors",
+          "role": "primary",
+          "bytes": 45383680,
+          "lfs_sha256": "52cfcb4870bf94d03221f7c23c03e6272088aa5811f53f25f9f48c5405d2463a"
+        },
+        {
+          "path": "model-00011-of-00012.safetensors",
+          "role": "primary",
+          "bytes": 498024448,
+          "lfs_sha256": "e9e6ad74788f69dfb6736ae205b049d067bef91342b6ab658a845b1484e4e5bc"
+        },
+        {
+          "path": "model-00012-of-00012.safetensors",
+          "role": "primary",
+          "bytes": 1232420864,
+          "lfs_sha256": "3aa263c781cf9830120c1ff884d380d5daa07b90a0854008417e52c00e1c312a"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "role": "metadata",
+          "bytes": 10075468,
+          "git_blob_id": "d4aeec89bc37ab816fa557f968c53ffbb0ff091d"
+        },
+        {
+          "path": "qualification.json",
+          "role": "reference",
+          "bytes": 2916,
+          "git_blob_id": "be4d118f95bfde5cca9a3b60063b71d99322431b"
+        },
+        {
+          "path": "tekken.json",
+          "role": "metadata",
+          "bytes": 33528416,
+          "lfs_sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
+        },
+        {
+          "path": "tokenizer.json",
+          "role": "metadata",
+          "bytes": 22176222,
+          "lfs_sha256": "d1a79d6979bfe8037c6ef5cb42812ce9e0740261cdcdcd3e42e6e0d7d81547e3"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "role": "metadata",
+          "bytes": 237,
+          "git_blob_id": "4a0d25c093ade2d1dd70155156cda2705b915e59"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-BASALT",
+      "revision": "5db83053420799100e1cb4cb58af3d2207904ea4",
+      "url": "https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-BASALT/tree/5db83053420799100e1cb4cb58af3d2207904ea4",
+      "family": "nemochonk-nano-95b",
+      "variant": "BASALT",
+      "nominal_bpw": "3.15",
+      "packaging_hint": "basalt",
+      "card_base_model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "card_license": "other",
+      "library": "basalt",
+      "architecture_hint": null,
+      "primary_files": 1,
+      "primary_bytes": 45882725740,
+      "primary_gib": 42.732,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-vision.basalt",
+          "role": "primary",
+          "bytes": 45882725740,
+          "lfs_sha256": "e31049676a8aaff225c88e82b0fb4eb4cd99f8981c7f123ab8c31073e5ba0cee"
+        },
+        {
+          "path": "Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-vision.basalt.json",
+          "role": "metadata",
+          "bytes": 343,
+          "git_blob_id": "a6cb002c0d1327e980e0dde9222d4b46417424f0"
+        },
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 38071,
+          "git_blob_id": "a35b3a10d96e6404fd65f50016a1b0ceda5c7eab"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 583,
+          "git_blob_id": "7574d273c0314ae8fd82ea38ce55902302e6bda9"
+        },
+        {
+          "path": "abliteration_edit.safetensors",
+          "role": "additional_weights",
+          "bytes": 1036800,
+          "lfs_sha256": "29b6c8b38d933396b2500a77ba1e0b3b6dd9c976b20017ec9aa3bc589165466b"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 11607,
+          "git_blob_id": "4e44d2bed7a94c0ad5b5b544419fed8f5545c922"
+        },
+        {
+          "path": "qualification.json",
+          "role": "reference",
+          "bytes": 2916,
+          "git_blob_id": "be4d118f95bfde5cca9a3b60063b71d99322431b"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-CRUCIBLE",
+      "revision": "db0ea82112797f85bd0123eecdc120171cba1b49",
+      "url": "https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-CRUCIBLE/tree/db0ea82112797f85bd0123eecdc120171cba1b49",
+      "family": "nemochonk-nano-95b",
+      "variant": "CRUCIBLE",
+      "nominal_bpw": "3.15",
+      "packaging_hint": "exl3_fitq_safetensors",
+      "card_base_model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "card_license": "other",
+      "library": "fitq2",
+      "architecture_hint": "nemochonk",
+      "config_fields": {
+        "text_model_type": "nemochonk_text",
+        "layer_count": 40,
+        "quant_method": "exl3",
+        "codebook": "fitq",
+        "version": "1.7.5"
+      },
+      "primary_files": 6,
+      "primary_bytes": 42375843325,
+      "primary_gib": 39.466,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "LICENSE.md",
+          "role": "reference",
+          "bytes": 3010,
+          "git_blob_id": "a0e01412ef0def8fae1dc2772b80685783f19c87"
+        },
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 49460,
+          "git_blob_id": "8938716eeab55ff7430b005a8377c9157e934099"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 2513,
+          "git_blob_id": "38101ffff307b1125cf8808543c7ae9d304beacd"
+        },
+        {
+          "path": "abliteration-lora/abliteration_lora_metrics.json",
+          "role": "metadata",
+          "bytes": 16178,
+          "git_blob_id": "55def234d6b8d2c13e4bb0f98c9bed099fe8ca57"
+        },
+        {
+          "path": "abliteration-lora/adapter_config.json",
+          "role": "metadata",
+          "bytes": 317,
+          "git_blob_id": "b9c5e8e9f05c5fe08ec2e0d95a683939a5b02b37"
+        },
+        {
+          "path": "abliteration-lora/adapter_model.safetensors",
+          "role": "additional_weights",
+          "bytes": 2325184,
+          "lfs_sha256": "19cd94d7681be58103cc15f89264810352fc6cb1c4752c856e96f053194e617f"
+        },
+        {
+          "path": "abliteration_edit.safetensors",
+          "role": "additional_weights",
+          "bytes": 1036800,
+          "lfs_sha256": "29b6c8b38d933396b2500a77ba1e0b3b6dd9c976b20017ec9aa3bc589165466b"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 19521,
+          "git_blob_id": "e4f30dca1f7d2462026cce3000e0ff2a1c1e690d"
+        },
+        {
+          "path": "chat_template.jinja",
+          "role": "metadata",
+          "bytes": 3117,
+          "git_blob_id": "f07a64140aa07b4d8fcda82c761b0e02de5848df"
+        },
+        {
+          "path": "config.json",
+          "role": "metadata",
+          "bytes": 4587,
+          "git_blob_id": "de75da60d1829f88ab98cf9ff36bc4d3411e63c2"
+        },
+        {
+          "path": "generation_config.json",
+          "role": "metadata",
+          "bytes": 168,
+          "git_blob_id": "86d6ec8731f4b5dd6f63128ab945ddc9e8165a1c"
+        },
+        {
+          "path": "model-00001-of-00006.safetensors",
+          "role": "primary",
+          "bytes": 7476370525,
+          "lfs_sha256": "7bb980adb36f67cd0db18b41042f7d383a66abdb073bc7a821ac1febb42fc8bc"
+        },
+        {
+          "path": "model-00002-of-00006.safetensors",
+          "role": "primary",
+          "bytes": 8394643003,
+          "lfs_sha256": "a52c031781c26d65a8652d7eba66a480febc21bd7bfaddf830f76e2b9e610401"
+        },
+        {
+          "path": "model-00003-of-00006.safetensors",
+          "role": "primary",
+          "bytes": 8230409036,
+          "lfs_sha256": "92ad80d27f409d7763976a5bbc3f49c0bed3e70041ffe9cd7ad14b706d6cb6f4"
+        },
+        {
+          "path": "model-00004-of-00006.safetensors",
+          "role": "primary",
+          "bytes": 7653833847,
+          "lfs_sha256": "b6b94bd0c142016372c2d5ba0edc06ad316a71e3f3727de46f391f5849346ea0"
+        },
+        {
+          "path": "model-00005-of-00006.safetensors",
+          "role": "primary",
+          "bytes": 7953801834,
+          "lfs_sha256": "09df86393561aebae333f701a8de346705cb8acf01a0f152ece81748241dcca6"
+        },
+        {
+          "path": "model-00006-of-00006.safetensors",
+          "role": "primary",
+          "bytes": 2666785080,
+          "lfs_sha256": "d443de292770db22e3f27bf74e9f072e43cc557b8185c7b7f8402ee097237c1e"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "role": "metadata",
+          "bytes": 15508551,
+          "lfs_sha256": "97550e0f2824d6d0fc4aca8102eabfe96b0b81fb6fa0477197f1323fae7c317f"
+        },
+        {
+          "path": "mtp-s125-bf16-overlay.safetensors",
+          "role": "additional_weights",
+          "bytes": 154183096,
+          "lfs_sha256": "f592a88a876e62ede9e4c6746e5d4e63eb07b89de5059cea25d99f399231c488"
+        },
+        {
+          "path": "preprocessor_config.json",
+          "role": "metadata",
+          "bytes": 424,
+          "git_blob_id": "931a3a32dfa61961cd201df7e27c76584a3840cf"
+        },
+        {
+          "path": "qualification.json",
+          "role": "reference",
+          "bytes": 2916,
+          "git_blob_id": "be4d118f95bfde5cca9a3b60063b71d99322431b"
+        },
+        {
+          "path": "quantization_config.json",
+          "role": "metadata",
+          "bytes": 50048810,
+          "lfs_sha256": "7868d6fd8a2f6563eb7475f996e2dfb011f94038ab795083a5db76b7d69ed36c"
+        },
+        {
+          "path": "tekken.json",
+          "role": "metadata",
+          "bytes": 33528416,
+          "lfs_sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
+        },
+        {
+          "path": "tokenizer.json",
+          "role": "metadata",
+          "bytes": 22176222,
+          "lfs_sha256": "d1a79d6979bfe8037c6ef5cb42812ce9e0740261cdcdcd3e42e6e0d7d81547e3"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "role": "metadata",
+          "bytes": 237,
+          "git_blob_id": "4a0d25c093ade2d1dd70155156cda2705b915e59"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-FAF",
+      "revision": "bbbc34223d78b4e142ea81607165c8ef8a180fa7",
+      "url": "https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-FAF/tree/bbbc34223d78b4e142ea81607165c8ef8a180fa7",
+      "family": "nemochonk-nano-95b",
+      "variant": "FAF",
+      "nominal_bpw": "3.15",
+      "packaging_hint": "faf",
+      "card_base_model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "card_license": "other",
+      "library": "faf",
+      "architecture_hint": null,
+      "primary_files": 1,
+      "primary_bytes": 40789024768,
+      "primary_gib": 37.988,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "LICENSE.md",
+          "role": "reference",
+          "bytes": 3010,
+          "git_blob_id": "a0e01412ef0def8fae1dc2772b80685783f19c87"
+        },
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 34789,
+          "git_blob_id": "8c765cd98ac9929cfba0960479193c42ca7aead1"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 99,
+          "git_blob_id": "15ffb52ff6dacfac588ff1389e53f85058cb8bf4"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 20743,
+          "git_blob_id": "7281c9efdfe162136dd8e0a9492ae74eb6da98fe"
+        },
+        {
+          "path": "nemochonk-95b-fitq2-3.15bpw.faf",
+          "role": "primary",
+          "bytes": 40789024768,
+          "lfs_sha256": "4ca073097b6af4f34bf642e957b3341e833c13315a28cbd92e3d0730f63fa338"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-FLARE",
+      "revision": "30eddb2d8a1c700b4105c4e66d37776909e3543d",
+      "url": "https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-FLARE/tree/30eddb2d8a1c700b4105c4e66d37776909e3543d",
+      "family": "nemochonk-nano-95b",
+      "variant": "FLARE",
+      "nominal_bpw": "3.15",
+      "packaging_hint": "exl3_fitq_safetensors",
+      "card_base_model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "card_license": "other",
+      "library": "fitq2",
+      "architecture_hint": "nemochonk",
+      "config_fields": {
+        "text_model_type": "nemochonk_text",
+        "layer_count": 40,
+        "quant_method": "exl3",
+        "codebook": "fitq",
+        "version": "1.7.5"
+      },
+      "primary_files": 6,
+      "primary_bytes": 42375843325,
+      "primary_gib": 39.466,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "LICENSE.md",
+          "role": "reference",
+          "bytes": 3010,
+          "git_blob_id": "a0e01412ef0def8fae1dc2772b80685783f19c87"
+        },
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 34723,
+          "git_blob_id": "b98b013420527ec15953d2837bd8b061994be77d"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 2781,
+          "git_blob_id": "36b93a40ce4461f736a3760c9dffb9286588d717"
+        },
+        {
+          "path": "abliteration-lora/abliteration_lora_metrics.json",
+          "role": "metadata",
+          "bytes": 16178,
+          "git_blob_id": "55def234d6b8d2c13e4bb0f98c9bed099fe8ca57"
+        },
+        {
+          "path": "abliteration-lora/adapter_config.json",
+          "role": "metadata",
+          "bytes": 317,
+          "git_blob_id": "b9c5e8e9f05c5fe08ec2e0d95a683939a5b02b37"
+        },
+        {
+          "path": "abliteration-lora/adapter_model.safetensors",
+          "role": "additional_weights",
+          "bytes": 2325184,
+          "lfs_sha256": "19cd94d7681be58103cc15f89264810352fc6cb1c4752c856e96f053194e617f"
+        },
+        {
+          "path": "abliteration_edit.safetensors",
+          "role": "additional_weights",
+          "bytes": 1036800,
+          "lfs_sha256": "29b6c8b38d933396b2500a77ba1e0b3b6dd9c976b20017ec9aa3bc589165466b"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 11052,
+          "git_blob_id": "01968f31f4d23b2ce2467b5f13668d3340e98d36"
+        },
+        {
+          "path": "chat_template.jinja",
+          "role": "metadata",
+          "bytes": 3117,
+          "git_blob_id": "f07a64140aa07b4d8fcda82c761b0e02de5848df"
+        },
+        {
+          "path": "config.json",
+          "role": "metadata",
+          "bytes": 4587,
+          "git_blob_id": "de75da60d1829f88ab98cf9ff36bc4d3411e63c2"
+        },
+        {
+          "path": "flare_fitq2_stage.json",
+          "role": "metadata",
+          "bytes": 311,
+          "git_blob_id": "58beedf41deee25b2b11cf36363d18481f69af24"
+        },
+        {
+          "path": "generation_config.json",
+          "role": "metadata",
+          "bytes": 168,
+          "git_blob_id": "86d6ec8731f4b5dd6f63128ab945ddc9e8165a1c"
+        },
+        {
+          "path": "model-00001-of-00006.safetensors",
+          "role": "primary",
+          "bytes": 7476370525,
+          "lfs_sha256": "7bb980adb36f67cd0db18b41042f7d383a66abdb073bc7a821ac1febb42fc8bc"
+        },
+        {
+          "path": "model-00002-of-00006.safetensors",
+          "role": "primary",
+          "bytes": 8394643003,
+          "lfs_sha256": "a52c031781c26d65a8652d7eba66a480febc21bd7bfaddf830f76e2b9e610401"
+        },
+        {
+          "path": "model-00003-of-00006.safetensors",
+          "role": "primary",
+          "bytes": 8230409036,
+          "lfs_sha256": "92ad80d27f409d7763976a5bbc3f49c0bed3e70041ffe9cd7ad14b706d6cb6f4"
+        },
+        {
+          "path": "model-00004-of-00006.safetensors",
+          "role": "primary",
+          "bytes": 7653833847,
+          "lfs_sha256": "b6b94bd0c142016372c2d5ba0edc06ad316a71e3f3727de46f391f5849346ea0"
+        },
+        {
+          "path": "model-00005-of-00006.safetensors",
+          "role": "primary",
+          "bytes": 7953801834,
+          "lfs_sha256": "09df86393561aebae333f701a8de346705cb8acf01a0f152ece81748241dcca6"
+        },
+        {
+          "path": "model-00006-of-00006.safetensors",
+          "role": "primary",
+          "bytes": 2666785080,
+          "lfs_sha256": "d443de292770db22e3f27bf74e9f072e43cc557b8185c7b7f8402ee097237c1e"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "role": "metadata",
+          "bytes": 15508551,
+          "lfs_sha256": "97550e0f2824d6d0fc4aca8102eabfe96b0b81fb6fa0477197f1323fae7c317f"
+        },
+        {
+          "path": "mtp-s125-bf16-overlay.safetensors",
+          "role": "additional_weights",
+          "bytes": 154183096,
+          "lfs_sha256": "f592a88a876e62ede9e4c6746e5d4e63eb07b89de5059cea25d99f399231c488"
+        },
+        {
+          "path": "preprocessor_config.json",
+          "role": "metadata",
+          "bytes": 424,
+          "git_blob_id": "931a3a32dfa61961cd201df7e27c76584a3840cf"
+        },
+        {
+          "path": "qualification.json",
+          "role": "reference",
+          "bytes": 2916,
+          "git_blob_id": "be4d118f95bfde5cca9a3b60063b71d99322431b"
+        },
+        {
+          "path": "quantization_config.json",
+          "role": "metadata",
+          "bytes": 50048810,
+          "lfs_sha256": "7868d6fd8a2f6563eb7475f996e2dfb011f94038ab795083a5db76b7d69ed36c"
+        },
+        {
+          "path": "tekken.json",
+          "role": "metadata",
+          "bytes": 33528416,
+          "lfs_sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
+        },
+        {
+          "path": "tokenizer.json",
+          "role": "metadata",
+          "bytes": 22176222,
+          "lfs_sha256": "d1a79d6979bfe8037c6ef5cb42812ce9e0740261cdcdcd3e42e6e0d7d81547e3"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "role": "metadata",
+          "bytes": 237,
+          "git_blob_id": "4a0d25c093ade2d1dd70155156cda2705b915e59"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-loaf",
+      "revision": "7ceaf97930de10722233d9f9926cc3f4b2b2face",
+      "url": "https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-loaf/tree/7ceaf97930de10722233d9f9926cc3f4b2b2face",
+      "family": "nemochonk-nano-95b",
+      "variant": "loaf",
+      "nominal_bpw": "3.15",
+      "packaging_hint": "exl3_fitq_safetensors",
+      "card_base_model": [
+        "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        "chleba/breadchonk-nano-95b-lora"
+      ],
+      "card_license": "other",
+      "library": "exllamav3",
+      "architecture_hint": "nemochonk",
+      "config_fields": {
+        "text_model_type": "nemochonk_text",
+        "layer_count": 40,
+        "quant_method": "exl3",
+        "codebook": "fitq",
+        "version": "1.7.5"
+      },
+      "primary_files": 6,
+      "primary_bytes": 41712916482,
+      "primary_gib": 38.848,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "LICENSE.md",
+          "role": "reference",
+          "bytes": 3010,
+          "git_blob_id": "a0e01412ef0def8fae1dc2772b80685783f19c87"
+        },
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 40326,
+          "git_blob_id": "4da335c4673aa5076048ef5553da8bfadc787704"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 1972,
+          "git_blob_id": "59a1999d3cad1a9be3df46b6ffbafa1f70450260"
+        },
+        {
+          "path": "breadchonk-merged-bf16.safetensors",
+          "role": "additional_weights",
+          "bytes": 1837116424,
+          "lfs_sha256": "7acd58b97080a08e9064120449fb5d7038252cd330d2d9cd98fb1e29f60c8b78"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 14134,
+          "git_blob_id": "ab2413d263278f652f4e5eba5b6c011c07133df0"
+        },
+        {
+          "path": "chat_template.jinja",
+          "role": "metadata",
+          "bytes": 3117,
+          "git_blob_id": "f07a64140aa07b4d8fcda82c761b0e02de5848df"
+        },
+        {
+          "path": "config.json",
+          "role": "metadata",
+          "bytes": 4587,
+          "git_blob_id": "de75da60d1829f88ab98cf9ff36bc4d3411e63c2"
+        },
+        {
+          "path": "generation_config.json",
+          "role": "metadata",
+          "bytes": 168,
+          "git_blob_id": "86d6ec8731f4b5dd6f63128ab945ddc9e8165a1c"
+        },
+        {
+          "path": "measurements.json",
+          "role": "reference",
+          "bytes": 8549,
+          "git_blob_id": "e01b479844175601c03aae91a76968e956ed5dc7"
+        },
+        {
+          "path": "model-00001-of-00006.safetensors",
+          "role": "primary",
+          "bytes": 7360345084,
+          "lfs_sha256": "20388884742a3aa615e0549630f9e6c2021b2d065ad953653c41ec60c30e89ea"
+        },
+        {
+          "path": "model-00002-of-00006.safetensors",
+          "role": "primary",
+          "bytes": 8257689302,
+          "lfs_sha256": "8fa3d92db395c920adc44938b2685da2458caec7cb7240d31849074b8c47b4df"
+        },
+        {
+          "path": "model-00003-of-00006.safetensors",
+          "role": "primary",
+          "bytes": 8076472088,
+          "lfs_sha256": "a27c2ef7236b2989bfd3b362cb9048c91aa9e95cbce3425154c5cd58bc903ed3"
+        },
+        {
+          "path": "model-00004-of-00006.safetensors",
+          "role": "primary",
+          "bytes": 7529462406,
+          "lfs_sha256": "11191f2ee1dd5c7cebd5379d03c5e7327ea7c66dbc39e47e40a830480f8d91da"
+        },
+        {
+          "path": "model-00005-of-00006.safetensors",
+          "role": "primary",
+          "bytes": 7822162522,
+          "lfs_sha256": "ac8c028f3a73b5cfd2a09408a1ccd3236e2380f059104250cf2ff3eedb5bf313"
+        },
+        {
+          "path": "model-00006-of-00006.safetensors",
+          "role": "primary",
+          "bytes": 2666785080,
+          "lfs_sha256": "d443de292770db22e3f27bf74e9f072e43cc557b8185c7b7f8402ee097237c1e"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "role": "metadata",
+          "bytes": 14868343,
+          "lfs_sha256": "94cfe1008884d54d293ae24261c1d1f66b29f09a73783402670169ff43c88339"
+        },
+        {
+          "path": "preprocessor_config.json",
+          "role": "metadata",
+          "bytes": 424,
+          "git_blob_id": "931a3a32dfa61961cd201df7e27c76584a3840cf"
+        },
+        {
+          "path": "quantization_config.json",
+          "role": "metadata",
+          "bytes": 37222543,
+          "lfs_sha256": "30d938509be771ed71fb6b0ac957cc36b031b77a07d729e040ab68d5104e67fa"
+        },
+        {
+          "path": "recipe_fitq2_3.15bpw.yaml",
+          "role": "metadata",
+          "bytes": 1617932,
+          "git_blob_id": "16da0f82c33d6af2c466a21d234711a2c599530d"
+        },
+        {
+          "path": "tekken.json",
+          "role": "metadata",
+          "bytes": 33528416,
+          "lfs_sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
+        },
+        {
+          "path": "tokenizer.json",
+          "role": "metadata",
+          "bytes": 22176222,
+          "lfs_sha256": "d1a79d6979bfe8037c6ef5cb42812ce9e0740261cdcdcd3e42e6e0d7d81547e3"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "role": "metadata",
+          "bytes": 237,
+          "git_blob_id": "4a0d25c093ade2d1dd70155156cda2705b915e59"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-STRATA",
+      "revision": "4e608127f172aaa6d677421f3e1bc245f4d17d6d",
+      "url": "https://huggingface.co/abliter8-ai/Mistral5-Nemochonk-Nano-FITQ2-3.15bpw-STRATA/tree/4e608127f172aaa6d677421f3e1bc245f4d17d6d",
+      "family": "nemochonk-nano-95b",
+      "variant": "STRATA",
+      "nominal_bpw": "3.15",
+      "packaging_hint": "strata",
+      "card_base_model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "card_license": "other",
+      "library": "strata",
+      "architecture_hint": null,
+      "primary_files": 1,
+      "primary_bytes": 40973213696,
+      "primary_gib": 38.159,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "Mistral5-Nemochonk-Nano-FITQ2-3.15bpw.strata",
+          "role": "primary",
+          "bytes": 40973213696,
+          "lfs_sha256": "848fc889b4f04c318b55c8229038d6048b3f409b3378a08f7a4964e6c55f5917"
+        },
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 40956,
+          "git_blob_id": "21a0afed0caccce13b54c63ac489822606b19746"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 189,
+          "git_blob_id": "6bbbff610d31da58cd65d4bb958165f0f22e180f"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 13526,
+          "git_blob_id": "0eb9b85a957b743f30e316548ae916094ed2d368"
+        },
+        {
+          "path": "qualification.json",
+          "role": "reference",
+          "bytes": 2916,
+          "git_blob_id": "be4d118f95bfde5cca9a3b60063b71d99322431b"
+        },
+        {
+          "path": "s125.strata",
+          "role": "additional_weights",
+          "bytes": 1386057728,
+          "lfs_sha256": "0503739bb8754c82a8fc41e923312d8b8e4f283644a03acc8faaf300d7e42805"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-2.5bpw",
+      "revision": "1563e750a734cbae061b0d79b05698390c5c750d",
+      "url": "https://huggingface.co/abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-2.5bpw/tree/1563e750a734cbae061b0d79b05698390c5c750d",
+      "family": "qwen3.8-27b",
+      "variant": "unsuffixed",
+      "nominal_bpw": "2.5",
+      "packaging_hint": "exl3_fitq_safetensors",
+      "card_base_model": "Umranz/Qwen3.8-27B-heretic",
+      "card_license": "apache-2.0",
+      "library": "exllamav3",
+      "architecture_hint": "qwen3_5",
+      "config_fields": {
+        "text_model_type": "qwen3_5_text",
+        "layer_count": 64,
+        "quant_method": "exl3",
+        "codebook": "fitq",
+        "version": "1.7.5"
+      },
+      "primary_files": 2,
+      "primary_bytes": 10838548179,
+      "primary_gib": 10.094,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 23183,
+          "git_blob_id": "d089bc9ca0d8cf462775cd3bf575b1514b054831"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 1675,
+          "git_blob_id": "6cf102331e15d65e2c085ec056811175cd4844ad"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 5160,
+          "git_blob_id": "65cecf67ccbef1b8ab343428b8c2790ee2593d17"
+        },
+        {
+          "path": "chat_template.jinja",
+          "role": "metadata",
+          "bytes": 9004,
+          "git_blob_id": "9bd39df8984ba783a0b32cf2ebcd2117136e79ff"
+        },
+        {
+          "path": "config.json",
+          "role": "metadata",
+          "bytes": 4658,
+          "git_blob_id": "ed56c5272f102f4f944147cda8b16de6e24ac0ca"
+        },
+        {
+          "path": "generation_config.json",
+          "role": "metadata",
+          "bytes": 202,
+          "git_blob_id": "023756cfadf88e5bf69eefeee3e172f38c448d64"
+        },
+        {
+          "path": "measurements.json",
+          "role": "reference",
+          "bytes": 1139,
+          "git_blob_id": "8267ff5194cee9738357c230137612fc183e593c"
+        },
+        {
+          "path": "merges.txt",
+          "role": "metadata",
+          "bytes": 3353259,
+          "git_blob_id": "a494e019ca1502219fd0128658b979e5f05ae8e8"
+        },
+        {
+          "path": "model-00001-of-00002.safetensors",
+          "role": "primary",
+          "bytes": 8545765807,
+          "lfs_sha256": "c96c250c594d67d1e731794dcced21818b3e737d9a69ae7bf56a5955b01fb9a0"
+        },
+        {
+          "path": "model-00002-of-00002.safetensors",
+          "role": "primary",
+          "bytes": 2292782372,
+          "lfs_sha256": "b1c641f1ca7d6723e71837c59843d082aabfcd9f1b4ad06166a587a59a2bf5e1"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "role": "metadata",
+          "bytes": 353565,
+          "git_blob_id": "a40de318e891457d5e3c15391535bc34b472aa25"
+        },
+        {
+          "path": "preprocessor_config.json",
+          "role": "metadata",
+          "bytes": 390,
+          "git_blob_id": "2ea84a437d448ff71b08df68fdd949d5cc4ebb64"
+        },
+        {
+          "path": "quantization_config.json",
+          "role": "metadata",
+          "bytes": 808947,
+          "git_blob_id": "f9ea57c120012abb61c5475958c8cbefd23a11da"
+        },
+        {
+          "path": "recipe_fitq2_qwen38_27b_25.json",
+          "role": "metadata",
+          "bytes": 1921,
+          "git_blob_id": "a714b720e39b025c5f543054b27c811fb04baa8b"
+        },
+        {
+          "path": "recipe_fitq2_qwen38_27b_25.yaml",
+          "role": "metadata",
+          "bytes": 21732,
+          "git_blob_id": "9ab4e1453c97035df567c1e29fdd481940ea619d"
+        },
+        {
+          "path": "tokenizer.json",
+          "role": "metadata",
+          "bytes": 12809320,
+          "lfs_sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "role": "metadata",
+          "bytes": 9984,
+          "git_blob_id": "35b5ec3afea617e41060511a1e5b49946e0a2a76"
+        },
+        {
+          "path": "video_preprocessor_config.json",
+          "role": "metadata",
+          "bytes": 385,
+          "git_blob_id": "3ba673a5ad7d4d13f54155ecd38b2a94a6dac8fe"
+        },
+        {
+          "path": "vocab.json",
+          "role": "metadata",
+          "bytes": 6722759,
+          "git_blob_id": "0aa0ce0658d60ac4a5d609f4eadb0e8e43514176"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-2.5bpw-BASALT",
+      "revision": "d7a1f4f65af73b111f610de21a974cb4443b3fbb",
+      "url": "https://huggingface.co/abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-2.5bpw-BASALT/tree/d7a1f4f65af73b111f610de21a974cb4443b3fbb",
+      "family": "qwen3.8-27b",
+      "variant": "BASALT",
+      "nominal_bpw": "2.5",
+      "packaging_hint": "basalt",
+      "card_base_model": "abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-2.5bpw",
+      "card_license": "apache-2.0",
+      "library": "basalt",
+      "architecture_hint": null,
+      "primary_files": 1,
+      "primary_bytes": 14813742272,
+      "primary_gib": 13.796,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "Qwen3.8-27B-Heretic-FITQ2-2.5bpw-BASALT.basalt",
+          "role": "primary",
+          "bytes": 14813742272,
+          "lfs_sha256": "68e590d5be648b7fea879dcb0b2e28d43b88b7637d7aa5d397c1494e7fb07102"
+        },
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 30666,
+          "git_blob_id": "3a2c545b0ce99ceac82becd417a3a5f542eef101"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 113,
+          "git_blob_id": "8adf3de5934143bcdc1ba71dc6c306d018d055a7"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 9853,
+          "git_blob_id": "a8ff1330274d746b6c9d83fb04f55aa32b744b30"
+        },
+        {
+          "path": "measurements.json",
+          "role": "reference",
+          "bytes": 403,
+          "git_blob_id": "6da1a688969ff58611562a4a886958784a081b37"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-2.5bpw-FLARE",
+      "revision": "faace260cf0b2c158587cedd98c33268466ae252",
+      "url": "https://huggingface.co/abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-2.5bpw-FLARE/tree/faace260cf0b2c158587cedd98c33268466ae252",
+      "family": "qwen3.8-27b",
+      "variant": "FLARE",
+      "nominal_bpw": "2.5",
+      "packaging_hint": "exl3_fitq_safetensors",
+      "card_base_model": "abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-2.5bpw",
+      "card_license": "apache-2.0",
+      "library": "fitq2",
+      "architecture_hint": "qwen3_5",
+      "config_fields": {
+        "text_model_type": "qwen3_5_text",
+        "layer_count": 64,
+        "quant_method": "exl3",
+        "codebook": "fitq",
+        "version": "1.7.5"
+      },
+      "primary_files": 2,
+      "primary_bytes": 10838548179,
+      "primary_gib": 10.094,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 26461,
+          "git_blob_id": "dea932b266fb7ceffbede25c43a14fe912a15cd3"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 3196,
+          "git_blob_id": "d29762856833fc35070bbef1560970f46b9abb44"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 7196,
+          "git_blob_id": "9678f71f06c9413cac0acc5bea33529a9f88b736"
+        },
+        {
+          "path": "chat_template.jinja",
+          "role": "metadata",
+          "bytes": 9004,
+          "git_blob_id": "9bd39df8984ba783a0b32cf2ebcd2117136e79ff"
+        },
+        {
+          "path": "config.json",
+          "role": "metadata",
+          "bytes": 4658,
+          "git_blob_id": "ed56c5272f102f4f944147cda8b16de6e24ac0ca"
+        },
+        {
+          "path": "fitq2-embedding-bf16.safetensors",
+          "role": "additional_weights",
+          "bytes": 2542796952,
+          "lfs_sha256": "d242e3908d1ee45b5cb52e16c944aa4dd20186691be84b93e708d000813b34eb"
+        },
+        {
+          "path": "generation_config.json",
+          "role": "metadata",
+          "bytes": 202,
+          "git_blob_id": "023756cfadf88e5bf69eefeee3e172f38c448d64"
+        },
+        {
+          "path": "measurements.json",
+          "role": "reference",
+          "bytes": 963,
+          "git_blob_id": "9a90137cdae350852b3be9246ba6cce2af048fd0"
+        },
+        {
+          "path": "merges.txt",
+          "role": "metadata",
+          "bytes": 3353259,
+          "git_blob_id": "a494e019ca1502219fd0128658b979e5f05ae8e8"
+        },
+        {
+          "path": "model-00001-of-00002.safetensors",
+          "role": "primary",
+          "bytes": 8545765807,
+          "lfs_sha256": "c96c250c594d67d1e731794dcced21818b3e737d9a69ae7bf56a5955b01fb9a0"
+        },
+        {
+          "path": "model-00002-of-00002.safetensors",
+          "role": "primary",
+          "bytes": 2292782372,
+          "lfs_sha256": "b1c641f1ca7d6723e71837c59843d082aabfcd9f1b4ad06166a587a59a2bf5e1"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "role": "metadata",
+          "bytes": 353565,
+          "git_blob_id": "a40de318e891457d5e3c15391535bc34b472aa25"
+        },
+        {
+          "path": "preprocessor_config.json",
+          "role": "metadata",
+          "bytes": 390,
+          "git_blob_id": "2ea84a437d448ff71b08df68fdd949d5cc4ebb64"
+        },
+        {
+          "path": "quantization_config.json",
+          "role": "metadata",
+          "bytes": 808947,
+          "git_blob_id": "f9ea57c120012abb61c5475958c8cbefd23a11da"
+        },
+        {
+          "path": "recipe_fitq2_qwen38_27b_25.json",
+          "role": "metadata",
+          "bytes": 1921,
+          "git_blob_id": "a714b720e39b025c5f543054b27c811fb04baa8b"
+        },
+        {
+          "path": "recipe_fitq2_qwen38_27b_25.yaml",
+          "role": "metadata",
+          "bytes": 21732,
+          "git_blob_id": "9ab4e1453c97035df567c1e29fdd481940ea619d"
+        },
+        {
+          "path": "tokenizer.json",
+          "role": "metadata",
+          "bytes": 12809320,
+          "lfs_sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "role": "metadata",
+          "bytes": 9984,
+          "git_blob_id": "35b5ec3afea617e41060511a1e5b49946e0a2a76"
+        },
+        {
+          "path": "video_preprocessor_config.json",
+          "role": "metadata",
+          "bytes": 385,
+          "git_blob_id": "3ba673a5ad7d4d13f54155ecd38b2a94a6dac8fe"
+        },
+        {
+          "path": "vocab.json",
+          "role": "metadata",
+          "bytes": 6722759,
+          "git_blob_id": "0aa0ce0658d60ac4a5d609f4eadb0e8e43514176"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-2.5bpw-SNAP-GGUF",
+      "revision": "a4ef17537d70e50a1bb5c46e9bb0e02832af8b3d",
+      "url": "https://huggingface.co/abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-2.5bpw-SNAP-GGUF/tree/a4ef17537d70e50a1bb5c46e9bb0e02832af8b3d",
+      "family": "qwen3.8-27b",
+      "variant": "SNAP-GGUF",
+      "nominal_bpw": "2.5",
+      "packaging_hint": "gguf",
+      "card_base_model": "abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-2.5bpw",
+      "card_license": "apache-2.0",
+      "library": "llama.cpp",
+      "architecture_hint": "qwen35",
+      "primary_files": 8,
+      "primary_bytes": 29047079904,
+      "primary_gib": 27.052,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "Qwen3.8-27B-Heretic-FITQ2-2.5bpw-SNAP-GGUF-00001-of-00008.gguf",
+          "role": "primary",
+          "bytes": 3934824800,
+          "lfs_sha256": "fac6b485681cec960e3786b2e48feeda38d97e072f32f282189e1e7ec7912f30"
+        },
+        {
+          "path": "Qwen3.8-27B-Heretic-FITQ2-2.5bpw-SNAP-GGUF-00002-of-00008.gguf",
+          "role": "primary",
+          "bytes": 3943576448,
+          "lfs_sha256": "a641236caa3d860fb482fc331f107d2191a5fadfa4ac70dd7307547f379b47c7"
+        },
+        {
+          "path": "Qwen3.8-27B-Heretic-FITQ2-2.5bpw-SNAP-GGUF-00003-of-00008.gguf",
+          "role": "primary",
+          "bytes": 3955443616,
+          "lfs_sha256": "5b8ff7683a2a5c20a06cf9a46bdf597240750ed0cad1f441bc84e9a4e0d52af8"
+        },
+        {
+          "path": "Qwen3.8-27B-Heretic-FITQ2-2.5bpw-SNAP-GGUF-00004-of-00008.gguf",
+          "role": "primary",
+          "bytes": 3943617504,
+          "lfs_sha256": "4d6bf772fe2eb11e37bd602e3b31e4ad0e8a39a3a0f5a0999bd2de6e8c6a2288"
+        },
+        {
+          "path": "Qwen3.8-27B-Heretic-FITQ2-2.5bpw-SNAP-GGUF-00005-of-00008.gguf",
+          "role": "primary",
+          "bytes": 3926903488,
+          "lfs_sha256": "1b1e636e4d983c7ac5cdc16ea3b04292010c5c7b30129f95f1c7581c59ad035c"
+        },
+        {
+          "path": "Qwen3.8-27B-Heretic-FITQ2-2.5bpw-SNAP-GGUF-00006-of-00008.gguf",
+          "role": "primary",
+          "bytes": 3965879168,
+          "lfs_sha256": "413fdbf5005433757733ccb9997df5bfc88d4365d26af8999838e3b37877794c"
+        },
+        {
+          "path": "Qwen3.8-27B-Heretic-FITQ2-2.5bpw-SNAP-GGUF-00007-of-00008.gguf",
+          "role": "primary",
+          "bytes": 3999321952,
+          "lfs_sha256": "7c6a72521c735bf7f0acfe32cfd21af04c88c24c0ef88b411a24d1fc71fa8c45"
+        },
+        {
+          "path": "Qwen3.8-27B-Heretic-FITQ2-2.5bpw-SNAP-GGUF-00008-of-00008.gguf",
+          "role": "primary",
+          "bytes": 1377512928,
+          "lfs_sha256": "58f3e01d42e3cf20583c772c1db4180032432f95a6c7b6c00998286da1d31633"
+        },
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 35223,
+          "git_blob_id": "d82685ff55355aadbe787949d921b240076ff65a"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 1192,
+          "git_blob_id": "d27ea43147ae4e657d5f60ccee4436d38d848311"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 13867,
+          "git_blob_id": "36768f6f86641b983b5b37aae2362d912017c01b"
+        },
+        {
+          "path": "measurements.json",
+          "role": "reference",
+          "bytes": 438,
+          "git_blob_id": "734189bf25228cac7c29095aaf60e9e1e76d2c55"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-3.5bpw",
+      "revision": "5d9403ceb4c77f0489969fefa6624e7344cf2e7c",
+      "url": "https://huggingface.co/abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-3.5bpw/tree/5d9403ceb4c77f0489969fefa6624e7344cf2e7c",
+      "family": "qwen3.8-27b",
+      "variant": "unsuffixed",
+      "nominal_bpw": "3.5",
+      "packaging_hint": "exl3_fitq_safetensors",
+      "card_base_model": "Umranz/Qwen3.8-27B-heretic",
+      "card_license": "apache-2.0",
+      "library": "exllamav3",
+      "architecture_hint": "qwen3_5",
+      "config_fields": {
+        "text_model_type": "qwen3_5_text",
+        "layer_count": 64,
+        "quant_method": "exl3",
+        "codebook": "fitq",
+        "version": "1.7.5"
+      },
+      "primary_files": 2,
+      "primary_bytes": 15149721013,
+      "primary_gib": 14.109,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 23623,
+          "git_blob_id": "61179c557c6eef09e7959d4e60f0e9a662f5d6ef"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 1669,
+          "git_blob_id": "9483086bf835f7c0c2292d0770af0ccfeeefbfc8"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 5160,
+          "git_blob_id": "ad439e8bb498653ac4337655e80e734314a1cbd6"
+        },
+        {
+          "path": "chat_template.jinja",
+          "role": "metadata",
+          "bytes": 9004,
+          "git_blob_id": "9bd39df8984ba783a0b32cf2ebcd2117136e79ff"
+        },
+        {
+          "path": "config.json",
+          "role": "metadata",
+          "bytes": 4658,
+          "git_blob_id": "2d0a1eb4a694ac54dfb66b480fd11f67449766d9"
+        },
+        {
+          "path": "generation_config.json",
+          "role": "metadata",
+          "bytes": 202,
+          "git_blob_id": "023756cfadf88e5bf69eefeee3e172f38c448d64"
+        },
+        {
+          "path": "measurements.json",
+          "role": "reference",
+          "bytes": 1126,
+          "git_blob_id": "e1d86d89cbb9aeafe31a0d5ca4c0ca57f3bfdc09"
+        },
+        {
+          "path": "merges.txt",
+          "role": "metadata",
+          "bytes": 3353259,
+          "git_blob_id": "a494e019ca1502219fd0128658b979e5f05ae8e8"
+        },
+        {
+          "path": "model-00001-of-00002.safetensors",
+          "role": "primary",
+          "bytes": 8551757275,
+          "lfs_sha256": "78b88bf4d4e8df2a4f8ff24723d2b3ac2542dbbf2198eb399bbd7917ad6d87ce"
+        },
+        {
+          "path": "model-00002-of-00002.safetensors",
+          "role": "primary",
+          "bytes": 6597963738,
+          "lfs_sha256": "82e1af1311d1d0b005d60b27f09bfbfa1f3baedc15d9119cbdc91539e0b91010"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "role": "metadata",
+          "bytes": 353477,
+          "git_blob_id": "97f63ee5c7de599aeb9d4d62f485aecafaa114cd"
+        },
+        {
+          "path": "preprocessor_config.json",
+          "role": "metadata",
+          "bytes": 390,
+          "git_blob_id": "2ea84a437d448ff71b08df68fdd949d5cc4ebb64"
+        },
+        {
+          "path": "quantization_config.json",
+          "role": "metadata",
+          "bytes": 809705,
+          "git_blob_id": "a9a6310c66d3a40d8e902739832e03c9acc69a8f"
+        },
+        {
+          "path": "recipe_fitq2_qwen38_27b.json",
+          "role": "metadata",
+          "bytes": 1840,
+          "git_blob_id": "01249878216ec9340ef4fbcce88e9cb2c0df85f7"
+        },
+        {
+          "path": "recipe_fitq2_qwen38_27b.yaml",
+          "role": "metadata",
+          "bytes": 22022,
+          "git_blob_id": "84e7f2675201a57dfc1c4111640470c68e19efa1"
+        },
+        {
+          "path": "tokenizer.json",
+          "role": "metadata",
+          "bytes": 12809320,
+          "lfs_sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "role": "metadata",
+          "bytes": 9984,
+          "git_blob_id": "35b5ec3afea617e41060511a1e5b49946e0a2a76"
+        },
+        {
+          "path": "video_preprocessor_config.json",
+          "role": "metadata",
+          "bytes": 385,
+          "git_blob_id": "3ba673a5ad7d4d13f54155ecd38b2a94a6dac8fe"
+        },
+        {
+          "path": "vocab.json",
+          "role": "metadata",
+          "bytes": 6722759,
+          "git_blob_id": "0aa0ce0658d60ac4a5d609f4eadb0e8e43514176"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-3.5bpw-BASALT",
+      "revision": "6a7f9f3df655d5077e6c75c3d6d8f013718311dc",
+      "url": "https://huggingface.co/abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-3.5bpw-BASALT/tree/6a7f9f3df655d5077e6c75c3d6d8f013718311dc",
+      "family": "qwen3.8-27b",
+      "variant": "BASALT",
+      "nominal_bpw": "3.5",
+      "packaging_hint": "basalt",
+      "card_base_model": "abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-3.5bpw",
+      "card_license": "apache-2.0",
+      "library": "basalt",
+      "architecture_hint": null,
+      "primary_files": 1,
+      "primary_bytes": 15698730713,
+      "primary_gib": 14.621,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "Qwen3.8-27B-Heretic-FITQ2-3.5bpw-BASALT.basalt",
+          "role": "primary",
+          "bytes": 15698730713,
+          "lfs_sha256": "0c602a318704a9b135762617f3e94339d3c16dc1ec1025cfa90031bedb88b07c"
+        },
+        {
+          "path": "Qwen3.8-27B-Heretic-FITQ2-3.5bpw-BASALT.dflash2.basalt",
+          "role": "additional_weights",
+          "bytes": 17865098957,
+          "lfs_sha256": "1eb15033898bdd83e474f809ede7e9d21da53618d84663e00e67f6b905433e48"
+        },
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 44266,
+          "git_blob_id": "6effa69d5eb3c711f41042776d3618911b1e2430"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 234,
+          "git_blob_id": "fb76f300a9fa6b9d10538c6ac41bf24680f645e0"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 18059,
+          "git_blob_id": "e5a9028496a266b703f328944b746b4763467d03"
+        },
+        {
+          "path": "measurements.json",
+          "role": "reference",
+          "bytes": 403,
+          "git_blob_id": "afb4e77a7e1753a0431db97445b6c18886dd4c1a"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-3.5bpw-FLARE",
+      "revision": "f5d3eb87f740ebb382c24b8dd4b3e303a8d10d41",
+      "url": "https://huggingface.co/abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-3.5bpw-FLARE/tree/f5d3eb87f740ebb382c24b8dd4b3e303a8d10d41",
+      "family": "qwen3.8-27b",
+      "variant": "FLARE",
+      "nominal_bpw": "3.5",
+      "packaging_hint": "exl3_fitq_safetensors",
+      "card_base_model": "abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-3.5bpw",
+      "card_license": "apache-2.0",
+      "library": "fitq2",
+      "architecture_hint": "qwen3_5",
+      "config_fields": {
+        "text_model_type": "qwen3_5_text",
+        "layer_count": 64,
+        "quant_method": "exl3",
+        "codebook": "fitq",
+        "version": "1.7.5"
+      },
+      "primary_files": 2,
+      "primary_bytes": 15149721013,
+      "primary_gib": 14.109,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 26585,
+          "git_blob_id": "0266405f3d940f79ee6717cf00a868a8b5a09aae"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 3091,
+          "git_blob_id": "80a794b415035fddcf18ae08a4250ac33ef413ba"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 7013,
+          "git_blob_id": "04d4793ccc7fd692585b75cf38f756e9d98b1b1b"
+        },
+        {
+          "path": "chat_template.jinja",
+          "role": "metadata",
+          "bytes": 9004,
+          "git_blob_id": "9bd39df8984ba783a0b32cf2ebcd2117136e79ff"
+        },
+        {
+          "path": "config.json",
+          "role": "metadata",
+          "bytes": 4658,
+          "git_blob_id": "2d0a1eb4a694ac54dfb66b480fd11f67449766d9"
+        },
+        {
+          "path": "generation_config.json",
+          "role": "metadata",
+          "bytes": 202,
+          "git_blob_id": "023756cfadf88e5bf69eefeee3e172f38c448d64"
+        },
+        {
+          "path": "measurements.json",
+          "role": "reference",
+          "bytes": 962,
+          "git_blob_id": "399f7ab5692d298bc08722d5fd6ae702145ec40b"
+        },
+        {
+          "path": "merges.txt",
+          "role": "metadata",
+          "bytes": 3353259,
+          "git_blob_id": "a494e019ca1502219fd0128658b979e5f05ae8e8"
+        },
+        {
+          "path": "model-00001-of-00002.safetensors",
+          "role": "primary",
+          "bytes": 8551757275,
+          "lfs_sha256": "78b88bf4d4e8df2a4f8ff24723d2b3ac2542dbbf2198eb399bbd7917ad6d87ce"
+        },
+        {
+          "path": "model-00002-of-00002.safetensors",
+          "role": "primary",
+          "bytes": 6597963738,
+          "lfs_sha256": "82e1af1311d1d0b005d60b27f09bfbfa1f3baedc15d9119cbdc91539e0b91010"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "role": "metadata",
+          "bytes": 353477,
+          "git_blob_id": "97f63ee5c7de599aeb9d4d62f485aecafaa114cd"
+        },
+        {
+          "path": "preprocessor_config.json",
+          "role": "metadata",
+          "bytes": 390,
+          "git_blob_id": "2ea84a437d448ff71b08df68fdd949d5cc4ebb64"
+        },
+        {
+          "path": "quantization_config.json",
+          "role": "metadata",
+          "bytes": 809705,
+          "git_blob_id": "a9a6310c66d3a40d8e902739832e03c9acc69a8f"
+        },
+        {
+          "path": "recipe_fitq2_qwen38_27b.json",
+          "role": "metadata",
+          "bytes": 1840,
+          "git_blob_id": "01249878216ec9340ef4fbcce88e9cb2c0df85f7"
+        },
+        {
+          "path": "recipe_fitq2_qwen38_27b.yaml",
+          "role": "metadata",
+          "bytes": 22022,
+          "git_blob_id": "84e7f2675201a57dfc1c4111640470c68e19efa1"
+        },
+        {
+          "path": "tokenizer.json",
+          "role": "metadata",
+          "bytes": 12809320,
+          "lfs_sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "role": "metadata",
+          "bytes": 9984,
+          "git_blob_id": "35b5ec3afea617e41060511a1e5b49946e0a2a76"
+        },
+        {
+          "path": "video_preprocessor_config.json",
+          "role": "metadata",
+          "bytes": 385,
+          "git_blob_id": "3ba673a5ad7d4d13f54155ecd38b2a94a6dac8fe"
+        },
+        {
+          "path": "vocab.json",
+          "role": "metadata",
+          "bytes": 6722759,
+          "git_blob_id": "0aa0ce0658d60ac4a5d609f4eadb0e8e43514176"
+        }
+      ]
+    },
+    {
+      "repo_id": "abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-3.5bpw-SNAP-GGUF",
+      "revision": "5ffb1609bc09555b0e23c785cf2071503df43801",
+      "url": "https://huggingface.co/abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-3.5bpw-SNAP-GGUF/tree/5ffb1609bc09555b0e23c785cf2071503df43801",
+      "family": "qwen3.8-27b",
+      "variant": "SNAP-GGUF",
+      "nominal_bpw": "3.5",
+      "packaging_hint": "gguf",
+      "card_base_model": "abliter8-ai/Qwen3.8-27B-Heretic-FITQ2-3.5bpw",
+      "card_license": "apache-2.0",
+      "library": "llama.cpp",
+      "architecture_hint": "qwen35",
+      "primary_files": 8,
+      "primary_bytes": 29047079904,
+      "primary_gib": 27.052,
+      "misfit_status": "unverified",
+      "files": [
+        {
+          "path": "Qwen3.8-27B-Heretic-SNAP-GGUF-00001-of-00008.gguf",
+          "role": "primary",
+          "bytes": 3934824800,
+          "lfs_sha256": "2596b8a8357d4684e36f33cfa7242d13d16058115235c4f286d4cb6b33207c6f"
+        },
+        {
+          "path": "Qwen3.8-27B-Heretic-SNAP-GGUF-00002-of-00008.gguf",
+          "role": "primary",
+          "bytes": 3943576448,
+          "lfs_sha256": "41075b9d8d0d9bdd171a0e82e110654e1f3d7eac41b13e1a0e0cf038a1a82e2b"
+        },
+        {
+          "path": "Qwen3.8-27B-Heretic-SNAP-GGUF-00003-of-00008.gguf",
+          "role": "primary",
+          "bytes": 3955443616,
+          "lfs_sha256": "dc5edc5b0bad2f9ff09596a988e85e8230970f06bdbca13965e44600099226df"
+        },
+        {
+          "path": "Qwen3.8-27B-Heretic-SNAP-GGUF-00004-of-00008.gguf",
+          "role": "primary",
+          "bytes": 3943617504,
+          "lfs_sha256": "243d7d3d2033ec25c8b8b1627f02053f9796cc58b0110ad7697cc2e54d0ec6a4"
+        },
+        {
+          "path": "Qwen3.8-27B-Heretic-SNAP-GGUF-00005-of-00008.gguf",
+          "role": "primary",
+          "bytes": 3926903488,
+          "lfs_sha256": "4c3581380f50b12ea8b64b039a52f0a67852abc94cef9eafeb744ab826928a33"
+        },
+        {
+          "path": "Qwen3.8-27B-Heretic-SNAP-GGUF-00006-of-00008.gguf",
+          "role": "primary",
+          "bytes": 3965879168,
+          "lfs_sha256": "b800f92f561dbc20e1f4c9a6440ad276c1079f4c4c51879fad5b430d66f7689c"
+        },
+        {
+          "path": "Qwen3.8-27B-Heretic-SNAP-GGUF-00007-of-00008.gguf",
+          "role": "primary",
+          "bytes": 3999321952,
+          "lfs_sha256": "ad1ff888d9390549393a3052b56b632fb2f1e093a3008904bfb083edf6873808"
+        },
+        {
+          "path": "Qwen3.8-27B-Heretic-SNAP-GGUF-00008-of-00008.gguf",
+          "role": "primary",
+          "bytes": 1377512928,
+          "lfs_sha256": "c1080b6b090b12cd83a0623766cd6f2770946b5afe901047ec05aef59fb789b5"
+        },
+        {
+          "path": "README.md",
+          "role": "reference",
+          "bytes": 34497,
+          "git_blob_id": "7f045c8b4f6ace2f586b94ab1a87a59c8c421444"
+        },
+        {
+          "path": "SHA256SUMS",
+          "role": "reference",
+          "bytes": 1088,
+          "git_blob_id": "a24e72ca09904dc285ae54722f46c737ba93c3fa"
+        },
+        {
+          "path": "card.json",
+          "role": "reference",
+          "bytes": 13824,
+          "git_blob_id": "339d9c8d735098d5c1d9193f6feb1568c100db01"
+        },
+        {
+          "path": "measurements.json",
+          "role": "reference",
+          "bytes": 438,
+          "git_blob_id": "b8b944a389429a33ae868948d9dceaa9f8bb7243"
+        }
+      ]
+    }
+  ]
+}
