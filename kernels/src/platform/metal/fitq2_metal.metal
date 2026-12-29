@@ -387,6 +387,122 @@ kernel void fitq2_matmul_expanded_m1_simd(
     }
 }
 
+// High-throughput M>=8 prefill GEMM using Apple Silicon hardware simdgroup_multiply_accumulate.
+// Because u8 (0..255) and i8 (-127..127) are exact in half, and |sum_128(u8 * i8)| <= 4,145,280 < 2^24,
+// simdgroup_matrix<float, 8, 8> produces the EXACT same integer raw_blk as int32 MAC (0-bit identical).
+// Tile: BM=32 x BN=32 per threadgroup (128 threads = 4 SIMD-groups of 16x16 each).
+// grid = ((nt_end - nt_begin + 1) / 2, (m + 31) / 32, 1), threadgroup = (128, 1, 1)
+kernel void fitq2_matmul_expanded_sgmm(
+    device const uint32_t* expanded [[buffer(0)]],
+    device const float*    srow     [[buffer(1)]],
+    device const char4*    a8_lin   [[buffer(2)]],
+    device const float*    sx       [[buffer(3)]],
+    device const int32_t*  sum_a    [[buffer(4)]],
+    device float*          dst      [[buffer(5)]],
+    constant Fitq2Params&  p        [[buffer(6)]],
+    uint2 tgid     [[threadgroup_position_in_grid]],
+    uint  tid      [[thread_index_in_threadgroup]],
+    uint  simd_gid [[simdgroup_index_in_threadgroup]]
+) {
+    const int n0 = (p.nt_begin + int(tgid.x) * 2) * 16;
+    const int m0 = int(tgid.y) * 32;
+    const int n_lim = p.nt_end * 16;
+    const int n_blocks = p.cols_k / p.a8_block;
+    const int kt_per_blk = p.a8_block >> 4; // 8 for a8_block=128
+    const int k_u32 = p.cols_k >> 2;
+
+    threadgroup half  sh_a[32][16];
+    threadgroup half  sh_w[16][32];
+    threadgroup float sh_blk[32][32];
+
+    const int sg_m = int(simd_gid >> 1); // 0 or 1
+    const int sg_n = int(simd_gid & 1u); // 0 or 1
+
+    // Each of 128 threads owns 8 output cells in the 32x32 tile: row_l = tid/4 (0..31), col_l = (tid%4)*8 + e
+    const int out_m_loc = int(tid >> 2);
+    const int out_n_base = int(tid & 3u) * 8;
+    const int out_m_glob = m0 + out_m_loc;
+    float tot[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+
+    // Cooperative load coords: 128 threads load 32x16 = 512 elements (4 elements = 1 word per thread)
+    const int ld_r = int(tid >> 2);      // 0..31
+    const int ld_c4 = int(tid & 3u);     // 0..3 (x4 -> 0,4,8,12)
+
+    for (int blk = 0; blk < n_blocks; ++blk) {
+        simdgroup_matrix<float, 8, 8> acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_matrix<float, 8, 8> acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_matrix<float, 8, 8> acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_matrix<float, 8, 8> acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        const int kt0 = blk * kt_per_blk;
+        for (int sub = 0; sub < kt_per_blk; ++sub) {
+            const int k4_off = (kt0 + sub) * 4 + ld_c4;
+
+            // Load A[m0 + ld_r, k + 0..3]
+            const int gm = m0 + ld_r;
+            char4 av = (gm < p.m) ? a8_lin[size_t(gm) * size_t(k_u32) + size_t(k4_off)] : char4(0);
+            sh_a[ld_r][ld_c4 * 4 + 0] = half(av.x);
+            sh_a[ld_r][ld_c4 * 4 + 1] = half(av.y);
+            sh_a[ld_r][ld_c4 * 4 + 2] = half(av.z);
+            sh_a[ld_r][ld_c4 * 4 + 3] = half(av.w);
+
+            // Load W[n0 + ld_r, k + 0..3] transposed into sh_w[k_loc][ld_r]
+            const int gn = n0 + ld_r;
+            uint32_t wv = (gn < n_lim) ? expanded[size_t(gn) * size_t(k_u32) + size_t(k4_off)] : 0u;
+            sh_w[ld_c4 * 4 + 0][ld_r] = half(wv & 0xFFu);
+            sh_w[ld_c4 * 4 + 1][ld_r] = half((wv >> 8) & 0xFFu);
+            sh_w[ld_c4 * 4 + 2][ld_r] = half((wv >> 16) & 0xFFu);
+            sh_w[ld_c4 * 4 + 3][ld_r] = half((wv >> 24) & 0xFFu);
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (int kk = 0; kk < 16; kk += 8) {
+                simdgroup_matrix<half, 8, 8> ma0, ma1, mb0, mb1;
+                simdgroup_load(ma0, &sh_a[sg_m * 16 + 0][kk], 16);
+                simdgroup_load(ma1, &sh_a[sg_m * 16 + 8][kk], 16);
+                simdgroup_load(mb0, &sh_w[kk][sg_n * 16 + 0], 32);
+                simdgroup_load(mb1, &sh_w[kk][sg_n * 16 + 8], 32);
+                simdgroup_multiply_accumulate(acc00, ma0, mb0, acc00);
+                simdgroup_multiply_accumulate(acc01, ma0, mb1, acc01);
+                simdgroup_multiply_accumulate(acc10, ma1, mb0, acc10);
+                simdgroup_multiply_accumulate(acc11, ma1, mb1, acc11);
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        simdgroup_store(acc00, &sh_blk[sg_m * 16 + 0][sg_n * 16 + 0], 32);
+        simdgroup_store(acc01, &sh_blk[sg_m * 16 + 0][sg_n * 16 + 8], 32);
+        simdgroup_store(acc10, &sh_blk[sg_m * 16 + 8][sg_n * 16 + 0], 32);
+        simdgroup_store(acc11, &sh_blk[sg_m * 16 + 8][sg_n * 16 + 8], 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (out_m_glob < p.m) {
+            const int b_idx = out_m_glob * n_blocks + blk;
+            const float s_x = sx[b_idx];
+            const float bias = float(p.centre_x2 * sum_a[b_idx]);
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                tot[e] = fma(2.0f * sh_blk[out_m_loc][out_n_base + e] - bias, s_x, tot[e]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (out_m_glob < p.m) {
+        const size_t dst_row = size_t(out_m_glob) * size_t(p.y_stride);
+        const float hu = 0.5f * p.unit;
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int gn = n0 + out_n_base + e;
+            if (gn < n_lim) {
+                dst[dst_row + size_t(gn)] = tot[e] * (hu * srow[gn]);
+            }
+        }
+    }
+}
+
 // Experiment A (batched BM=8): Decode each 16x16 tile ONCE and reuse across up to 8 tokens!
 // grid = (nt_end - nt_begin, (m + 7) / 8, 1), threadgroup = (128, 1, 1)
 kernel void fitq2_matmul_packed_bm8(

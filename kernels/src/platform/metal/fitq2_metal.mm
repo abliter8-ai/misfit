@@ -56,6 +56,7 @@ struct MetalState {
     id<MTLComputePipelineState> p_expanded = nil;
     id<MTLComputePipelineState> p_expanded_bm8 = nil;
     id<MTLComputePipelineState> p_expanded_m1_simd = nil;
+    id<MTLComputePipelineState> p_expanded_sgmm = nil;
     id<MTLComputePipelineState> p_tiled_fp = nil;
     id<MTLComputePipelineState> p_rmsnorm = nil;
     id<MTLComputePipelineState> p_a8_prep = nil;
@@ -160,6 +161,7 @@ bool ensure_init_locked(MetalState& st, char* err_buf, int err_cap) {
             !make_pipe("fitq2_matmul_expanded", st.p_expanded) ||
             !make_pipe("fitq2_matmul_expanded_bm8", st.p_expanded_bm8) ||
             !make_pipe("fitq2_matmul_expanded_m1_simd", st.p_expanded_m1_simd) ||
+            !make_pipe("fitq2_matmul_expanded_sgmm", st.p_expanded_sgmm) ||
             !make_pipe("fitq2_matmul_tiled_fp", st.p_tiled_fp) ||
             !make_pipe("qwen_rmsnorm_f32", st.p_rmsnorm) ||
             !make_pipe("fitq2_a8_prep_f32", st.p_a8_prep) ||
@@ -423,10 +425,13 @@ int misfit_fitq2_metal_matmul_range(
 
         id<MTLCommandBuffer> cb = [st.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        const bool use_bm8 = (m >= 2);
-        id<MTLComputePipelineState> pipe = use_expanded
-            ? (use_bm8 ? st.p_expanded_bm8 : st.p_expanded)
-            : (use_bm8 ? st.p_packed_bm8 : st.p_packed);
+        const bool use_sgmm = (use_expanded != 0) && (m >= 8);
+        const bool use_bm8 = (m >= 2) && !use_sgmm;
+        id<MTLComputePipelineState> pipe = use_sgmm
+            ? st.p_expanded_sgmm
+            : (use_expanded
+                ? (use_bm8 ? st.p_expanded_bm8 : st.p_expanded)
+                : (use_bm8 ? st.p_packed_bm8 : st.p_packed));
         [enc setComputePipelineState:pipe];
         [enc setBuffer:(use_expanded ? slab->expanded : slab->tiles) offset:0 atIndex:0];
         [enc setBuffer:slab->srow offset:0 atIndex:1];
@@ -435,8 +440,9 @@ int misfit_fitq2_metal_matmul_range(
         [enc setBuffer:st.suma_buf offset:0 atIndex:4];
         [enc setBuffer:st.dst_buf offset:0 atIndex:5];
         [enc setBytes:&p length:sizeof(p) atIndex:6];
-        NSUInteger grid_y = use_bm8 ? static_cast<NSUInteger>((m + 7) / 8) : static_cast<NSUInteger>(m);
-        MTLSize grid = MTLSizeMake(static_cast<NSUInteger>(nt_end - nt_begin), grid_y, 1);
+        MTLSize grid = use_sgmm
+            ? MTLSizeMake(static_cast<NSUInteger>((nt_end - nt_begin + 1) / 2), static_cast<NSUInteger>((m + 31) / 32), 1)
+            : MTLSizeMake(static_cast<NSUInteger>(nt_end - nt_begin), use_bm8 ? static_cast<NSUInteger>((m + 7) / 8) : static_cast<NSUInteger>(m), 1);
         MTLSize tg = MTLSizeMake(128, 1, 1);
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
         [enc endEncoding];
@@ -623,10 +629,13 @@ int misfit_fitq2_metal_matmul_batch(
             p.nt_begin = 0;
             p.nt_end = j.rows_n / 16;
 
-            const bool use_bm8 = (j.m >= 2);
-            id<MTLComputePipelineState> pipe = j.use_expanded
-                ? (use_bm8 ? st.p_expanded_bm8 : st.p_expanded)
-                : (use_bm8 ? st.p_packed_bm8 : st.p_packed);
+            const bool use_sgmm = (j.use_expanded != 0) && (j.m >= 8);
+            const bool use_bm8 = (j.m >= 2) && !use_sgmm;
+            id<MTLComputePipelineState> pipe = use_sgmm
+                ? st.p_expanded_sgmm
+                : (j.use_expanded
+                    ? (use_bm8 ? st.p_expanded_bm8 : st.p_expanded)
+                    : (use_bm8 ? st.p_packed_bm8 : st.p_packed));
             [enc setComputePipelineState:pipe];
             [enc setBuffer:(j.use_expanded ? slab->expanded : slab->tiles) offset:0 atIndex:0];
             [enc setBuffer:slab->srow offset:0 atIndex:1];
@@ -635,8 +644,9 @@ int misfit_fitq2_metal_matmul_batch(
             [enc setBuffer:st.suma_buf offset:off_suma[i] atIndex:4];
             [enc setBuffer:st.dst_buf offset:off_dst[i] atIndex:5];
             [enc setBytes:&p length:sizeof(p) atIndex:6];
-            NSUInteger grid_y = use_bm8 ? static_cast<NSUInteger>((j.m + 7) / 8) : static_cast<NSUInteger>(j.m);
-            MTLSize grid = MTLSizeMake(static_cast<NSUInteger>(j.rows_n / 16), grid_y, 1);
+            MTLSize grid = use_sgmm
+                ? MTLSizeMake(static_cast<NSUInteger>((j.rows_n / 16 + 1) / 2), static_cast<NSUInteger>((j.m + 31) / 32), 1)
+                : MTLSizeMake(static_cast<NSUInteger>(j.rows_n / 16), use_bm8 ? static_cast<NSUInteger>((j.m + 7) / 8) : static_cast<NSUInteger>(j.m), 1);
             MTLSize tg = MTLSizeMake(128, 1, 1);
             [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
             batch_bytes += (j.use_expanded ? slab->expanded_bytes : slab->tiles_bytes)
