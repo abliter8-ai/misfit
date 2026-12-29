@@ -34,24 +34,24 @@ FITQ2_MAGIC = 0x3251_5446  # "FTQ2" LE
 FITQ2_VERSION = 2
 FITQ2_SWIZZLE_ORYON_NT_KT_V1 = 1
 
-# (code_id, k_x4, words_u32, centre_x2, unit_bits)
+# (code_id, k_x4, words_u32, centre_x2, unit_bits) — exact wire IDs from kernels/src/quant/fitq2.rs
 CODE_BY_NAME: dict[str, tuple[int, int, int, int, int]] = {
-    "fq0p5":  (-5,  2,  4,   3, 0x3F40_BFF2),
-    "fq0p75": (-4,  3,  6,   2, 0x3FA4_3882),
-    "fq1":    (-3,  4,  8,  15, 0x3E56_958A),
-    "fq1p25": (-2,  5, 10,  30, 0x3E18_AD25),
-    "fq1p5":  (-1,  6, 12,  30, 0x3E19_EED5),
-    "fq1p75": ( 0,  7, 14,  30, 0x3E24_ED9B),
-    "fq2":    ( 1,  8, 16,  45, 0x3E00_4030),
-    "fq2p5":  ( 2, 10, 20,  45, 0x3E05_617A),
-    "fq3":    ( 3, 12, 24,  38, 0x3E18_A01C),
-    "fq3p5":  ( 4, 14, 28,  42, 0x3E14_F4B8),
-    "fq4":    ( 5, 16, 32,  57, 0x3DF6_2ACF),
-    "fq4p5":  ( 6, 18, 36,  57, 0x3DFC_E181),
-    "fq5":    ( 7, 20, 40, 229, 0x3D07_3D59),
-    "fq5p5":  ( 9, 22, 44, 195, 0x3D1D_DC2B),
-    "fq6":    (10, 24, 48, 240, 0x3D11_6618),
-    "plain8": ( 8, 32, 64, 256, 0x3F80_0000),
+    "fq0p5":  (20050,  2,  4,   3, 0x3F40_BFF2),
+    "fq0p75": (20075,  3,  6,   2, 0x3FA4_3882),
+    "fq1":    (20100,  4,  8,  15, 0x3E56_958A),
+    "fq1p25": (20125,  5, 10,  30, 0x3E18_AD25),
+    "fq1p5":  (20150,  6, 12,  30, 0x3E19_EED5),
+    "fq1p75": (20175,  7, 14,  30, 0x3E24_ED9B),
+    "fq2":    ( 2020,  8, 16,  45, 0x3E00_4030),
+    "fq2p5":  (10325, 10, 20,  45, 0x3E05_617A),
+    "fq3":    ( 2030, 12, 24,  38, 0x3E18_A01C),
+    "fq3p5":  (10235, 14, 28,  42, 0x3E14_F4B8),
+    "fq4":    (    4, 16, 32,  57, 0x3DF6_2ACF),
+    "fq4p5":  (10345, 18, 36,  57, 0x3DFC_E181),
+    "fq5":    ( 1035, 20, 40, 229, 0x3D07_3D59),
+    "fq5p5":  (10355, 22, 44, 195, 0x3D1D_DC2B),
+    "fq6":    ( 1046, 24, 48, 240, 0x3D11_6618),
+    "plain8": (    8, 32, 64, 256, 0x3F80_0000),
 }
 
 # GGUF types
@@ -287,9 +287,9 @@ class Fitq2PackReader:
         if not manifest_path.is_file():
             raise FileNotFoundError(f"Missing fitq_manifest.json in {pack_dir}")
         self.manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        fmt = self.manifest.get("format") or self.manifest.get("fitq_format")
+        fmt = str(self.manifest.get("format") or self.manifest.get("fitq_format") or "").lower()
         ver = str(self.manifest.get("version") or self.manifest.get("fitq_format") or "")
-        if ver != "2.0" and not str(fmt).startswith("fitq"):
+        if ver not in ("2", "2.0") and not fmt.startswith("fitq"):
             raise ValueError(f"Unsupported manifest format={fmt!r} version={ver!r}")
         tile_order = self.manifest.get("tile_order", "input_major")
         if tile_order != "input_major":
@@ -308,7 +308,9 @@ class Fitq2PackReader:
 
         self._handles: dict[str, Any] = {}
         self.records: dict[str, dict[str, Any]] = {}
-        recs = self.manifest.get("records")
+        recs = self.manifest.get("tensors")
+        if recs is None:
+            recs = self.manifest.get("records")
         if isinstance(recs, list):
             for r in recs:
                 name = r["name"]
@@ -318,7 +320,7 @@ class Fitq2PackReader:
         elif isinstance(recs, dict):
             self.records = recs
         else:
-            raise ValueError("Manifest missing 'records'")
+            raise ValueError("Manifest missing 'tensors'/'records'")
 
     def _open(self, shard: str):
         if shard not in self._handles:
@@ -337,13 +339,13 @@ class Fitq2PackReader:
         return self._open(self.weight_map[st_name]).get_tensor(st_name)
 
     def get_f32(self, st_name: str) -> np.ndarray:
-        arr = self.get_tensor(st_name)
-        if arr.dtype == np.uint16 or str(arr.dtype) == "bfloat16":
-            # safetensors numpy framework may return bf16 as custom or need torch; handle cleanly
+        try:
+            arr = self.get_tensor(st_name)
+            return arr.astype(np.float32)
+        except TypeError:
             import torch
             with safe_open(str(self.pack_dir / self.weight_map[st_name]), framework="pt") as sf:
                 return sf.get_tensor(st_name).float().numpy()
-        return arr.astype(np.float32)
 
     def get_sign_bits(self, key: str | None) -> np.ndarray | None:
         if not key:

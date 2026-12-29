@@ -1294,6 +1294,23 @@ pub fn try_fitq2_matmul_range(
     }
 }
 
+/// Executes a batch of whole-matrix FITQ 2.0 matmuls. On Metal, submits all matrices in a single command buffer.
+pub fn fitq2_matmul_batch(jobs: &mut [(&Fitq2View<'_>, &Fitq2A8, &mut [f32], usize)]) {
+    if jobs.is_empty() {
+        return;
+    }
+    #[cfg(fitq2_metal)]
+    if matches!(cached_backend(), Ok(info) if info.selected == Fitq2Backend::Metal) {
+        if let Err(err) = crate::metal::matmul_batch(jobs) {
+            panic!("FITQ2 Metal batch failed: {err}");
+        }
+        return;
+    }
+    for (view, a8, dst, y_stride) in jobs.iter_mut() {
+        fitq2_matmul_range(view, a8, dst, *y_stride, 0, view.rows_n / 16);
+    }
+}
+
 /// Runtime-dispatched FITQ 2.0 matmul over tile range `nt_begin..nt_end` (`rot_out / 16` aligned!).
 pub fn fitq2_matmul_range(
     view: &Fitq2View<'_>,

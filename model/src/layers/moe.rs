@@ -478,6 +478,27 @@ pub fn apply_group_and(jobs: &mut [(Mat, &mut [f32])], x: Q8s, extra: usize, f: 
             r0 += n;
         }
     }
+    if kernels::fitq2::prefers_whole_matrix_dispatch()
+        && !jobs.is_empty()
+        && jobs.iter().all(|(m, _)| m.ty == kernels::TY_FITQ2)
+    {
+        let views: Vec<kernels::fitq2::Fitq2View<'_>> = jobs
+            .iter()
+            .map(|(m, _)| kernels::fitq2::Fitq2View::parse(m.data).expect("valid FTQ2 slab"))
+            .collect();
+        let mut batch: Vec<(&kernels::fitq2::Fitq2View<'_>, &kernels::fitq2::Fitq2A8, &mut [f32], usize)> =
+            Vec::with_capacity(jobs.len());
+        for (j, (_, y)) in jobs.iter_mut().enumerate() {
+            let v = &views[j];
+            let a8 = &ftq_a8[ftq_idx[j].unwrap()];
+            batch.push((v, a8, &mut y[..v.rows_n], v.rows_n));
+        }
+        kernels::fitq2::fitq2_matmul_batch(&mut batch);
+        for t in 0..extra {
+            f(t);
+        }
+        return;
+    }
     let mats: Vec<Mat> = jobs.iter().map(|(m, _)| *m).collect();
     pool::par_for_token(tasks.len() + extra, &|t| {
         if t >= tasks.len() {
@@ -1466,6 +1487,27 @@ pub fn apply_group_multi_and(
             tasks.push((j, r0, n, p));
             r0 += n;
         }
+    }
+    if kernels::fitq2::prefers_whole_matrix_dispatch()
+        && !jobs.is_empty()
+        && jobs.iter().all(|(m, _)| m.ty == kernels::TY_FITQ2)
+    {
+        let views: Vec<kernels::fitq2::Fitq2View<'_>> = jobs
+            .iter()
+            .map(|(m, _)| kernels::fitq2::Fitq2View::parse(m.data).expect("valid FTQ2 slab"))
+            .collect();
+        let mut batch: Vec<(&kernels::fitq2::Fitq2View<'_>, &kernels::fitq2::Fitq2A8, &mut [f32], usize)> =
+            Vec::with_capacity(jobs.len());
+        for (j, (_, y)) in jobs.iter_mut().enumerate() {
+            let v = &views[j];
+            let a8 = &ftq_a8[ftq_idx[j].unwrap()];
+            batch.push((v, a8, &mut y[..nv * v.rows_n], v.rows_n));
+        }
+        kernels::fitq2::fitq2_matmul_batch(&mut batch);
+        for t in 0..extra {
+            f(t);
+        }
+        return;
     }
     let mats: Vec<Mat> = jobs.iter().map(|(m, _)| *m).collect();
     // the vectors are packed once for every SMMLA task over them
@@ -4498,6 +4540,68 @@ pub fn moe_token_with(
     // the jobs of a wave: their gate/up chunks (and, when flowing, their down chunks) in one sweep of the pool
     let dpj = dm / drc;
     let sweep = |jl: &[usize]| {
+        if kernels::fitq2::prefers_whole_matrix_dispatch()
+            && any_fitq2
+            && !jl.is_empty()
+            && jl.iter().all(|&j| {
+                mats[j][0].ty == kernels::TY_FITQ2
+                    && mats[j][1].ty == kernels::TY_FITQ2
+                    && mats[j][2].ty == kernels::TY_FITQ2
+            })
+        {
+            let gu_views: Vec<[kernels::fitq2::Fitq2View<'_>; 2]> = jl
+                .iter()
+                .map(|&j| [
+                    kernels::fitq2::Fitq2View::parse(mats[j][0].data).expect("valid FTQ2 slab"),
+                    kernels::fitq2::Fitq2View::parse(mats[j][1].data).expect("valid FTQ2 slab"),
+                ])
+                .collect();
+            {
+                let mut gu_batch: Vec<(&kernels::fitq2::Fitq2View<'_>, &kernels::fitq2::Fitq2A8, &mut [f32], usize)> =
+                    Vec::with_capacity(jl.len() * 2);
+                for (idx, &job) in jl.iter().enumerate() {
+                    for which in 0..2 {
+                        let v = &gu_views[idx][which];
+                        let a8 = gu_a8[job][which].as_ref().unwrap();
+                        // SAFETY: each (job, which) owns disjoint slice [job*2*ffmax + which*ffmax .. + v.rows_n].
+                        let ys = unsafe { gp.slice(job * 2 * ffmax + which * ffmax, v.rows_n) };
+                        gu_batch.push((v, a8, ys, v.rows_n));
+                    }
+                }
+                kernels::fitq2::fitq2_matmul_batch(&mut gu_batch);
+            }
+            for &job in jl {
+                hidden(job);
+            }
+            let dn_views: Vec<kernels::fitq2::Fitq2View<'_>> = jl
+                .iter()
+                .map(|&j| kernels::fitq2::Fitq2View::parse(mats[j][2].data).expect("valid FTQ2 slab"))
+                .collect();
+            let dn_a8s: Vec<kernels::fitq2::Fitq2A8> = jl
+                .iter()
+                .enumerate()
+                .map(|(idx, &job)| {
+                    // SAFETY: hidden(job) completed above.
+                    let h = unsafe { hfp.slice(job * ffmax, ffmax) };
+                    let v = &dn_views[idx];
+                    let mut a = kernels::fitq2::Fitq2A8::default();
+                    a.prepare_from_f32(h, ffmax, 1, v.cols_k, v.rot_in, v.suh_bits, false);
+                    a
+                })
+                .collect();
+            {
+                let mut dn_batch: Vec<(&kernels::fitq2::Fitq2View<'_>, &kernels::fitq2::Fitq2A8, &mut [f32], usize)> =
+                    Vec::with_capacity(jl.len());
+                for (idx, &job) in jl.iter().enumerate() {
+                    let v = &dn_views[idx];
+                    // SAFETY: each job owns disjoint slice [job*dm .. + v.rows_n].
+                    let ys = unsafe { dp.slice(job * dm, v.rows_n) };
+                    dn_batch.push((v, &dn_a8s[idx], ys, v.rows_n));
+                }
+                kernels::fitq2::fitq2_matmul_batch(&mut dn_batch);
+            }
+            return;
+        }
         let n_gu = jl.len() * per_job;
         pool::par_for_token_flow(n_gu + if flow { jl.len() * dpj } else { 0 }, &|ci| {
             if ci >= n_gu {

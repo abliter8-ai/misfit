@@ -45,6 +45,25 @@ impl Drop for MetalSlabHandle {
     }
 }
 
+#[repr(C)]
+struct MetalBatchJob {
+    handle: *mut c_void,
+    code_idx: i32,
+    rows_n: i32,
+    cols_k: i32,
+    words_per_tile: i32,
+    centre_x2: i32,
+    unit: f32,
+    m: i32,
+    a8_block: i32,
+    a8_linear: *const i8,
+    sx: *const f32,
+    sum_a: *const i32,
+    dst: *mut f32,
+    y_stride: i32,
+    use_expanded: i32,
+}
+
 unsafe extern "C" {
     fn misfit_fitq2_metal_init(
         out_name: *mut c_char,
@@ -120,6 +139,13 @@ unsafe extern "C" {
         dst: *mut f32,
         y_stride: i32,
         use_fp16_act: i32,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
+
+    fn misfit_fitq2_metal_matmul_batch(
+        jobs: *const MetalBatchJob,
+        n_jobs: i32,
         err_buf: *mut c_char,
         err_cap: i32,
     ) -> i32;
@@ -320,6 +346,62 @@ pub fn matmul_range(
     static EXPAND: OnceLock<bool> = OnceLock::new();
     let use_expanded = *EXPAND.get_or_init(|| crate::switches::on("TORC_FITQ2_METAL_EXPAND"));
     matmul_range_mode(view, a8, dst, y_stride, nt_begin, nt_end, use_expanded)
+}
+
+/// Dispatches multiple whole-matrix FITQ 2.0 matmuls in a single Metal command buffer.
+pub fn matmul_batch(jobs: &mut [(&Fitq2View<'_>, &Fitq2A8, &mut [f32], usize)]) -> Result<(), String> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    static EXPAND: OnceLock<bool> = OnceLock::new();
+    let use_expanded = *EXPAND.get_or_init(|| crate::switches::on("TORC_FITQ2_METAL_EXPAND"));
+    device_info()?;
+    let mut c_jobs: Vec<MetalBatchJob> = Vec::with_capacity(jobs.len());
+    let mut err_buf = [0 as c_char; 512];
+    for (view, a8, dst, y_stride) in jobs.iter_mut() {
+        if a8.m == 0 {
+            continue;
+        }
+        let handle = get_or_upload_slab(view)?;
+        if use_expanded {
+            let rc = unsafe { misfit_fitq2_metal_ensure_expanded(handle, err_buf.as_mut_ptr(), err_buf.len() as i32) };
+            if rc != 0 {
+                return Err(err_str(&err_buf));
+            }
+        }
+        c_jobs.push(MetalBatchJob {
+            handle,
+            code_idx: view.code_idx as i32,
+            rows_n: view.rows_n as i32,
+            cols_k: view.cols_k as i32,
+            words_per_tile: view.words_per_tile as i32,
+            centre_x2: view.centre_x2,
+            unit: view.unit,
+            m: a8.m as i32,
+            a8_block: a8.a8_block as i32,
+            a8_linear: a8.q8_linear.as_ptr(),
+            sx: a8.sx.as_ptr(),
+            sum_a: a8.sum_a.as_ptr(),
+            dst: dst.as_mut_ptr(),
+            y_stride: *y_stride as i32,
+            use_expanded: if use_expanded { 1 } else { 0 },
+        });
+    }
+    if c_jobs.is_empty() {
+        return Ok(());
+    }
+    let rc = unsafe {
+        misfit_fitq2_metal_matmul_batch(c_jobs.as_ptr(), c_jobs.len() as i32, err_buf.as_mut_ptr(), err_buf.len() as i32)
+    };
+    if rc != 0 {
+        return Err(err_str(&err_buf));
+    }
+    for (view, a8, dst, y_stride) in jobs.iter_mut() {
+        if a8.m > 0 {
+            apply_output_epilogue(view, a8.m, dst, *y_stride, 0, view.rows_n / 16);
+        }
+    }
+    Ok(())
 }
 
 pub fn matmul_tiled_fp(
