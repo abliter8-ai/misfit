@@ -2531,7 +2531,39 @@ void launch_moe_gemv_m1_code(
 // Host Runtime Helpers & Persistent Device Workspace
 // =================================================================================================
 
+struct SlabPoolChunk {
+    uint8_t* base = nullptr;
+    size_t cap = 0;
+    size_t used = 0;
+    size_t live_refs = 0;
+};
+
+struct SlabPool {
+    std::mutex mu;
+    SlabPoolChunk* active = nullptr;
+};
+
+static SlabPool g_slab_pool;
+
+static size_t slab_pool_chunk_bytes() {
+    static int checked = 0;
+    static size_t bytes = 64u * 1024u * 1024u;
+    if (!checked) {
+        const char* v = std::getenv("MISFIT_HIP_SLAB_POOL_MB");
+        if (!v || !*v) v = std::getenv("TORC_HIP_SLAB_POOL_MB");
+        if (v && *v) {
+            long mb = std::strtol(v, nullptr, 10);
+            if (mb <= 0) bytes = 0;
+            else bytes = static_cast<size_t>(mb) * 1024u * 1024u;
+        }
+        checked = 1;
+    }
+    return bytes;
+}
+
 struct HipSlab {
+    uint8_t* d_blob = nullptr;
+    SlabPoolChunk* pool_chunk = nullptr;
     uint32_t* d_tiles = nullptr;
     float* d_srow = nullptr;
     uint32_t* d_svh_bits = nullptr;
@@ -3119,54 +3151,79 @@ int misfit_fitq2_hip_upload_slab(
         return -1;
     }
     set_dev_if_needed();
-    auto* slab = new HipSlab();
-    auto fail = [&](const char* prefix, hipError_t st) -> int {
-        if (slab->d_tiles) (void)hipFree(slab->d_tiles);
-        if (slab->d_srow) (void)hipFree(slab->d_srow);
-        if (slab->d_svh_bits) (void)hipFree(slab->d_svh_bits);
-        if (slab->d_svh_zero) (void)hipFree(slab->d_svh_zero);
-        if (slab->d_suh_bits) (void)hipFree(slab->d_suh_bits);
-        delete slab;
-        write_hip_err(err_buf, err_cap, prefix, st);
-        return -2;
-    };
-    hipError_t st = hipMalloc(reinterpret_cast<void**>(&slab->d_tiles), tiles_bytes);
-    if (st != hipSuccess) return fail("hipMalloc d_tiles failed", st);
-    st = hipMemcpy(slab->d_tiles, tiles, tiles_bytes, hipMemcpyHostToDevice);
-    if (st != hipSuccess) return fail("hipMemcpy d_tiles failed", st);
-    slab->alloc_bytes += tiles_bytes;
-
+    auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t(255u); };
     const size_t srow_bytes = rows_n * sizeof(float);
-    st = hipMalloc(reinterpret_cast<void**>(&slab->d_srow), srow_bytes);
-    if (st != hipSuccess) return fail("hipMalloc d_srow failed", st);
-    st = hipMemcpy(slab->d_srow, srow, srow_bytes, hipMemcpyHostToDevice);
-    if (st != hipSuccess) return fail("hipMemcpy d_srow failed", st);
-    slab->alloc_bytes += srow_bytes;
+    const size_t svh_b = (svh_bits && svh_words > 0) ? svh_words * sizeof(uint32_t) : 0;
+    const size_t svz_b = (svh_zero && svh_words > 0) ? svh_words * sizeof(uint32_t) : 0;
+    const size_t suh_b = (suh_bits && suh_words > 0) ? suh_words * sizeof(uint32_t) : 0;
 
-    if (svh_bits && svh_words > 0) {
-        const size_t sb = svh_words * sizeof(uint32_t);
-        st = hipMalloc(reinterpret_cast<void**>(&slab->d_svh_bits), sb);
-        if (st != hipSuccess) return fail("hipMalloc d_svh_bits failed", st);
-        st = hipMemcpy(slab->d_svh_bits, svh_bits, sb, hipMemcpyHostToDevice);
-        if (st != hipSuccess) return fail("hipMemcpy d_svh_bits failed", st);
-        slab->alloc_bytes += sb;
+    const size_t off_tiles = 0;
+    const size_t off_srow = align256(off_tiles + tiles_bytes);
+    const size_t off_svh = align256(off_srow + srow_bytes);
+    const size_t off_svz = align256(off_svh + svh_b);
+    const size_t off_suh = align256(off_svz + svz_b);
+    const size_t total_bytes = align256(off_suh + suh_b);
+
+    // Pack all 5 slab sub-buffers into one contiguous 256B-aligned host buffer for a single H2D copy.
+    uint8_t* h_packed = static_cast<uint8_t*>(std::malloc(total_bytes));
+    if (!h_packed) {
+        write_err(err_buf, err_cap, "host malloc failed for packed FITQ2 slab");
+        return -2;
     }
-    if (svh_zero && svh_words > 0) {
-        const size_t sb = svh_words * sizeof(uint32_t);
-        st = hipMalloc(reinterpret_cast<void**>(&slab->d_svh_zero), sb);
-        if (st != hipSuccess) return fail("hipMalloc d_svh_zero failed", st);
-        st = hipMemcpy(slab->d_svh_zero, svh_zero, sb, hipMemcpyHostToDevice);
-        if (st != hipSuccess) return fail("hipMemcpy d_svh_zero failed", st);
-        slab->alloc_bytes += sb;
+    std::memcpy(h_packed + off_tiles, tiles, tiles_bytes);
+    std::memcpy(h_packed + off_srow, srow, srow_bytes);
+    if (svh_b > 0) std::memcpy(h_packed + off_svh, svh_bits, svh_b);
+    if (svz_b > 0) std::memcpy(h_packed + off_svz, svh_zero, svz_b);
+    if (suh_b > 0) std::memcpy(h_packed + off_suh, suh_bits, suh_b);
+
+    auto* slab = new HipSlab();
+    const size_t chunk_sz = slab_pool_chunk_bytes();
+    hipError_t st = hipSuccess;
+    if (chunk_sz > 0 && total_bytes <= chunk_sz) {
+        std::lock_guard<std::mutex> lk(g_slab_pool.mu);
+        if (!g_slab_pool.active || g_slab_pool.active->used + total_bytes > g_slab_pool.active->cap) {
+            auto* nc = new SlabPoolChunk();
+            st = hipMalloc(reinterpret_cast<void**>(&nc->base), chunk_sz);
+            if (st != hipSuccess) {
+                delete nc;
+                delete slab;
+                std::free(h_packed);
+                write_hip_err(err_buf, err_cap, "hipMalloc slab pool chunk failed", st);
+                return -2;
+            }
+            nc->cap = chunk_sz;
+            nc->used = 0;
+            nc->live_refs = 0;
+            g_slab_pool.active = nc;
+        }
+        slab->pool_chunk = g_slab_pool.active;
+        slab->d_blob = g_slab_pool.active->base + g_slab_pool.active->used;
+        g_slab_pool.active->used += total_bytes;
+        g_slab_pool.active->live_refs += 1;
+    } else {
+        st = hipMalloc(reinterpret_cast<void**>(&slab->d_blob), total_bytes);
+        if (st != hipSuccess) {
+            delete slab;
+            std::free(h_packed);
+            write_hip_err(err_buf, err_cap, "hipMalloc packed FITQ2 slab failed", st);
+            return -2;
+        }
     }
-    if (suh_bits && suh_words > 0) {
-        const size_t sb = suh_words * sizeof(uint32_t);
-        st = hipMalloc(reinterpret_cast<void**>(&slab->d_suh_bits), sb);
-        if (st != hipSuccess) return fail("hipMalloc d_suh_bits failed", st);
-        st = hipMemcpy(slab->d_suh_bits, suh_bits, sb, hipMemcpyHostToDevice);
-        if (st != hipSuccess) return fail("hipMemcpy d_suh_bits failed", st);
-        slab->alloc_bytes += sb;
+
+    st = hipMemcpy(slab->d_blob, h_packed, total_bytes, hipMemcpyHostToDevice);
+    std::free(h_packed);
+    if (st != hipSuccess) {
+        misfit_fitq2_hip_free_slab(slab);
+        write_hip_err(err_buf, err_cap, "hipMemcpy packed FITQ2 slab failed", st);
+        return -2;
     }
+
+    slab->d_tiles = reinterpret_cast<uint32_t*>(slab->d_blob + off_tiles);
+    slab->d_srow = reinterpret_cast<float*>(slab->d_blob + off_srow);
+    slab->d_svh_bits = svh_b > 0 ? reinterpret_cast<uint32_t*>(slab->d_blob + off_svh) : nullptr;
+    slab->d_svh_zero = svz_b > 0 ? reinterpret_cast<uint32_t*>(slab->d_blob + off_svz) : nullptr;
+    slab->d_suh_bits = suh_b > 0 ? reinterpret_cast<uint32_t*>(slab->d_blob + off_suh) : nullptr;
+    slab->alloc_bytes = total_bytes;
     *out_handle = slab;
     return 0;
 }
@@ -3175,11 +3232,18 @@ void misfit_fitq2_hip_free_slab(void* handle) {
     if (!handle) return;
     set_dev_if_needed();
     auto* slab = static_cast<HipSlab*>(handle);
-    if (slab->d_tiles) (void)hipFree(slab->d_tiles);
-    if (slab->d_srow) (void)hipFree(slab->d_srow);
-    if (slab->d_svh_bits) (void)hipFree(slab->d_svh_bits);
-    if (slab->d_svh_zero) (void)hipFree(slab->d_svh_zero);
-    if (slab->d_suh_bits) (void)hipFree(slab->d_suh_bits);
+    if (slab->pool_chunk) {
+        std::lock_guard<std::mutex> lk(g_slab_pool.mu);
+        SlabPoolChunk* c = slab->pool_chunk;
+        if (c->live_refs > 0) c->live_refs -= 1;
+        if (c->live_refs == 0) {
+            if (g_slab_pool.active == c) g_slab_pool.active = nullptr;
+            if (c->base) (void)hipFree(c->base);
+            delete c;
+        }
+    } else if (slab->d_blob) {
+        (void)hipFree(slab->d_blob);
+    }
     delete slab;
 }
 
