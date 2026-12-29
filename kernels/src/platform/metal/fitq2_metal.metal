@@ -352,6 +352,41 @@ kernel void fitq2_matmul_expanded(
     }
 }
 
+// Fast M=1 SIMD-group expanded GEMV: 1 SIMD-group (32 lanes) = 1 output row, 4 rows/TG (128 threads).
+// Each lane processes 4 bytes (1 uint32_t weight + 1 char4 act) -> 32 * 4 = 128 = 1 full a8_block!
+// Zero threadgroup memory, zero barriers, 100% coalesced 128-byte loads, bit-exact with fitq2_matmul_expanded.
+// grid = (rows_n / 4, 1, 1), threadgroup = (128, 1, 1)
+kernel void fitq2_matmul_expanded_m1_simd(
+    device const uint32_t* expanded [[buffer(0)]],
+    device const float*    srow     [[buffer(1)]],
+    device const char4*    a8_lin   [[buffer(2)]],
+    device const float*    sx       [[buffer(3)]],
+    device const int32_t*  sum_a    [[buffer(4)]],
+    device float*          dst      [[buffer(5)]],
+    constant Fitq2Params&  p        [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const int row = int(tgid) * 4 + int(simd_gid);
+    if (row >= p.rows_n) return;
+    const int n_blocks = p.cols_k >> 7; // a8_block == 128
+    device const uint32_t* wp = expanded + size_t(row) * size_t(p.cols_k >> 2) + size_t(lane);
+    device const char4* ap = a8_lin + size_t(lane);
+
+    float tot = 0.0f;
+    for (int b = 0; b < n_blocks; ++b) {
+        int32_t p4 = dot4_u8_i8(wp[b * 32], ap[b * 32]);
+        int32_t raw_blk = simd_sum(p4);
+        if (lane == 0u) {
+            tot = fma(float(2 * raw_blk - p.centre_x2 * sum_a[b]), sx[b], tot);
+        }
+    }
+    if (lane == 0u) {
+        dst[size_t(row)] = tot * (0.5f * p.unit * srow[row]);
+    }
+}
+
 // Experiment A (batched BM=8): Decode each 16x16 tile ONCE and reuse across up to 8 tokens!
 // grid = (nt_end - nt_begin, (m + 7) / 8, 1), threadgroup = (128, 1, 1)
 kernel void fitq2_matmul_packed_bm8(
@@ -534,5 +569,487 @@ kernel void fitq2_matmul_tiled_fp(
                   + (sh[4][f] + sh[5][f]) + (sh[6][f] + sh[7][f]);
         const int row = nt * 16 + f;
         dst[size_t(mi) * size_t(p.y_stride) + size_t(row)] = tot * p.unit * srow[row];
+    }
+}
+
+// ============================================================================
+// GPU-Resident Single-Command-Buffer Decode Kernels (Qwen3.5 M=1)
+// ============================================================================
+
+inline void hadamard_tg_128(threadgroup float* sh, uint tid, int rot) {
+    if (rot <= 1) return;
+    const uint mask = uint(rot - 1);
+    const uint base = tid & ~mask;
+    const uint local = tid & mask;
+    for (int h = 1; h < rot; h <<= 1) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint partner = base + (local ^ uint(h));
+        const float a = sh[tid];
+        const float b = sh[partner];
+        const float v = ((local & uint(h)) == 0u) ? (a + b) : (b - a);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        sh[tid] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sh[tid] *= rsqrt(float(rot));
+}
+
+inline bool read_bit_dev(device const uint32_t* bits, int idx) {
+    return ((bits[idx >> 5] >> uint(idx & 31)) & 1u) != 0u;
+}
+
+struct RmsNormParams {
+    int32_t n;
+    float   eps;
+};
+
+// grid = (1, 1, 1), threadgroup = (256, 1, 1)
+kernel void qwen_rmsnorm_f32(
+    device const float*      x   [[buffer(0)]],
+    device const float*      w   [[buffer(1)]],
+    device float*            out [[buffer(2)]],
+    constant RmsNormParams&  p   [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    float ss = 0.0f;
+    for (int i = int(tid); i < p.n; i += 256) {
+        float v = x[i];
+        ss = fma(v, v, ss);
+    }
+    threadgroup float sh[256];
+    sh[tid] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float scale = rsqrt(sh[0] / float(p.n) + p.eps);
+    for (int i = int(tid); i < p.n; i += 256) {
+        out[i] = x[i] * scale * w[i];
+    }
+}
+
+struct A8PrepParams {
+    int32_t cols_k;
+    int32_t rot_in;
+    int32_t has_suh;
+};
+
+// grid = (cols_k / 128, 1, 1), threadgroup = (128, 1, 1)
+kernel void fitq2_a8_prep_f32(
+    device const float*     x       [[buffer(0)]],
+    device const uint32_t*  suh     [[buffer(1)]],
+    device int8_t*          q8_lin  [[buffer(2)]],
+    device float*           sx_out  [[buffer(3)]],
+    device int32_t*         sum_out [[buffer(4)]],
+    constant A8PrepParams&  p       [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]
+) {
+    const int blk = int(tgid);
+    const int idx = blk * 128 + int(tid);
+    float v = x[idx];
+    if (p.has_suh != 0 && read_bit_dev(suh, idx)) {
+        v = -v;
+    }
+    threadgroup float sh[128];
+    sh[tid] = v;
+    if (p.rot_in > 1) {
+        hadamard_tg_128(sh, tid, p.rot_in);
+    } else {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float val = sh[tid];
+
+    threadgroup float sh_max[128];
+    sh_max[tid] = fabs(val);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 64u; s > 0u; s >>= 1) {
+        if (tid < s) sh_max[tid] = fmax(sh_max[tid], sh_max[tid + s]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float mx = sh_max[0];
+    const float sx = mx / 127.0f;
+    const float inv = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
+    int32_t q = int32_t(rint(val * inv));
+    q = clamp(q, -127, 127);
+    q8_lin[idx] = int8_t(q);
+
+    threadgroup int32_t sh_sum[128];
+    sh_sum[tid] = q;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 64u; s > 0u; s >>= 1) {
+        if (tid < s) sh_sum[tid] += sh_sum[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        sx_out[blk] = sx;
+        sum_out[blk] = sh_sum[0];
+    }
+}
+
+struct EpilogueParams {
+    int32_t rows_n;
+    int32_t rot_out;
+    int32_t has_svh;
+    int32_t has_zero;
+    int32_t add_residual;
+};
+
+// grid = (rows_n / 128, 1, 1), threadgroup = (128, 1, 1)
+kernel void fitq2_epilogue_f32(
+    device float*            y        [[buffer(0)]],
+    device float*            residual [[buffer(1)]],
+    device const uint32_t*   svh      [[buffer(2)]],
+    device const uint32_t*   svh_zero [[buffer(3)]],
+    constant EpilogueParams& p        [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]
+) {
+    const int idx = int(tgid) * 128 + int(tid);
+    threadgroup float sh[128];
+    sh[tid] = y[idx];
+    if (p.rot_out > 1) {
+        hadamard_tg_128(sh, tid, p.rot_out);
+    } else {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float v = sh[tid];
+    if (p.has_zero != 0 && read_bit_dev(svh_zero, idx)) {
+        v = 0.0f;
+    } else if (p.has_svh != 0 && read_bit_dev(svh, idx)) {
+        v = -v;
+    }
+    if (p.add_residual != 0) {
+        residual[idx] += v;
+    } else {
+        y[idx] = v;
+    }
+}
+
+struct BetaAlphaParams {
+    int32_t dm;
+    int32_t nv;
+};
+
+// grid = (nv, 1, 1), threadgroup = (256, 1, 1)
+kernel void qwen_beta_alpha_f32(
+    device const float*       xn      [[buffer(0)]],
+    device const float*       beta_w  [[buffer(1)]],
+    device const float*       alpha_w [[buffer(2)]],
+    device const float*       dt_bias [[buffer(3)]],
+    device const float*       a_vec   [[buffer(4)]],
+    device float*             beta    [[buffer(5)]],
+    device float*             alpha   [[buffer(6)]],
+    constant BetaAlphaParams& p       [[buffer(7)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]
+) {
+    const int hh = int(tgid);
+    const int base = hh * p.dm;
+    float sb = 0.0f;
+    float sa = 0.0f;
+    for (int i = int(tid); i < p.dm; i += 256) {
+        float xv = xn[i];
+        sb = fma(beta_w[base + i], xv, sb);
+        sa = fma(alpha_w[base + i], xv, sa);
+    }
+    threadgroup float sh_b[256];
+    threadgroup float sh_a[256];
+    sh_b[tid] = sb;
+    sh_a[tid] = sa;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (tid < s) {
+            sh_b[tid] += sh_b[tid + s];
+            sh_a[tid] += sh_a[tid + s];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        float b = sh_b[0];
+        float al = sh_a[0] + dt_bias[hh];
+        float sp = (al > 20.0f) ? al : log(1.0f + exp(al));
+        beta[hh] = 1.0f / (1.0f + exp(-b));
+        alpha[hh] = exp(sp * a_vec[hh]);
+    }
+}
+
+struct DeltaNetParams {
+    int32_t ds;
+    int32_t nkh;
+    int32_t nv;
+    int32_t dc;
+    int32_t cc;
+    float   eps;
+};
+
+// grid = (nkh, 1, 1), threadgroup = (128, 1, 1)
+kernel void qwen_deltanet_conv_f32(
+    device const float*      mixed      [[buffer(0)]],
+    device const float*      conv_taps  [[buffer(1)]],
+    device float*            conv_state [[buffer(2)]],
+    device float*            cv_out     [[buffer(3)]],
+    constant DeltaNetParams& p          [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]
+) {
+    const int g = int(tgid);
+    const int ds = p.ds;
+    const int kd = p.nkh * ds;
+    const int cc = p.cc;
+    const int dc = p.dc;
+    threadgroup float sh[128];
+
+    // Helper lambda-style inline block for Q, K, and each mapped V head
+    for (int part = 0; part < 2; ++part) {
+        const int c = (part == 0 ? 0 : kd) + g * ds + int(tid);
+        float acc = conv_state[c] * conv_taps[c];
+        for (int i = 1; i < dc - 1; ++i) {
+            acc = fma(conv_state[i * cc + c], conv_taps[i * cc + c], acc);
+        }
+        const float cur = mixed[c];
+        acc = fma(cur, conv_taps[(dc - 1) * cc + c], acc);
+        for (int r = 0; r < dc - 2; ++r) {
+            conv_state[r * cc + c] = conv_state[(r + 1) * cc + c];
+        }
+        if (dc >= 2) {
+            conv_state[(dc - 2) * cc + c] = cur;
+        }
+        float val = acc / (1.0f + exp(-acc));
+        sh[tid] = val * val;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 64u; s > 0u; s >>= 1) {
+            if (tid < s) sh[tid] += sh[tid + s];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        cv_out[c] = val * rsqrt(sh[0] + p.eps);
+    }
+
+    for (int vh = g; vh < p.nv; vh += p.nkh) {
+        const int c = 2 * kd + vh * ds + int(tid);
+        float acc = conv_state[c] * conv_taps[c];
+        for (int i = 1; i < dc - 1; ++i) {
+            acc = fma(conv_state[i * cc + c], conv_taps[i * cc + c], acc);
+        }
+        const float cur = mixed[c];
+        acc = fma(cur, conv_taps[(dc - 1) * cc + c], acc);
+        for (int r = 0; r < dc - 2; ++r) {
+            conv_state[r * cc + c] = conv_state[(r + 1) * cc + c];
+        }
+        if (dc >= 2) {
+            conv_state[(dc - 2) * cc + c] = cur;
+        }
+        cv_out[c] = acc / (1.0f + exp(-acc));
+    }
+}
+
+// grid = (nv, 1, 1), threadgroup = (128, 1, 1)
+kernel void qwen_deltanet_gdn_norm_f32(
+    device const float*      cv        [[buffer(0)]],
+    device const float*      z         [[buffer(1)]],
+    device const float*      beta      [[buffer(2)]],
+    device const float*      alpha     [[buffer(3)]],
+    device const float*      norm_w    [[buffer(4)]],
+    device half*             ssm_state [[buffer(5)]],
+    device float*            att_out   [[buffer(6)]],
+    constant DeltaNetParams& p         [[buffer(7)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]
+) {
+    const int vh = int(tgid);
+    const int j = int(tid);
+    const int ds = p.ds;
+    const int kd = p.nkh * ds;
+    const int kh = vh % p.nkh;
+
+    threadgroup float sh_q[128];
+    threadgroup float sh_k[128];
+    sh_q[j] = cv[kh * ds + j];
+    sh_k[j] = cv[kd + kh * ds + j];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float al = alpha[vh];
+    const float bt = beta[vh];
+    const float vj = cv[2 * kd + vh * ds + j];
+    device half* row = ssm_state + size_t(vh * ds + j) * size_t(ds);
+
+    float pred = 0.0f;
+    for (int i = 0; i < ds; ++i) {
+        float ri = float(row[i]) * al;
+        pred = fma(ri, sh_k[i], pred);
+    }
+    const float d = (vj - pred) * bt;
+    float oj = 0.0f;
+    for (int i = 0; i < ds; ++i) {
+        float ri = fma(d, sh_k[i], float(row[i]) * al);
+        row[i] = half(ri);
+        oj = fma(ri, sh_q[i], oj);
+    }
+    oj *= rsqrt(float(ds));
+
+    threadgroup float sh_o[128];
+    sh_o[j] = oj * oj;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 64u; s > 0u; s >>= 1) {
+        if (tid < s) sh_o[tid] += sh_o[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float sc = rsqrt(sh_o[0] / float(ds) + p.eps);
+    const float zi = z[vh * ds + j];
+    att_out[vh * ds + j] = (oj * sc * norm_w[j]) * (zi / (1.0f + exp(-zi)));
+}
+
+struct AttnStepParams {
+    int32_t hd;
+    int32_t nh;
+    int32_t nkv;
+    int32_t n_rot;
+    int32_t gated;
+    int32_t pos;
+    int32_t cap;
+    float   eps;
+};
+
+// grid = (nh + nkv, 1, 1), threadgroup = (256, 1, 1)
+kernel void qwen_attn_prep_f32(
+    device const float*      big    [[buffer(0)]],
+    device const float*      kk     [[buffer(1)]],
+    device const float*      vv     [[buffer(2)]],
+    device const float*      q_norm [[buffer(3)]],
+    device const float*      k_norm [[buffer(4)]],
+    device const float*      cs     [[buffer(5)]],
+    device const float*      sn     [[buffer(6)]],
+    device float*            q_out  [[buffer(7)]],
+    device float*            g_out  [[buffer(8)]],
+    device half*             kv_k   [[buffer(9)]],
+    device half*             kv_v   [[buffer(10)]],
+    constant AttnStepParams& p      [[buffer(11)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]
+) {
+    const int hd = p.hd;
+    const int half_rot = p.n_rot >> 1;
+    threadgroup float sh[256];
+    threadgroup float sh_ss[256];
+
+    const bool is_q = int(tgid) < p.nh;
+    const int h = is_q ? int(tgid) : (int(tgid) - p.nh);
+
+    float val = 0.0f;
+    if (int(tid) < hd) {
+        if (is_q) {
+            const int qs = p.gated != 0 ? (2 * hd) : hd;
+            val = big[h * qs + int(tid)];
+            if (p.gated != 0) {
+                g_out[h * hd + int(tid)] = big[h * qs + hd + int(tid)];
+            }
+        } else {
+            val = kk[h * hd + int(tid)];
+        }
+    }
+    sh_ss[tid] = val * val;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (tid < s) sh_ss[tid] += sh_ss[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float sc = rsqrt(sh_ss[0] / float(hd) + p.eps);
+    if (int(tid) < hd) {
+        const float w = is_q ? q_norm[tid] : k_norm[tid];
+        sh[tid] = val * sc * w;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (int(tid) < hd) {
+        float out_v = sh[tid];
+        if (int(tid) < half_rot) {
+            const float a = sh[tid];
+            const float b = sh[tid + half_rot];
+            out_v = a * cs[tid] - b * sn[tid];
+        } else if (int(tid) < p.n_rot) {
+            const int i = int(tid) - half_rot;
+            const float a = sh[i];
+            const float b = sh[tid];
+            out_v = b * cs[i] + a * sn[i];
+        }
+        if (is_q) {
+            q_out[h * hd + int(tid)] = out_v;
+        } else {
+            const size_t at = size_t(h * p.cap + p.pos) * size_t(hd) + size_t(tid);
+            kv_k[at] = half(out_v);
+            kv_v[at] = half(vv[h * hd + int(tid)]);
+        }
+    }
+}
+
+// grid = (nh, 1, 1), threadgroup = (256, 1, 1)
+kernel void qwen_attn_gqa_f32(
+    device const float*      q      [[buffer(0)]],
+    device const float*      gate   [[buffer(1)]],
+    device const half*       kv_k   [[buffer(2)]],
+    device const half*       kv_v   [[buffer(3)]],
+    device float*            att    [[buffer(4)]],
+    constant AttnStepParams& p      [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]
+) {
+    const int h = int(tgid);
+    const int hd = p.hd;
+    const int kvh = h / (p.nh / p.nkv);
+    const float scale = rsqrt(float(hd));
+    const float qi = (int(tid) < hd) ? q[h * hd + int(tid)] : 0.0f;
+
+    float m_cur = -INFINITY;
+    float l_cur = 0.0f;
+    float acc = 0.0f;
+    threadgroup float sh[256];
+
+    const size_t kv_base = size_t(kvh * p.cap) * size_t(hd);
+    for (int pos = 0; pos <= p.pos; ++pos) {
+        const size_t at = kv_base + size_t(pos) * size_t(hd);
+        float prod = (int(tid) < hd) ? (qi * float(kv_k[at + size_t(tid)])) : 0.0f;
+        sh[tid] = prod;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (tid < s) sh[tid] += sh[tid + s];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const float score = sh[0] * scale;
+        const float m_new = fmax(m_cur, score);
+        const float e_old = exp(m_cur - m_new);
+        const float e_new = exp(score - m_new);
+        l_cur = l_cur * e_old + e_new;
+        if (int(tid) < hd) {
+            acc = acc * e_old + e_new * float(kv_v[at + size_t(tid)]);
+        }
+        m_cur = m_new;
+    }
+
+    if (int(tid) < hd) {
+        float out_v = acc / l_cur;
+        if (p.gated != 0) {
+            const float gv = gate[h * hd + int(tid)];
+            out_v *= 1.0f / (1.0f + exp(-gv));
+        }
+        att[h * hd + int(tid)] = out_v;
+    }
+}
+
+struct SwigluParams {
+    int32_t n;
+};
+
+// grid = ((n + 255) / 256, 1, 1), threadgroup = (256, 1, 1)
+kernel void qwen_swiglu_f32(
+    device const float*     gate [[buffer(0)]],
+    device const float*     up   [[buffer(1)]],
+    device float*           out  [[buffer(2)]],
+    constant SwigluParams&  p    [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (int(gid) < p.n) {
+        const float g = gate[gid];
+        out[gid] = (g / (1.0f + exp(-g))) * up[gid];
     }
 }

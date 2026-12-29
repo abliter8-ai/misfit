@@ -55,7 +55,17 @@ struct MetalState {
     id<MTLComputePipelineState> p_expand = nil;
     id<MTLComputePipelineState> p_expanded = nil;
     id<MTLComputePipelineState> p_expanded_bm8 = nil;
+    id<MTLComputePipelineState> p_expanded_m1_simd = nil;
     id<MTLComputePipelineState> p_tiled_fp = nil;
+    id<MTLComputePipelineState> p_rmsnorm = nil;
+    id<MTLComputePipelineState> p_a8_prep = nil;
+    id<MTLComputePipelineState> p_epilogue = nil;
+    id<MTLComputePipelineState> p_beta_alpha = nil;
+    id<MTLComputePipelineState> p_dn_conv = nil;
+    id<MTLComputePipelineState> p_dn_gdn = nil;
+    id<MTLComputePipelineState> p_attn_prep = nil;
+    id<MTLComputePipelineState> p_attn_gqa = nil;
+    id<MTLComputePipelineState> p_swiglu = nil;
 
     // Reusable scratch buffers (MTLStorageModeShared for zero-copy Apple Silicon UMA)
     id<MTLBuffer> a8_buf = nil;    size_t a8_cap = 0;
@@ -147,7 +157,17 @@ bool ensure_init_locked(MetalState& st, char* err_buf, int err_cap) {
             !make_pipe("fitq2_expand_u8", st.p_expand) ||
             !make_pipe("fitq2_matmul_expanded", st.p_expanded) ||
             !make_pipe("fitq2_matmul_expanded_bm8", st.p_expanded_bm8) ||
-            !make_pipe("fitq2_matmul_tiled_fp", st.p_tiled_fp)) {
+            !make_pipe("fitq2_matmul_expanded_m1_simd", st.p_expanded_m1_simd) ||
+            !make_pipe("fitq2_matmul_tiled_fp", st.p_tiled_fp) ||
+            !make_pipe("qwen_rmsnorm_f32", st.p_rmsnorm) ||
+            !make_pipe("fitq2_a8_prep_f32", st.p_a8_prep) ||
+            !make_pipe("fitq2_epilogue_f32", st.p_epilogue) ||
+            !make_pipe("qwen_beta_alpha_f32", st.p_beta_alpha) ||
+            !make_pipe("qwen_deltanet_conv_f32", st.p_dn_conv) ||
+            !make_pipe("qwen_deltanet_gdn_norm_f32", st.p_dn_gdn) ||
+            !make_pipe("qwen_attn_prep_f32", st.p_attn_prep) ||
+            !make_pipe("qwen_attn_gqa_f32", st.p_attn_gqa) ||
+            !make_pipe("qwen_swiglu_f32", st.p_swiglu)) {
             return false;
         }
         st.initialized = true;
@@ -646,6 +666,572 @@ void misfit_fitq2_metal_stats(uint64_t* out_dispatches, uint64_t* out_cmd_buffer
     if (out_cmd_buffers) *out_cmd_buffers = st.cmd_buffers.load(std::memory_order_relaxed);
     if (out_bytes_read) *out_bytes_read = st.bytes_read.load(std::memory_order_relaxed);
     if (out_expands) *out_expands = st.expand_dispatches.load(std::memory_order_relaxed);
+}
+
+// ============================================================================
+// GPU-Resident Single-Command-Buffer Qwen3.5 M=1 Decode Graph
+// ============================================================================
+
+struct MetalFitq2MatDesc {
+    void*           slab_handle;
+    int32_t         code_idx;
+    int32_t         rows_n;
+    int32_t         cols_k;
+    int32_t         words_per_tile;
+    int32_t         centre_x2;
+    float           unit;
+    int32_t         rot_in;
+    int32_t         rot_out;
+    const uint32_t* suh_ptr;
+    size_t          suh_words;
+    const uint32_t* svh_ptr;
+    size_t          svh_words;
+    const uint32_t* svh_zero_ptr;
+    size_t          svh_zero_words;
+};
+
+struct MetalQwenLayerDesc {
+    int32_t           is_attn;
+    const float*      attn_norm_ptr;
+    const float*      ffn_norm_ptr;
+    MetalFitq2MatDesc ffn_gate;
+    MetalFitq2MatDesc ffn_up;
+    MetalFitq2MatDesc ffn_down;
+    // DeltaNet (is_attn == 0)
+    MetalFitq2MatDesc attn_qkv;
+    MetalFitq2MatDesc attn_gate;
+    MetalFitq2MatDesc ssm_out;
+    const float*      conv_taps_ptr;
+    const float*      dt_bias_ptr;
+    const float*      a_ptr;
+    const float*      beta_w_ptr;
+    const float*      alpha_w_ptr;
+    const float*      norm_w_ptr;
+    // Full Attention (is_attn == 1)
+    MetalFitq2MatDesc attn_q;
+    MetalFitq2MatDesc attn_k;
+    MetalFitq2MatDesc attn_v;
+    MetalFitq2MatDesc attn_out;
+    const float*      q_norm_ptr;
+    const float*      k_norm_ptr;
+    int32_t           gated;
+};
+
+struct MetalQwenConfig {
+    int32_t           n_layers;
+    int32_t           dm;
+    int32_t           n_ff;
+    int32_t           vocab;
+    int32_t           cap;
+    float             eps;
+    int32_t           ds;
+    int32_t           nkh;
+    int32_t           nv;
+    int32_t           dc;
+    int32_t           cc;
+    int32_t           hd;
+    int32_t           nh;
+    int32_t           nkv;
+    int32_t           n_rot;
+    int32_t           use_expanded;
+    const float*      out_norm_ptr;
+    MetalFitq2MatDesc lm_head;
+};
+
+} // extern "C"
+
+namespace {
+
+struct RmsNormParams { int32_t n; float eps; };
+struct A8PrepParams { int32_t cols_k; int32_t rot_in; int32_t has_suh; };
+struct EpilogueParams { int32_t rows_n; int32_t rot_out; int32_t has_svh; int32_t has_zero; int32_t add_residual; };
+struct BetaAlphaParams { int32_t dm; int32_t nv; };
+struct DeltaNetParams { int32_t ds; int32_t nkh; int32_t nv; int32_t dc; int32_t cc; float eps; };
+struct AttnStepParams { int32_t hd; int32_t nh; int32_t nkv; int32_t n_rot; int32_t gated; int32_t pos; int32_t cap; float eps; };
+struct SwigluParams { int32_t n; };
+
+struct GpuMat {
+    MetalSlab* slab = nullptr;
+    int32_t code_idx = 0;
+    int32_t rows_n = 0;
+    int32_t cols_k = 0;
+    int32_t words_per_tile = 0;
+    int32_t centre_x2 = 0;
+    float unit = 0.0f;
+    int32_t rot_in = 1;
+    int32_t rot_out = 1;
+    bool has_suh = false;
+    bool has_svh = false;
+    bool has_zero = false;
+    id<MTLBuffer> suh = nil;
+    id<MTLBuffer> svh = nil;
+    id<MTLBuffer> svh_zero = nil;
+};
+
+struct GpuLayer {
+    bool is_attn = false;
+    int32_t gated = 0;
+    id<MTLBuffer> attn_norm = nil;
+    id<MTLBuffer> ffn_norm = nil;
+    GpuMat ffn_gate, ffn_up, ffn_down;
+    // DeltaNet
+    GpuMat attn_qkv, attn_gate, ssm_out;
+    id<MTLBuffer> conv_taps = nil;
+    id<MTLBuffer> dt_bias = nil;
+    id<MTLBuffer> a_vec = nil;
+    id<MTLBuffer> beta_w = nil;
+    id<MTLBuffer> alpha_w = nil;
+    id<MTLBuffer> norm_w = nil;
+    id<MTLBuffer> conv_state = nil;
+    id<MTLBuffer> ssm_state = nil;
+    // Attention
+    GpuMat attn_q, attn_k, attn_v, attn_out;
+    id<MTLBuffer> q_norm = nil;
+    id<MTLBuffer> k_norm = nil;
+    id<MTLBuffer> kv_k = nil;
+    id<MTLBuffer> kv_v = nil;
+};
+
+struct MetalQwenGraph {
+    MetalQwenConfig cfg{};
+    id<MTLBuffer> dummy = nil;
+    id<MTLBuffer> out_norm = nil;
+    GpuMat lm_head;
+    std::vector<GpuLayer> layers;
+
+    // Shared scratch buffers (all persistent across tokens)
+    id<MTLBuffer> x_buf = nil;
+    id<MTLBuffer> xn_buf = nil;
+    id<MTLBuffer> a8_lin = nil;
+    id<MTLBuffer> a8_sx = nil;
+    id<MTLBuffer> a8_sum = nil;
+    id<MTLBuffer> mixed_buf = nil;
+    id<MTLBuffer> z_buf = nil;
+    id<MTLBuffer> beta_buf = nil;
+    id<MTLBuffer> alpha_buf = nil;
+    id<MTLBuffer> cv_buf = nil;
+    id<MTLBuffer> att_buf = nil;
+    id<MTLBuffer> out_tmp = nil;
+    id<MTLBuffer> big_buf = nil;
+    id<MTLBuffer> kk_buf = nil;
+    id<MTLBuffer> vv_buf = nil;
+    id<MTLBuffer> q_buf = nil;
+    id<MTLBuffer> gate_buf = nil;
+    id<MTLBuffer> cs_buf = nil;
+    id<MTLBuffer> sn_buf = nil;
+    id<MTLBuffer> ffn_gate_buf = nil;
+    id<MTLBuffer> ffn_up_buf = nil;
+    id<MTLBuffer> ffn_mid_buf = nil;
+    id<MTLBuffer> logits_buf = nil;
+};
+
+id<MTLBuffer> upload_bytes(id<MTLDevice> dev, const void* ptr, size_t nbytes) {
+    if (!ptr || nbytes == 0) return nil;
+    return [dev newBufferWithBytes:ptr length:nbytes options:MTLResourceStorageModeShared];
+}
+
+GpuMat build_gpu_mat(id<MTLDevice> dev, id<MTLBuffer> dummy, const MetalFitq2MatDesc& d) {
+    GpuMat m;
+    m.slab = static_cast<MetalSlab*>(d.slab_handle);
+    m.code_idx = d.code_idx;
+    m.rows_n = d.rows_n;
+    m.cols_k = d.cols_k;
+    m.words_per_tile = d.words_per_tile;
+    m.centre_x2 = d.centre_x2;
+    m.unit = d.unit;
+    m.rot_in = d.rot_in;
+    m.rot_out = d.rot_out;
+    m.has_suh = (d.suh_ptr != nullptr && d.suh_words > 0);
+    m.has_svh = (d.svh_ptr != nullptr && d.svh_words > 0);
+    m.has_zero = (d.svh_zero_ptr != nullptr && d.svh_zero_words > 0);
+    m.suh = m.has_suh ? upload_bytes(dev, d.suh_ptr, d.suh_words * sizeof(uint32_t)) : dummy;
+    m.svh = m.has_svh ? upload_bytes(dev, d.svh_ptr, d.svh_words * sizeof(uint32_t)) : dummy;
+    m.svh_zero = m.has_zero ? upload_bytes(dev, d.svh_zero_ptr, d.svh_zero_words * sizeof(uint32_t)) : dummy;
+    return m;
+}
+
+void encode_rmsnorm(id<MTLComputeCommandEncoder> enc, MetalState& st,
+                    id<MTLBuffer> x, id<MTLBuffer> w, id<MTLBuffer> out, int32_t n, float eps) {
+    RmsNormParams p{n, eps};
+    [enc setComputePipelineState:st.p_rmsnorm];
+    [enc setBuffer:x offset:0 atIndex:0];
+    [enc setBuffer:w offset:0 atIndex:1];
+    [enc setBuffer:out offset:0 atIndex:2];
+    [enc setBytes:&p length:sizeof(p) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+void encode_fitq2_proj(id<MTLComputeCommandEncoder> enc, MetalState& st, MetalQwenGraph* g,
+                       const GpuMat& mat, id<MTLBuffer> x_in, id<MTLBuffer> y_out,
+                       id<MTLBuffer> residual, bool add_residual, bool use_expanded,
+                       uint64_t& dispatches, uint64_t& bytes_read) {
+    // 1. A8 prep (suh + Hadamard + i8 quant)
+    A8PrepParams ap{mat.cols_k, mat.rot_in, mat.has_suh ? 1 : 0};
+    [enc setComputePipelineState:st.p_a8_prep];
+    [enc setBuffer:x_in offset:0 atIndex:0];
+    [enc setBuffer:mat.suh offset:0 atIndex:1];
+    [enc setBuffer:g->a8_lin offset:0 atIndex:2];
+    [enc setBuffer:g->a8_sx offset:0 atIndex:3];
+    [enc setBuffer:g->a8_sum offset:0 atIndex:4];
+    [enc setBytes:&ap length:sizeof(ap) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(mat.cols_k / 128), 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    // 2. FITQ2 matmul (M=1)
+    bool exp_ok = use_expanded && (mat.slab->expanded != nil);
+    Fitq2Params fp{};
+    fp.code_idx = mat.code_idx;
+    fp.rows_n = mat.rows_n;
+    fp.cols_k = mat.cols_k;
+    fp.words_per_tile = mat.words_per_tile;
+    fp.centre_x2 = mat.centre_x2;
+    fp.unit = mat.unit;
+    fp.m = 1;
+    fp.a8_block = 128;
+    fp.y_stride = mat.rows_n;
+    fp.nt_begin = 0;
+    fp.nt_end = mat.rows_n / 16;
+    [enc setComputePipelineState:(exp_ok ? st.p_expanded : st.p_packed)];
+    [enc setBuffer:(exp_ok ? mat.slab->expanded : mat.slab->tiles) offset:0 atIndex:0];
+    [enc setBuffer:mat.slab->srow offset:0 atIndex:1];
+    [enc setBuffer:g->a8_lin offset:0 atIndex:2];
+    [enc setBuffer:g->a8_sx offset:0 atIndex:3];
+    [enc setBuffer:g->a8_sum offset:0 atIndex:4];
+    [enc setBuffer:y_out offset:0 atIndex:5];
+    [enc setBytes:&fp length:sizeof(fp) atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(mat.rows_n / 16), 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    // 3. Output epilogue (rot_out Hadamard + svh + optional residual add)
+    if (mat.rot_out > 1 || mat.has_svh || mat.has_zero || add_residual) {
+        EpilogueParams ep{mat.rows_n, mat.rot_out, mat.has_svh ? 1 : 0, mat.has_zero ? 1 : 0, add_residual ? 1 : 0};
+        [enc setComputePipelineState:st.p_epilogue];
+        [enc setBuffer:y_out offset:0 atIndex:0];
+        [enc setBuffer:(residual ? residual : g->dummy) offset:0 atIndex:1];
+        [enc setBuffer:mat.svh offset:0 atIndex:2];
+        [enc setBuffer:mat.svh_zero offset:0 atIndex:3];
+        [enc setBytes:&ep length:sizeof(ep) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(mat.rows_n / 128), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        dispatches += 1;
+    }
+    dispatches += 2;
+    bytes_read += (exp_ok ? mat.slab->expanded_bytes : mat.slab->tiles_bytes);
+}
+
+} // namespace
+
+extern "C" {
+
+int misfit_qwen_metal_create(
+    const MetalQwenConfig* cfg,
+    const MetalQwenLayerDesc* layers,
+    void** out_graph,
+    char* err_buf,
+    int err_cap
+) {
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (!ensure_init_locked(st, err_buf, err_cap)) return -1;
+    @autoreleasepool {
+        auto* g = new MetalQwenGraph();
+        g->cfg = *cfg;
+        uint32_t zero_word = 0;
+        g->dummy = [st.dev newBufferWithBytes:&zero_word length:4 options:MTLResourceStorageModeShared];
+        g->out_norm = upload_bytes(st.dev, cfg->out_norm_ptr, static_cast<size_t>(cfg->dm) * sizeof(float));
+        g->lm_head = build_gpu_mat(st.dev, g->dummy, cfg->lm_head);
+        g->layers.resize(static_cast<size_t>(cfg->n_layers));
+
+        const size_t dm = static_cast<size_t>(cfg->dm);
+        const size_t n_ff = static_cast<size_t>(cfg->n_ff);
+        const size_t ds = static_cast<size_t>(cfg->ds);
+        const size_t nv = static_cast<size_t>(cfg->nv);
+        const size_t dc = static_cast<size_t>(cfg->dc);
+        const size_t cc = static_cast<size_t>(cfg->cc);
+        const size_t hd = static_cast<size_t>(cfg->hd);
+        const size_t nh = static_cast<size_t>(cfg->nh);
+        const size_t nkv = static_cast<size_t>(cfg->nkv);
+        const size_t cap = static_cast<size_t>(cfg->cap);
+
+        for (int32_t l = 0; l < cfg->n_layers; ++l) {
+            const auto& ld = layers[l];
+            auto& gl = g->layers[l];
+            gl.is_attn = (ld.is_attn != 0);
+            gl.gated = ld.gated;
+            gl.attn_norm = upload_bytes(st.dev, ld.attn_norm_ptr, dm * sizeof(float));
+            gl.ffn_norm = upload_bytes(st.dev, ld.ffn_norm_ptr, dm * sizeof(float));
+            gl.ffn_gate = build_gpu_mat(st.dev, g->dummy, ld.ffn_gate);
+            gl.ffn_up = build_gpu_mat(st.dev, g->dummy, ld.ffn_up);
+            gl.ffn_down = build_gpu_mat(st.dev, g->dummy, ld.ffn_down);
+            if (!gl.is_attn) {
+                gl.attn_qkv = build_gpu_mat(st.dev, g->dummy, ld.attn_qkv);
+                gl.attn_gate = build_gpu_mat(st.dev, g->dummy, ld.attn_gate);
+                gl.ssm_out = build_gpu_mat(st.dev, g->dummy, ld.ssm_out);
+                gl.conv_taps = upload_bytes(st.dev, ld.conv_taps_ptr, dc * cc * sizeof(float));
+                gl.dt_bias = upload_bytes(st.dev, ld.dt_bias_ptr, nv * sizeof(float));
+                gl.a_vec = upload_bytes(st.dev, ld.a_ptr, nv * sizeof(float));
+                gl.beta_w = upload_bytes(st.dev, ld.beta_w_ptr, nv * dm * sizeof(float));
+                gl.alpha_w = upload_bytes(st.dev, ld.alpha_w_ptr, nv * dm * sizeof(float));
+                gl.norm_w = upload_bytes(st.dev, ld.norm_w_ptr, ds * sizeof(float));
+                size_t conv_bytes = std::max<size_t>(1, dc > 0 ? dc - 1 : 0) * cc * sizeof(float);
+                size_t ssm_bytes = nv * ds * ds * sizeof(uint16_t);
+                gl.conv_state = [st.dev newBufferWithLength:conv_bytes options:MTLResourceStorageModeShared];
+                gl.ssm_state = [st.dev newBufferWithLength:ssm_bytes options:MTLResourceStorageModeShared];
+                std::memset(gl.conv_state.contents, 0, conv_bytes);
+                std::memset(gl.ssm_state.contents, 0, ssm_bytes);
+            } else {
+                gl.attn_q = build_gpu_mat(st.dev, g->dummy, ld.attn_q);
+                gl.attn_k = build_gpu_mat(st.dev, g->dummy, ld.attn_k);
+                gl.attn_v = build_gpu_mat(st.dev, g->dummy, ld.attn_v);
+                gl.attn_out = build_gpu_mat(st.dev, g->dummy, ld.attn_out);
+                gl.q_norm = upload_bytes(st.dev, ld.q_norm_ptr, hd * sizeof(float));
+                gl.k_norm = upload_bytes(st.dev, ld.k_norm_ptr, hd * sizeof(float));
+                size_t kv_bytes = nkv * cap * hd * sizeof(uint16_t);
+                gl.kv_k = [st.dev newBufferWithLength:kv_bytes options:MTLResourceStorageModeShared];
+                gl.kv_v = [st.dev newBufferWithLength:kv_bytes options:MTLResourceStorageModeShared];
+                std::memset(gl.kv_k.contents, 0, kv_bytes);
+                std::memset(gl.kv_v.contents, 0, kv_bytes);
+            }
+        }
+
+        const size_t max_k = std::max({dm, n_ff, nv * ds, nh * hd});
+        auto alloc_f32 = [&](size_t n) {
+            return [st.dev newBufferWithLength:std::max<size_t>(n, 16) * sizeof(float) options:MTLResourceStorageModeShared];
+        };
+        g->x_buf = alloc_f32(dm);
+        g->xn_buf = alloc_f32(dm);
+        g->a8_lin = [st.dev newBufferWithLength:max_k options:MTLResourceStorageModeShared];
+        g->a8_sx = alloc_f32(max_k / 128 + 1);
+        g->a8_sum = [st.dev newBufferWithLength:(max_k / 128 + 1) * sizeof(int32_t) options:MTLResourceStorageModeShared];
+        g->mixed_buf = alloc_f32(cc);
+        g->z_buf = alloc_f32(nv * ds);
+        g->beta_buf = alloc_f32(nv);
+        g->alpha_buf = alloc_f32(nv);
+        g->cv_buf = alloc_f32(cc);
+        g->att_buf = alloc_f32(std::max(nv * ds, nh * hd));
+        g->out_tmp = alloc_f32(dm);
+        g->big_buf = alloc_f32(nh * hd * 2);
+        g->kk_buf = alloc_f32(nkv * hd);
+        g->vv_buf = alloc_f32(nkv * hd);
+        g->q_buf = alloc_f32(nh * hd);
+        g->gate_buf = alloc_f32(nh * hd);
+        g->cs_buf = alloc_f32(static_cast<size_t>(cfg->n_rot) + 4);
+        g->sn_buf = alloc_f32(static_cast<size_t>(cfg->n_rot) + 4);
+        g->ffn_gate_buf = alloc_f32(n_ff);
+        g->ffn_up_buf = alloc_f32(n_ff);
+        g->ffn_mid_buf = alloc_f32(n_ff);
+        g->logits_buf = alloc_f32(static_cast<size_t>(cfg->vocab));
+
+        *out_graph = g;
+        return 0;
+    }
+}
+
+void misfit_qwen_metal_destroy(void* graph) {
+    delete static_cast<MetalQwenGraph*>(graph);
+}
+
+void misfit_qwen_metal_clear_state(void* graph) {
+    auto* g = static_cast<MetalQwenGraph*>(graph);
+    if (!g) return;
+    for (auto& gl : g->layers) {
+        if (!gl.is_attn) {
+            if (gl.conv_state) std::memset(gl.conv_state.contents, 0, gl.conv_state.length);
+            if (gl.ssm_state) std::memset(gl.ssm_state.contents, 0, gl.ssm_state.length);
+        } else {
+            if (gl.kv_k) std::memset(gl.kv_k.contents, 0, gl.kv_k.length);
+            if (gl.kv_v) std::memset(gl.kv_v.contents, 0, gl.kv_v.length);
+        }
+    }
+}
+
+void misfit_qwen_metal_sync_rec_to_gpu(void* graph, int32_t l, const float* conv, size_t conv_len, const uint16_t* ssm, size_t ssm_len) {
+    auto* g = static_cast<MetalQwenGraph*>(graph);
+    auto& gl = g->layers[l];
+    if (conv && conv_len > 0) std::memcpy(gl.conv_state.contents, conv, conv_len * sizeof(float));
+    if (ssm && ssm_len > 0) std::memcpy(gl.ssm_state.contents, ssm, ssm_len * sizeof(uint16_t));
+}
+
+void misfit_qwen_metal_sync_rec_to_cpu(void* graph, int32_t l, float* conv, size_t conv_len, uint16_t* ssm, size_t ssm_len) {
+    auto* g = static_cast<MetalQwenGraph*>(graph);
+    auto& gl = g->layers[l];
+    if (conv && conv_len > 0) std::memcpy(conv, gl.conv_state.contents, conv_len * sizeof(float));
+    if (ssm && ssm_len > 0) std::memcpy(ssm, gl.ssm_state.contents, ssm_len * sizeof(uint16_t));
+}
+
+void misfit_qwen_metal_sync_kv_to_gpu(void* graph, int32_t l, int32_t kvh, int32_t pos, const uint16_t* k_f16, const uint16_t* v_f16) {
+    auto* g = static_cast<MetalQwenGraph*>(graph);
+    auto& gl = g->layers[l];
+    const size_t hd = static_cast<size_t>(g->cfg.hd);
+    const size_t off = (static_cast<size_t>(kvh) * static_cast<size_t>(g->cfg.cap) + static_cast<size_t>(pos)) * hd;
+    std::memcpy(static_cast<uint16_t*>(gl.kv_k.contents) + off, k_f16, hd * sizeof(uint16_t));
+    std::memcpy(static_cast<uint16_t*>(gl.kv_v.contents) + off, v_f16, hd * sizeof(uint16_t));
+}
+
+void misfit_qwen_metal_sync_kv_to_cpu(void* graph, int32_t l, int32_t kvh, int32_t pos, uint16_t* k_f16, uint16_t* v_f16) {
+    auto* g = static_cast<MetalQwenGraph*>(graph);
+    auto& gl = g->layers[l];
+    const size_t hd = static_cast<size_t>(g->cfg.hd);
+    const size_t off = (static_cast<size_t>(kvh) * static_cast<size_t>(g->cfg.cap) + static_cast<size_t>(pos)) * hd;
+    std::memcpy(k_f16, static_cast<const uint16_t*>(gl.kv_k.contents) + off, hd * sizeof(uint16_t));
+    std::memcpy(v_f16, static_cast<const uint16_t*>(gl.kv_v.contents) + off, hd * sizeof(uint16_t));
+}
+
+int misfit_qwen_metal_step(
+    void* graph,
+    const float* x_in,
+    int32_t pos,
+    const float* cs,
+    const float* sn,
+    float* logits_out,
+    int32_t want_logits,
+    char* err_buf,
+    int err_cap
+) {
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    auto* g = static_cast<MetalQwenGraph*>(graph);
+    @autoreleasepool {
+        const auto& c = g->cfg;
+        const bool use_exp = (c.use_expanded != 0);
+        std::memcpy(g->x_buf.contents, x_in, static_cast<size_t>(c.dm) * sizeof(float));
+        if (cs && sn && c.n_rot > 0) {
+            const size_t half_rot = static_cast<size_t>(c.n_rot / 2);
+            std::memcpy(g->cs_buf.contents, cs, half_rot * sizeof(float));
+            std::memcpy(g->sn_buf.contents, sn, half_rot * sizeof(float));
+        }
+
+        id<MTLCommandBuffer> cb = [st.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        uint64_t disp = 0;
+        uint64_t bytes = 0;
+
+        for (int32_t l = 0; l < c.n_layers; ++l) {
+            const auto& gl = g->layers[l];
+            encode_rmsnorm(enc, st, g->x_buf, gl.attn_norm, g->xn_buf, c.dm, c.eps);
+            disp += 1;
+
+            if (!gl.is_attn) {
+                // DeltaNet layer
+                encode_fitq2_proj(enc, st, g, gl.attn_qkv, g->xn_buf, g->mixed_buf, nil, false, use_exp, disp, bytes);
+                encode_fitq2_proj(enc, st, g, gl.attn_gate, g->xn_buf, g->z_buf, nil, false, use_exp, disp, bytes);
+
+                BetaAlphaParams bap{c.dm, c.nv};
+                [enc setComputePipelineState:st.p_beta_alpha];
+                [enc setBuffer:g->xn_buf offset:0 atIndex:0];
+                [enc setBuffer:gl.beta_w offset:0 atIndex:1];
+                [enc setBuffer:gl.alpha_w offset:0 atIndex:2];
+                [enc setBuffer:gl.dt_bias offset:0 atIndex:3];
+                [enc setBuffer:gl.a_vec offset:0 atIndex:4];
+                [enc setBuffer:g->beta_buf offset:0 atIndex:5];
+                [enc setBuffer:g->alpha_buf offset:0 atIndex:6];
+                [enc setBytes:&bap length:sizeof(bap) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nv), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                DeltaNetParams dnp{c.ds, c.nkh, c.nv, c.dc, c.cc, c.eps};
+                [enc setComputePipelineState:st.p_dn_conv];
+                [enc setBuffer:g->mixed_buf offset:0 atIndex:0];
+                [enc setBuffer:gl.conv_taps offset:0 atIndex:1];
+                [enc setBuffer:gl.conv_state offset:0 atIndex:2];
+                [enc setBuffer:g->cv_buf offset:0 atIndex:3];
+                [enc setBytes:&dnp length:sizeof(dnp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nkh), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [enc setComputePipelineState:st.p_dn_gdn];
+                [enc setBuffer:g->cv_buf offset:0 atIndex:0];
+                [enc setBuffer:g->z_buf offset:0 atIndex:1];
+                [enc setBuffer:g->beta_buf offset:0 atIndex:2];
+                [enc setBuffer:g->alpha_buf offset:0 atIndex:3];
+                [enc setBuffer:gl.norm_w offset:0 atIndex:4];
+                [enc setBuffer:gl.ssm_state offset:0 atIndex:5];
+                [enc setBuffer:g->att_buf offset:0 atIndex:6];
+                [enc setBytes:&dnp length:sizeof(dnp) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nv), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                disp += 3;
+
+                encode_fitq2_proj(enc, st, g, gl.ssm_out, g->att_buf, g->out_tmp, g->x_buf, true, use_exp, disp, bytes);
+            } else {
+                // Full Attention layer
+                encode_fitq2_proj(enc, st, g, gl.attn_q, g->xn_buf, g->big_buf, nil, false, use_exp, disp, bytes);
+                encode_fitq2_proj(enc, st, g, gl.attn_k, g->xn_buf, g->kk_buf, nil, false, use_exp, disp, bytes);
+                encode_fitq2_proj(enc, st, g, gl.attn_v, g->xn_buf, g->vv_buf, nil, false, use_exp, disp, bytes);
+
+                AttnStepParams asp{c.hd, c.nh, c.nkv, c.n_rot, gl.gated, pos, c.cap, c.eps};
+                [enc setComputePipelineState:st.p_attn_prep];
+                [enc setBuffer:g->big_buf offset:0 atIndex:0];
+                [enc setBuffer:g->kk_buf offset:0 atIndex:1];
+                [enc setBuffer:g->vv_buf offset:0 atIndex:2];
+                [enc setBuffer:gl.q_norm offset:0 atIndex:3];
+                [enc setBuffer:gl.k_norm offset:0 atIndex:4];
+                [enc setBuffer:g->cs_buf offset:0 atIndex:5];
+                [enc setBuffer:g->sn_buf offset:0 atIndex:6];
+                [enc setBuffer:g->q_buf offset:0 atIndex:7];
+                [enc setBuffer:g->gate_buf offset:0 atIndex:8];
+                [enc setBuffer:gl.kv_k offset:0 atIndex:9];
+                [enc setBuffer:gl.kv_v offset:0 atIndex:10];
+                [enc setBytes:&asp length:sizeof(asp) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nh + c.nkv), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:st.p_attn_gqa];
+                [enc setBuffer:g->q_buf offset:0 atIndex:0];
+                [enc setBuffer:g->gate_buf offset:0 atIndex:1];
+                [enc setBuffer:gl.kv_k offset:0 atIndex:2];
+                [enc setBuffer:gl.kv_v offset:0 atIndex:3];
+                [enc setBuffer:g->att_buf offset:0 atIndex:4];
+                [enc setBytes:&asp length:sizeof(asp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nh), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                disp += 2;
+
+                encode_fitq2_proj(enc, st, g, gl.attn_out, g->att_buf, g->out_tmp, g->x_buf, true, use_exp, disp, bytes);
+            }
+
+            // Dense FFN
+            encode_rmsnorm(enc, st, g->x_buf, gl.ffn_norm, g->xn_buf, c.dm, c.eps);
+            disp += 1;
+            encode_fitq2_proj(enc, st, g, gl.ffn_gate, g->xn_buf, g->ffn_gate_buf, nil, false, use_exp, disp, bytes);
+            encode_fitq2_proj(enc, st, g, gl.ffn_up, g->xn_buf, g->ffn_up_buf, nil, false, use_exp, disp, bytes);
+
+            SwigluParams sp{c.n_ff};
+            [enc setComputePipelineState:st.p_swiglu];
+            [enc setBuffer:g->ffn_gate_buf offset:0 atIndex:0];
+            [enc setBuffer:g->ffn_up_buf offset:0 atIndex:1];
+            [enc setBuffer:g->ffn_mid_buf offset:0 atIndex:2];
+            [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((c.n_ff + 255) / 256), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            disp += 1;
+
+            encode_fitq2_proj(enc, st, g, gl.ffn_down, g->ffn_mid_buf, g->out_tmp, g->x_buf, true, use_exp, disp, bytes);
+        }
+
+        if (want_logits != 0) {
+            encode_rmsnorm(enc, st, g->x_buf, g->out_norm, g->xn_buf, c.dm, c.eps);
+            disp += 1;
+            encode_fitq2_proj(enc, st, g, g->lm_head, g->xn_buf, g->logits_buf, nil, false, use_exp, disp, bytes);
+        }
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusError) {
+            std::string msg = "Metal Qwen decode command buffer failed: ";
+            if (cb.error) msg += cb.error.localizedDescription.UTF8String;
+            set_err(err_buf, err_cap, msg.c_str());
+            return -1;
+        }
+        if (want_logits != 0 && logits_out != nullptr) {
+            std::memcpy(logits_out, g->logits_buf.contents, static_cast<size_t>(c.vocab) * sizeof(float));
+        }
+        st.dispatches.fetch_add(disp, std::memory_order_relaxed);
+        st.cmd_buffers.fetch_add(1, std::memory_order_relaxed);
+        st.bytes_read.fetch_add(bytes, std::memory_order_relaxed);
+        return 0;
+    }
 }
 
 } // extern "C"

@@ -442,3 +442,329 @@ pub fn matmul_tiled_fp(
     apply_output_epilogue(view, m, dst, y_stride, 0, view.rows_n / 16);
     Ok(())
 }
+
+// ============================================================================
+// GPU-Resident Single-Command-Buffer Qwen3.5 M=1 Decode Graph Wrapper
+// ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MetalFitq2MatDesc {
+    pub slab_handle: *mut c_void,
+    pub code_idx: i32,
+    pub rows_n: i32,
+    pub cols_k: i32,
+    pub words_per_tile: i32,
+    pub centre_x2: i32,
+    pub unit: f32,
+    pub rot_in: i32,
+    pub rot_out: i32,
+    pub suh_ptr: *const u32,
+    pub suh_words: usize,
+    pub svh_ptr: *const u32,
+    pub svh_words: usize,
+    pub svh_zero_ptr: *const u32,
+    pub svh_zero_words: usize,
+}
+
+impl Default for MetalFitq2MatDesc {
+    fn default() -> Self {
+        Self {
+            slab_handle: std::ptr::null_mut(),
+            code_idx: 0,
+            rows_n: 0,
+            cols_k: 0,
+            words_per_tile: 0,
+            centre_x2: 0,
+            unit: 0.0,
+            rot_in: 1,
+            rot_out: 1,
+            suh_ptr: std::ptr::null(),
+            suh_words: 0,
+            svh_ptr: std::ptr::null(),
+            svh_words: 0,
+            svh_zero_ptr: std::ptr::null(),
+            svh_zero_words: 0,
+        }
+    }
+}
+
+pub fn prepare_mat_desc(view: &Fitq2View<'_>, use_expanded: bool) -> Result<MetalFitq2MatDesc, String> {
+    let handle = get_or_upload_slab(view)?;
+    if use_expanded {
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe { misfit_fitq2_metal_ensure_expanded(handle, err_buf.as_mut_ptr(), err_buf.len() as i32) };
+        if rc != 0 {
+            return Err(err_str(&err_buf));
+        }
+    }
+    Ok(MetalFitq2MatDesc {
+        slab_handle: handle,
+        code_idx: view.code_idx as i32,
+        rows_n: view.rows_n as i32,
+        cols_k: view.cols_k as i32,
+        words_per_tile: view.words_per_tile as i32,
+        centre_x2: view.centre_x2,
+        unit: view.unit,
+        rot_in: view.rot_in as i32,
+        rot_out: view.rot_out as i32,
+        suh_ptr: view.suh_bits.map_or(std::ptr::null(), |s| s.as_ptr()),
+        suh_words: view.suh_bits.map_or(0, |s| s.len()),
+        svh_ptr: view.svh_bits.map_or(std::ptr::null(), |s| s.as_ptr()),
+        svh_words: view.svh_bits.map_or(0, |s| s.len()),
+        svh_zero_ptr: view.svh_zero.map_or(std::ptr::null(), |s| s.as_ptr()),
+        svh_zero_words: view.svh_zero.map_or(0, |s| s.len()),
+    })
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MetalQwenLayerDesc {
+    pub is_attn: i32,
+    pub attn_norm_ptr: *const f32,
+    pub ffn_norm_ptr: *const f32,
+    pub ffn_gate: MetalFitq2MatDesc,
+    pub ffn_up: MetalFitq2MatDesc,
+    pub ffn_down: MetalFitq2MatDesc,
+    pub attn_qkv: MetalFitq2MatDesc,
+    pub attn_gate: MetalFitq2MatDesc,
+    pub ssm_out: MetalFitq2MatDesc,
+    pub conv_taps_ptr: *const f32,
+    pub dt_bias_ptr: *const f32,
+    pub a_ptr: *const f32,
+    pub beta_w_ptr: *const f32,
+    pub alpha_w_ptr: *const f32,
+    pub norm_w_ptr: *const f32,
+    pub attn_q: MetalFitq2MatDesc,
+    pub attn_k: MetalFitq2MatDesc,
+    pub attn_v: MetalFitq2MatDesc,
+    pub attn_out: MetalFitq2MatDesc,
+    pub q_norm_ptr: *const f32,
+    pub k_norm_ptr: *const f32,
+    pub gated: i32,
+}
+
+impl Default for MetalQwenLayerDesc {
+    fn default() -> Self {
+        Self {
+            is_attn: 0,
+            attn_norm_ptr: std::ptr::null(),
+            ffn_norm_ptr: std::ptr::null(),
+            ffn_gate: MetalFitq2MatDesc::default(),
+            ffn_up: MetalFitq2MatDesc::default(),
+            ffn_down: MetalFitq2MatDesc::default(),
+            attn_qkv: MetalFitq2MatDesc::default(),
+            attn_gate: MetalFitq2MatDesc::default(),
+            ssm_out: MetalFitq2MatDesc::default(),
+            conv_taps_ptr: std::ptr::null(),
+            dt_bias_ptr: std::ptr::null(),
+            a_ptr: std::ptr::null(),
+            beta_w_ptr: std::ptr::null(),
+            alpha_w_ptr: std::ptr::null(),
+            norm_w_ptr: std::ptr::null(),
+            attn_q: MetalFitq2MatDesc::default(),
+            attn_k: MetalFitq2MatDesc::default(),
+            attn_v: MetalFitq2MatDesc::default(),
+            attn_out: MetalFitq2MatDesc::default(),
+            q_norm_ptr: std::ptr::null(),
+            k_norm_ptr: std::ptr::null(),
+            gated: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MetalQwenConfig {
+    pub n_layers: i32,
+    pub dm: i32,
+    pub n_ff: i32,
+    pub vocab: i32,
+    pub cap: i32,
+    pub eps: f32,
+    pub ds: i32,
+    pub nkh: i32,
+    pub nv: i32,
+    pub dc: i32,
+    pub cc: i32,
+    pub hd: i32,
+    pub nh: i32,
+    pub nkv: i32,
+    pub n_rot: i32,
+    pub use_expanded: i32,
+    pub out_norm_ptr: *const f32,
+    pub lm_head: MetalFitq2MatDesc,
+}
+
+unsafe extern "C" {
+    fn misfit_qwen_metal_create(
+        cfg: *const MetalQwenConfig,
+        layers: *const MetalQwenLayerDesc,
+        out_graph: *mut *mut c_void,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
+    fn misfit_qwen_metal_destroy(graph: *mut c_void);
+    fn misfit_qwen_metal_clear_state(graph: *mut c_void);
+    fn misfit_qwen_metal_sync_rec_to_gpu(
+        graph: *mut c_void,
+        l: i32,
+        conv: *const f32,
+        conv_len: usize,
+        ssm: *const u16,
+        ssm_len: usize,
+    );
+    fn misfit_qwen_metal_sync_rec_to_cpu(
+        graph: *mut c_void,
+        l: i32,
+        conv: *mut f32,
+        conv_len: usize,
+        ssm: *mut u16,
+        ssm_len: usize,
+    );
+    fn misfit_qwen_metal_sync_kv_to_gpu(
+        graph: *mut c_void,
+        l: i32,
+        kvh: i32,
+        pos: i32,
+        k_f16: *const u16,
+        v_f16: *const u16,
+    );
+    fn misfit_qwen_metal_sync_kv_to_cpu(
+        graph: *mut c_void,
+        l: i32,
+        kvh: i32,
+        pos: i32,
+        k_f16: *mut u16,
+        v_f16: *mut u16,
+    );
+    fn misfit_qwen_metal_step(
+        graph: *mut c_void,
+        x_in: *const f32,
+        pos: i32,
+        cs: *const f32,
+        sn: *const f32,
+        logits_out: *mut f32,
+        want_logits: i32,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
+}
+
+pub struct MetalQwenGraph {
+    raw: *mut c_void,
+}
+
+// SAFETY: MetalQwenGraph is owned by a single Model and synchronized internally in C++.
+unsafe impl Send for MetalQwenGraph {}
+
+impl Drop for MetalQwenGraph {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { misfit_qwen_metal_destroy(self.raw) };
+        }
+    }
+}
+
+impl MetalQwenGraph {
+    pub fn create(cfg: &MetalQwenConfig, layers: &[MetalQwenLayerDesc]) -> Result<Self, String> {
+        device_info()?;
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            misfit_qwen_metal_create(cfg, layers.as_ptr(), &mut raw, err_buf.as_mut_ptr(), err_buf.len() as i32)
+        };
+        if rc != 0 {
+            return Err(err_str(&err_buf));
+        }
+        Ok(Self { raw })
+    }
+
+    pub fn clear_state(&mut self) {
+        unsafe { misfit_qwen_metal_clear_state(self.raw) };
+    }
+
+    pub fn sync_rec_to_gpu(&mut self, l: usize, conv: &[f32], ssm: &[u16]) {
+        unsafe {
+            misfit_qwen_metal_sync_rec_to_gpu(
+                self.raw,
+                l as i32,
+                conv.as_ptr(),
+                conv.len(),
+                ssm.as_ptr(),
+                ssm.len(),
+            );
+        }
+    }
+
+    pub fn sync_rec_to_cpu(&self, l: usize, conv: &mut [f32], ssm: &mut [u16]) {
+        unsafe {
+            misfit_qwen_metal_sync_rec_to_cpu(
+                self.raw,
+                l as i32,
+                conv.as_mut_ptr(),
+                conv.len(),
+                ssm.as_mut_ptr(),
+                ssm.len(),
+            );
+        }
+    }
+
+    pub fn sync_kv_to_gpu(&mut self, l: usize, kvh: usize, pos: usize, k_f16: &[u16], v_f16: &[u16]) {
+        unsafe {
+            misfit_qwen_metal_sync_kv_to_gpu(
+                self.raw,
+                l as i32,
+                kvh as i32,
+                pos as i32,
+                k_f16.as_ptr(),
+                v_f16.as_ptr(),
+            );
+        }
+    }
+
+    pub fn sync_kv_to_cpu(&self, l: usize, kvh: usize, pos: usize, k_f16: &mut [u16], v_f16: &mut [u16]) {
+        unsafe {
+            misfit_qwen_metal_sync_kv_to_cpu(
+                self.raw,
+                l as i32,
+                kvh as i32,
+                pos as i32,
+                k_f16.as_mut_ptr(),
+                v_f16.as_mut_ptr(),
+            );
+        }
+    }
+
+    pub fn step(
+        &mut self,
+        x_in: &[f32],
+        pos: u32,
+        cs: &[f32],
+        sn: &[f32],
+        logits_out: Option<&mut [f32]>,
+    ) -> Result<(), String> {
+        let mut err_buf = [0 as c_char; 512];
+        let (l_ptr, want) = match logits_out {
+            Some(s) => (s.as_mut_ptr(), 1),
+            None => (std::ptr::null_mut(), 0),
+        };
+        let rc = unsafe {
+            misfit_qwen_metal_step(
+                self.raw,
+                x_in.as_ptr(),
+                pos as i32,
+                cs.as_ptr(),
+                sn.as_ptr(),
+                l_ptr,
+                want,
+                err_buf.as_mut_ptr(),
+                err_buf.len() as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(err_str(&err_buf));
+        }
+        Ok(())
+    }
+}
