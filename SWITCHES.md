@@ -156,6 +156,7 @@ The switches are read once, when the program starts, so changing one means start
 | `TORC_GPU_STATS` | diagnostic | `1`: prints where the GPU tier's time went, every 256 blocks |
 | `TORC_HIP` | setting | `1`: enables the native ROCm HIP FITQ 2.0 backend when built with `--features hip` (under `TORC_FITQ2_BACKEND=auto`, falls back to CPU with a logged reason if HIP is not compiled or no device is available) |
 | `TORC_HIP_DEV` | setting | selects the ROCm HIP device by ordinal (e.g. `0`) or substring match on GPU name / `gcnArchName` (unset: prefers `gfx1151`, then the first integrated GPU, else device `0`) |
+| `TORC_FITQ2_EXPAND_MB`, `TORC_FITQ2_METAL_EXPAND`, `TORC_FITQ2_METAL_AUDIT`, `TORC_METAL_GRAPH` | setting: `TORC_FITQ2_EXPAND_MB`, `TORC_FITQ2_METAL_EXPAND`, `TORC_METAL_GRAPH`; diagnostic: `TORC_FITQ2_METAL_AUDIT` | FITQ 2.0 lossless load-time `plain8` expansion memory cap in MiB (`TORC_FITQ2_EXPAND_MB`), Apple Silicon Metal `plain8` expansion toggle (`TORC_FITQ2_METAL_EXPAND`), Metal numeric parity audit (`TORC_FITQ2_METAL_AUDIT`), and GPU-resident single-command-buffer Metal decode graph (`TORC_METAL_GRAPH`) |
 
 ## Drafting (MTP) and serving
 
