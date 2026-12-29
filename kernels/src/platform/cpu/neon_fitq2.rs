@@ -2044,6 +2044,148 @@ pub unsafe fn fitq2_i8mm_range(
     apply_output_epilogue(view, a8.m, dst, y_stride, nt_begin, nt_end);
 }
 
+/// Tiled FEAT_DotProd (`sdot`) GEMM for `M >= 2`: decodes each weight tile ONCE per `kb` into a 2 KiB L1D buffer
+/// `w_s8[sub][row][16]` (already XOR'd with `0x80`), then reuses it across all `m` tokens in the block.
+/// Exact integer equivalence with `dotprod_code` (0-bit identical).
+#[target_feature(enable = "dotprod")]
+unsafe fn dotprod_gemm_code<const CODE_IDX: usize, const RAW: bool>(
+    view: &Fitq2View<'_>,
+    a8: &Fitq2A8,
+    dst_f32: &mut [f32],
+    y_stride: usize,
+    dst_raw: &mut [i32],
+    nt_begin: usize,
+    nt_end: usize,
+) {
+    let n = view.rows_n;
+    let k = view.cols_k;
+    let nt_total = n / 16;
+    let kt_total = k / 16;
+    let w_words = view.words_per_tile;
+    let b = a8.a8_block;
+    let n_blk = a8.blocks_per_row;
+    let tiles_per_blk = b / 16;
+    let c2 = view.centre_x2;
+    let half_unit = 0.5f32 * view.unit;
+    let tiles_ptr = view.tiles_u32().as_ptr();
+    let m_cnt = a8.m;
+
+    #[repr(align(64))]
+    struct AlignedW([[[i8; 16]; 16]; 8]);
+    let mut w_buf = AlignedW([[[0i8; 16]; 16]; 8]);
+
+    thread_local! {
+        static DP_FACC_TLS: core::cell::RefCell<Vec<[f32; 16]>> = const { core::cell::RefCell::new(Vec::new()) };
+        static DP_RAW_TLS: core::cell::RefCell<Vec<[i32; 16]>> = const { core::cell::RefCell::new(Vec::new()) };
+    }
+
+    DP_FACC_TLS.with(|fcell| {
+        DP_RAW_TLS.with(|rcell| {
+            let mut facc_vec = fcell.borrow_mut();
+            let mut raw_vec = rcell.borrow_mut();
+            if RAW {
+                raw_vec.resize(m_cnt, [0i32; 16]);
+            } else {
+                facc_vec.resize(m_cnt, [0.0f32; 16]);
+            }
+            // SAFETY: bounds checked by Fitq2View::parse & Fitq2A8.
+            unsafe {
+                let vk0 = vld1q_u32(K_FITQ_K0_MUL.0.as_ptr());
+                let vk1 = vld1q_u32(K_FITQ_K1_MUL.0.as_ptr());
+                let v0f = vdupq_n_u8(0x0F);
+                let v80 = vdupq_n_u8(0x80);
+                let vhu = vdupq_n_f32(half_unit);
+
+                for nt in nt_begin..nt_end {
+                    let nt_tiles = tiles_ptr.add(nt * kt_total * w_words);
+                    let is_last_nt = nt + 1 == nt_total;
+                    if RAW {
+                        raw_vec[..m_cnt].fill([0i32; 16]);
+                    } else {
+                        facc_vec[..m_cnt].fill([0.0f32; 16]);
+                    }
+
+                    for kb in 0..n_blk {
+                        let kt_base = kb * tiles_per_blk;
+                        let hot_subs = if needs_tail_guard(CODE_IDX) && is_last_nt && kb + 1 == n_blk {
+                            tiles_per_blk - 1
+                        } else {
+                            tiles_per_blk
+                        };
+                        for sub in 0..hot_subs {
+                            let kt = kt_base + sub;
+                            let tw = nt_tiles.add(kt * w_words);
+                            prefetch_tile(tw, kt, kt_total, w_words);
+                            decode_tile_pairs_neon::<CODE_IDX, false>(tw, vk0, vk1, v0f, |rp, r0, r1| {
+                                vst1q_s8(w_buf.0[sub][2 * rp].as_mut_ptr(), vreinterpretq_s8_u8(veorq_u8(r0, v80)));
+                                vst1q_s8(w_buf.0[sub][2 * rp + 1].as_mut_ptr(), vreinterpretq_s8_u8(veorq_u8(r1, v80)));
+                            });
+                        }
+                        if needs_tail_guard(CODE_IDX) && hot_subs < tiles_per_blk {
+                            let sub = tiles_per_blk - 1;
+                            let kt = kt_base + sub;
+                            let tw = nt_tiles.add(kt * w_words);
+                            decode_tile_pairs_neon::<CODE_IDX, true>(tw, vk0, vk1, v0f, |rp, r0, r1| {
+                                vst1q_s8(w_buf.0[sub][2 * rp].as_mut_ptr(), vreinterpretq_s8_u8(veorq_u8(r0, v80)));
+                                vst1q_s8(w_buf.0[sub][2 * rp + 1].as_mut_ptr(), vreinterpretq_s8_u8(veorq_u8(r1, v80)));
+                            });
+                        }
+
+                        for m in 0..m_cnt {
+                            let a_ptr = a8.q8_linear.as_ptr().add(m * k + kt_base * 16);
+                            let mut acc = [vdupq_n_s32(0); 16];
+                            for sub in 0..tiles_per_blk {
+                                let vx = vld1q_s8(a_ptr.add(sub * 16));
+                                let wp = w_buf.0[sub].as_ptr();
+                                for r in 0..16 {
+                                    acc[r] = sdot(acc[r], vld1q_s8((*wp.add(r)).as_ptr()), vx);
+                                }
+                            }
+                            let sa = a8.sum_a[m * n_blk + kb];
+                            let v128sa = vdupq_n_s32(128 * sa);
+                            let vbias = vdupq_n_s32(c2 * sa);
+                            let vsx = vdupq_n_f32(a8.sx[m * n_blk + kb]);
+                            for g in 0..4 {
+                                let p01 = vpaddq_s32(acc[4 * g], acc[4 * g + 1]);
+                                let p23 = vpaddq_s32(acc[4 * g + 2], acc[4 * g + 3]);
+                                let sum_v = vaddq_s32(vpaddq_s32(p01, p23), v128sa);
+                                if RAW {
+                                    let p = raw_vec[m].as_mut_ptr().add(4 * g);
+                                    vst1q_s32(p, vaddq_s32(vld1q_s32(p), sum_v));
+                                } else {
+                                    let diff = vsubq_s32(vshlq_n_s32::<1>(sum_v), vbias);
+                                    let p = facc_vec[m].as_mut_ptr().add(4 * g);
+                                    vst1q_f32(p, vfmaq_f32(vld1q_f32(p), vcvtq_f32_s32(diff), vsx));
+                                }
+                            }
+                        }
+                    }
+
+                    if RAW {
+                        for m in 0..m_cnt {
+                            dst_raw[m * n + nt * 16..m * n + (nt + 1) * 16].copy_from_slice(&raw_vec[m]);
+                        }
+                    } else {
+                        let sr_ptr = view.srow_f32.as_ptr().add(nt * 16);
+                        let vsr0 = vmulq_f32(vhu, vld1q_f32(sr_ptr));
+                        let vsr1 = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(4)));
+                        let vsr2 = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(8)));
+                        let vsr3 = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(12)));
+                        for m in 0..m_cnt {
+                            let out_p = dst_f32.as_mut_ptr().add(m * y_stride + nt * 16);
+                            let fp = facc_vec[m].as_ptr();
+                            vst1q_f32(out_p, vmulq_f32(vld1q_f32(fp), vsr0));
+                            vst1q_f32(out_p.add(4), vmulq_f32(vld1q_f32(fp.add(4)), vsr1));
+                            vst1q_f32(out_p.add(8), vmulq_f32(vld1q_f32(fp.add(8)), vsr2));
+                            vst1q_f32(out_p.add(12), vmulq_f32(vld1q_f32(fp.add(12)), vsr3));
+                        }
+                    }
+                }
+            }
+        });
+    });
+}
+
 /// # Safety
 /// Caller guarantees FEAT_DotProd.
 #[target_feature(enable = "dotprod")]
@@ -2058,7 +2200,11 @@ pub unsafe fn fitq2_dotprod_range(
     let mut dummy = [];
     // SAFETY: dotprod guaranteed by caller.
     unsafe {
-        dispatch_code!(view.code_idx, dotprod_code, view, a8, dst, y_stride, &mut dummy, nt_begin, nt_end);
+        if a8.m >= 2 && a8.a8_block / 16 <= 8 {
+            dispatch_code!(view.code_idx, dotprod_gemm_code, view, a8, dst, y_stride, &mut dummy, nt_begin, nt_end);
+        } else {
+            dispatch_code!(view.code_idx, dotprod_code, view, a8, dst, y_stride, &mut dummy, nt_begin, nt_end);
+        }
     }
     apply_output_epilogue(view, a8.m, dst, y_stride, nt_begin, nt_end);
 }
@@ -2091,6 +2237,10 @@ pub unsafe fn fitq2_raw_mac_dotprod_s32(view: &Fitq2View<'_>, a8: &Fitq2A8, out_
     let mut dummy = [];
     // SAFETY: dotprod guaranteed by caller.
     unsafe {
-        dispatch_code!(RAW view.code_idx, dotprod_code, view, a8, &mut dummy, view.rows_n, out_s32, 0, view.rows_n / 16);
+        if a8.m >= 2 && a8.a8_block / 16 <= 8 {
+            dispatch_code!(RAW view.code_idx, dotprod_gemm_code, view, a8, &mut dummy, view.rows_n, out_s32, 0, view.rows_n / 16);
+        } else {
+            dispatch_code!(RAW view.code_idx, dotprod_code, view, a8, &mut dummy, view.rows_n, out_s32, 0, view.rows_n / 16);
+        }
     }
 }
