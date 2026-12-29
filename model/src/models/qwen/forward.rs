@@ -557,6 +557,11 @@ impl Model {
                 crate::rec::commit(&h, r, st, kept);
             }
         }
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        {
+            self.metal_dirty_from_cpu = true;
+            self.metal_dirty_from_gpu = false;
+        }
     }
 
     /// Two-machine pipelined speculation (torc-run's pipespec), qwen4exp: this machine's half of one token at `pos`
@@ -849,7 +854,7 @@ impl Model {
         if kernels::fitq2::backend_info().selected == kernels::fitq2::Fitq2Backend::Metal
             && crate::switches::get("TORC_METAL_GRAPH").is_none_or(|v| v != "0")
             && crate::switches::get("TORC_TRACE").is_none_or(|v| v == "0")
-            && !self.pipe_off
+            && !(self.pipe_off && crate::pipe::client().is_some())
         {
             if !self.metal_graph_tried {
                 self.metal_graph_tried = true;
@@ -1877,17 +1882,49 @@ impl Model {
             let (h, t) = n.ring();
             ng = Some((h, t.chunks_exact(2).map(|c| (c[0] as u32 | (c[1] as u32) << 16) as i32).collect()));
         }
+        #[allow(unused_mut)]
+        let mut kv: Vec<Option<KvCache>> = self
+            .layers
+            .iter()
+            .map(|ly| if let Mixer::Attn(_, kv) = &ly.mixer { Some(kv.clone()) } else { None })
+            .collect();
+        #[allow(unused_mut)]
+        let mut rec: Vec<Option<RecState>> = self
+            .layers
+            .iter()
+            .map(|ly| if let Mixer::Rec(_, st) = &ly.mixer { Some(st.clone()) } else { None })
+            .collect();
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        if self.metal_dirty_from_gpu
+            && let Some(g) = self.metal_graph.as_ref()
+        {
+            let hd = self.h.head_dim as usize;
+            let nkv = self.h.n_head_kv as usize;
+            let npos = self.metal_gpu_pos_hi;
+            let mut kf = vec![0u16; hd];
+            let mut vf = vec![0u16; hd];
+            let mut kf32 = vec![0.0f32; hd];
+            let mut vf32 = vec![0.0f32; hd];
+            for l in 0..self.layers.len() {
+                if let Some(st) = rec[l].as_mut() {
+                    g.sync_rec_to_cpu(l, &mut st.conv, &mut st.ssm);
+                } else if let Some(kvc) = kv[l].as_mut() {
+                    for kvh in 0..nkv {
+                        for p in 0..npos.min(kvc.cap) {
+                            g.sync_kv_to_cpu(l, kvh, p, &mut kf, &mut vf);
+                            for i in 0..hd {
+                                kf32[i] = kernels::f16_to_f32(kf[i]);
+                                vf32[i] = kernels::f16_to_f32(vf[i]);
+                            }
+                            kvc.put_row(kvh, p, hd, &kf32, &vf32);
+                        }
+                    }
+                }
+            }
+        }
         Seq {
-            kv: self
-                .layers
-                .iter()
-                .map(|ly| if let Mixer::Attn(_, kv) = &ly.mixer { Some(kv.clone()) } else { None })
-                .collect(),
-            rec: self
-                .layers
-                .iter()
-                .map(|ly| if let Mixer::Rec(_, st) = &ly.mixer { Some(st.clone()) } else { None })
-                .collect(),
+            kv,
+            rec,
             ng,
             mtp_kv: self.mtp.as_ref().map(|m| m.kv_ref().clone()),
             mtp_hc_kv: self.mtp_hc.as_ref().map(|m| m.kv_ref().clone()),
@@ -1910,6 +1947,10 @@ impl Model {
     /// Exchanges the sequence state the model holds with `s` (TORC_SLOTS): afterwards the model runs s's sequence and
     /// s holds the one that was running. Buffers move; nothing is copied, so every number stays as it was.
     pub fn seq_swap(&mut self, s: &mut Seq) {
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        if self.metal_dirty_from_gpu {
+            self.sync_metal_to_cpu();
+        }
         use std::mem::swap;
         for (i, ly) in self.layers.iter_mut().enumerate() {
             match &mut ly.mixer {
@@ -1941,6 +1982,12 @@ impl Model {
         swap(&mut self.half_topk, &mut s.half_topk);
         swap(&mut self.half_rows, &mut s.half_rows);
         swap(&mut self.wmark, &mut s.wmark);
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        {
+            self.metal_dirty_from_cpu = true;
+            self.metal_dirty_from_gpu = false;
+            self.metal_gpu_pos_hi = 0;
+        }
     }
 
     /// The pipeline split of the current sequence (see psplit).
@@ -1963,8 +2010,22 @@ impl Model {
         let mut v: Vec<_> = self
             .layers
             .iter()
-            .filter_map(|ly| match &ly.mixer {
-                Mixer::Rec(_, st) => Some((st.conv.clone(), st.ssm.clone())),
+            .enumerate()
+            .filter_map(|(l, ly)| match &ly.mixer {
+                Mixer::Rec(_, st) => {
+                    #[allow(unused_mut)]
+                    let mut conv = st.conv.clone();
+                    #[allow(unused_mut)]
+                    let mut ssm = st.ssm.clone();
+                    #[cfg(all(target_os = "macos", feature = "metal"))]
+                    if self.metal_dirty_from_gpu
+                        && let Some(g) = self.metal_graph.as_ref()
+                    {
+                        g.sync_rec_to_cpu(l, &mut conv, &mut ssm);
+                    }
+                    let _ = l;
+                    Some((conv, ssm))
+                }
                 _ => None,
             })
             .collect();
@@ -1980,6 +2041,10 @@ impl Model {
     /// cache (also flagged; its noted ids are made again from every prompt). Used for a server's saved system prompt
     /// (markfile).
     pub fn state_bytes(&mut self, l0: usize, l1: usize, npos: usize, mtp: bool) -> Vec<u8> {
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        if self.metal_dirty_from_gpu {
+            self.sync_metal_to_cpu();
+        }
         let mut b = self.layer_state_bytes(l0, l1, npos);
         match self.hcm.as_ref().and_then(|h| h.ng.as_ref()) {
             Some(ng) => {
@@ -2046,6 +2111,12 @@ impl Model {
         }
         if at != b.len() {
             return err(format!("saved state: {} bytes left over", b.len() - at));
+        }
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        {
+            self.metal_dirty_from_cpu = true;
+            self.metal_dirty_from_gpu = false;
+            self.metal_gpu_pos_hi = npos;
         }
         Ok(())
     }
@@ -2189,6 +2260,12 @@ impl Model {
     }
 
     pub fn load_rec(&mut self, s: &[(Vec<f32>, Vec<u16>)]) {
+        // Flush any GPU-resident KV rows written during decode to CPU before restoring DeltaNet state,
+        // so a subsequent CPU prefill (e.g. next conversation turn after a mark) sees up-to-date KV history.
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        if self.metal_dirty_from_gpu {
+            self.sync_metal_kv_to_cpu();
+        }
         let mut it = s.iter();
         for ly in &mut self.layers {
             if let Mixer::Rec(_, st) = &mut ly.mixer {
@@ -2200,6 +2277,11 @@ impl Model {
         }
         if let (Some((h, t)), Some(ng)) = (it.next(), self.hcm.as_mut().and_then(|h| h.ng.as_mut())) {
             ng.set_ring(h, t);
+        }
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        {
+            self.metal_dirty_from_cpu = true;
+            self.metal_dirty_from_gpu = false;
         }
     }
 
@@ -3510,6 +3592,33 @@ impl Model {
             }
         }
         self.metal_dirty_from_cpu = false;
+        self.metal_gpu_pos_hi = npos;
+    }
+
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    fn sync_metal_kv_to_cpu(&mut self) {
+        let Some(g) = self.metal_graph.as_ref() else { return; };
+        let hd = self.h.head_dim as usize;
+        let nkv = self.h.n_head_kv as usize;
+        let npos = self.metal_gpu_pos_hi;
+        let mut kf = vec![0u16; hd];
+        let mut vf = vec![0u16; hd];
+        let mut kf32 = vec![0.0f32; hd];
+        let mut vf32 = vec![0.0f32; hd];
+        for (l, ly) in self.layers.iter_mut().enumerate() {
+            if let Mixer::Attn(_, kv) = &mut ly.mixer {
+                for kvh in 0..nkv {
+                    for p in 0..npos.min(kv.cap) {
+                        g.sync_kv_to_cpu(l, kvh, p, &mut kf, &mut vf);
+                        for i in 0..hd {
+                            kf32[i] = kernels::f16_to_f32(kf[i]);
+                            vf32[i] = kernels::f16_to_f32(vf[i]);
+                        }
+                        kv.put_row(kvh, p, hd, &kf32, &vf32);
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(all(target_os = "macos", feature = "metal"))]
