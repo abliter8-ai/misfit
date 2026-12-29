@@ -3681,9 +3681,9 @@ mod tests {
         let fq_q = build_test_slab(code_id, d_q, cols_k, 128, 128, 0xF101, true);
         let mut fq_k = build_test_slab(code_id, d_k, cols_k, 128, 128, 0xF102, true);
         let mut fq_v = build_test_slab(code_id, d_v, cols_k, 128, 128, 0xF103, true);
-        // Set FITQ2_FLAG_REORDER_DELTANET_12X3 (bit 1 = 2) on k and v to verify GPU reorder kernel.
-        fq_k[20..24].copy_from_slice(&(2u32).to_le_bytes());
-        fq_v[20..24].copy_from_slice(&(2u32).to_le_bytes());
+        // Set FITQ2_FLAG_REORDER_DELTANET_12X3 (bit 1 = 2) at header offset 56 on k and v to verify GPU reorder kernel.
+        fq_k[56..60].copy_from_slice(&(2u32).to_le_bytes());
+        fq_v[56..60].copy_from_slice(&(2u32).to_le_bytes());
         let fq_g = build_test_slab(code_id, d_g, cols_k, 128, 128, 0xF104, true);
         let raw_b = make_q8_0_raw(r * ng, cols_k, 0xF105);
         let raw_a = make_q8_0_raw(ng, cols_k, 0xF106);
