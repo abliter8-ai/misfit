@@ -542,6 +542,11 @@ pub struct MetalQwenLayerDesc {
     pub q_norm_ptr: *const f32,
     pub k_norm_ptr: *const f32,
     pub gated: i32,
+    pub is_short_conv: i32,
+    pub sliding: i32,
+    pub post_attn_norm_ptr: *const f32,
+    pub post_ffn_norm_ptr: *const f32,
+    pub head_gate_w_ptr: *const f32,
 }
 
 impl Default for MetalQwenLayerDesc {
@@ -569,6 +574,11 @@ impl Default for MetalQwenLayerDesc {
             q_norm_ptr: std::ptr::null(),
             k_norm_ptr: std::ptr::null(),
             gated: 0,
+            is_short_conv: 0,
+            sliding: 0,
+            post_attn_norm_ptr: std::ptr::null(),
+            post_ffn_norm_ptr: std::ptr::null(),
+            head_gate_w_ptr: std::ptr::null(),
         }
     }
 }
@@ -594,6 +604,9 @@ pub struct MetalQwenConfig {
     pub use_expanded: i32,
     pub out_norm_ptr: *const f32,
     pub lm_head: MetalFitq2MatDesc,
+    pub short_conv: i32,
+    pub sliding_window: i32,
+    pub n_rot_swa: i32,
 }
 
 unsafe extern "C" {
@@ -644,6 +657,8 @@ unsafe extern "C" {
         pos: i32,
         cs: *const f32,
         sn: *const f32,
+        cs_swa: *const f32,
+        sn_swa: *const f32,
         logits_out: *mut f32,
         want_logits: i32,
         err_buf: *mut c_char,
@@ -742,12 +757,19 @@ impl MetalQwenGraph {
         pos: u32,
         cs: &[f32],
         sn: &[f32],
+        cs_swa: &[f32],
+        sn_swa: &[f32],
         logits_out: Option<&mut [f32]>,
     ) -> Result<(), String> {
         let mut err_buf = [0 as c_char; 512];
         let (l_ptr, want) = match logits_out {
             Some(s) => (s.as_mut_ptr(), 1),
             None => (std::ptr::null_mut(), 0),
+        };
+        let (cs_s, sn_s) = if cs_swa.is_empty() {
+            (std::ptr::null(), std::ptr::null())
+        } else {
+            (cs_swa.as_ptr(), sn_swa.as_ptr())
         };
         let rc = unsafe {
             misfit_qwen_metal_step(
@@ -756,6 +778,8 @@ impl MetalQwenGraph {
                 pos as i32,
                 cs.as_ptr(),
                 sn.as_ptr(),
+                cs_s,
+                sn_s,
                 l_ptr,
                 want,
                 err_buf.as_mut_ptr(),

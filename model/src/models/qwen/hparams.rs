@@ -87,11 +87,22 @@ pub struct Hparams {
     /// groups with the highest top-2 biased-prob sums stay eligible before the expert top-k (0: no grouping)
     pub n_expert_groups: u32,
     pub n_group_used: u32,
-    /// lfm2moe: which layers are attention (a layer with 0 KV heads is a short convolution, rec.rs); None: every
+    /// lfm2moe / lfm3: which layers are attention (a layer with 0 KV heads is a short convolution, rec.rs); None: every
     /// full_attention_interval-th layer
     pub attn_layers: Option<Vec<bool>>,
-    /// lfm2moe: the short convolution's taps (shortconv.l_cache, 3); 0 for other models
+    /// lfm2moe / lfm3: the short convolution's taps (shortconv.l_cache, 3 for lfm2, 7 for lfm3); 0 for other models
     pub short_conv: u32,
+    /// lfm3: sliding window length for sliding_attention layers (0 = no sliding window)
+    pub sliding_window: u32,
+    /// lfm3: per-layer mask indicating sliding_attention (true) vs full_attention/conv (false)
+    pub sliding_layers: Option<Vec<bool>>,
+    /// lfm3: RoPE theta and rotated dimensions for sliding_attention layers (global uses rope_theta / n_rot)
+    pub rope_theta_swa: f32,
+    pub n_rot_swa: u32,
+    /// lfm3: sandwich norms (post_attention_norm / post_ffw_norm applied before residual add)
+    pub sandwich_norm: bool,
+    /// lfm3: zero-tail partial RoPE (full head_dim denominator + rotate_half over head_dim with zeroed tail)
+    pub rope_zero_tail: bool,
 }
 
 const QK: u32 = 256;
@@ -116,6 +127,7 @@ impl Hparams {
         // lfm2moe (LFM2 / LFM2.5-8B-A1B): attention layers and short-convolution layers, as its per-layer KV head count
         // says (0: a convolution), no DeltaNet
         let lfm2 = arch == "lfm2moe";
+        let lfm3 = arch == "lfm3";
         // bailingmoe3 (Ling 3.0 Tiny): KDA recurrent layers with MLA on the layers its head_count_kv array names,
         // sigmoid MoE like deepseek2's. llama.cpp's bailingmoe3 graph is the reference; where its GGUF carries
         // expert_group_count and expert_group_used_count, its routing keeps only the best groups (moe.rs)
@@ -123,7 +135,7 @@ impl Hparams {
         // qwen3vl (Qwen3 VL): the text half of the vision model, a dense Qwen3 - attention on every layer, no
         // DeltaNet, and no MTP block. Its picture arrives through the vision tower (vision/), which writes rows into
         // the token embeddings the forward pass reads, so nothing here differs from qwen3moe's attention layout.
-        let plain = arch == "qwen3moe" || arch == "qwen3vl" || ernie || ds || lfm2 || arch == "dflash";
+        let plain = arch == "qwen3moe" || arch == "qwen3vl" || ernie || ds || lfm2 || lfm3 || arch == "dflash";
         let hc_arch = arch == "qwen4exp";
         let need = |k: &str| m.arch_u32(k).ok_or_else(|| format::Error(format!("missing {arch}.{k}")));
         let needf = |k: &str| m.arch_f32(k).ok_or_else(|| format::Error(format!("missing {arch}.{k}")));
@@ -132,7 +144,7 @@ impl Hparams {
         let n_layer = blocks - n_mtp;
         let d_model = need("embedding_length")?;
         let n_head = need("attention.head_count")?;
-        let kv_per_layer = if lfm2 || ling { m.ints(&m.arch_key("attention.head_count_kv")) } else { None };
+        let kv_per_layer = if lfm2 || lfm3 || ling { m.ints(&m.arch_key("attention.head_count_kv")) } else { None };
         let attn_layers = kv_per_layer.as_ref().map(|v| v.iter().map(|&k| k > 0).collect::<Vec<bool>>());
         let mut n_head_kv = if ds || ling {
             1
@@ -144,7 +156,7 @@ impl Hparams {
         // ernie4_5-moe gives no key length: the heads split the model's width
         let mut head_dim = match m.arch_u32("attention.key_length") {
             Some(v) => v,
-            None if ernie || lfm2 => d_model / n_head.max(1),
+            None if ernie || lfm2 || lfm3 => d_model / n_head.max(1),
             None => need("attention.key_length")?,
         };
         let n_rot = m.arch_u32("rope.dimension_count").unwrap_or(head_dim);
@@ -307,7 +319,7 @@ impl Hparams {
             // bailingmoe3 shares deepseek2's MLA cache, which is at 16 bits because int8 rows drift from llama.cpp;
             // the alias (mla.rs, attn.rs share_v_with_k) already freed the duplicate V rows, so 16-bit K costs what
             // un-aliased 8-bit K and V cost
-            kv16: ernie || ds || lfm2 || ling,
+            kv16: ernie || ds || lfm2 || lfm3 || ling,
             mla,
             mla_layers,
             kda_gate_lb,
@@ -319,7 +331,17 @@ impl Hparams {
             n_expert_groups: n_groups,
             n_group_used,
             attn_layers,
-            short_conv: if lfm2 { need("shortconv.l_cache")? } else { 0 },
+            short_conv: if lfm2 || lfm3 { need("shortconv.l_cache")? } else { 0 },
+            sliding_window: if lfm3 { m.arch_u32("attention.sliding_window").unwrap_or(0) } else { 0 },
+            sliding_layers: if lfm3 {
+                m.ints(&m.arch_key("attention.sliding_layers")).map(|v| v.iter().map(|&x| x != 0).collect())
+            } else {
+                None
+            },
+            rope_theta_swa: if lfm3 { m.arch_f32("rope.freq_base_swa").unwrap_or(10000.0) } else { 0.0 },
+            n_rot_swa: if lfm3 { m.arch_u32("rope.dimension_count_swa").unwrap_or(head_dim) } else { n_rot },
+            sandwich_norm: lfm3,
+            rope_zero_tail: lfm3,
         };
         // refuse at load a file the forward pass can't run, naming the first reason found
         let problems = [

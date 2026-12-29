@@ -25,6 +25,8 @@ enum Mixer {
 struct Layer {
     attn_norm: Vec<f32>,
     ffn_norm: Vec<f32>,
+    post_attn_norm: Option<Vec<f32>>,
+    post_ffn_norm: Option<Vec<f32>>,
     mixer: Mixer,
     moe: MoeLayer,
     /// qwen4exp: the layer's hyper-connection mixers (there are no norms then)
@@ -85,6 +87,7 @@ pub struct Model {
     layers: Vec<Layer>,
     out_norm: Vec<f32>,
     eng: AttnEngine,
+    eng_swa: Option<AttnEngine>,
     scratch: Scratch,
     n_ctx: u32,
     /// the MTP block, when the file has one
@@ -309,6 +312,9 @@ impl Model {
                 if h.hc > 0 {
                     a.load_indexer(&w, &h)?;
                 }
+                if let Some(sl) = &h.sliding_layers {
+                    a.sliding = sl.get(l as usize).copied().unwrap_or(false);
+                }
                 let shared_rows = a.mla.is_some();
                 Mixer::Attn(a, {
                     let mut kv = KvCache::new(&h, n_ctx as usize);
@@ -333,11 +339,21 @@ impl Model {
             }
             layers.push(Layer {
                 attn_norm: if hc { Vec::new() } else { w.layer(l, "attn_norm.weight")?.f32s()? },
-                // qwen35moe names the FFN norm post_attention_norm, qwen3moe ffn_norm
+                // qwen35moe names the FFN norm post_attention_norm, qwen3moe / lfm3 ffn_norm
                 ffn_norm: if hc {
                     Vec::new()
                 } else {
                     w.layer(l, "post_attention_norm.weight").or_else(|_| w.layer(l, "ffn_norm.weight"))?.f32s()?
+                },
+                post_attn_norm: if h.sandwich_norm {
+                    Some(w.layer(l, "post_operator_norm.weight")?.f32s()?)
+                } else {
+                    None
+                },
+                post_ffn_norm: if h.sandwich_norm {
+                    Some(w.layer(l, "post_ffn_norm.weight")?.f32s()?)
+                } else {
+                    None
                 },
                 mixer,
                 moe,
@@ -359,6 +375,11 @@ impl Model {
         let hcm = if h.hc > 0 { Some(crate::hc::HcModel::load(&w, &h)?) } else { None };
         say("layers");
         let eng = AttnEngine::new(&h)?;
+        let eng_swa = if h.sliding_window > 0 {
+            Some(AttnEngine::create(h.n_head, h.n_head_kv, h.head_dim, h.attn_scale, h.sliding_window)?)
+        } else {
+            None
+        };
         let ff_max = w.file.experts.iter().map(|x| x.width as usize).max().unwrap_or(0).max(
             layers
                 .iter()
@@ -385,6 +406,7 @@ impl Model {
             layers,
             out_norm,
             eng,
+            eng_swa,
             scratch,
             n_ctx,
             mtp,
@@ -853,12 +875,26 @@ impl Model {
         }
         let mut x = vec![0.0f32; dm];
         kops::dequantize(emb.t.ty, &emb.data[token as usize * rb..(token as usize + 1) * rb], &mut x);
-        let half = (h.n_rot / 2) as usize;
+        let half = if h.rope_zero_tail { (h.head_dim / 2) as usize } else { (h.n_rot / 2) as usize };
         let (mut cs, mut sn) = (vec![0.0f32; half], vec![0.0f32; half]);
         // with a picture in the prompt its planes say where the token is: past them for a reply, and still inside them
         // for the prompt's last token in a chat format that opens the reply with nothing
         let plane = self.pos4.as_deref().map(|p| Planes::new(p, self.pos_shift).at(pos as usize));
-        crate::attn::rope_table(&h, &mut cs, &mut sn, pos, plane);
+        if h.rope_zero_tail {
+            crate::ops::rope_row(&mut cs, &mut sn, pos, h.head_dim, h.rope_base);
+            let rot_angles = (h.n_rot / 2) as usize;
+            for i in rot_angles..half {
+                cs[i] = 1.0;
+                sn[i] = 0.0;
+            }
+        } else {
+            crate::attn::rope_table(&h, &mut cs, &mut sn, pos, plane);
+        }
+        let half_swa = if h.rope_theta_swa > 0.0 { (h.n_rot_swa / 2) as usize } else { 0 };
+        let (mut cs_swa, mut sn_swa) = (vec![0.0f32; half_swa], vec![0.0f32; half_swa]);
+        if half_swa > 0 {
+            crate::ops::rope_row(&mut cs_swa, &mut sn_swa, pos, h.n_rot_swa, h.rope_theta_swa);
+        }
 
         #[cfg(all(target_os = "macos", feature = "metal"))]
         if kernels::fitq2::backend_info().selected == kernels::fitq2::Fitq2Backend::Metal
@@ -876,7 +912,7 @@ impl Model {
                 }
                 let t0 = std::time::Instant::now();
                 if let Some(g) = self.metal_graph.as_mut() {
-                    g.step(&x, pos, &cs, &sn, Some(logits)).map_err(format::Error)?;
+                    g.step(&x, pos, &cs, &sn, &cs_swa, &sn_swa, Some(logits)).map_err(format::Error)?;
                 }
                 self.prof.moe += t0.elapsed().as_secs_f64();
                 self.metal_dirty_from_gpu = true;
@@ -908,11 +944,31 @@ impl Model {
             lap(&mut p.norm, &mut t);
             match &mut ly.mixer {
                 Mixer::Rec(r, st) => {
-                    rec_token(&self.w, &h, r, st, &xn, xq.view(), &mut x)?;
+                    if let Some(pn) = &ly.post_attn_norm {
+                        let mut delta = vec![0.0f32; dm];
+                        rec_token(&self.w, &h, r, st, &xn, xq.view(), &mut delta)?;
+                        crate::ops::rms_norm_inplace(&mut delta, pn, h.eps);
+                        for i in 0..dm {
+                            x[i] += delta[i];
+                        }
+                    } else {
+                        rec_token(&self.w, &h, r, st, &xn, xq.view(), &mut x)?;
+                    }
                     lap(&mut p.rec, &mut t);
                 }
                 Mixer::Attn(a, kv) => {
-                    attn_token(&self.w, &h, a, &self.eng, kv, pos, &cs, &sn, xq.view(), &mut x)?;
+                    let eng = if a.sliding { self.eng_swa.as_ref().unwrap_or(&self.eng) } else { &self.eng };
+                    let (rc, rs) = if a.sliding && !cs_swa.is_empty() { (&cs_swa[..], &sn_swa[..]) } else { (&cs[..], &sn[..]) };
+                    if let Some(pn) = &ly.post_attn_norm {
+                        let mut delta = vec![0.0f32; dm];
+                        attn_token(&self.w, &h, a, eng, kv, pos, rc, rs, &xn, xq.view(), &mut delta)?;
+                        crate::ops::rms_norm_inplace(&mut delta, pn, h.eps);
+                        for i in 0..dm {
+                            x[i] += delta[i];
+                        }
+                    } else {
+                        attn_token(&self.w, &h, a, eng, kv, pos, rc, rs, &xn, xq.view(), &mut x)?;
+                    }
                     lap(&mut p.attn, &mut t);
                 }
             }
@@ -932,7 +988,16 @@ impl Model {
             rms_norm(&mut xn, &x, &ly.ffn_norm, h.eps);
             kops::q8k_quantize(&xn, xq.view_mut());
             lap(&mut p.norm, &mut t);
-            moe_token(&self.w, &ly.moe, &xn, xq.view(), &mut x, &mut self.scratch)?;
+            if let Some(pn) = &ly.post_ffn_norm {
+                let mut delta = vec![0.0f32; dm];
+                moe_token(&self.w, &ly.moe, &xn, xq.view(), &mut delta, &mut self.scratch)?;
+                crate::ops::rms_norm_inplace(&mut delta, pn, h.eps);
+                for i in 0..dm {
+                    x[i] += delta[i];
+                }
+            } else {
+                moe_token(&self.w, &ly.moe, &xn, xq.view(), &mut x, &mut self.scratch)?;
+            }
             lap(&mut p.moe, &mut t);
             if trace {
                 crate::ops::trace_state(l, &x);
@@ -1230,11 +1295,42 @@ impl Model {
             lap(&mut p.norm, &mut tm);
             let rec = matches!(ly.mixer, Mixer::Rec(..));
             r = match &mut ly.mixer {
-                Mixer::Rec(rl, st) => crate::rec::rec_block(&self.w, &h, rl, st, &xn, xq.view(), &mut x, n),
+                Mixer::Rec(rl, st) => {
+                    if let Some(pn) = &ly.post_attn_norm {
+                        let mut delta = vec![0.0f32; n * dm];
+                        let res = crate::rec::rec_block(&self.w, &h, rl, st, &xn, xq.view(), &mut delta, n);
+                        if res.is_ok() {
+                            for t in 0..n {
+                                crate::ops::rms_norm_inplace(&mut delta[t * dm..(t + 1) * dm], pn, h.eps);
+                                for i in 0..dm {
+                                    x[t * dm + i] += delta[t * dm + i];
+                                }
+                            }
+                        }
+                        res
+                    } else {
+                        crate::rec::rec_block(&self.w, &h, rl, st, &xn, xq.view(), &mut x, n)
+                    }
+                }
                 Mixer::Attn(a, kv) => {
                     // the block's rope planes when the prompt carries an image (None for every text run)
                     let planes = block_planes.as_deref();
-                    crate::attn::attn_block(&self.w, &h, a, &self.eng, kv, pos0, planes, &xn, xq.view(), &mut x, n)
+                    let eng = if a.sliding { self.eng_swa.as_ref().unwrap_or(&self.eng) } else { &self.eng };
+                    if let Some(pn) = &ly.post_attn_norm {
+                        let mut delta = vec![0.0f32; n * dm];
+                        let res = crate::attn::attn_block(&self.w, &h, a, eng, kv, pos0, planes, &xn, xq.view(), &mut delta, n);
+                        if res.is_ok() {
+                            for t in 0..n {
+                                crate::ops::rms_norm_inplace(&mut delta[t * dm..(t + 1) * dm], pn, h.eps);
+                                for i in 0..dm {
+                                    x[t * dm + i] += delta[t * dm + i];
+                                }
+                            }
+                        }
+                        res
+                    } else {
+                        crate::attn::attn_block(&self.w, &h, a, eng, kv, pos0, planes, &xn, xq.view(), &mut x, n)
+                    }
                 }
             };
             if r.is_err() {
@@ -1251,7 +1347,21 @@ impl Model {
             }
             norm_all(&mut xn, xq.view_mut(), &x, &ly.ffn_norm);
             lap(&mut p.norm, &mut tm);
-            r = crate::moe::moe_tokens(&self.w, &ly.moe, &xn, xq.view(), &mut x, n);
+            r = if let Some(pn) = &ly.post_ffn_norm {
+                let mut delta = vec![0.0f32; n * dm];
+                let res = crate::moe::moe_tokens(&self.w, &ly.moe, &xn, xq.view(), &mut delta, n);
+                if res.is_ok() {
+                    for t in 0..n {
+                        crate::ops::rms_norm_inplace(&mut delta[t * dm..(t + 1) * dm], pn, h.eps);
+                        for i in 0..dm {
+                            x[t * dm + i] += delta[t * dm + i];
+                        }
+                    }
+                }
+                res
+            } else {
+                crate::moe::moe_tokens(&self.w, &ly.moe, &xn, xq.view(), &mut x, n)
+            };
             if r.is_err() {
                 break;
             }
@@ -2605,7 +2715,7 @@ impl Model {
                             // the indexer (QSA) runs on the layer's input, then the attention reads its picks
                             crate::attn::qsa_prepare(w, &h, a, kv, &xn, n, pos0, planes);
                             if n == 1 {
-                                attn_token(w, &h, a, eng, kv, pos0, &cs, &sn, xq.view(), &mut x)?;
+                                attn_token(w, &h, a, eng, kv, pos0, &cs, &sn, &xn, xq.view(), &mut x)?;
                             } else {
                                 let pos4 = block_planes.as_deref();
                                 crate::attn::attn_block(w, &h, a, eng, kv, pos0, pos4, &xn, xq.view(), &mut x, n)?;
@@ -3419,20 +3529,28 @@ impl Model {
         use kernels::metal::{MetalFitq2MatDesc, MetalQwenConfig, MetalQwenGraph, MetalQwenLayerDesc, prepare_mat_desc};
 
         let use_expanded = crate::switches::on("TORC_FITQ2_METAL_EXPAND");
-        let ssm = self.h.ssm.as_ref()?;
-        if self.h.hc > 0 || self.h.next || self.h.kda || self.h.mla.is_some() || self.h.short_conv > 0 {
+        if self.h.hc > 0 || self.h.next || self.h.kda || self.h.mla.is_some() {
             return None;
         }
+        let is_short = self.h.short_conv > 0;
+        let (ds, nkh, nv, dc, cc) = if is_short {
+            (0usize, 0usize, 0usize, 0usize, 0usize)
+        } else {
+            let ssm = self.h.ssm.as_ref()?;
+            let ds = ssm.ds as usize;
+            let nkh = ssm.n_key_heads as usize;
+            let nv = ssm.n_value_heads as usize;
+            let dc = ssm.d_conv as usize;
+            if ds != 128 {
+                return None;
+            }
+            (ds, nkh, nv, dc, 2 * nkh * ds + nv * ds)
+        };
         let dm = self.h.d_model as usize;
-        let ds = ssm.ds as usize;
-        let nkh = ssm.n_key_heads as usize;
-        let nv = ssm.n_value_heads as usize;
-        let dc = ssm.d_conv as usize;
-        let cc = 2 * nkh * ds + nv * ds;
         let hd = self.h.head_dim as usize;
         let nh = self.h.n_head as usize;
         let nkv = self.h.n_head_kv as usize;
-        if ds != 128 || hd > 256 || !dm.is_multiple_of(128) {
+        if hd > 256 || !dm.is_multiple_of(128) {
             return None;
         }
 
@@ -3480,14 +3598,23 @@ impl Model {
             let mut desc = MetalQwenLayerDesc {
                 attn_norm_ptr: ly.attn_norm.as_ptr(),
                 ffn_norm_ptr: ly.ffn_norm.as_ptr(),
+                post_attn_norm_ptr: ly.post_attn_norm.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+                post_ffn_norm_ptr: ly.post_ffn_norm.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
                 ffn_gate,
                 ffn_up,
                 ffn_down,
                 ..Default::default()
             };
             match &ly.mixer {
+                Mixer::Rec(rl, _) if rl.short => {
+                    desc.is_attn = 0;
+                    desc.is_short_conv = 1;
+                    desc.attn_qkv = make_tensor_mat(&format!("blk.{l}.shortconv.in_proj.weight"))?;
+                    desc.ssm_out = make_tensor_mat(&format!("blk.{l}.shortconv.out_proj.weight"))?;
+                    desc.conv_taps_ptr = rl.conv_taps.as_ptr();
+                }
                 Mixer::Rec(rl, _) => {
-                    if rl.short || rl.kda || rl.hc || rl.beta_w.is_empty() || rl.alpha_w.is_empty() {
+                    if rl.kda || rl.hc || rl.beta_w.is_empty() || rl.alpha_w.is_empty() {
                         return None;
                     }
                     desc.is_attn = 0;
@@ -3507,17 +3634,24 @@ impl Model {
                     }
                     desc.is_attn = 1;
                     desc.gated = if al.gated { 1 } else { 0 };
+                    desc.sliding = if al.sliding { 1 } else { 0 };
                     desc.attn_q = make_tensor_mat(&format!("blk.{l}.attn_q.weight"))?;
                     desc.attn_k = make_tensor_mat(&format!("blk.{l}.attn_k.weight"))?;
                     desc.attn_v = make_tensor_mat(&format!("blk.{l}.attn_v.weight"))?;
                     desc.attn_out = make_tensor_mat(&format!("blk.{l}.attn_output.weight"))?;
                     desc.q_norm_ptr = al.q_norm.as_ptr();
                     desc.k_norm_ptr = al.k_norm.as_ptr();
+                    desc.head_gate_w_ptr = if al.head_gate_w.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        al.head_gate_w.as_ptr()
+                    };
                 }
             }
             layer_descs.push(desc);
         }
 
+        let n_rot_eff = if self.h.rope_zero_tail { self.h.head_dim } else { self.h.n_rot };
         let cfg = MetalQwenConfig {
             n_layers: self.layers.len() as i32,
             dm: dm as i32,
@@ -3533,15 +3667,19 @@ impl Model {
             hd: hd as i32,
             nh: nh as i32,
             nkv: nkv as i32,
-            n_rot: self.h.n_rot as i32,
+            n_rot: n_rot_eff as i32,
             use_expanded: if use_expanded { 1 } else { 0 },
             out_norm_ptr: self.out_norm.as_ptr(),
             lm_head,
+            short_conv: self.h.short_conv as i32,
+            sliding_window: self.h.sliding_window as i32,
+            n_rot_swa: if self.h.rope_theta_swa > 0.0 { self.h.n_rot_swa as i32 } else { 0 },
         };
         match MetalQwenGraph::create(&cfg, &layer_descs) {
             Ok(g) => {
                 eprintln!(
-                    "metal-graph: GPU-resident single-CB Qwen3.5 decode active ({} layers, expanded={})",
+                    "metal-graph: GPU-resident single-CB {} decode active ({} layers, expanded={})",
+                    if is_short { "LFM3" } else { "Qwen3.5" },
                     self.layers.len(),
                     use_expanded
                 );

@@ -358,7 +358,7 @@ class Fitq2PackReader:
         raise KeyError(f"Missing sign vector {st_name!r} for key {key!r}")
 
 
-def build_tokenizer_kvs(src_dir: pathlib.Path, vocab_size: int) -> list[bytes]:
+def build_tokenizer_kvs(src_dir: pathlib.Path, vocab_size: int, pre: str = "qwen35", add_bos: bool = False) -> list[bytes]:
     tok_json = json.loads((src_dir / "tokenizer.json").read_text(encoding="utf-8"))
     tok_cfg = json.loads((src_dir / "tokenizer_config.json").read_text(encoding="utf-8"))
     model_obj = tok_json["model"]
@@ -391,17 +391,23 @@ def build_tokenizer_kvs(src_dir: pathlib.Path, vocab_size: int) -> list[bytes]:
     if isinstance(pad_tok, dict):
         pad_tok = pad_tok.get("content")
     pad_id = added_id_by_content(added, pad_tok) if pad_tok else eos_id
+    bos_tok = tok_cfg.get("bos_token")
+    if isinstance(bos_tok, dict):
+        bos_tok = bos_tok.get("content")
+    bos_id = added_id_by_content(added, bos_tok) if bos_tok else None
 
     kvs = [
         kv_str("tokenizer.ggml.model", "gpt2"),
-        kv_str("tokenizer.ggml.pre", "qwen35"),
+        kv_str("tokenizer.ggml.pre", pre),
         kv_arr_str("tokenizer.ggml.tokens", tokens),
         kv_arr_i32("tokenizer.ggml.token_type", token_types),
         kv_arr_str("tokenizer.ggml.merges", merges),
         kv_u32("tokenizer.ggml.eos_token_id", eos_id),
         kv_u32("tokenizer.ggml.padding_token_id", pad_id),
-        kv_bool("tokenizer.ggml.add_bos_token", False),
+        kv_bool("tokenizer.ggml.add_bos_token", add_bos),
     ]
+    if bos_id is not None:
+        kvs.append(kv_u32("tokenizer.ggml.bos_token_id", bos_id))
     tmpl_path = src_dir / "chat_template.jinja"
     if tmpl_path.is_file():
         kvs.append(kv_str("tokenizer.chat_template", tmpl_path.read_text(encoding="utf-8")))
@@ -723,6 +729,271 @@ def import_qwen35(pack_dir: pathlib.Path, out_gguf: pathlib.Path, out_receipt: p
     return receipt
 
 
+def import_lfm3(pack_dir: pathlib.Path, out_gguf: pathlib.Path, out_receipt: pathlib.Path) -> dict[str, Any]:
+    t0 = time.time()
+    reader = Fitq2PackReader(pack_dir)
+    cfg = json.loads((pack_dir / "config.json").read_text(encoding="utf-8"))
+
+    n_layers = int(cfg["num_hidden_layers"])
+    d_model = int(cfg["hidden_size"])
+    d_ff = int(cfg["intermediate_size"])
+    n_head = int(cfg["num_attention_heads"])
+    n_head_kv = int(cfg["num_key_value_heads"])
+    head_dim = int(cfg["head_dim"])
+    vocab_size = int(cfg["vocab_size"])
+    rms_eps = float(cfg.get("norm_eps", 1e-5))
+    conv_l_cache = int(cfg["conv_L_cache"])
+    sliding_window = int(cfg.get("sliding_window", 256))
+    layer_types = list(cfg["layer_types"])
+    assert len(layer_types) == n_layers
+
+    rope_params = cfg.get("rope_parameters", {})
+    full_rope = rope_params.get("full_attention", {})
+    swa_rope = rope_params.get("sliding_attention", {})
+    rope_theta_full = float(full_rope.get("rope_theta", 1000000.0))
+    n_rot_full = int(round(head_dim * float(full_rope.get("partial_rotary_factor", 0.5))))
+    rope_theta_swa = float(swa_rope.get("rope_theta", 10000.0))
+    n_rot_swa = int(round(head_dim * float(swa_rope.get("partial_rotary_factor", 1.0))))
+
+    tensors: list[tuple[str, list[int], int, bytes, dict[str, Any]]] = []
+    used_records: set[str] = set()
+    code_hist: dict[str, int] = {}
+
+    def add_fitq_matrix(src_name: str, dst_name: str) -> None:
+        if src_name not in reader.records:
+            raise KeyError(f"Expected FITQ2 record {src_name!r} for {dst_name!r}")
+        if src_name in used_records:
+            raise ValueError(f"Duplicate mapping of source record {src_name!r}")
+        used_records.add(src_name)
+        rec = reader.records[src_name]
+        kind = rec["kind"]
+        N, K = int(rec["shape"][0]), int(rec["shape"][1])
+        rot_in = int(rec.get("rot_in", 1))
+        rot_out = int(rec.get("rot_out", 1))
+        sign_in_key = rec.get("signs_in") or rec.get("in_signs") or rec.get("sign_in")
+        suh = reader.get_sign_bits(sign_in_key) if rot_in > 1 else None
+        svh = reader.get_tensor(f"{src_name}.out_signs").astype("<u4") if reader.has_tensor(f"{src_name}.out_signs") else None
+        s_row = reader.get_f32(f"{src_name}.s_row")
+
+        if kind == "packed":
+            code_name = rec["code"] if isinstance(rec["code"], str) else rec["code"]["code"]
+            streams = reader.get_tensor(f"{src_name}.streams").astype("<u4")
+            tiles = np.ascontiguousarray(streams.transpose(1, 0, 2))
+        elif kind == "plain8":
+            code_name = "plain8"
+            q_u8 = reader.get_tensor(f"{src_name}.q").astype(np.uint8)
+            tiles = np.ascontiguousarray(
+                q_u8.reshape(N // 16, 16, K // 16, 16).transpose(0, 2, 1, 3)
+            ).view("<u4").reshape(N // 16, K // 16, 64)
+        else:
+            raise ValueError(f"Unexpected kind={kind!r} for matrix {src_name!r}")
+
+        slab = build_ftq2_slab(code_name, N, K, rot_in, rot_out, s_row, tiles, suh, svh)
+        ggml_ty, env_len = pick_envelope(N, K, len(slab))
+        padded = slab + b"\x00" * (env_len - len(slab))
+        code_id = CODE_BY_NAME[code_name][0]
+        code_hist[str(code_id)] = code_hist.get(str(code_id), 0) + 1
+        tensors.append((
+            dst_name,
+            [K, N],
+            ggml_ty,
+            padded,
+            {
+                "src": src_name,
+                "kind": kind,
+                "code": code_name,
+                "code_id": code_id,
+                "shape_nk": [N, K],
+                "rot_in": rot_in,
+                "rot_out": rot_out,
+                "slab_bytes": len(slab),
+                "env_bytes": env_len,
+                "slab_sha256": sha256_bytes(slab),
+            },
+        ))
+
+    def add_exact_f32(src_name: str, dst_name: str, transform: str = "identity") -> None:
+        if src_name not in reader.records:
+            raise KeyError(f"Expected exact record {src_name!r} for {dst_name!r}")
+        if src_name in used_records:
+            raise ValueError(f"Duplicate mapping of source record {src_name!r}")
+        used_records.add(src_name)
+        arr = reader.get_f32(src_name)
+        if transform == "squeeze_conv1d":
+            if arr.ndim == 3 and arr.shape[1] == 1:
+                arr = arr[:, 0, :]
+        elif transform != "identity":
+            raise ValueError(f"Unknown transform {transform!r}")
+        arr = np.ascontiguousarray(arr, dtype="<f4")
+        gguf_dims = list(reversed(arr.shape))
+        raw = arr.tobytes()
+        tensors.append((
+            dst_name,
+            gguf_dims,
+            GGML_TYPE_F32,
+            raw,
+            {
+                "src": src_name,
+                "kind": "exact",
+                "transform": transform,
+                "shape": list(arr.shape),
+                "bytes": len(raw),
+                "sha256": sha256_bytes(raw),
+            },
+        ))
+
+    # 1. Embeddings
+    emb_src = "model.embed_tokens.weight"
+    used_records.add(emb_src)
+    emb_rec = reader.records[emb_src]
+    if emb_rec["kind"] == "int8row":
+        q_u8 = reader.get_tensor(f"{emb_src}.q").astype(np.uint8)
+        s_f16 = reader.get_tensor(f"{emb_src}.scales")
+        if str(s_f16.dtype) != "float16":
+            s_f16 = s_f16.astype(np.float16)
+        raw_q8 = int8row_to_q8_0(q_u8, s_f16)
+        tensors.append((
+            "token_embd.weight",
+            [d_model, vocab_size],
+            GGML_TYPE_Q8_0,
+            raw_q8,
+            {
+                "src": emb_src,
+                "kind": "int8row->Q8_0_lossless",
+                "shape_nk": [vocab_size, d_model],
+                "bytes": len(raw_q8),
+                "sha256": sha256_bytes(raw_q8),
+            },
+        ))
+    elif emb_rec["kind"] == "exact":
+        add_exact_f32(emb_src, "token_embd.weight")
+    else:
+        raise ValueError(f"Unsupported embedding kind={emb_rec['kind']!r}")
+
+    # 2. Final norm & head
+    add_exact_f32("model.embedding_norm.weight", "token_embd_norm.weight")
+    if "lm_head.weight" in reader.records:
+        add_fitq_matrix("lm_head.weight", "output.weight")
+
+    # 3. 24 layers
+    kv_per_layer: list[int] = []
+    sliding_per_layer: list[int] = []
+    for l in range(n_layers):
+        p = f"model.layers.{l}"
+        lt = layer_types[l]
+        add_exact_f32(f"{p}.operator_norm.weight", f"blk.{l}.attn_norm.weight")
+        add_exact_f32(f"{p}.post_operator_norm.weight", f"blk.{l}.post_operator_norm.weight")
+        add_exact_f32(f"{p}.ffn_norm.weight", f"blk.{l}.ffn_norm.weight")
+        add_exact_f32(f"{p}.post_ffn_norm.weight", f"blk.{l}.post_ffn_norm.weight")
+
+        if lt == "conv":
+            kv_per_layer.append(0)
+            sliding_per_layer.append(0)
+            add_fitq_matrix(f"{p}.conv.in_proj.weight", f"blk.{l}.shortconv.in_proj.weight")
+            add_fitq_matrix(f"{p}.conv.out_proj.weight", f"blk.{l}.shortconv.out_proj.weight")
+            add_exact_f32(f"{p}.conv.conv.weight", f"blk.{l}.shortconv.conv.weight", transform="squeeze_conv1d")
+        elif lt in ("full_attention", "sliding_attention"):
+            kv_per_layer.append(n_head_kv)
+            sliding_per_layer.append(1 if lt == "sliding_attention" else 0)
+            add_fitq_matrix(f"{p}.self_attn.q_proj.weight", f"blk.{l}.attn_q.weight")
+            add_fitq_matrix(f"{p}.self_attn.k_proj.weight", f"blk.{l}.attn_k.weight")
+            add_fitq_matrix(f"{p}.self_attn.v_proj.weight", f"blk.{l}.attn_v.weight")
+            add_fitq_matrix(f"{p}.self_attn.o_proj.weight", f"blk.{l}.attn_output.weight")
+            add_exact_f32(f"{p}.self_attn.q_norm.weight", f"blk.{l}.attn_q_norm.weight")
+            add_exact_f32(f"{p}.self_attn.k_norm.weight", f"blk.{l}.attn_k_norm.weight")
+            add_exact_f32(f"{p}.self_attn.gate_proj.weight", f"blk.{l}.attn_head_gate.weight")
+        else:
+            raise ValueError(f"Unknown LFM3 layer_type={lt!r} at layer {l}")
+
+        add_fitq_matrix(f"{p}.feed_forward.w1.weight", f"blk.{l}.ffn_gate.weight")
+        add_fitq_matrix(f"{p}.feed_forward.w3.weight", f"blk.{l}.ffn_up.weight")
+        add_fitq_matrix(f"{p}.feed_forward.w2.weight", f"blk.{l}.ffn_down.weight")
+
+    excluded_other = [n for n, r in reader.records.items() if n not in used_records and r.get("kind") != "signs"]
+    if excluded_other:
+        raise RuntimeError(f"Unaccounted LFM3 records in FITQ2 manifest: {excluded_other[:10]}")
+
+    kvs = [
+        kv_str("general.architecture", "lfm3"),
+        kv_str("general.name", out_gguf.stem),
+        kv_u32("general.alignment", 32),
+        kv_u32("lfm3.block_count", n_layers),
+        kv_u32("lfm3.context_length", int(cfg.get("max_position_embeddings", 262144))),
+        kv_u32("lfm3.embedding_length", d_model),
+        kv_u32("lfm3.feed_forward_length", d_ff),
+        kv_u32("lfm3.attention.head_count", n_head),
+        kv_arr_i32("lfm3.attention.head_count_kv", kv_per_layer),
+        kv_arr_i32("lfm3.attention.sliding_layers", sliding_per_layer),
+        kv_u32("lfm3.attention.sliding_window", sliding_window),
+        kv_u32("lfm3.attention.key_length", head_dim),
+        kv_u32("lfm3.attention.value_length", head_dim),
+        kv_f32("lfm3.attention.layer_norm_rms_epsilon", rms_eps),
+        kv_u32("lfm3.rope.dimension_count", n_rot_full),
+        kv_f32("lfm3.rope.freq_base", rope_theta_full),
+        kv_u32("lfm3.rope.dimension_count_swa", n_rot_swa),
+        kv_f32("lfm3.rope.freq_base_swa", rope_theta_swa),
+        kv_u32("lfm3.shortconv.l_cache", conv_l_cache),
+        kv_u32("snap.fitq2.version", 2),
+        kv_str("snap.fitq2.swizzle", "oryon_nt_kt_v1"),
+        kv_u32("snap.fitq2.dense_native", 1),
+        kv_str("snap.fitq2.code_histogram", json.dumps(code_hist, separators=(",", ":"))),
+    ]
+    kvs.extend(build_tokenizer_kvs(pack_dir, vocab_size, pre="lfm2", add_bos=True))
+
+    out_gguf.parent.mkdir(parents=True, exist_ok=True)
+    tmp_gguf = out_gguf.with_suffix(out_gguf.suffix + ".tmp")
+    alignment = 32
+    offset = 0
+    tensor_infos = []
+    for name, dims, ggml_ty, payload, _prov in tensors:
+        offset = align_up(offset, alignment)
+        info = (
+            pack_gguf_str(name)
+            + struct.pack("<I", len(dims))
+            + b"".join(struct.pack("<Q", int(d)) for d in dims)
+            + struct.pack("<IQ", int(ggml_ty), offset)
+        )
+        tensor_infos.append((info, offset, payload))
+        offset += len(payload)
+
+    with open(tmp_gguf, "wb") as f:
+        f.write(b"GGUF")
+        f.write(struct.pack("<IQQ", 3, len(tensors), len(kvs)))
+        for kv_bytes in kvs:
+            f.write(kv_bytes)
+        for info, _off, _pay in tensor_infos:
+            f.write(info)
+        data_start = align_up(f.tell(), alignment)
+        f.write(b"\x00" * (data_start - f.tell()))
+        cur = 0
+        for _info, off, pay in tensor_infos:
+            if off > cur:
+                f.write(b"\x00" * (off - cur))
+                cur = off
+            f.write(pay)
+            cur += len(pay)
+    os.replace(tmp_gguf, out_gguf)
+
+    receipt = {
+        "format": "misfit-fitq2-import/1",
+        "arch": "lfm3",
+        "pack_dir": str(pack_dir),
+        "weights_sha256": reader.manifest.get("weights_sha256"),
+        "out_gguf": str(out_gguf),
+        "out_gguf_bytes": out_gguf.stat().st_size,
+        "out_gguf_sha256": sha256_file(out_gguf),
+        "n_tensors": len(tensors),
+        "code_histogram": code_hist,
+        "elapsed_s": round(time.time() - t0, 2),
+        "tensors": [
+            {"dst": name, "dims": dims, "ggml_type": ty, **prov}
+            for name, dims, ty, _pay, prov in tensors
+        ],
+    }
+    out_receipt.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    return receipt
+
+
 def main():
     ap = argparse.ArgumentParser(description="Import FITQ 2.0 safetensors pack into MISFIT SNAP-GGUF / .torc")
     ap.add_argument("pack_dir", type=pathlib.Path, help="Verified FITQ 2.0 pack directory (with fitq_manifest.json)")
@@ -732,7 +1003,12 @@ def main():
     ap.add_argument("--receipt", type=pathlib.Path, required=True, help="Output JSON provenance receipt")
     args = ap.parse_args()
 
-    receipt = import_qwen35(args.pack_dir, args.out_gguf, args.receipt)
+    cfg = json.loads((args.pack_dir / "config.json").read_text(encoding="utf-8"))
+    mtype = cfg.get("model_type")
+    if mtype == "lfm3":
+        receipt = import_lfm3(args.pack_dir, args.out_gguf, args.receipt)
+    else:
+        receipt = import_qwen35(args.pack_dir, args.out_gguf, args.receipt)
     print(f"SNAP-GGUF written: {args.out_gguf} ({receipt['out_gguf_bytes'] / (1<<20):.1f} MiB, {receipt['n_tensors']} tensors) in {receipt['elapsed_s']}s", flush=True)
 
     if args.out_torc is not None:
