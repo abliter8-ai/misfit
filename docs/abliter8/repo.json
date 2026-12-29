@@ -2,7 +2,7 @@
   "version": 2,
   "repo": "abliter8-ai/misfit",
   "revision": "main",
-  "reviewed_on": "2026-12-28",
+  "reviewed_on": "2026-12-29",
   "title": "MISFIT",
   "type": "Rust inference engine",
   "description": "Run large language models locally with a Rust engine built for compressed FITQ2 weights.",
@@ -13,7 +13,7 @@
     "alt": "MISFIT. It wasn’t supposed to fit. More intelligence. Less silicon."
   },
   "purpose": "Run large language models locally. Inspect a GGUF, convert its weights and serve the model through the desktop app or HTTP API.",
-  "limitations": "The Snapdragon results are pre-rename measurements. M1 Max has a CPU compatibility check with LFM2.5 only. Nano on Strix Halo and M1 Max and compact Gemma on M4 await qualification. No HIP or Metal performance claim.",
+  "limitations": "Nano 95B and Qwen4 35B Snapdragon figures are pre-rename measurements. Inkling 2 Mini Snapdragon speed, parity and multi-slot runs are post-rename with the frozen 4×10 quality suite pending. x86 SIMD and HIP gfx1151 FITQ2 kernels are microbenchmark/C-ABI verified; full Rust --features hip linking and end-to-end Strix Halo serving are pending. M1 Max has an LFM2.5 CPU compatibility check only. Compact dense Gemma 4 12B on M4 awaits dense graph support. No end-to-end HIP or Metal serving claim.",
   "support": [
     {
       "system": "3 × Snapdragon X, 32 GB each, Ubuntu ARM64",
@@ -26,18 +26,33 @@
       "source": "https://github.com/abliter8-ai/misfit/commit/3ce57ce9a27f2897e975e16877500aad5fe760c8"
     },
     {
+      "system": "2 × Snapdragon X, 32 GB each, Ubuntu ARM64",
+      "status": "Inkling 2 Mini FITQ2 3.5 bpw, USB4 RDMA TP=2 with 2× Hexagon NPU (post-rename). 173.0 / 183.6 / 168.3–175.3 / 157.2–158.8 prompt tokens/s (1K–27K). Generation 13.7–12.2 plain, 25.96–27.35 (16K) and 25.51 (27K) with DFlash2. Four 32K slots, zero swap, 508/508 c=2 parity; 4×10 quality pending.",
+      "source": "https://github.com/abliter8-ai/misfit/commit/a2c6afae27dc9c54bbd52d04556431025532a8f7"
+    },
+    {
+      "system": "Snapdragon X, 32 GB, Ubuntu ARM64",
+      "status": "Inkling 2 Mini FITQ2 3.5 bpw, single-node KLAY + Hexagon NPU (post-rename). 148.1 / 161.2 / 137.8 / 123.6 prompt tokens/s (1K–27K; 125.7 at 27K with full-attention Adreno offload and zero DRM hangchecks). Generation 22.8 / 22.1 / 19.5 / 17.7 plain, 28.94 (1K) and 23.58 (4K) with DFlash2. Four 20K slots, 508/508 c=2 parity; 4×10 quality pending.",
+      "source": "https://github.com/abliter8-ai/misfit/commit/a2c6afae27dc9c54bbd52d04556431025532a8f7"
+    },
+    {
       "system": "Snapdragon X, 32 GB, Ubuntu ARM64",
       "status": "Qwen4 35B A3B FITQ2 4.0 bpw, historical. 292.8 prompt and 23.56 generated tokens/s.",
       "source": "https://github.com/abliter8-ai/misfit/commit/3ce57ce9a27f2897e975e16877500aad5fe760c8"
     },
     {
-      "system": "M1 Max, 64 GB, macOS",
-      "status": "LFM2.5 8B A1B Q4_K_M CPU conversion and HTTP compatibility passed.",
-      "source": "https://github.com/abliter8-ai/misfit/blob/main/README.md"
+      "system": "x86-64 (AVX2 / AVX-VNNI / AVX-512 VNNI)",
+      "status": "FITQ2 CPU kernels verified exact (0.00 max error) against scalar oracle on Zen 3 and Zen 5 (1.7×–17.5× single-thread kernel speedups in fitq2bench). End-to-end x86 model serving benchmarks pending.",
+      "source": "https://github.com/abliter8-ai/misfit/commit/f16d45b349dd5ab801900fdb70177199db640e98"
     },
     {
-      "system": "Strix Halo, 128 GB and M1 Max, 64 GB",
-      "status": "Nano 95B FITQ2 1.90 bpw preview. Qualification pending.",
+      "system": "Strix Halo, 128 GB (Radeon 8060S gfx1151)",
+      "status": "Opt-in --features hip Wave32 GEMV and WMMA FITQ2 kernels passed ISA audit (0 scratch spills) and C ABI exact MAC tests across all 16 codes × 9 batch sizes on gfx1151. Full Rust --features hip linking and end-to-end Nano 95B serving qualification pending.",
+      "source": "https://github.com/abliter8-ai/misfit/commit/f16d45b349dd5ab801900fdb70177199db640e98"
+    },
+    {
+      "system": "M1 Max, 64 GB, macOS",
+      "status": "LFM2.5 8B A1B Q4_K_M CPU conversion and HTTP compatibility passed. Nano 95B FITQ2 1.90 bpw and Metal qualification pending.",
       "source": "https://github.com/abliter8-ai/misfit/blob/main/README.md"
     },
     {
@@ -56,10 +71,17 @@
     },
     {
       "requires": "Snapdragon X Linux with the Oryon toolchain, C++ compiler, RDMA headers and ARM disassembler.",
-      "command": "RUSTFLAGS=\"-C target-cpu=oryon-1\" cargo build --release --bin misfit-server --bin misfit-run\npython3 scripts/check-fitq2-spills.py target/release/misfit-server\ncargo test -p torc-model --lib runtime::tp::tests\ncargo test -p torc-model --lib lm_head_2s_exact_matches_full_argmax\ncargo test -p torc-model --test switches",
+      "command": "RUSTFLAGS=\"-C target-cpu=oryon-1\" cargo build --release --bin misfit-server --bin misfit-run\npython3 scripts/check-fitq2-spills.py target/release/misfit-server\ncargo test -p torc-model --lib runtime::tp::tests\ncargo test -p torc-model --lib lm_head_2s_exact_matches_full_argmax\ncargo test -p torc-model --test switches\ncargo test -p torc-model --lib models::inkling::inkling::tests",
       "expected": "Test suites pass and the spill audit finds at least one FITQ2 symbol and no inner-loop spills.",
-      "status": "Historical control only. Run again before a Snapdragon cutover.",
-      "source": "https://github.com/abliter8-ai/misfit/blob/main/AGENTS.md"
+      "status": "Passed post-rename on a2c6afa (rustc 1.101.0): 82 ARM64 FITQ2 symbols, 0 inner-loop spills, all listed debug tests pass (including Inkling tp_collectives_and_vocab_mask_parity).",
+      "source": "https://github.com/abliter8-ai/misfit/commit/a2c6afae27dc9c54bbd52d04556431025532a8f7"
+    },
+    {
+      "requires": "x86-64 host (Zen 3 / Zen 5) with Rust, or ROCm 7.2.4 Strix Halo gfx1151 environment for the HIP C ABI check.",
+      "command": "cargo test --release -p torc-kernels --lib fitq2\ncargo test -p torc-model --test switches\ncargo run --release -p torc-kernels --example fitq2bench",
+      "expected": "All x86 FITQ2 parity tests pass (0.00 max error) and switch docs match source.",
+      "status": "Passed on Zen 3 and Zen 5 on f16d45b. hipcc ISA audit (0 scratch spills) and C ABI driver passed on gfx1151; full Rust --features hip build pending.",
+      "source": "https://github.com/abliter8-ai/misfit/commit/f16d45b349dd5ab801900fdb70177199db640e98"
     }
   ],
   "engine": "MISFIT (based on ToRc v0.1.18)",

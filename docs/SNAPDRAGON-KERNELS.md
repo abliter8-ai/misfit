@@ -69,7 +69,7 @@ Lives in [tp.rs](../model/src/runtime/tp.rs).
 
 - **Wire Pack / Unpack-Add (`pack_f32_to_wire`, `unpack_wire_add_f32`) & Top-K Logit Sparsifier**
   - *What it does:* Compresses FP32 activation/residual payloads into BF16 (2× smaller), Q8 (4× smaller), or Q4 (8× smaller) before sending over USB4 RDMA or 1GbE, and unpacks-and-accumulates directly on arrival. For sampled decode, reduces the 262K-vocab logit vector to just the top 512 `(token_id, logit)` pairs (64× smaller).
-  - *Why it matters:* Keeps the 1GbE hop (`snap2 -> snap3`) and USB4 RDMA syncs out of the critical path on both prefill and sampled decode.
+  - *Why it matters:* Keeps the 1GbE hop (`Node 1 -> Node 2`) and USB4 RDMA syncs out of the critical path on both prefill and sampled decode.
 
 ---
 
