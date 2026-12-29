@@ -479,6 +479,24 @@ unsafe extern "C" {
         err_buf: *mut c_char,
         err_cap: i32,
     ) -> i32;
+    fn misfit_dense_hip_gdp_batch_slots(
+        x_f32: *const f32,
+        n_slots: i32,
+        cols_k: i32,
+        in_jobs: *const DenseJobRaw,
+        gdp_states: *const *mut c_void,
+        gdp_weights: *mut c_void,
+        ng: i32,
+        decay_min: f32,
+        rms_eps: f32,
+        out_slab: *mut c_void,
+        out_ty: u32,
+        rows_out: i32,
+        y_out: *mut f32,
+        out_gpu_ns: *mut u64,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
 }
 
 #[repr(C)]
@@ -607,6 +625,11 @@ pub fn hip_mqa_min_avail() -> usize {
 /// Returns `true` when fused device-resident HIP GDP layer execution is enabled (`TORC_HIP_GDP`, default `1`).
 pub fn hip_gdp_enabled() -> bool {
     !crate::switches::is("TORC_HIP_GDP", "0")
+}
+
+/// Returns `true` when fused multi-slot parallel HIP GDP batching is enabled (`TORC_HIP_GDP_BATCH`, default `1`).
+pub fn hip_gdp_batch_enabled() -> bool {
+    hip_gdp_enabled() && hip_dense_enabled() && !crate::switches::is("TORC_HIP_GDP_BATCH", "0")
 }
 
 /// Per-layer device-resident GDP state (`conv [3, ch]` + `ssm [ng, 64, 128]`).
@@ -856,6 +879,92 @@ pub fn hip_dense_gdp_layer(
         PROF.gdp_calls.fetch_add(1, Ordering::Relaxed);
         PROF.h2d_bytes.fetch_add((m * cols_k * 4) as u64, Ordering::Relaxed);
         PROF.d2h_bytes.fetch_add((m * rows_out * 4) as u64, Ordering::Relaxed);
+        PROF.wall_ns.fetch_add(st.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if pl >= 2 {
+            PROF.gpu_ns.fetch_add(gpu_ns, Ordering::Relaxed);
+        }
+    }
+    Ok(())
+}
+
+/// Fused device-resident multi-slot GDP layer: runs 6 batched input projections (`M = states.len()`),
+/// parallel `gdp_scan_batch_slots_kernel` across all independent slot states, and `attn_output` in ONE sync.
+#[allow(clippy::too_many_arguments)]
+pub fn hip_dense_gdp_batch_slots(
+    x_f32: &[f32],
+    cols_k: usize,
+    in_mats: &[(u32, &[u8], usize); 6],
+    states: &[&HipGdpState],
+    weights: &HipGdpWeights,
+    ng: usize,
+    decay_min: f32,
+    rms_eps: f32,
+    out_ty: u32,
+    out_data: &[u8],
+    rows_out: usize,
+    y_out: &mut [f32],
+) -> Result<(), String> {
+    let n_slots = states.len();
+    if n_slots == 0 || cols_k == 0 || rows_out == 0 {
+        return Ok(());
+    }
+    if n_slots > 16 {
+        return Err(format!("hip_dense_gdp_batch_slots supports up to 16 slots, got {n_slots}"));
+    }
+    let pl = prof_level();
+    let t0 = (pl > 0).then(Instant::now);
+    let mut in_handles = Vec::with_capacity(6);
+    let mut raw_jobs = [DenseJobRaw { slab: core::ptr::null_mut(), ty: 0, rows_n: 0, dst: core::ptr::null_mut() }; 6];
+    let mut q6 = 0u64;
+    let mut q8 = 0u64;
+    for i in 0..6 {
+        let (ty, data, rn) = in_mats[i];
+        let h = get_or_upload_dense_slab(ty, data, rn, cols_k)?;
+        raw_jobs[i] = DenseJobRaw { slab: h.ptr, ty, rows_n: rn as i32, dst: core::ptr::null_mut() };
+        in_handles.push(h);
+        if ty == 14 { q6 += 1; } else if ty == 8 { q8 += 1; }
+    }
+    let d_g = ng * 64;
+    let out_h = get_or_upload_dense_slab(out_ty, out_data, rows_out, d_g)?;
+    if out_ty == 14 { q6 += 1; } else if out_ty == 8 { q8 += 1; }
+    let mut state_ptrs = [core::ptr::null_mut::<c_void>(); 16];
+    for (i, s) in states.iter().enumerate() {
+        state_ptrs[i] = s.ptr;
+    }
+    let mut gpu_ns = 0u64;
+    let mut err_buf = [0 as c_char; 512];
+    let gpu_ns_ptr = if pl >= 2 { &mut gpu_ns as *mut u64 } else { core::ptr::null_mut() };
+    let rc = unsafe {
+        misfit_dense_hip_gdp_batch_slots(
+            x_f32.as_ptr(),
+            n_slots as i32,
+            cols_k as i32,
+            raw_jobs.as_ptr(),
+            state_ptrs.as_ptr(),
+            weights.ptr,
+            ng as i32,
+            decay_min,
+            rms_eps,
+            out_h.ptr,
+            out_ty,
+            rows_out as i32,
+            y_out.as_mut_ptr(),
+            gpu_ns_ptr,
+            err_buf.as_mut_ptr(),
+            err_buf.len() as i32,
+        )
+    };
+    drop(out_h);
+    drop(in_handles);
+    if rc != 0 {
+        return Err(err_str(&err_buf));
+    }
+    if let Some(st) = t0 {
+        if q6 > 0 { PROF.q6k_calls.fetch_add(q6, Ordering::Relaxed); }
+        if q8 > 0 { PROF.q8_0_calls.fetch_add(q8, Ordering::Relaxed); }
+        PROF.gdp_calls.fetch_add(1, Ordering::Relaxed);
+        PROF.h2d_bytes.fetch_add((n_slots * cols_k * 4) as u64, Ordering::Relaxed);
+        PROF.d2h_bytes.fetch_add((n_slots * rows_out * 4) as u64, Ordering::Relaxed);
         PROF.wall_ns.fetch_add(st.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if pl >= 2 {
             PROF.gpu_ns.fetch_add(gpu_ns, Ordering::Relaxed);
@@ -3152,5 +3261,113 @@ mod tests {
         let cs = cosine_f32(&out_fast, &out_slow);
         let err = out_fast.iter().zip(&out_slow).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(cs > 0.99999 && err < 1e-4, "moe_prefill fast vs slow: cs={cs} err={err}");
+    }
+
+    #[test]
+    fn hip_dense_gdp_batch_slots_parity() {
+        let _tg = test_lock();
+        clear_weight_cache();
+        let (ng, d, v, r) = (12usize, 128usize, 64usize, 3usize);
+        let (cols_k, rows_out) = (512usize, 512usize);
+        let (d_q, d_k, d_v, d_g) = (ng * d, r * ng * d, r * ng * v, ng * v);
+        let ch = d_q + d_k + d_v;
+        let rms_eps = 1e-6f32;
+        let n_slots = 4usize;
+
+        let raw_q = make_q6_k_raw(d_q, cols_k, 0xA01);
+        let raw_k = make_q6_k_raw(d_k, cols_k, 0xA02);
+        let raw_v = make_q6_k_raw(d_v, cols_k, 0xA03);
+        let raw_g = make_q6_k_raw(d_g, cols_k, 0xA04);
+        let raw_b = make_q8_0_raw(r * ng, cols_k, 0xA05);
+        let raw_a = make_q8_0_raw(ng, cols_k, 0xA06);
+        let raw_o = make_q6_k_raw(rows_out, d_g, 0xA07);
+
+        let deq = |ty: u32, raw: &[u8], rn: usize, ck: usize| -> Vec<f32> {
+            let mut w = vec![0.0f32; rn * ck];
+            assert!(crate::dequant::dequantize(ty, raw, &mut w));
+            w
+        };
+        let (wq, wk, wv, wg) = (
+            deq(14, &raw_q, d_q, cols_k),
+            deq(14, &raw_k, d_k, cols_k),
+            deq(14, &raw_v, d_v, cols_k),
+            deq(14, &raw_g, d_g, cols_k),
+        );
+        let (wb, wa, wo) = (
+            deq(8, &raw_b, r * ng, cols_k),
+            deq(8, &raw_a, ng, cols_k),
+            deq(14, &raw_o, rows_out, d_g),
+        );
+        let conv1d: Vec<f32> = (0..ch * 4).map(|i| (((i * 19 + 3) % 101) as f32 / 100.0) - 0.5).collect();
+        let a_vec: Vec<f32> = (0..ng).map(|i| -0.05 - (i as f32) * 0.01).collect();
+        let dt_bias: Vec<f32> = (0..ng).map(|i| ((i as f32) * 0.07) - 0.3).collect();
+        let ssm_norm: Vec<f32> = (0..d_g).map(|i| 0.8 + ((i % 13) as f32) * 0.03).collect();
+        let w_gpu = HipGdpWeights::new(ng, &conv1d, &a_vec, &dt_bias, &ssm_norm).expect("weights");
+
+        let mut conv_cpus: Vec<Vec<f32>> = Vec::new();
+        let mut ssm_cpus: Vec<Vec<f32>> = Vec::new();
+        let mut st_gpus: Vec<HipGdpState> = Vec::new();
+        for s in 0..n_slots {
+            let conv: Vec<f32> = (0..3 * ch).map(|i| (((i * 13 + s * 37) % 97) as f32 / 194.0) - 0.25).collect();
+            let ssm: Vec<f32> = (0..ng * v * d).map(|i| (((i * 7 + s * 53) % 89) as f32 / 356.0) - 0.125).collect();
+            let st = HipGdpState::new(ng).expect("slot state");
+            st.upload(&conv, &ssm).expect("upload slot state");
+            conv_cpus.push(conv);
+            ssm_cpus.push(ssm);
+            st_gpus.push(st);
+        }
+
+        let in_mats = [
+            (14, raw_q.as_slice(), d_q),
+            (14, raw_k.as_slice(), d_k),
+            (14, raw_v.as_slice(), d_v),
+            (14, raw_g.as_slice(), d_g),
+            (8, raw_b.as_slice(), r * ng),
+            (8, raw_a.as_slice(), ng),
+        ];
+        let mm = |w: &[f32], x: &[f32], m: usize, rn: usize, ck: usize| -> Vec<f32> {
+            let mut out = vec![0.0f32; m * rn];
+            for mi in 0..m {
+                for r0 in 0..rn {
+                    let mut s = 0.0f64;
+                    for c in 0..ck { s += w[r0 * ck + c] as f64 * x[mi * ck + c] as f64; }
+                    out[mi * rn + r0] = s as f32;
+                }
+            }
+            out
+        };
+
+        for step in 0..3usize {
+            let x: Vec<f32> = (0..n_slots * cols_k)
+                .map(|i| (((i * 29 + step * 71 + 11) % 997) as f32 / 498.0) - 1.0)
+                .collect();
+            let mut y_ref = vec![0.0f32; n_slots * rows_out];
+            for s in 0..n_slots {
+                let xs = &x[s * cols_k..(s + 1) * cols_k];
+                let q = mm(&wq, xs, 1, d_q, cols_k);
+                let k = mm(&wk, xs, 1, d_k, cols_k);
+                let v = mm(&wv, xs, 1, d_v, cols_k);
+                let g = mm(&wg, xs, 1, d_g, cols_k);
+                let b = mm(&wb, xs, 1, r * ng, cols_k);
+                let al = mm(&wa, xs, 1, ng, cols_k);
+                let rec = gdp_cpu_ref(
+                    &mut conv_cpus[s], &mut ssm_cpus[s],
+                    &q, &k, &v, &g, &b, &al,
+                    &conv1d, &a_vec, &dt_bias, &ssm_norm,
+                    ng, 1, -10.0, rms_eps,
+                );
+                let yo = mm(&wo, &rec, 1, rows_out, d_g);
+                y_ref[s * rows_out..(s + 1) * rows_out].copy_from_slice(&yo);
+            }
+            let refs: Vec<&HipGdpState> = st_gpus.iter().collect();
+            let mut y_got = vec![0.0f32; n_slots * rows_out];
+            hip_dense_gdp_batch_slots(
+                &x, cols_k, &in_mats, &refs, &w_gpu, ng, -10.0, rms_eps,
+                14, &raw_o, rows_out, &mut y_got,
+            ).expect("hip_dense_gdp_batch_slots");
+            let cs = cosine_f32(&y_got, &y_ref);
+            assert!(cs > 0.9998, "gdp_batch_slots step={step}: cs={cs}");
+        }
+        clear_weight_cache();
     }
 }

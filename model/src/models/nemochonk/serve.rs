@@ -33,6 +33,40 @@ fn prefix_key(ident: u64, tokens: &[u32]) -> u64 {
     u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap())
 }
 
+/// Zero-cost copy-from-context suffix drafter (4-gram then 3-gram reverse search over `seen`).
+pub(crate) fn find_suffix_draft(seen: &[u32], cur_tok: u32, max_take: usize) -> Vec<u32> {
+    if max_take == 0 {
+        return Vec::new();
+    }
+    let slen = seen.len();
+    let mut hist_tail = [0u32; 4];
+    for ng in [4usize, 3usize] {
+        if slen < ng {
+            continue;
+        }
+        for j in 0..ng - 1 {
+            hist_tail[j] = seen[slen - (ng - 1) + j];
+        }
+        hist_tail[ng - 1] = cur_tok;
+        let needle = &hist_tail[..ng];
+        let search_end = slen.saturating_sub(ng);
+        let mut found = None;
+        for start in (0..search_end).rev() {
+            if &seen[start..start + ng] == needle {
+                found = Some(start + ng);
+                break;
+            }
+        }
+        if let Some(mpos) = found {
+            let take = (slen - mpos).min(max_take);
+            if take > 0 {
+                return seen[mpos..mpos + take].to_vec();
+            }
+        }
+    }
+    Vec::new()
+}
+
 fn compute_disk_ident(path: &str, m: &Nemo, nv: usize, mtp_on: bool) -> u64 {
     let mut h = blake3::Hasher::new();
     h.update(b"nemo-tekken-v1");
@@ -247,6 +281,8 @@ impl Serve for Engine {
 
         let df_on = self.df.is_some() && self.pipe.is_none();
         let mtp_on = !df_on && self.mtp_d > 0 && self.m.has_mtp() && self.pipe.is_none();
+        let sfx_on = !df_on && self.suffix_draft && self.pipe.is_none();
+        let spec_on = mtp_on || sfx_on;
         let keep_raw = self.seen.iter().zip(&ids).take_while(|(a, b)| a == b).count().min(ids.len() - 1);
         let (mut keep, mut h_at_keep) = if df_on {
             if keep_raw > 0 && keep_raw == self.seen.len() {
@@ -657,50 +693,28 @@ impl Serve for Engine {
                 pos += 1;
                 continue;
             }
-            if mtp_on {
+            if spec_on {
                 if let Some(nx) = queue.pop_front() {
                     t_cur = Some(nx);
                     pos += 1;
                     continue;
                 }
                 let nv = self.nv;
-                let dmax = self.mtp_d.min(self.ctx.saturating_sub(pos + 1));
+                let base_d = if mtp_on { self.mtp_d } else { 4 };
+                let dmax = base_d.min(self.ctx.saturating_sub(pos + 1));
                 let tk0 = std::time::Instant::now();
                 let mut drafts = Vec::with_capacity(dmax);
                 let mut used_suffix = false;
                 if self.suffix_draft && dmax > 0 {
-                    // Zero-cost copy-from-context suffix drafter (4-gram then 3-gram reverse search over prompt + output)
-                    let mut hist_tail = [0u32; 4];
-                    let slen = self.seen.len();
-                    for ng in [4usize, 3usize] {
-                        if slen + 1 < ng || slen < ng {
-                            continue;
-                        }
-                        for j in 0..ng - 1 {
-                            hist_tail[j] = self.seen[slen - (ng - 1) + j];
-                        }
-                        hist_tail[ng - 1] = t;
-                        let needle = &hist_tail[..ng];
-                        let search_end = slen.saturating_sub(ng);
-                        let mut found = None;
-                        for start in (0..search_end).rev() {
-                            if &self.seen[start..start + ng] == needle {
-                                found = Some(start + ng);
-                                break;
-                            }
-                        }
-                        if let Some(mpos) = found {
-                            let take = (self.seen.len() - mpos).min(dmax.max(4)).min(self.ctx.saturating_sub(pos + 1));
-                            if take > 0 {
-                                drafts.extend_from_slice(&self.seen[mpos..mpos + take]);
-                                used_suffix = true;
-                                sp_sfx_passes += 1;
-                                break;
-                            }
-                        }
+                    let max_take = dmax.max(4).min(self.ctx.saturating_sub(pos + 1));
+                    let sfx = find_suffix_draft(&self.seen, t, max_take);
+                    if !sfx.is_empty() {
+                        drafts = sfx;
+                        used_suffix = true;
+                        sp_sfx_passes += 1;
                     }
                 }
-                if !used_suffix {
+                if !used_suffix && mtp_on {
                     if self.m.is_pp() {
                         drafts = self.m.pp_mtp_draft(t, (pos - 1) as u32, dmax, self.mtp_conf)?;
                     } else {
@@ -716,6 +730,20 @@ impl Serve for Engine {
                             cur_h = next_h;
                         }
                     }
+                }
+                // Standalone suffix mode with no n-gram match: fall through to zero-overhead single-token decode.
+                if !mtp_on && drafts.is_empty() {
+                    if greedy_tp {
+                        let picks = self.m.forward_argmax(&[t], pos as u32, false)?;
+                        t_cur = Some(picks[0]);
+                    } else if let Err(e) = self.fwd(&[t], pos as u32, Some(&mut last)) {
+                        let mut toks = self.seen.clone();
+                        toks.push(t);
+                        self.recover(&toks, &mut last, e)?;
+                    }
+                    self.seen.push(t);
+                    pos += 1;
+                    continue;
                 }
                 let k = drafts.len();
                 sp_tm[0] += tk0.elapsed().as_secs_f64();
@@ -751,21 +779,23 @@ impl Serve for Engine {
                 self.m.verify_commit(acc + 1);
                 sp_tm[1] += tk1.elapsed().as_secs_f64();
                 let tk2 = std::time::Instant::now();
-                if self.m.is_pp() {
-                    self.m.pp_mtp_sync(t, &drafts[..acc], bonus, pos as u32, used_suffix)?;
-                } else {
-                    // Save hidden state of the last accepted token (`acc`) for next MTP pass
-                    let prev_h_last = if used_suffix { Some(h_last.clone()) } else { None };
-                    h_last.copy_from_slice(&self.m.last_hidden[acc * dm..(acc + 1) * dm]);
-                    // Sync MTP KV for accepted tokens (if suffix skipped mtp_step(t), also fill (t, prev_h_last) at pos-1!)
-                    if let Some(ref ph) = prev_h_last {
-                        self.m.mtp_prefill_kv(&[t], ph, (pos - 1) as u32)?;
+                if mtp_on {
+                    if self.m.is_pp() {
+                        self.m.pp_mtp_sync(t, &drafts[..acc], bonus, pos as u32, used_suffix)?;
+                    } else {
+                        // Save hidden state of the last accepted token (`acc`) for next MTP pass
+                        let prev_h_last = if used_suffix { Some(h_last.clone()) } else { None };
+                        h_last.copy_from_slice(&self.m.last_hidden[acc * dm..(acc + 1) * dm]);
+                        // Sync MTP KV for accepted tokens (if suffix skipped mtp_step(t), also fill (t, prev_h_last) at pos-1!)
+                        if let Some(ref ph) = prev_h_last {
+                            self.m.mtp_prefill_kv(&[t], ph, (pos - 1) as u32)?;
+                        }
+                        if acc > 0 {
+                            let h_sync = self.m.last_hidden[..acc * dm].to_vec();
+                            self.m.mtp_prefill_kv(&drafts[..acc], &h_sync, pos as u32)?;
+                        }
+                        let _ = self.m.mtp_note_tokens(&[t, bonus]);
                     }
-                    if acc > 0 {
-                        let h_sync = self.m.last_hidden[..acc * dm].to_vec();
-                        self.m.mtp_prefill_kv(&drafts[..acc], &h_sync, pos as u32)?;
-                    }
-                    let _ = self.m.mtp_note_tokens(&[t, bonus]);
                 }
                 sp_tm[2] += tk2.elapsed().as_secs_f64();
                 self.seen.extend_from_slice(&input[..acc + 1]);
@@ -825,9 +855,15 @@ impl Serve for Engine {
                 eprintln!("torc-prof nemo {h2s}");
             }
         }
-        if (df_on || mtp_on) && sp_passes > 0 {
+        if (df_on || mtp_on || sfx_on) && sp_passes > 0 {
             let inv = 1e3 / sp_passes as f64;
-            let kind = if df_on { "DFlash2" } else { "MTP" };
+            let kind = if df_on {
+                "DFlash2"
+            } else if mtp_on {
+                "MTP"
+            } else {
+                "Suffix"
+            };
             let sfx_tag = if sp_sfx_passes > 0 { format!(" (suffix={sp_sfx_passes})") } else { String::new() };
             eprintln!(
                 "torc-server: reply {} ({kind}{sfx_tag}): {n_out} tokens in {sp_passes} passes, {sp_accepted} of {sp_drafted} drafts kept ({:.1}%); ms/pass draft={:.2} verify={:.2} sync={:.2}",
@@ -973,7 +1009,9 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         e.df_k = k;
         e.df_conf = conf;
     } else if e.pipe.is_none() && e.mtp_d > 0 && e.m.has_mtp() {
-        eprintln!("torc-server: NemoChonk native MTP on (d={}, conf={})", e.mtp_d, e.mtp_conf);
+        eprintln!("torc-server: NemoChonk native MTP on (d={}, conf={}, suffix={})", e.mtp_d, e.mtp_conf, e.suffix_draft);
+    } else if e.pipe.is_none() && e.suffix_draft {
+        eprintln!("torc-server: NemoChonk standalone suffix drafting on (MTP off)");
     }
     eprintln!(
         "torc-server: NemoChonk ({}L, mtp={}), ctx {ctx}, loaded in {:.1} s (stops {:?})",
@@ -1518,4 +1556,25 @@ pub fn open_slots(path: &str, ctx: usize, name: Option<String>, n_slots: usize) 
             }) as Box<dyn Serve + Send>
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_suffix_draft;
+
+    #[test]
+    fn suffix_draft_prefers_4gram_and_falls_back_to_3gram() {
+        // 4-gram [10, 11, 12, 13] appears earlier followed by [14, 15, 16, 17, 18]
+        let seen = vec![1, 2, 10, 11, 12, 13, 14, 15, 16, 17, 18, 99, 10, 11, 12];
+        assert_eq!(find_suffix_draft(&seen, 13, 4), vec![14, 15, 16, 17]);
+        assert_eq!(find_suffix_draft(&seen, 13, 2), vec![14, 15]);
+        // Only 3-gram [20, 21, 22] matches -> falls back cleanly
+        let seen3 = vec![5, 20, 21, 22, 23, 24, 99, 88, 20, 21];
+        assert_eq!(find_suffix_draft(&seen3, 22, 4), vec![23, 24, 99, 88]);
+        // No match -> empty (standalone suffix path falls through to single-token decode)
+        assert!(find_suffix_draft(&seen3, 777, 4).is_empty());
+        // Short history & zero budget safety
+        assert!(find_suffix_draft(&[1, 2], 3, 4).is_empty());
+        assert!(find_suffix_draft(&seen, 13, 0).is_empty());
+    }
 }

@@ -392,6 +392,179 @@ __global__ void __launch_bounds__(1024) gdp_scan_kernel(
     }
 }
 
+constexpr int kGdpMaxBatchSlots = 16;
+
+struct GdpBatchSlotsMeta {
+    float* d_conv[kGdpMaxBatchSlots];
+    float* d_ssm[kGdpMaxBatchSlots];
+};
+
+// Parallel multi-slot 1-token-per-slot GDP scan: grid=(ng, n_slots, 1), block=(1024, 1, 1).
+// Eliminates per-slot host round-trips and stream syncs during multi-client batched decode.
+__global__ void __launch_bounds__(1024) gdp_scan_batch_slots_kernel(
+    const float* __restrict__ d_q,
+    const float* __restrict__ d_k,
+    const float* __restrict__ d_v,
+    const float* __restrict__ d_gate,
+    const float* __restrict__ d_beta,
+    const float* __restrict__ d_alpha,
+    const float* __restrict__ d_conv1d,
+    const float* __restrict__ d_a,
+    const float* __restrict__ d_dt_bias,
+    const float* __restrict__ d_ssm_norm,
+    GdpBatchSlotsMeta meta,
+    float* __restrict__ d_rec_out,
+    int ng,
+    float decay_min,
+    float rms_eps) {
+    __shared__ float s_qk[4][kGdpD];
+    __shared__ float s_v[kGdpR][kGdpV];
+    __shared__ float s_gate[kGdpV];
+    __shared__ float s_norm[kGdpV];
+    __shared__ float s_readout[kGdpV];
+    __shared__ float s_beta[kGdpR];
+    __shared__ float s_alpha;
+
+    const int h = static_cast<int>(blockIdx.x);
+    const int b = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    float* d_conv = meta.d_conv[b];
+    float* d_ssm = meta.d_ssm[b];
+
+    const int dim_q = ng * kGdpD;
+    const int dim_k = kGdpR * ng * kGdpD;
+    const int dim_v = kGdpR * ng * kGdpV;
+    const int ch = dim_q + dim_k + dim_v;
+    const int dim_g = ng * kGdpV;
+    constexpr float q_scale = 0.08838834764831844f; // 1 / sqrt(128)
+
+    float state[2][4];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const size_t row_off = (static_cast<size_t>(h) * kGdpV + static_cast<size_t>(r * 32 + wave)) * kGdpD;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            state[r][i] = d_ssm[row_off + lane + i * 32];
+        }
+    }
+
+    if (tid < 128) {
+        float vec[4];
+        float ss = 0.0f;
+        const int p = wave - 1;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int col = lane + i * 32;
+            const int c = (wave == 0) ? (h * kGdpD + col) : (dim_q + (p * ng + h) * kGdpD + col);
+            const float h0 = d_conv[c];
+            const float h1 = d_conv[ch + c];
+            const float h2 = d_conv[2 * ch + c];
+            const float raw = (wave == 0)
+                ? d_q[static_cast<size_t>(b) * dim_q + h * kGdpD + col]
+                : d_k[static_cast<size_t>(b) * dim_k + (p * ng + h) * kGdpD + col];
+            const float4 w = *reinterpret_cast<const float4*>(d_conv1d + static_cast<size_t>(c) * 4);
+            const float y = fmaf(raw, w.w, fmaf(h2, w.z, fmaf(h1, w.y, h0 * w.x)));
+            d_conv[c] = h1;
+            d_conv[ch + c] = h2;
+            d_conv[2 * ch + c] = raw;
+            const float sv = gdp_silu(y);
+            vec[i] = sv;
+            ss = fmaf(sv, sv, ss);
+        }
+        ss = gdp_wave_sum(ss);
+        const float inv = 1.0f / sqrtf(ss + 1e-6f);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            s_qk[wave][lane + i * 32] = vec[i] * inv;
+        }
+    } else if (tid < 320) {
+        const int vi = tid - 128;
+        const int vp = vi >> 6;
+        const int vr = vi & 63;
+        const int v_ch = dim_q + dim_k + (vp * ng + h) * kGdpV + vr;
+        const float h0 = d_conv[v_ch];
+        const float h1 = d_conv[ch + v_ch];
+        const float h2 = d_conv[2 * ch + v_ch];
+        const float4 vw = *reinterpret_cast<const float4*>(d_conv1d + static_cast<size_t>(v_ch) * 4);
+        const float raw = d_v[static_cast<size_t>(b) * dim_v + (vp * ng + h) * kGdpV + vr];
+        const float y = fmaf(raw, vw.w, fmaf(h2, vw.z, fmaf(h1, vw.y, h0 * vw.x)));
+        d_conv[v_ch] = h1;
+        d_conv[ch + v_ch] = h2;
+        d_conv[2 * ch + v_ch] = raw;
+        s_v[vp][vr] = gdp_silu(y);
+    } else if (tid < 384) {
+        const int gr = tid - 320;
+        s_norm[gr] = d_ssm_norm[static_cast<size_t>(h) * kGdpV + gr];
+        const float g = d_gate[static_cast<size_t>(b) * dim_g + h * kGdpV + gr];
+        s_gate[gr] = gdp_silu(g);
+    } else if (tid < 387) {
+        const int bp = tid - 384;
+        const float raw_b = d_beta[static_cast<size_t>(b) * (kGdpR * ng) + bp * ng + h];
+        s_beta[bp] = 1.0f / (1.0f + expf(-raw_b));
+    } else if (tid == 387) {
+        const float xa = d_alpha[static_cast<size_t>(b) * ng + h] + d_dt_bias[h];
+        const float sp = (xa > 20.0f) ? xa : log1pf(expf(xa));
+        float gv = sp * d_a[h];
+        if (decay_min < 0.0f) gv = fminf(fmaxf(gv, decay_min), 0.0f);
+        s_alpha = expf(gv);
+    }
+    __syncthreads();
+
+    const float alpha = s_alpha;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) state[r][i] *= alpha;
+    }
+#pragma unroll
+    for (int p = 0; p < kGdpR; ++p) {
+        const float key[4] = {
+            s_qk[1 + p][lane], s_qk[1 + p][lane + 32],
+            s_qk[1 + p][lane + 64], s_qk[1 + p][lane + 96]
+        };
+        const float bp = s_beta[p];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const float pred = gdp_wave_dot4(state[r], key);
+            const float delta = (s_v[p][r * 32 + wave] - pred) * bp;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) state[r][i] = fmaf(delta, key[i], state[r][i]);
+        }
+    }
+    const float qry[4] = {
+        s_qk[0][lane], s_qk[0][lane + 32],
+        s_qk[0][lane + 64], s_qk[0][lane + 96]
+    };
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const float ro = gdp_wave_dot4(state[r], qry) * q_scale;
+        if (lane == 0) s_readout[r * 32 + wave] = ro;
+    }
+    __syncthreads();
+
+    if (wave == 0) {
+        const float y0 = s_readout[lane] * s_gate[lane];
+        const float y1 = s_readout[lane + 32] * s_gate[lane + 32];
+        const float ss = gdp_wave_sum(fmaf(y1, y1, y0 * y0));
+        const float inv_rms = 1.0f / sqrtf(ss / static_cast<float>(kGdpV) + rms_eps);
+        float* dst = d_rec_out + static_cast<size_t>(b) * dim_g + h * kGdpV;
+        dst[lane] = y0 * inv_rms * s_norm[lane];
+        dst[lane + 32] = y1 * inv_rms * s_norm[lane + 32];
+    }
+
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const size_t row_off = (static_cast<size_t>(h) * kGdpV + static_cast<size_t>(r * 32 + wave)) * kGdpD;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            d_ssm[row_off + lane + i * 32] = state[r][i];
+        }
+    }
+}
+
 } // namespace
 
 extern "C" {
@@ -579,6 +752,60 @@ int misfit_gdp_hip_launch_scan(
     hipError_t st = hipGetLastError();
     if (st != hipSuccess) {
         g_write_hip_err(err_buf, err_cap, "gdp_scan_kernel launch failed", st);
+        return -2;
+    }
+    return 0;
+}
+
+int misfit_gdp_hip_launch_scan_batch_slots(
+    void* const* state_handles,
+    int32_t n_slots,
+    void* weights_handle,
+    const float* d_q,
+    const float* d_k,
+    const float* d_v,
+    const float* d_gate,
+    const float* d_beta,
+    const float* d_alpha,
+    float* d_rec_out,
+    int32_t ng,
+    float decay_min,
+    float rms_eps,
+    void* stream_ptr,
+    char* err_buf,
+    int err_cap) {
+    if (!state_handles || n_slots <= 0 || n_slots > kGdpMaxBatchSlots || !weights_handle ||
+        !d_q || !d_k || !d_v || !d_gate || !d_beta || !d_alpha || !d_rec_out) {
+        g_write_err(err_buf, err_cap, "invalid args in misfit_gdp_hip_launch_scan_batch_slots");
+        return -1;
+    }
+    auto* w = static_cast<GdpHipWeights*>(weights_handle);
+    if (w->ng != ng) {
+        g_write_err(err_buf, err_cap, "gdp batch_slots weights ng mismatch");
+        return -1;
+    }
+    GdpBatchSlotsMeta meta{};
+    for (int32_t b = 0; b < n_slots; ++b) {
+        if (!state_handles[b]) {
+            g_write_err(err_buf, err_cap, "null state handle in misfit_gdp_hip_launch_scan_batch_slots");
+            return -1;
+        }
+        auto* s = static_cast<GdpHipState*>(state_handles[b]);
+        if (s->ng != ng) {
+            g_write_err(err_buf, err_cap, "gdp batch_slots state ng mismatch");
+            return -1;
+        }
+        meta.d_conv[b] = s->d_conv;
+        meta.d_ssm[b] = s->d_ssm;
+    }
+    hipStream_t stream = static_cast<hipStream_t>(stream_ptr);
+    gdp_scan_batch_slots_kernel<<<dim3(ng, n_slots, 1), dim3(1024, 1, 1), 0, stream>>>(
+        d_q, d_k, d_v, d_gate, d_beta, d_alpha,
+        w->d_conv1d, w->d_a, w->d_dt_bias, w->d_ssm_norm,
+        meta, d_rec_out, ng, decay_min, rms_eps);
+    hipError_t st = hipGetLastError();
+    if (st != hipSuccess) {
+        g_write_hip_err(err_buf, err_cap, "gdp_scan_batch_slots_kernel launch failed", st);
         return -2;
     }
     return 0;

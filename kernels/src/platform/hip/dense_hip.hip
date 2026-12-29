@@ -34,6 +34,23 @@ extern "C" int misfit_gdp_hip_launch_scan(
     void* stream_ptr,
     char* err_buf,
     int err_cap);
+extern "C" int misfit_gdp_hip_launch_scan_batch_slots(
+    void* const* state_handles,
+    int32_t n_slots,
+    void* weights_handle,
+    const float* d_q,
+    const float* d_k,
+    const float* d_v,
+    const float* d_gate,
+    const float* d_beta,
+    const float* d_alpha,
+    float* d_rec_out,
+    int32_t ng,
+    float decay_min,
+    float rms_eps,
+    void* stream_ptr,
+    char* err_buf,
+    int err_cap);
 
 namespace {
 
@@ -990,6 +1007,136 @@ __global__ void __launch_bounds__(128) q6_k_gemv_batch_m1_contig_kg4_kernel(
     if (threadIdx.x == 0) y_base[b.y_off[j] + row] = (ws[0] + ws[1]) + (ws[2] + ws[3]);
 }
 
+// Multi-row (M=2..8) batched multi-job contiguous Q6_K GEMV: shares weight loads across M rows AND fuses up to 6 projections into 1 launch.
+template <int MAX_M>
+__global__ void __launch_bounds__(128) q6_k_gemv_batch_m_contig_kernel(
+    DenseQ6BatchM1Contig b,
+    const float* __restrict__ x,
+    float* __restrict__ y_base,
+    int m_cnt) {
+    const int wave = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int g_row = static_cast<int>(blockIdx.x) * 4 + wave;
+    if (g_row >= b.row_off[b.n_jobs]) return;
+    int j = 0;
+    #pragma unroll
+    for (int k = 0; k < 5; ++k) {
+        if (k + 1 < b.n_jobs && g_row >= b.row_off[k + 1]) j = k + 1;
+    }
+    const int row = g_row - b.row_off[j];
+    const int rows_n = b.row_off[j + 1] - b.row_off[j];
+    const int cols_k = b.cols_k;
+    const int nb = cols_k >> 8;
+    const int is = lane >> 4;
+    const int sc_sh = is * 8;
+    const Q6KBlock224* row_blks = b.blks[j] + static_cast<size_t>(row) * static_cast<size_t>(nb);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    const auto blk_rs = d_make_buf_rsrc(row_blks, static_cast<uint32_t>(nb) * 224u);
+#endif
+    float acc[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+    for (int bi = 0; bi < nb; ++bi) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+        const uint32_t ql4 = d_load_slc_b32(blk_rs, static_cast<uint32_t>(bi * 224 + lane * 4));
+#else
+        const uint32_t ql4 = row_blks[bi].ql32[lane];
+#endif
+        const uint16_t qh2 = d_nt_load_u16(row_blks[bi].qh16 + lane);
+        const uint4 sc4 = *reinterpret_cast<const uint4*>(row_blks[bi].sc);
+        const float d = fp16_bits_to_f32(row_blks[bi].d);
+        float bsum[MAX_M];
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) bsum[m] = 0.0f;
+        #pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const uint32_t ql0 = (ql4 >> (16 * n)) & 0xFFu;
+            const uint32_t ql1 = (ql4 >> (16 * n + 8)) & 0xFFu;
+            const uint32_t qhv = (uint32_t(qh2) >> (8 * n)) & 0xFFu;
+            const uint32_t sx0 = (n == 0) ? sc4.x : sc4.z;
+            const uint32_t sx1 = (n == 0) ? sc4.y : sc4.w;
+            const float w1 = static_cast<float>(static_cast<int>((ql0 & 15u) | ((qhv & 3u) << 4)) - 32)
+                           * static_cast<float>(static_cast<int8_t>((sx0 >> sc_sh) & 0xFFu));
+            const float w2 = static_cast<float>(static_cast<int>((ql1 & 15u) | (((qhv >> 2) & 3u) << 4)) - 32)
+                           * static_cast<float>(static_cast<int8_t>((sx0 >> (sc_sh + 16)) & 0xFFu));
+            const float w3 = static_cast<float>(static_cast<int>((ql0 >> 4) | (((qhv >> 4) & 3u) << 4)) - 32)
+                           * static_cast<float>(static_cast<int8_t>((sx1 >> sc_sh) & 0xFFu));
+            const float w4 = static_cast<float>(static_cast<int>((ql1 >> 4) | (((qhv >> 6) & 3u) << 4)) - 32)
+                           * static_cast<float>(static_cast<int8_t>((sx1 >> (sc_sh + 16)) & 0xFFu));
+            const int xbase = bi * 256 + 128 * n + lane;
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < m_cnt) {
+                    const float* xm = x + static_cast<size_t>(m) * cols_k + xbase;
+                    bsum[m] = fmaf(w1, xm[0], fmaf(w2, xm[32], fmaf(w3, xm[64], fmaf(w4, xm[96], bsum[m]))));
+                }
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < m_cnt) acc[m] = fmaf(d, bsum[m], acc[m]);
+        }
+    }
+    #pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) {
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) acc[m] += __shfl_xor(acc[m], mask, 32);
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < m_cnt) y_base[static_cast<size_t>(b.y_off[j]) + static_cast<size_t>(m) * rows_n + row] = acc[m];
+        }
+    }
+}
+
+// Multi-row (M=2..8) batched multi-job Q8_0 GEMV.
+template <int MAX_M>
+__global__ void __launch_bounds__(128) q8_0_gemv_batch_m_kernel(
+    DenseQ8BatchM1 b,
+    const float* __restrict__ x,
+    float* __restrict__ y_base,
+    int m_cnt) {
+    const int wave = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int g_row = static_cast<int>(blockIdx.x) * 4 + wave;
+    if (g_row >= b.row_off[b.n_jobs]) return;
+    int j = 0;
+    #pragma unroll
+    for (int k = 0; k < 5; ++k) {
+        if (k + 1 < b.n_jobs && g_row >= b.row_off[k + 1]) j = k + 1;
+    }
+    const int row = g_row - b.row_off[j];
+    const int rows_n = b.row_off[j + 1] - b.row_off[j];
+    const int cols_k = b.cols_k;
+    const int nb = cols_k >> 5;
+    const int8_t* row_qs = b.qs[j] + static_cast<size_t>(row) * static_cast<size_t>(cols_k);
+    const uint16_t* row_sc = b.sc16[j] + static_cast<size_t>(row) * static_cast<size_t>(nb);
+    float acc[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+    for (int bi = 0; bi < nb; ++bi) {
+        const float w = static_cast<float>(row_qs[static_cast<size_t>(bi) * 32 + lane]) * fp16_bits_to_f32(row_sc[bi]);
+        const int xoff = bi * 32 + lane;
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < m_cnt) acc[m] = fmaf(w, x[static_cast<size_t>(m) * cols_k + xoff], acc[m]);
+        }
+    }
+    #pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) {
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) acc[m] += __shfl_xor(acc[m], mask, 32);
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < m_cnt) y_base[static_cast<size_t>(b.y_off[j]) + static_cast<size_t>(m) * rows_n + row] = acc[m];
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256) dense_rms_norm_f32_kernel(
     const float* __restrict__ x,
     const float* __restrict__ w,
@@ -1854,7 +2001,59 @@ int misfit_dense_hip_mm_group(
         if (st != hipSuccess) return fail_sync("dense f32_to_f16 launch failed", st, -5);
     }
 
-    if (d_fast_enabled() && m == 1 && n_jobs > 1) {
+    if (d_fast_enabled() && m >= 2 && m <= 8 && n_jobs > 1) {
+        DenseQ6BatchM1Contig q6bc{};
+        DenseQ8BatchM1 q8b{};
+        q6bc.cols_k = cols_k;
+        q8b.cols_k = cols_k;
+        auto flush_q6c_m = [&]() {
+            if (q6bc.n_jobs == 0) return;
+            const int tot = q6bc.row_off[q6bc.n_jobs];
+            const int gx = (tot + 3) / 4;
+            if (m == 2) q6_k_gemv_batch_m_contig_kernel<2><<<dim3(gx, 1, 1), dim3(128, 1, 1), 0, stream>>>(q6bc, dx_ptr, dy_base, 2);
+            else if (m <= 4) q6_k_gemv_batch_m_contig_kernel<4><<<dim3(gx, 1, 1), dim3(128, 1, 1), 0, stream>>>(q6bc, dx_ptr, dy_base, m);
+            else q6_k_gemv_batch_m_contig_kernel<8><<<dim3(gx, 1, 1), dim3(128, 1, 1), 0, stream>>>(q6bc, dx_ptr, dy_base, m);
+            q6bc = DenseQ6BatchM1Contig{};
+            q6bc.cols_k = cols_k;
+        };
+        auto flush_q8_m = [&]() {
+            if (q8b.n_jobs == 0) return;
+            const int tot = q8b.row_off[q8b.n_jobs];
+            const int gx = (tot + 3) / 4;
+            if (m == 2) q8_0_gemv_batch_m_kernel<2><<<dim3(gx, 1, 1), dim3(128, 1, 1), 0, stream>>>(q8b, dx_ptr, dy_base, 2);
+            else if (m <= 4) q8_0_gemv_batch_m_kernel<4><<<dim3(gx, 1, 1), dim3(128, 1, 1), 0, stream>>>(q8b, dx_ptr, dy_base, m);
+            else q8_0_gemv_batch_m_kernel<8><<<dim3(gx, 1, 1), dim3(128, 1, 1), 0, stream>>>(q8b, dx_ptr, dy_base, m);
+            q8b = DenseQ8BatchM1{};
+            q8b.cols_k = cols_k;
+        };
+        size_t y_off = 0;
+        for (int i = 0; i < n_jobs; ++i) {
+            const auto* s = static_cast<const DenseHipSlab*>(jobs[i].slab);
+            if (jobs[i].ty == 14 && s->is_contig) {
+                const int k = q6bc.n_jobs;
+                q6bc.blks[k] = s->d_q6_blk;
+                q6bc.y_off[k] = static_cast<int32_t>(y_off);
+                q6bc.row_off[k + 1] = q6bc.row_off[k] + jobs[i].rows_n;
+                q6bc.n_jobs = k + 1;
+                if (q6bc.n_jobs == 6) flush_q6c_m();
+            } else if (jobs[i].ty == 8) {
+                const int k = q8b.n_jobs;
+                q8b.qs[k] = s->d_qs;
+                q8b.sc16[k] = s->d_sc16;
+                q8b.y_off[k] = static_cast<int32_t>(y_off);
+                q8b.row_off[k + 1] = q8b.row_off[k] + jobs[i].rows_n;
+                q8b.n_jobs = k + 1;
+                if (q8b.n_jobs == 6) flush_q8_m();
+            } else if (jobs[i].ty == 14) {
+                launch_q6_k(s, dx_ptr, g_dense.d_x_f16, x_pitch, dy_base + y_off, m, jobs[i].rows_n, cols_k, stream);
+            } else {
+                return fail_sync("unsupported dense job ty", hipErrorInvalidValue, -5);
+            }
+            y_off += static_cast<size_t>(m) * static_cast<size_t>(jobs[i].rows_n);
+        }
+        flush_q6c_m();
+        flush_q8_m();
+    } else if (d_fast_enabled() && m == 1 && n_jobs > 1) {
         DenseQ6BatchM1 q6b{};
         DenseQ6BatchM1Contig q6bc{};
         DenseQ8BatchM1 q8b{};
@@ -2339,6 +2538,211 @@ int misfit_dense_hip_gdp_layer(
     }
     st = hipStreamSynchronize(stream);
     if (st != hipSuccess) return fail_sync("dense gdp stream sync failed", st, -7);
+    if (uma_y || use_pin_y) {
+        std::memcpy(y_out, g_dense.h_y, y_total * sizeof(float));
+    }
+    if (want_events) {
+        float ms = 0.0f;
+        if (hipEventElapsedTime(&ms, g_dense.ev_start, g_dense.ev_stop) == hipSuccess && ms >= 0.0f) {
+            *out_gpu_ns = static_cast<uint64_t>(ms * 1e6f);
+        }
+    }
+    return 0;
+}
+
+int misfit_dense_hip_gdp_batch_slots(
+    const float* x_f32,
+    int32_t n_slots,
+    int32_t cols_k,
+    const DenseJobRaw* in_jobs,
+    void* const* gdp_states,
+    void* gdp_weights,
+    int32_t ng,
+    float decay_min,
+    float rms_eps,
+    void* out_slab,
+    uint32_t out_ty,
+    int32_t rows_out,
+    float* y_out,
+    uint64_t* out_gpu_ns,
+    char* err_buf,
+    int err_cap) {
+    if (!x_f32 || !in_jobs || !gdp_states || !gdp_weights || !out_slab || !y_out ||
+        n_slots <= 0 || n_slots > 16 || cols_k <= 0 || rows_out <= 0 || (ng != 12 && ng != 24)) {
+        d_write_err(err_buf, err_cap, "invalid dense gdp_batch_slots arguments");
+        return -1;
+    }
+    for (int i = 0; i < 6; ++i) {
+        if (!in_jobs[i].slab || in_jobs[i].rows_n <= 0 || (in_jobs[i].ty != 8 && in_jobs[i].ty != 14)) {
+            d_write_err(err_buf, err_cap, "invalid dense gdp_batch_slots input job");
+            return -1;
+        }
+    }
+    if (out_ty != 8 && out_ty != 14) {
+        d_write_err(err_buf, err_cap, "unsupported dense gdp_batch_slots out_ty");
+        return -1;
+    }
+    const int d_q = ng * 128;
+    const int d_k = 3 * ng * 128;
+    const int d_v = 3 * ng * 64;
+    const int d_g = ng * 64;
+    const int d_beta = 3 * ng;
+    const int d_alpha = ng;
+    const int expected_rows[6] = {d_q, d_k, d_v, d_g, d_beta, d_alpha};
+    for (int i = 0; i < 6; ++i) {
+        if (in_jobs[i].rows_n != expected_rows[i]) {
+            d_write_err(err_buf, err_cap, "dense gdp_batch_slots projection row mismatch");
+            return -1;
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(g_dense.mu);
+    d_set_dev();
+    if (!d_ensure_stream(err_buf, err_cap)) return -2;
+    const bool want_events = (out_gpu_ns != nullptr) && d_ensure_events(err_buf, err_cap);
+    if (out_gpu_ns) *out_gpu_ns = 0;
+    hipStream_t stream = g_dense.stream;
+    auto fail_sync = [&](const char* prefix, hipError_t st, int code) -> int {
+        (void)hipStreamSynchronize(stream);
+        d_write_hip_err(err_buf, err_cap, prefix, st);
+        return code;
+    };
+
+    const int32_t m = n_slots;
+    const size_t x_n = static_cast<size_t>(m) * static_cast<size_t>(cols_k);
+    const size_t oq = 0;
+    const size_t ok = oq + static_cast<size_t>(m) * d_q;
+    const size_t ov = ok + static_cast<size_t>(m) * d_k;
+    const size_t og = ov + static_cast<size_t>(m) * d_v;
+    const size_t ob = og + static_cast<size_t>(m) * d_g;
+    const size_t oa = ob + static_cast<size_t>(m) * d_beta;
+    const size_t in_total = oa + static_cast<size_t>(m) * d_alpha;
+    const size_t mid_n = static_cast<size_t>(m) * d_g;
+    const size_t y_total = static_cast<size_t>(m) * static_cast<size_t>(rows_out);
+
+    const int x_pitch = d_choose_x_pitch(cols_k);
+    const int g_pitch = d_choose_x_pitch(d_g);
+    const bool want_uma = d_uma_enabled();
+    const bool uma_x = want_uma && d_ensure_pinned(&g_dense.h_x, &g_dense.h_x_dev, &g_dense.h_x_cap, x_n, true);
+    const bool uma_y = want_uma && d_ensure_pinned(&g_dense.h_y, &g_dense.h_y_dev, &g_dense.h_y_cap, y_total, true);
+
+    if (!uma_x && !d_ensure_buf(&g_dense.d_x, &g_dense.x_cap, x_n, err_buf, err_cap)) return -3;
+    if (!d_ensure_buf(&g_dense.d_y, &g_dense.y_cap, in_total, err_buf, err_cap)) return -3;
+    if (!d_ensure_buf(&g_dense.d_ffn_mid, &g_dense.ffn_mid_cap, mid_n, err_buf, err_cap)) return -3;
+    if (m >= 9) {
+        const size_t f16_need = std::max(static_cast<size_t>(m) * x_pitch, static_cast<size_t>(m) * g_pitch);
+        if (!d_ensure_buf(&g_dense.d_x_f16, &g_dense.x_f16_cap, f16_need, err_buf, err_cap)) return -3;
+    }
+    if (!uma_y && !d_ensure_buf(&g_dense.d_gdp_out, &g_dense.gdp_out_cap, y_total, err_buf, err_cap)) return -3;
+
+    const float* dx_ptr = g_dense.d_x;
+    hipError_t st = hipSuccess;
+    if (uma_x) {
+        std::memcpy(g_dense.h_x, x_f32, x_n * sizeof(float));
+        dx_ptr = g_dense.h_x_dev;
+    } else {
+        const void* src_x = x_f32;
+        if (d_ensure_pinned(&g_dense.h_x, &g_dense.h_x_dev, &g_dense.h_x_cap, x_n, false)) {
+            std::memcpy(g_dense.h_x, x_f32, x_n * sizeof(float));
+            src_x = g_dense.h_x;
+        }
+        st = hipMemcpyAsync(g_dense.d_x, src_x, x_n * sizeof(float), hipMemcpyHostToDevice, stream);
+        if (st != hipSuccess) return fail_sync("dense gdp_batch_slots H2D x failed", st, -4);
+    }
+    float* dy_out = uma_y ? g_dense.h_y_dev : g_dense.d_gdp_out;
+    const size_t offs[6] = {oq, ok, ov, og, ob, oa};
+
+    if (want_events) (void)hipEventRecord(g_dense.ev_start, stream);
+    if (m >= 9) {
+        dense_f32_to_f16_kernel<<<dim3((cols_k + 255) / 256, m, 1), dim3(256, 1, 1), 0, stream>>>(
+            dx_ptr, g_dense.d_x_f16, m, cols_k, x_pitch);
+        st = hipGetLastError();
+        if (st != hipSuccess) return fail_sync("dense gdp_batch_slots f32_to_f16 x failed", st, -5);
+    }
+
+    if (d_fast_enabled() && m >= 2 && m <= 8) {
+        DenseQ6BatchM1Contig q6bc{};
+        DenseQ8BatchM1 q8b{};
+        q6bc.cols_k = cols_k;
+        q8b.cols_k = cols_k;
+        for (int i = 0; i < 6; ++i) {
+            const auto* s = static_cast<const DenseHipSlab*>(in_jobs[i].slab);
+            if (in_jobs[i].ty == 14 && s->is_contig) {
+                const int k = q6bc.n_jobs;
+                q6bc.blks[k] = s->d_q6_blk;
+                q6bc.y_off[k] = static_cast<int32_t>(offs[i]);
+                q6bc.row_off[k + 1] = q6bc.row_off[k] + in_jobs[i].rows_n;
+                q6bc.n_jobs = k + 1;
+            } else if (in_jobs[i].ty == 8) {
+                const int k = q8b.n_jobs;
+                q8b.qs[k] = s->d_qs;
+                q8b.sc16[k] = s->d_sc16;
+                q8b.y_off[k] = static_cast<int32_t>(offs[i]);
+                q8b.row_off[k + 1] = q8b.row_off[k] + in_jobs[i].rows_n;
+                q8b.n_jobs = k + 1;
+            } else {
+                launch_q6_k(s, dx_ptr, g_dense.d_x_f16, x_pitch, g_dense.d_y + offs[i], m, in_jobs[i].rows_n, cols_k, stream);
+            }
+        }
+        if (q6bc.n_jobs > 0) {
+            const int gx = (q6bc.row_off[q6bc.n_jobs] + 3) / 4;
+            if (m == 2) q6_k_gemv_batch_m_contig_kernel<2><<<dim3(gx, 1, 1), dim3(128, 1, 1), 0, stream>>>(q6bc, dx_ptr, g_dense.d_y, 2);
+            else if (m <= 4) q6_k_gemv_batch_m_contig_kernel<4><<<dim3(gx, 1, 1), dim3(128, 1, 1), 0, stream>>>(q6bc, dx_ptr, g_dense.d_y, m);
+            else q6_k_gemv_batch_m_contig_kernel<8><<<dim3(gx, 1, 1), dim3(128, 1, 1), 0, stream>>>(q6bc, dx_ptr, g_dense.d_y, m);
+        }
+        if (q8b.n_jobs > 0) {
+            const int gx = (q8b.row_off[q8b.n_jobs] + 3) / 4;
+            if (m == 2) q8_0_gemv_batch_m_kernel<2><<<dim3(gx, 1, 1), dim3(128, 1, 1), 0, stream>>>(q8b, dx_ptr, g_dense.d_y, 2);
+            else if (m <= 4) q8_0_gemv_batch_m_kernel<4><<<dim3(gx, 1, 1), dim3(128, 1, 1), 0, stream>>>(q8b, dx_ptr, g_dense.d_y, m);
+            else q8_0_gemv_batch_m_kernel<8><<<dim3(gx, 1, 1), dim3(128, 1, 1), 0, stream>>>(q8b, dx_ptr, g_dense.d_y, m);
+        }
+    } else {
+        for (int i = 0; i < 6; ++i) {
+            const auto* s = static_cast<const DenseHipSlab*>(in_jobs[i].slab);
+            float* dst = g_dense.d_y + offs[i];
+            if (in_jobs[i].ty == 8) {
+                launch_q8_0(s, dx_ptr, g_dense.d_x_f16, x_pitch, dst, m, in_jobs[i].rows_n, cols_k, stream);
+            } else {
+                launch_q6_k(s, dx_ptr, g_dense.d_x_f16, x_pitch, dst, m, in_jobs[i].rows_n, cols_k, stream);
+            }
+        }
+    }
+    st = hipGetLastError();
+    if (st != hipSuccess) return fail_sync("dense gdp_batch_slots input projections launch failed", st, -5);
+
+    int rc = misfit_gdp_hip_launch_scan_batch_slots(
+        gdp_states, m, gdp_weights,
+        g_dense.d_y + oq, g_dense.d_y + ok, g_dense.d_y + ov,
+        g_dense.d_y + og, g_dense.d_y + ob, g_dense.d_y + oa,
+        g_dense.d_ffn_mid, ng, decay_min, rms_eps, stream, err_buf, err_cap);
+    if (rc != 0) {
+        (void)hipStreamSynchronize(stream);
+        return rc;
+    }
+
+    if (m >= 9) {
+        dense_f32_to_f16_kernel<<<dim3((d_g + 255) / 256, m, 1), dim3(256, 1, 1), 0, stream>>>(
+            g_dense.d_ffn_mid, g_dense.d_x_f16, m, d_g, g_pitch);
+        st = hipGetLastError();
+        if (st != hipSuccess) return fail_sync("dense gdp_batch_slots f32_to_f16 rec failed", st, -5);
+    }
+    const auto* out_s = static_cast<const DenseHipSlab*>(out_slab);
+    if (out_ty == 8) {
+        launch_q8_0(out_s, g_dense.d_ffn_mid, g_dense.d_x_f16, g_pitch, dy_out, m, rows_out, d_g, stream);
+    } else {
+        launch_q6_k(out_s, g_dense.d_ffn_mid, g_dense.d_x_f16, g_pitch, dy_out, m, rows_out, d_g, stream);
+    }
+    st = hipGetLastError();
+    if (st != hipSuccess) return fail_sync("dense gdp_batch_slots output projection launch failed", st, -5);
+    if (want_events) (void)hipEventRecord(g_dense.ev_stop, stream);
+
+    const bool use_pin_y = !uma_y && d_ensure_pinned(&g_dense.h_y, &g_dense.h_y_dev, &g_dense.h_y_cap, y_total, false);
+    if (!uma_y) {
+        st = hipMemcpyAsync(use_pin_y ? g_dense.h_y : y_out, g_dense.d_gdp_out, y_total * sizeof(float), hipMemcpyDeviceToHost, stream);
+        if (st != hipSuccess) return fail_sync("dense gdp_batch_slots D2H out failed", st, -6);
+    }
+    st = hipStreamSynchronize(stream);
+    if (st != hipSuccess) return fail_sync("dense gdp_batch_slots sync failed", st, -7);
     if (uma_y || use_pin_y) {
         std::memcpy(y_out, g_dense.h_y, y_total * sizeof(float));
     }
