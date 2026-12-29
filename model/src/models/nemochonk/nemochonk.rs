@@ -1254,6 +1254,17 @@ fn mm_group_cpu(jobs: &mut [(Mat<'_>, &mut [f32])], x: &[f32], cols: usize, n: u
         }
         for (m, y) in jobs.iter_mut() {
             let view = kernels::fitq2::Fitq2View::parse(m.data).expect("FTQ2 view");
+            #[cfg(feature = "hip")]
+            if cols.is_multiple_of(128)
+                && kernels::fitq2::active_backend() == kernels::fitq2::Fitq2Backend::Hip
+                && kernels::hip::HipFitq2Mode::from_env().use_a16()
+            {
+                let mode = kernels::hip::HipFitq2Mode::from_env().kind_code();
+                if let Err(err) = kernels::hip::fitq2_hip_matmul_f32_mode(&view, x, cols, n, y, m.rows, 0, m.rows / 16, mode) {
+                    panic!("HIP A16 FITQ2 matmul failed: {err}");
+                }
+                continue;
+            }
             let a8 = prepare_fitq2_a8_from_f32(x, cols, n, &view, mm2x8);
             fitq2_mm_par(&view, &a8, y, m.rows, n);
         }
@@ -1266,9 +1277,31 @@ fn mm_group_cpu(jobs: &mut [(Mat<'_>, &mut [f32])], x: &[f32], cols: usize, n: u
         for (m, y) in jobs.iter_mut() {
             if m.ty == kernels::TY_FITQ2 {
                 let view = kernels::fitq2::Fitq2View::parse(m.data).expect("FTQ2 view");
+                #[cfg(feature = "hip")]
+                if cols.is_multiple_of(128)
+                    && kernels::fitq2::active_backend() == kernels::fitq2::Fitq2Backend::Hip
+                    && kernels::hip::HipFitq2Mode::from_env().use_a16()
+                {
+                    let mode = kernels::hip::HipFitq2Mode::from_env().kind_code();
+                    if let Err(err) = kernels::hip::fitq2_hip_matmul_f32_mode(&view, x, cols, n, y, m.rows, 0, m.rows / 16, mode) {
+                        panic!("HIP A16 FITQ2 matmul failed: {err}");
+                    }
+                    continue;
+                }
                 let a8 = prepare_fitq2_a8_from_f32(x, cols, n, &view, mm2x8);
                 fitq2_mm_par(&view, &a8, y, m.rows, n);
             } else {
+                #[cfg(feature = "hip")]
+                if kernels::fitq2::active_backend() == kernels::fitq2::Fitq2Backend::Hip
+                    && kernels::hip::hip_dense_enabled()
+                    && ((m.ty == 8 && cols.is_multiple_of(32)) || (m.ty == 14 && cols.is_multiple_of(256)))
+                {
+                    let mut one = [(m.ty, m.data, m.rows, &mut y[..])];
+                    if let Err(err) = kernels::hip::hip_dense_mm_group(x, n, cols, &mut one) {
+                        panic!("HIP dense Q8_0/Q6_K matmul failed: {err}");
+                    }
+                    continue;
+                }
                 let mut xq = Q8::new(n * (cols / QK));
                 quant_f32_to_q8(x, cols, n, &mut xq);
                 apply_group_multi(&mut [(*m, &mut y[..])], xq.view(), n);
@@ -5552,19 +5585,30 @@ impl Nemo {
                 avail_before as f64 / (1024.0 * 1024.0 * 1024.0),
                 avail_after as f64 / (1024.0 * 1024.0 * 1024.0),
             );
-            if kernels::hip::hip_dense_enabled() && !stopped_low_mem {
+            if (kernels::hip::hip_dense_enabled()
+                || kernels::hip::HipFitq2Mode::from_env().use_a16())
+                && !stopped_low_mem
+            {
+                let prewarm_q = kernels::hip::hip_dense_enabled();
+                let prewarm_f = kernels::hip::HipFitq2Mode::from_env().use_a16();
                 let t_dw = std::time::Instant::now();
                 let mut d_slabs = 0usize;
                 let mut d_bytes = 0usize;
+                let mut df_slabs = 0usize;
+                let mut df_bytes = 0usize;
                 let names: Vec<String> = w
                     .file
                     .tensors
                     .iter()
                     .filter(|t| {
                         t.n_dims == 2
-                            && (t.ty == 8 || t.ty == 14)
                             && t.name != "token_embd.weight"
                             && t.dims[1] >= 16
+                            && ((prewarm_q && (t.ty == 8 || t.ty == 14))
+                                || (prewarm_f
+                                    && t.ty == kernels::TY_FITQ2
+                                    && t.dims[0] >= 128
+                                    && t.dims[0].is_multiple_of(128)))
                     })
                     .map(|t| t.name.clone())
                     .collect();
@@ -5577,10 +5621,26 @@ impl Nemo {
                     }
                     let Some(tr) = w.tensor(&name) else { continue };
                     let (cols, rows) = tr.shape();
-                    match kernels::hip::prewarm_dense_slab(tr.t.ty, tr.data, rows, cols) {
-                        Ok(b) if b > 0 => {
-                            d_slabs += 1;
-                            d_bytes += b;
+                    let res = if tr.t.ty == kernels::TY_FITQ2 {
+                        let Some(view) = kernels::fitq2::Fitq2View::parse(tr.data) else {
+                            continue;
+                        };
+                        if !view.cols_k.is_multiple_of(128) {
+                            continue;
+                        }
+                        kernels::hip::prewarm_fitq2_slab(&view).map(|b| (true, b))
+                    } else {
+                        kernels::hip::prewarm_dense_slab(tr.t.ty, tr.data, rows, cols).map(|b| (false, b))
+                    };
+                    match res {
+                        Ok((is_fitq2, b)) if b > 0 => {
+                            if is_fitq2 {
+                                df_slabs += 1;
+                                df_bytes += b;
+                            } else {
+                                d_slabs += 1;
+                                d_bytes += b;
+                            }
                             if drop_mmap && w.is_mapped() {
                                 let mr = w.mapped().as_ptr_range();
                                 let p = tr.data.as_ptr() as usize;
@@ -5598,8 +5658,9 @@ impl Nemo {
                 }
                 let avail_dense = crate::weights::avail_phys().unwrap_or(0);
                 eprintln!(
-                    "nemochonk hip dense prewarm: {d_slabs} Q8_0/Q6_K slabs ({:.2} GiB, drop_mmap={drop_mmap}) in {:.2}s (avail {:.2} -> {:.2} GiB)",
+                    "nemochonk hip dense prewarm: {d_slabs} Q8_0/Q6_K slabs ({:.2} GiB) + {df_slabs} FITQ2 slabs ({:.2} GiB, drop_mmap={drop_mmap}) in {:.2}s (avail {:.2} -> {:.2} GiB)",
                     d_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    df_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                     t_dw.elapsed().as_secs_f64(),
                     avail_after as f64 / (1024.0 * 1024.0 * 1024.0),
                     avail_dense as f64 / (1024.0 * 1024.0 * 1024.0),

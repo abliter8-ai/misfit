@@ -2293,4 +2293,69 @@ mod tests {
         }
         crate::hip::clear_weight_cache();
     }
+
+    #[cfg(fitq2_hip)]
+    #[test]
+    fn hip_n_blk_gt_4_shapes_parity() {
+        let _tg = crate::hip::test_lock();
+        crate::hip::clear_weight_cache();
+        // K=768 -> n_blk = 6 > 4 (exercises multi-iteration kb_base += blks_per_iter loops)
+        let shapes: &[(usize, usize)] = &[(256, 768), (128, 768)];
+        let codes: &[i32] = &[CODE_FQ1P5, CODE_FQ2P5, CODE_FQ3P5, CODE_FQ4, CODE_PLAIN8];
+        let ms: &[usize] = &[1, 2, 3, 4, 5, 17, 33];
+        for &(n, k) in shapes {
+            for (ci, &cid) in codes.iter().enumerate() {
+                let slab = build_test_slab(cid, n, k, 128, 128, 0xC100 + n as u64 * 17 + ci as u64 * 53, true);
+                let view = Fitq2View::parse(&slab).expect("valid n_blk>4 slab");
+                for &m in ms {
+                    let x: Vec<f32> = (0..m * k)
+                        .map(|i| (((i * 47 + ci * 29 + n) % 1009) as f32 / 504.0) - 1.0)
+                        .collect();
+                    let ys = n + 32;
+
+                    // A8 path: fitq2_hip_matmul_range vs fitq2_matmul_range_scalar
+                    let mut a8 = Fitq2A8::default();
+                    a8.prepare_from_f32(&x, k, m, k, view.rot_in, view.suh_bits, false);
+                    let mut y_a8_sc = vec![0.0f32; m * n];
+                    fitq2_matmul_range_scalar(&view, &a8, &mut y_a8_sc, n, 0, n / 16);
+                    let mut y_a8_hip = vec![-666.0f32; m * ys];
+                    crate::hip::fitq2_hip_matmul_range(&view, &a8, &mut y_a8_hip, ys, 0, n / 16)
+                        .unwrap_or_else(|e| panic!("a8 {n}x{k} cid={cid} m={m}: {e}"));
+                    let mut y_a8_tight = vec![0.0f32; m * n];
+                    for mi in 0..m {
+                        assert_eq!(y_a8_hip[mi * ys + 3], 0.0, "a8 dead row nonzero {n}x{k} cid={cid} m={m}");
+                        assert!(y_a8_hip[mi * ys + n..mi * ys + ys].iter().all(|&v| v == -666.0));
+                        y_a8_tight[mi * n..(mi + 1) * n].copy_from_slice(&y_a8_hip[mi * ys..mi * ys + n]);
+                    }
+                    let cs_a8 = cosine(&y_a8_tight, &y_a8_sc);
+                    let max_a8 = y_a8_tight.iter().zip(&y_a8_sc).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    assert!(
+                        cs_a8 > 0.9999 && max_a8 < 1e-3,
+                        "a8 {n}x{k} cid={cid} m={m}: cs={cs_a8} max_diff={max_a8}"
+                    );
+
+                    // A16 path: fitq2_hip_matmul_f32_mode (GEMV=1, WMMA=2) vs scalar_matmul_f32_ref
+                    let mut y_f32_ref = vec![0.0f32; m * n];
+                    scalar_matmul_f32_ref(&view, &x, m, &mut y_f32_ref);
+                    for &mode in &[1i32, 2i32] {
+                        let mut y_a16_hip = vec![-555.0f32; m * ys];
+                        crate::hip::fitq2_hip_matmul_f32_mode(&view, &x, k, m, &mut y_a16_hip, ys, 0, n / 16, mode)
+                            .unwrap_or_else(|e| panic!("a16 {n}x{k} cid={cid} m={m} mode={mode}: {e}"));
+                        let mut y_a16_tight = vec![0.0f32; m * n];
+                        for mi in 0..m {
+                            assert_eq!(y_a16_hip[mi * ys + 3], 0.0, "a16 dead row nonzero {n}x{k} cid={cid} m={m} mode={mode}");
+                            assert!(y_a16_hip[mi * ys + n..mi * ys + ys].iter().all(|&v| v == -555.0));
+                            y_a16_tight[mi * n..(mi + 1) * n].copy_from_slice(&y_a16_hip[mi * ys..mi * ys + n]);
+                        }
+                        let cs_a16 = cosine(&y_a16_tight, &y_f32_ref);
+                        assert!(
+                            cs_a16 > 0.9999,
+                            "a16 {n}x{k} cid={cid} m={m} mode={mode}: cs={cs_a16}"
+                        );
+                    }
+                }
+            }
+        }
+        crate::hip::clear_weight_cache();
+    }
 }
