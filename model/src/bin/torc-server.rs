@@ -1392,15 +1392,23 @@ pub fn main() {
     let written = std::fs::metadata(path).and_then(|m| m.modified()).ok();
     let since = written.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
     let _ = CREATED.set(since);
-    // TORC_SLOTS=n: n conversations held at once (the shared engine and NemoChonk; the others hold one)
+    // TORC_SLOTS=n: n conversations held at once (the shared engine, NemoChonk, and Inkling; the others hold one)
     let n_slots = model::switches::num::<usize>("TORC_SLOTS").unwrap_or(1).max(1);
-    let shared = !matches!(arch.as_deref(), Some("gemma4" | "gpt-oss" | "inkling2_loop"));
+    let shared = !matches!(arch.as_deref(), Some("gemma4" | "gpt-oss"));
     if n_slots > 1 && !shared {
         eprintln!("misfit-server: MISFIT_SLOTS={n_slots}: this model's engine holds one conversation; one slot");
     }
     let mut e: Box<dyn Serve> = match arch.as_deref() {
         Some("gemma4") => model::models::gemma::serve::open(path, ctx, name),
         Some("gpt-oss") => model::models::gptoss::serve::open(path, ctx, name),
+        Some("inkling2_loop") if n_slots > 1 => {
+            let mut v = model::models::inkling::serve::open_slots(path, ctx, name, n_slots);
+            if v.len() > 1 {
+                apply_tune();
+                return listen_slots(v, port, ctx);
+            }
+            v.remove(0)
+        }
         Some("inkling2_loop") => model::models::inkling::serve::open(path, ctx, name),
         Some("nemochonk") if n_slots > 1 => {
             let mut v = model::models::nemochonk::serve::open_slots(path, ctx, name, n_slots);

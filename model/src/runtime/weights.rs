@@ -1014,8 +1014,18 @@ impl Weights {
         Ok(w)
     }
 
+    /// Stops and joins the background mmap warm-up thread so released mmap pages stay dropped.
+    pub(crate) fn stop_warm(&mut self) {
+        if let Some(w) = self.warm.as_mut() {
+            w.stop.store(true, Ordering::Relaxed);
+            if let Some(t) = w.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
     /// The mapping, for the paths that only run with it alive (no expert cache, so never mapless).
-    fn mapped(&self) -> &Mmap {
+    pub(crate) fn mapped(&self) -> &Mmap {
         self.map.as_ref().expect("weights: the mapping is needed here but a mapless load dropped it")
     }
 

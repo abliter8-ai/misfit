@@ -254,6 +254,7 @@ mod ffi {
         pub fn torc_rdma_post_write_imm_rail0(ctx: *mut RdmaCtx, slot: u32, bytes: u32, imm_data: u32) -> c_int;
         pub fn torc_rdma_post_write_imm(ctx: *mut RdmaCtx, slot: u32, bytes: u32, imm_data: u32) -> c_int;
         pub fn torc_rdma_wait_imm_tcp(ctx: *mut RdmaCtx, rail_mask: c_int, expected_imm: u32, tcp_fd: c_int) -> c_int;
+        pub fn torc_rdma_drain_tx(ctx: *mut RdmaCtx, all_rails: c_int) -> c_int;
         pub fn torc_rdma_quiesce(ctx: *mut RdmaCtx);
         pub fn torc_rdma_close(ctx: *mut RdmaCtx);
     }
@@ -387,6 +388,12 @@ fn rearm_quickack(s: &TcpStream) {
 
 #[cfg(not(target_os = "linux"))]
 fn rearm_quickack(_s: &TcpStream) {}
+
+#[inline]
+fn cmd_needs_ack(mode: TpMode, op: u32) -> bool {
+    !matches!(mode, TpMode::Pipe | TpMode::HybridPpTp)
+        && !matches!(op, OP_FWD | OP_BATCH_FWD | OP_SHUTDOWN)
+}
 
 impl TpComm {
     /// Connects rank 0 (listener) and rank 1 (connector) over TCP, then upgrades to native RDMA if enabled & available.
@@ -994,15 +1001,32 @@ impl TpComm {
             };
             let rdma = self.rdma.as_ref().unwrap();
             unsafe {
+                // Ensure no prior send on any rail is still DMA-reading `tx_buf[slot]`, and drain rail 0 after
+                // posting so a subsequent `send_cmd` or `all_reduce_sum` cannot overwrite this header in flight.
+                if self.cfg.mode != TpMode::Pipe {
+                    let dr0 = ffi::torc_rdma_drain_tx(rdma.ctx, 1);
+                    if dr0 < 0 {
+                        return err(format!("tp rdma send_cmd pre-drain failed: {dr0}"));
+                    }
+                }
                 let tx = core::slice::from_raw_parts_mut(ffi::torc_rdma_tx_slot(rdma.ctx, slot), total);
                 tx.copy_from_slice(&self.tcp_tx[..total]);
                 let mask = ffi::torc_rdma_post_write_imm_rail0(rdma.ctx, slot, total as u32, seq);
                 if mask <= 0 {
                     return err(format!("tp rdma send_cmd failed: {mask}"));
                 }
+                if self.cfg.mode != TpMode::Pipe {
+                    let dr1 = ffi::torc_rdma_drain_tx(rdma.ctx, 0);
+                    if dr1 < 0 {
+                        return err(format!("tp rdma send_cmd post-drain failed: {dr1}"));
+                    }
+                }
             }
             if self.cfg.mode == TpMode::Pipe {
                 self.pp_acks_inflight += 1;
+            }
+            if cmd_needs_ack(self.cfg.mode, cmd.op) {
+                let _ = self.exchange_u32(cmd.op)?;
             }
             return Ok(());
         }
@@ -1011,6 +1035,9 @@ impl TpComm {
                 .map_err(|_| format::Error("pp async tcp cmd tx closed".into()))?;
         } else {
             self.tcp.write_all(&self.tcp_tx[..total]).map_err(|e| format::Error(format!("tp cmd w: {e}")))?;
+        }
+        if cmd_needs_ack(self.cfg.mode, cmd.op) {
+            let _ = self.exchange_u32(cmd.op)?;
         }
         Ok(())
     }
@@ -1042,6 +1069,12 @@ impl TpComm {
             let pos0 = u32::from_le_bytes(rx[4..8].try_into().unwrap());
             let flags = u32::from_le_bytes(rx[8..12].try_into().unwrap());
             let n = u32::from_le_bytes(rx[12..16].try_into().unwrap()) as usize;
+            let max_n = (rdma.slot_bytes.saturating_sub(16)) / 4;
+            if n > max_n {
+                return err(format!(
+                    "tp rdma recv_cmd corrupt header: op={op} pos0={pos0} flags={flags} n={n} max_n={max_n} seq={seq} slot={slot}"
+                ));
+            }
             let mut tokens = Vec::with_capacity(n);
             for i in 0..n {
                 tokens.push(u32::from_le_bytes(rx[16 + i * 4..20 + i * 4].try_into().unwrap()));
@@ -1057,6 +1090,9 @@ impl TpComm {
                         return err(format!("pp rdma cmd ack post failed: {m}"));
                     }
                 }
+            }
+            if cmd_needs_ack(self.cfg.mode, op) {
+                let _ = self.exchange_u32(op)?;
             }
             return Ok(TpCmd { op, pos0, flags, tokens });
         }
@@ -1075,6 +1111,9 @@ impl TpComm {
         let mut tokens = Vec::with_capacity(n);
         for i in 0..n {
             tokens.push(u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()));
+        }
+        if cmd_needs_ack(self.cfg.mode, op) {
+            let _ = self.exchange_u32(op)?;
         }
         Ok(TpCmd { op, pos0, flags, tokens })
     }
@@ -2194,6 +2233,10 @@ mod tests {
                 rdma_mode: "0".into(), rdma_dev: String::new(), rdma_ip: String::new(), rdma_chunk: 262144, rdma_rails: 1, rdma_decode_dual: true,
             };
             let mut tp = TpComm::connect(cfg).unwrap();
+            tp.send_cmd(&TpCmd { op: OP_RESET, pos0: 0, flags: 0, tokens: Vec::new() }).unwrap();
+            tp.send_cmd(&TpCmd { op: OP_MARK_SAVE, pos0: 1, flags: 0, tokens: Vec::new() }).unwrap();
+            tp.send_cmd(&TpCmd { op: OP_SLOT_SWAP, pos0: 2, flags: 4096, tokens: Vec::new() }).unwrap();
+            tp.send_cmd(&TpCmd { op: OP_MARK_LOAD, pos0: 1, flags: 0, tokens: Vec::new() }).unwrap();
             tp.send_cmd(&TpCmd { op: OP_FWD, pos0: 12, flags: 1, tokens: vec![7, 8, 9] }).unwrap();
             let mut v = vec![1.0f32, 2.0, 3.0, 4.0];
             tp.all_reduce_sum(&mut v).unwrap();
@@ -2206,6 +2249,13 @@ mod tests {
                 rdma_mode: "0".into(), rdma_dev: String::new(), rdma_ip: String::new(), rdma_chunk: 262144, rdma_rails: 1, rdma_decode_dual: true,
             };
             let mut tp = TpComm::connect(cfg).unwrap();
+            assert_eq!(tp.recv_cmd().unwrap().op, OP_RESET);
+            let m_save = tp.recv_cmd().unwrap();
+            assert_eq!((m_save.op, m_save.pos0), (OP_MARK_SAVE, 1));
+            let sw = tp.recv_cmd().unwrap();
+            assert_eq!((sw.op, sw.pos0, sw.flags), (OP_SLOT_SWAP, 2, 4096));
+            let m_load = tp.recv_cmd().unwrap();
+            assert_eq!((m_load.op, m_load.pos0), (OP_MARK_LOAD, 1));
             let cmd = tp.recv_cmd().unwrap();
             assert_eq!(cmd.op, OP_FWD);
             assert_eq!(cmd.pos0, 12);

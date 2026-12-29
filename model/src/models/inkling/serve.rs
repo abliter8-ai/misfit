@@ -83,7 +83,11 @@ impl Engine {
         self.marks.retain(|(p, _, _)| *p <= keep);
         match self.marks.last() {
             Some((p, state, slot)) => {
-                self.m.set_conv_state(state)?;
+                if self.m.is_tp() {
+                    self.m.load_mark(*slot, state)?;
+                } else {
+                    self.m.set_conv_state(state)?;
+                }
                 if let Some(pp) = self.pipe.as_mut() {
                     pp.load(*slot)?;
                 }
@@ -196,18 +200,21 @@ impl Serve for Engine {
             keep_raw
         };
         let mut last = vec![0.0f32; self.nv];
+        let mut loaded = false;
+        let mut t_cur: Option<u32> = None;
         // a chat saved on disk that the prompt begins with, when that is further on (and the chat being left saved,
         // from its mark, before anything here moves the state)
-        let loaded = if df_on {
+        let loaded_n = if df_on {
             0
         } else {
             self.saved.begin(&mut Keep { m: &mut self.m, marks: &self.marks }, &ids, keep)
         };
         // a mark gone back to through a broken link: the whole prompt is read again from a new connection
-        let (keep, mut recovered) = if loaded > keep {
+        let (keep, mut recovered) = if loaded_n > keep {
             // the marks past what the prompt and this machine share were over rows the load has written
             self.marks.retain(|(p, _, _)| *p <= keep);
-            (loaded, false)
+            loaded = true;
+            (loaded_n, false)
         } else {
             match self.rewind(keep) {
                 Ok(k) => (k, false),
@@ -217,13 +224,26 @@ impl Serve for Engine {
                 }
             }
         };
+        let _ = loaded;
+        let greedy = c.temperature <= 0.0 && c.presence_penalty == 0.0 && c.frequency_penalty == 0.0;
+        let tp0 = self.m.is_tp().then(crate::tp::TpComm::prof_summary_and_reset);
         self.seen = ids[..keep].to_vec();
         let mut p0 = keep;
         while p0 < ids.len() && !recovered {
             let p1 = (p0 + self.block).min(ids.len());
-            // only the last block's logits are needed (a piped earlier block does not wait for the worker)
             let ids_b = ids[p0..p1].to_vec();
-            if let Err(e) = self.fwd(&ids_b, p0 as u32, if p1 == ids.len() { Some(&mut last) } else { None }) {
+            if self.pipe.is_none() {
+                let upto = p1 - 1;
+                let m = &self.m;
+                self.marks.retain(|(p, _, _)| !m.ring_lost(*p, upto));
+                if p1 < ids.len() || max == 0 {
+                    self.m.forward_no_logits(&ids_b, p0 as u32)?;
+                } else if greedy {
+                    t_cur = Some(self.m.forward_argmax(&ids_b, p0 as u32)?);
+                } else {
+                    self.m.forward(&ids_b, p0 as u32, &mut last, false)?;
+                }
+            } else if let Err(e) = self.fwd(&ids_b, p0 as u32, if p1 == ids.len() { Some(&mut last) } else { None }) {
                 self.recover(&ids, &mut last, e)?;
                 recovered = true;
             }
@@ -266,6 +286,13 @@ impl Serve for Engine {
                 _ => "npu=off".to_string(),
             };
             eprintln!("torc-prof ink prompt read={read} wall={prompt_s:.2}s {npu_dt}");
+            if tp0.is_some() {
+                let (syncs, bytes, wms, pms) = crate::tp::TpComm::prof_summary_and_reset();
+                eprintln!(
+                    "torc-prof ink tp: syncs={syncs} wire_mb={:.2} wait={wms:.1}ms pack={pms:.1}ms",
+                    bytes as f64 / 1048576.0
+                );
+            }
             eprintln!("torc-prof ink phases: {}", ink_s.join(" | "));
             eprintln!("torc-prof ink moe_run: {}", run_s.join(" | "));
             eprintln!("torc-prof ink attn: {}", attn_s.join(" | "));
@@ -287,12 +314,19 @@ impl Serve for Engine {
         // the worker keeps its half of the mark in a slot no other mark kept here uses (a mark the broken link could
         // not take is not kept: the state itself is read again, so the reply goes on)
         let slot = (0..MARKS).find(|k| self.marks.iter().all(|m| m.2 != *k)).unwrap_or(0);
-        let saved = match self.pipe.as_mut().map(|pp| pp.save(slot)) {
-            Some(Err(e)) => {
-                self.recover(&ids, &mut last, e)?;
-                false
+        let saved = if let Some(pp) = self.pipe.as_mut() {
+            match pp.save(slot) {
+                Err(e) => {
+                    self.recover(&ids, &mut last, e)?;
+                    false
+                }
+                Ok(()) => true,
             }
-            _ => true,
+        } else if self.m.is_tp() {
+            self.m.save_mark(slot)?;
+            true
+        } else {
+            true
         };
         if saved {
             self.marks.push((ids.len(), self.m.conv_state(), slot));
@@ -308,7 +342,9 @@ impl Serve for Engine {
         let mut vl = Vec::<f32>::new();
         let (mut df_passes, mut df_drafted, mut df_accepted) = (0usize, 0usize, 0usize);
         let mut df_tm = [0.0f64; 3];
-        let mut t_cur = if max > 0 { Some(sp.pick(&last)) } else { None };
+        if t_cur.is_none() && max > 0 {
+            t_cur = Some(sp.pick(&last));
+        }
         // no token asked for (max_tokens 0): the prompt is read and nothing is written, as on the Qwen engine
         while n_out < max {
             let t = match t_cur.take() {
@@ -365,17 +401,31 @@ impl Serve for Engine {
                     self.df_snaps.resize(need_snaps, 0.0);
                 }
                 let tk1 = std::time::Instant::now();
-                self.m.verify_with_snaps(&input, pos as u32, &mut vl, &mut self.df_snaps[..need_snaps])?;
-                let mut acc = 0usize;
-                let bonus = loop {
-                    let pick = sp.pick(&vl[acc * nv..(acc + 1) * nv]);
-                    if acc == k || pick != drafts[acc] {
-                        break pick;
-                    }
-                    acc += 1;
+                let (acc, bonus) = if greedy {
+                    let picks = self.m.verify_argmax_with_snaps(&input, pos as u32, &mut self.df_snaps[..need_snaps])?;
+                    let mut a = 0usize;
+                    let b = loop {
+                        let pick = picks[a];
+                        if a == k || pick != drafts[a] {
+                            break pick;
+                        }
+                        a += 1;
+                    };
+                    (a, b)
+                } else {
+                    self.m.verify_with_snaps(&input, pos as u32, &mut vl, &mut self.df_snaps[..need_snaps])?;
+                    let mut a = 0usize;
+                    let b = loop {
+                        let pick = sp.pick(&vl[a * nv..(a + 1) * nv]);
+                        if a == k || pick != drafts[a] {
+                            break pick;
+                        }
+                        a += 1;
+                    };
+                    (a, b)
                 };
                 if acc + 1 < input.len() {
-                    self.m.set_conv_state(&self.df_snaps[acc * stride..(acc + 1) * stride])?;
+                    self.m.commit_verify_snap(acc, &self.df_snaps[acc * stride..(acc + 1) * stride])?;
                 }
                 df_tm[1] += tk1.elapsed().as_secs_f64();
                 let tk2 = std::time::Instant::now();
@@ -400,7 +450,9 @@ impl Serve for Engine {
                 pos += 1;
                 continue;
             }
-            if let Err(e) = self.fwd(&[t], pos as u32, Some(&mut last)) {
+            if self.pipe.is_none() && greedy {
+                t_cur = Some(self.m.forward_argmax(&[t], pos as u32)?);
+            } else if let Err(e) = self.fwd(&[t], pos as u32, Some(&mut last)) {
                 // the reply so far and t read again from a new connection; the reply goes on from there
                 let mut toks = self.seen.clone();
                 toks.push(t);
@@ -512,11 +564,20 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
             eprintln!("{}", er.0);
             std::process::exit(1)
         });
-        // saved chats on disk: on one machine (a pipeline worker's half of the state is not saved with them)
-        e.saved = crate::chat::saved::Saved::new(e.pipe.is_none(), &e.m.w.file.header.model_id, "inkling2");
-        let mut last = vec![0.0f32; nv];
-        let _ = e.fwd(&[0u32; 16], 0, Some(&mut last));
-        let _ = e.fwd(&[0], 16, Some(&mut last));
+        if e.pipe.is_some() && e.m.is_tp() {
+            eprintln!("torc-server: Inkling TP=2 cannot be combined with TORC_PIPE");
+            std::process::exit(1);
+        }
+        // saved chats on disk: on one machine (a pipeline/TP worker's half of the state is not saved with them)
+        e.saved = crate::chat::saved::Saved::new(e.pipe.is_none() && !e.m.is_tp(), &e.m.w.file.header.model_id, "inkling2");
+        if e.m.is_tp() {
+            let _ = e.m.forward_argmax(&[0u32; 16], 0);
+            let _ = e.m.forward_argmax(&[0], 16);
+        } else {
+            let mut last = vec![0.0f32; nv];
+            let _ = e.fwd(&[0u32; 16], 0, Some(&mut last));
+            let _ = e.fwd(&[0], 16, Some(&mut last));
+        }
         e.m.reset();
         if e.pipe.is_none()
             && let Some(dp) = crate::switches::get("TORC_DFLASH").filter(|s| !s.is_empty())
@@ -548,4 +609,467 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
     }
     eprintln!("torc-server: Inkling 2, ctx {ctx}, loaded in {:.1} s (stops {:?})", t0.elapsed().as_secs_f64(), e.stops);
     Box::new(e)
+}
+
+struct DecodeReq {
+    slot: usize,
+    tok: u32,
+    pos: u32,
+    want_logits: bool,
+}
+
+enum DecodeOut {
+    Pick(u32),
+    Logits(Vec<f32>),
+    Err(String),
+}
+
+struct HubState {
+    busy: bool,
+    active_decoders: usize,
+    prefill_waiters: usize,
+    pending: Vec<DecodeReq>,
+    results: Vec<Option<DecodeOut>>,
+}
+
+struct InkBatchHub {
+    m: std::cell::UnsafeCell<Ink>,
+    state: std::sync::Mutex<HubState>,
+    cv: std::sync::Condvar,
+    nv: usize,
+    slot_ctx: usize,
+    block: usize,
+}
+
+// SAFETY: `Ink` inside `UnsafeCell` is exclusively accessed by the single thread that set `HubState::busy = true`
+// under `state` mutex, with full acquire/release ordering enforced by `Mutex` + `Condvar`.
+unsafe impl Send for InkBatchHub {}
+unsafe impl Sync for InkBatchHub {}
+
+struct ActiveDecoderGuard {
+    hub: std::sync::Arc<InkBatchHub>,
+    armed: bool,
+}
+
+impl Drop for ActiveDecoderGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut g = self.hub.lock();
+            g.active_decoders = g.active_decoders.saturating_sub(1);
+            drop(g);
+            self.hub.cv.notify_all();
+        }
+    }
+}
+
+impl InkBatchHub {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HubState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn acquire_exclusive(&self, as_prefill: bool) {
+        let mut g = self.lock();
+        if as_prefill {
+            g.prefill_waiters += 1;
+        }
+        while g.busy {
+            g = self.cv.wait(g).unwrap_or_else(|p| p.into_inner());
+        }
+        if as_prefill {
+            g.prefill_waiters = g.prefill_waiters.saturating_sub(1);
+        }
+        g.busy = true;
+    }
+
+    fn release_exclusive(&self, enter_decode: bool) {
+        let mut g = self.lock();
+        g.busy = false;
+        if enter_decode {
+            g.active_decoders += 1;
+        }
+        drop(g);
+        self.cv.notify_all();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_and_enter_decode(
+        self: &std::sync::Arc<Self>,
+        slot_id: usize,
+        ids: &[u32],
+        prev_seen: &[u32],
+        marks: &mut Vec<(usize, Vec<f32>, usize)>,
+        enter_decode: bool,
+        greedy: bool,
+        sp: &mut crate::models::qwen::sample::Sampling,
+    ) -> format::Result<(usize, f64, Option<u32>, ActiveDecoderGuard)> {
+        let tp = std::time::Instant::now();
+        self.acquire_exclusive(true);
+        // SAFETY: `acquire_exclusive` grants exclusive access to `self.m` until `release_exclusive`.
+        let m = unsafe { &mut *self.m.get() };
+        let sc = self.slot_ctx as u32;
+        if let Err(e) = m.swap_slot(slot_id, sc) {
+            self.release_exclusive(false);
+            return Err(e);
+        }
+        let mut swapped_in = true;
+        let res = (|| -> format::Result<(usize, Option<u32>)> {
+            let keep_raw = prev_seen.iter().zip(ids).take_while(|(a, b)| a == b).count().min(ids.len() - 1);
+            let keep = if keep_raw == prev_seen.len() {
+                keep_raw
+            } else {
+                marks.retain(|(p, _, _)| *p <= keep_raw);
+                match marks.last() {
+                    Some((p, st, mk_slot)) => {
+                        let gid = slot_id * MARKS + *mk_slot;
+                        m.load_mark(gid, st)?;
+                        *p
+                    }
+                    None => {
+                        m.reset();
+                        0
+                    }
+                }
+            };
+            let mut last = vec![0.0f32; self.nv];
+            let mut first_tok = None;
+            let mut p0 = keep;
+            while p0 < ids.len() {
+                let p1 = (p0 + self.block).min(ids.len());
+                let upto = p1 - 1;
+                marks.retain(|(p, _, _)| !m.ring_lost(*p, upto));
+                if p1 < ids.len() || !enter_decode {
+                    m.forward_no_logits(&ids[p0..p1], p0 as u32)?;
+                } else if greedy {
+                    first_tok = Some(m.forward_argmax(&ids[p0..p1], p0 as u32)?);
+                } else {
+                    m.forward(&ids[p0..p1], p0 as u32, &mut last, false)?;
+                    first_tok = Some(sp.pick(&last));
+                }
+                p0 = p1;
+                // Cooperative slice yield between prompt blocks so active streaming decoders never stall.
+                if p0 < ids.len() && !self.lock().pending.is_empty() {
+                    m.swap_slot(slot_id, sc)?;
+                    swapped_in = false;
+                    self.release_exclusive(false);
+                    {
+                        let mut g = self.lock();
+                        while !g.pending.is_empty() && g.active_decoders > 0 {
+                            let (ng, to) = self
+                                .cv
+                                .wait_timeout(g, std::time::Duration::from_millis(20))
+                                .unwrap_or_else(|p| p.into_inner());
+                            g = ng;
+                            if to.timed_out() {
+                                break;
+                            }
+                        }
+                    }
+                    self.acquire_exclusive(true);
+                    m.swap_slot(slot_id, sc)?;
+                    swapped_in = true;
+                }
+            }
+            if marks.len() == MARKS {
+                marks.remove(0);
+            }
+            let mk_slot = (0..MARKS).find(|k| marks.iter().all(|mk| mk.2 != *k)).unwrap_or(0);
+            m.save_mark(slot_id * MARKS + mk_slot)?;
+            marks.push((ids.len(), m.conv_state(), mk_slot));
+            Ok((keep, first_tok))
+        })();
+
+        if swapped_in {
+            let _ = m.swap_slot(slot_id, sc);
+        }
+        match res {
+            Ok((keep, first_tok)) => {
+                self.release_exclusive(enter_decode);
+                let guard = ActiveDecoderGuard { hub: std::sync::Arc::clone(self), armed: enter_decode };
+                Ok((keep, tp.elapsed().as_secs_f64(), first_tok, guard))
+            }
+            Err(e) => {
+                self.release_exclusive(false);
+                Err(e)
+            }
+        }
+    }
+
+    fn step_decode(&self, slot_id: usize, tok: u32, pos: u32, want_logits: bool) -> DecodeOut {
+        let batch = {
+            let mut g = self.lock();
+            g.pending.push(DecodeReq { slot: slot_id, tok, pos, want_logits });
+            self.cv.notify_all();
+            let mut waited_coalesce = false;
+            loop {
+                if let Some(out) = g.results[slot_id].take() {
+                    return out;
+                }
+                if !g.busy && g.prefill_waiters == 0 {
+                    let target = g.active_decoders.max(1);
+                    if g.pending.len() >= target || waited_coalesce {
+                        g.busy = true;
+                        break std::mem::take(&mut g.pending);
+                    }
+                    let (ng, to) = self
+                        .cv
+                        .wait_timeout(g, std::time::Duration::from_micros(1500))
+                        .unwrap_or_else(|p| p.into_inner());
+                    g = ng;
+                    if to.timed_out() {
+                        waited_coalesce = true;
+                    }
+                } else {
+                    g = self.cv.wait(g).unwrap_or_else(|p| p.into_inner());
+                }
+            }
+        };
+
+        let b = batch.len();
+        let slot_ids: Vec<usize> = batch.iter().map(|r| r.slot).collect();
+        let toks: Vec<u32> = batch.iter().map(|r| r.tok).collect();
+        let positions: Vec<u32> = batch.iter().map(|r| r.pos).collect();
+        let any_want_logits = batch.iter().any(|r| r.want_logits);
+        // SAFETY: `g.busy = true` acquired above gives exclusive access to `self.m`.
+        let m = unsafe { &mut *self.m.get() };
+        let outcomes: Vec<(usize, DecodeOut)> = if !any_want_logits {
+            match m.forward_batch_slots_argmax(&slot_ids, &toks, &positions) {
+                Ok(picks) => batch
+                    .iter()
+                    .zip(picks)
+                    .map(|(req, p)| (req.slot, DecodeOut::Pick(p)))
+                    .collect(),
+                Err(e) => batch.iter().map(|req| (req.slot, DecodeOut::Err(e.0.clone()))).collect(),
+            }
+        } else {
+            let mut lg = vec![0.0f32; b * self.nv];
+            match m.forward_batch_slots(&slot_ids, &toks, &positions, &mut lg) {
+                Ok(()) => batch
+                    .iter()
+                    .enumerate()
+                    .map(|(i, req)| {
+                        let row = &lg[i * self.nv..(i + 1) * self.nv];
+                        if req.want_logits {
+                            (req.slot, DecodeOut::Logits(row.to_vec()))
+                        } else {
+                            (req.slot, DecodeOut::Pick(crate::ops::argmax(row) as u32))
+                        }
+                    })
+                    .collect(),
+                Err(e) => batch.iter().map(|req| (req.slot, DecodeOut::Err(e.0.clone()))).collect(),
+            }
+        };
+
+        let mut g = self.lock();
+        let mut my_out = None;
+        for (sl, out) in outcomes {
+            if sl == slot_id {
+                my_out = Some(out);
+            } else {
+                g.results[sl] = Some(out);
+            }
+        }
+        g.busy = false;
+        drop(g);
+        self.cv.notify_all();
+        my_out.unwrap_or_else(|| DecodeOut::Err("inkling slot batch: missing slot result".into()))
+    }
+}
+
+struct SlotEngine {
+    hub: std::sync::Arc<InkBatchHub>,
+    slot_id: usize,
+    tok: crate::tok::Tokenizer,
+    stops: Vec<u32>,
+    name: String,
+    slot_ctx: usize,
+    seen: Vec<u32>,
+    marks: Vec<(usize, Vec<f32>, usize)>,
+    kept: usize,
+    timed: (usize, f64, f64, usize, f64),
+    replies: u64,
+}
+
+impl Serve for SlotEngine {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn count(&self, c: &Chat) -> usize {
+        self.tok.encode(&prompt(c, &self.tok), true).map_or(0, |v| v.len())
+    }
+
+    fn reply(&mut self, c: &Chat, emit: &mut dyn FnMut(bool, &str) -> bool) -> format::Result<Reply> {
+        let ids = self.tok.encode(&prompt(c, &self.tok), true).unwrap_or_default();
+        if ids.is_empty() {
+            return Err(format::Error("the prompt could not be tokenized".into()));
+        }
+        if ids.len() >= self.slot_ctx {
+            return Err(crate::chat::serve::too_long(ids.len(), self.slot_ctx));
+        }
+        let max = c.max.min(self.slot_ctx - ids.len());
+        let greedy = c.temperature <= 0.0 && c.presence_penalty == 0.0 && c.frequency_penalty == 0.0;
+        let mut sp = crate::chat::serve::sampling(c);
+        let (keep, prompt_s, first_tok, _decode_guard) =
+            self.hub
+                .prefill_and_enter_decode(self.slot_id, &ids, &self.seen, &mut self.marks, max > 0, greedy, &mut sp)?;
+        let read = ids.len() - keep;
+        self.seen = ids.clone();
+
+        let tg = std::time::Instant::now();
+        let (mut pend, mut n_out, mut n_think) = (Vec::<u8>::new(), 0usize, 0usize);
+        let mut finish = "length";
+        let mut reader = Reader::new();
+        let mut pos = ids.len();
+        let mut t_cur = first_tok;
+
+        while n_out < max {
+            let Some(t) = t_cur.take() else { break };
+            n_out += 1;
+            if self.stops.contains(&t) {
+                finish = "stop";
+                break;
+            }
+            pend.extend(self.tok.decode(t));
+            let cut = match std::str::from_utf8(&pend) {
+                Ok(_) => pend.len(),
+                Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                Err(_) => pend.len(),
+            };
+            let piece = String::from_utf8_lossy(&pend[..cut]).into_owned();
+            pend.drain(..cut);
+            n_think += reader.thinking() as usize;
+            if !reader.push(&piece, emit) {
+                break;
+            }
+            if n_out == max || pos + 1 >= self.slot_ctx {
+                break;
+            }
+            self.seen.push(t);
+            match self.hub.step_decode(self.slot_id, t, pos as u32, !greedy) {
+                DecodeOut::Pick(p) => t_cur = Some(p),
+                DecodeOut::Logits(lg) => t_cur = Some(sp.pick(&lg)),
+                DecodeOut::Err(msg) => return Err(format::Error(msg)),
+            }
+            pos += 1;
+        }
+
+        self.kept = keep;
+        self.timed = (read, prompt_s, prompt_s, n_out, tg.elapsed().as_secs_f64());
+        self.replies += 1;
+        reader.finish(emit);
+        let calls: Vec<Call> = reader
+            .calls
+            .iter()
+            .map(|(name, args)| Call {
+                name: name.clone(),
+                args: match serde_json::from_str(args) {
+                    Ok(Value::Object(m)) => m,
+                    _ => Default::default(),
+                },
+            })
+            .collect();
+        if !calls.is_empty() && finish == "stop" {
+            finish = "tool_calls";
+        }
+        Ok(Reply { prompt: ids.len(), output: n_out, reasoning: n_think, finish, stop: None, calls })
+    }
+
+    fn kept(&self) -> usize {
+        self.kept
+    }
+
+    fn timed(&self) -> (usize, f64, f64, usize, f64) {
+        self.timed
+    }
+
+    fn replies(&self) -> u64 {
+        self.replies
+    }
+}
+
+/// Opens `n_slots` concurrent HTTP chat slots on Inkling 2 Mini with coalesced multi-slot continuous batching
+/// (shared KLAY/NPU weights and one 492 MB output-head scan across all active decode slots).
+pub fn open_slots(path: &str, ctx: usize, name: Option<String>, n_slots: usize) -> Vec<Box<dyn Serve + Send>> {
+    if n_slots < 2 {
+        eprintln!("torc-server: Inkling open_slots called with n_slots={n_slots}; use open() for 1 slot");
+    }
+    let t0 = std::time::Instant::now();
+    crate::npu::own_usage(true);
+    let slot_ctx = crate::switches::num::<usize>("TORC_SLOT_CTX")
+        .unwrap_or_else(|| (ctx / n_slots.max(1)).max(16384))
+        .min(ctx)
+        .max(2048);
+    let mut m = Ink::load(path, slot_ctx as u32).unwrap_or_else(|e| {
+        eprintln!("{path}: {}", e.0);
+        std::process::exit(1)
+    });
+    let nv = m.n_vocab();
+    let tok0 = crate::tok::Tokenizer::open(path).unwrap_or_else(|e| {
+        eprintln!("tokenizer: {}", e.0);
+        std::process::exit(1)
+    });
+    let mut stops: Vec<u32> = tok0.find("<|content_model_end_sampling|>").into_iter().collect();
+    if let Some(eos) =
+        format::meta::Meta::parse(&m.w.file.metadata).ok().and_then(|x| x.u32("tokenizer.ggml.eos_token_id"))
+        && !stops.contains(&eos)
+    {
+        stops.push(eos);
+    }
+    let name = name.unwrap_or_else(|| {
+        std::path::Path::new(path).file_stem().map_or("inkling-2-mini".into(), |s| s.to_string_lossy().into_owned())
+    });
+    m.ensure_slots(n_slots, slot_ctx as u32);
+    // Warm up prefill and multi-slot decode paths so the first request pays no first-use cost.
+    let sc = slot_ctx as u32;
+    if m.swap_slot(0, sc).is_ok() {
+        let _ = m.forward_no_logits(&[0u32; 16], 0);
+        let _ = m.swap_slot(0, sc);
+    }
+    let sids: Vec<usize> = (0..n_slots).collect();
+    let wtoks = vec![0u32; n_slots];
+    let wpos = vec![0u32; n_slots];
+    let _ = m.forward_batch_slots_argmax(&sids, &wtoks, &wpos);
+    for s in 0..n_slots {
+        m.reset_slot(s);
+    }
+    let hub = std::sync::Arc::new(InkBatchHub {
+        m: std::cell::UnsafeCell::new(m),
+        state: std::sync::Mutex::new(HubState {
+            busy: false,
+            active_decoders: 0,
+            prefill_waiters: 0,
+            pending: Vec::with_capacity(n_slots),
+            results: (0..n_slots).map(|_| None).collect(),
+        }),
+        cv: std::sync::Condvar::new(),
+        nv,
+        slot_ctx,
+        block: crate::tune::block().min(BLOCK_MAX),
+    });
+    eprintln!(
+        "torc-server: Inkling 2 multi-slot batch hub ready (slots={n_slots}, slot_ctx={slot_ctx}, total_ctx={ctx}, loaded in {:.1} s, stops {:?})",
+        t0.elapsed().as_secs_f64(),
+        stops
+    );
+    (0..n_slots)
+        .map(|i| {
+            let tok = crate::tok::Tokenizer::open(path).unwrap_or_else(|e| {
+                eprintln!("tokenizer: {}", e.0);
+                std::process::exit(1)
+            });
+            Box::new(SlotEngine {
+                hub: std::sync::Arc::clone(&hub),
+                slot_id: i,
+                tok,
+                stops: stops.clone(),
+                name: name.clone(),
+                slot_ctx,
+                seen: Vec::new(),
+                marks: Vec::new(),
+                kept: 0,
+                timed: (0, 0.0, 0.0, 0, 0.0),
+                replies: 0,
+            }) as Box<dyn Serve + Send>
+        })
+        .collect()
 }

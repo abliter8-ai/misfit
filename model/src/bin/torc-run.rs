@@ -64,7 +64,7 @@ pub fn main() {
     // else the tuned value, else the rule: 512 on one machine's CPU); block=1 asks for the token-by-token read
     let block: usize = args.iter().find_map(|a| a.strip_prefix("block=")).and_then(|v| v.parse().ok()).unwrap_or(0);
     // the positional arguments are what is left once the name=value options and the flags are taken out
-    const OPTIONS: [&str; 17] = [
+    const OPTIONS: [&str; 18] = [
         "dump=",
         "block=",
         "reads=",
@@ -82,6 +82,7 @@ pub fn main() {
         "dconf=",
         "dflash-dump=",
         "bench-batch=",
+        "threads=",
     ];
     const FLAGS: [&str; 6] = ["nologits", "warmup", "pipespec", "lastlogits", "klayall", "serve-tp"];
     let pos: Vec<&String> =
@@ -127,7 +128,12 @@ pub fn main() {
         tokens.truncate(n);
     }
     // threads: a number, or auto (the default) for every logical CPU of the fastest core class
-    let asked: usize = pos.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let asked: usize = args
+        .iter()
+        .find_map(|a| a.strip_prefix("threads="))
+        .and_then(|v| v.parse().ok())
+        .or_else(|| pos.get(3).and_then(|s| s.parse().ok()))
+        .unwrap_or(0);
     let threads = model::pool::init(asked).threads as i32;
     eprintln!("threads: {threads}{}", if asked == 0 { " (auto: the fastest cores)" } else { "" });
     let t0 = Instant::now();
@@ -238,6 +244,23 @@ pub fn main() {
                 dt * 1e3 / steps as f64,
                 bytes as f64 / 1048576.0,
             );
+        }
+        return;
+    }
+    if inkling && args.iter().any(|a| a == "serve-tp") {
+        let mut m = match model::models::inkling::inkling::Ink::load(pos[0], n_ctx) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("misfit-run: {e}");
+                std::process::exit(1);
+            }
+        };
+        let res = m.serve_tp_worker();
+        drop(m);
+        model::npu::close();
+        if let Err(e) = res {
+            eprintln!("misfit-run: {e}");
+            std::process::exit(1);
         }
         return;
     }

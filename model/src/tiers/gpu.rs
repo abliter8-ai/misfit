@@ -536,9 +536,9 @@ impl Gpu {
 /// The least share a GPU in use is given (Gpu::adapt): under it, the GPU's own speed could no longer be measured.
 const SHARE_MIN: f64 = 0.05;
 
-/// The seconds of measured GPU work one submission may hold (Gpu::cap): a quarter of Windows' ~2 s limit, as the speed
-/// it is worked out from is the last block's.
-const SLICE_S: f64 = 0.5;
+/// The seconds of measured GPU work one submission may hold (Gpu::cap): Linux `msm` DRM hangcheck fires at ~500 ms,
+/// so cap to 0.12 s there; Windows keeps 0.5 s (a quarter of its ~2 s TDR limit).
+const SLICE_S: f64 = if cfg!(target_os = "linux") { 0.12 } else { 0.5 };
 
 /// The GPU's tokens of a block of n at pos0: the first m, whose work (each token's key count) is the share's part of
 /// the block's, a multiple of the kernel's tq tokens unless it is the whole block.

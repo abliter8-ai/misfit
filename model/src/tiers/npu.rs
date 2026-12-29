@@ -438,25 +438,44 @@ mod imp {
     /// MiB (TORC_NPU_HOT_MB), the most used per MiB of NPU memory across all layers, at most 64 a layer (one graph's
     /// worth), until the budget is spent. The budget form is abliter8's Qwen4Snap35B (IP540_HOT_MB, MIT): a layer whose
     /// experts are used more gets more of them. Only this machine's layers on a pipeline.
-    fn choose(w: &Weights, n_layer: u32, groups: &[u32], k: usize, profile: &[u32], mb: usize) -> Vec<Vec<usize>> {
+    /// Like `choose`, returning `(pick, order)` where `order` is the global upload order `(layer, expert)` sorted
+    /// descending by priority (hits per MiB when `mb > 0`, raw hits across all layers when `mb == 0`) so `build()`
+    /// never starves hotter looped layers when `TORC_NPU_MAX_MB` clips the tail.
+    fn choose_ordered(
+        w: &Weights,
+        n_layer: u32,
+        groups: &[u32],
+        k: usize,
+        profile: &[u32],
+        mb: usize,
+        exp_filter: Option<(usize, usize)>,
+    ) -> (Vec<Vec<usize>>, Vec<(usize, usize)>) {
         let own = own_layers(n_layer);
         let mut pick: Vec<Vec<usize>> = vec![Vec::new(); groups.len()];
+        let mut order: Vec<(usize, usize)> = Vec::new();
         if profile.is_empty() || k == 0 && mb == 0 {
-            return pick;
+            return (pick, order);
         }
         // a profile row is as wide as the widest layer: a model whose first layers are dense (one expert) has the
         // same row width in those layers as in the rest
         let width = profile.len() / groups.len().max(1);
         let layers = || groups.iter().enumerate().filter(|&(l, _)| own.contains(&(l as u32)));
+        let keep_exp = |e: usize| exp_filter.is_none_or(|(r, world)| e % world == r);
         if mb == 0 {
+            let mut global: Vec<(u32, usize, usize)> = Vec::new();
             for (l, &g) in layers() {
                 let ne = w.layer_experts(g).n_expert as usize;
                 let c = &profile[l * width..l * width + ne];
-                let mut ord: Vec<usize> = (0..ne).collect();
+                let mut ord: Vec<usize> = (0..ne).filter(|&e| keep_exp(e)).collect();
                 ord.sort_by_key(|&e| std::cmp::Reverse(c[e]));
                 pick[l] = ord.into_iter().take(k).filter(|&e| c[e] > 0).collect();
+                for &e in &pick[l] {
+                    global.push((c[e], l, e));
+                }
             }
-            return pick;
+            global.sort_by_key(|&(c, l, e)| (std::cmp::Reverse(c), l, e));
+            order = global.into_iter().map(|(_, l, e)| (l, e)).collect();
+            return (pick, order);
         }
         // (uses per byte, layer, expert, bytes); an expert's bytes are its layer's (one type per stack)
         let mut cand: Vec<(f64, usize, usize, usize)> = Vec::new();
@@ -466,6 +485,9 @@ mod imp {
             let [gm, um, dm] = crate::moe::mats_of(slot, lay);
             let bytes: usize = [&gm, &um, &dm].iter().map(|m| up_bytes(m, up_ty(m, false))).sum();
             for e in 0..ne {
+                if !keep_exp(e) {
+                    continue;
+                }
                 let c = profile[l * width + e];
                 if c > 0 && bytes > 0 {
                     cand.push((c as f64 / bytes as f64, l, e, bytes));
@@ -477,15 +499,23 @@ mod imp {
         for (_, l, e, bytes) in cand {
             if pick[l].len() < 64 && used + bytes <= mb << 20 {
                 pick[l].push(e);
+                order.push((l, e));
                 used += bytes;
             }
         }
-        pick
+        (pick, order)
     }
 
-    /// Builds the tier: the dense products and each layer's hot experts pick[l] (choose).
+    /// Builds the tier: the dense products and each layer's hot experts pick[l] (choose), uploaded in global priority order.
     /// On a pipeline only this machine's layers go up: the others' are never run here.
-    fn build(w: &Weights, n_layer: u32, groups: &[u32], pick: &[Vec<usize>]) -> Result<Tier, String> {
+    fn build(
+        w: &Weights,
+        dense_override: Option<&[Mat<'_>]>,
+        n_layer: u32,
+        groups: &[u32],
+        pick: &[Vec<usize>],
+        order: &[(usize, usize)],
+    ) -> Result<Tier, String> {
         let mut npu = match Npu::create() {
             Ok(Some(p)) => p,
             Ok(None) => return Err(String::new()),
@@ -523,6 +553,37 @@ mod imp {
         let mut dims = (0, 0);
         for phase in if ffn_first { [1u8, 0] } else { [0u8, 1] } {
             if phase == 0 {
+                if let Some(mats) = dense_override {
+                    for m in mats {
+                        let native = matches!(m.ty, 0 | 1 | 2 | 8 | 14) || native_ext(m.ty);
+                        let copy_ok = !native
+                            && m.cols.is_multiple_of(32)
+                            && (m.ty == kernels::TY_FITQ2 || kernels::dequant::block_geometry(m.ty).is_some());
+                        let target_ty = if m.ty == kernels::TY_FITQ2 { fitq2_dense_ty() } else { 8 };
+                        let add_bytes = if copy_ok {
+                            let bs = if target_ty == 2 { 18 } else { 34 };
+                            m.rows * (m.cols / 32) * bs
+                        } else {
+                            m.data.len()
+                        };
+                        if queued_bytes.saturating_add(add_bytes) > max_dense_bytes {
+                            continue;
+                        }
+                        queued_bytes += add_bytes;
+                        let (ty, ptr) = if copy_ok {
+                            let c = if target_ty == 2 { to_q4_0(m) } else { to_q8_0(m) };
+                            conv.push(c);
+                            (target_ty, conv.last().unwrap().as_ptr())
+                        } else {
+                            (m.ty, m.data.as_ptr())
+                        };
+                        // SAFETY: `m.data` and `conv`'s buffers outlive the upload below.
+                        if let Some(id) = unsafe { npu.weight(ty, ptr, m.rows, m.cols) } {
+                            pending.push((m.data.as_ptr() as usize, id, m.rows, m.cols));
+                        }
+                    }
+                    continue;
+                }
                 for l in own.clone() {
                     // qwen4exp's routers go up with the dense set (moe.rs asks for a prompt block's logits; see
                     // moe::npu_router for TORC_NPU_ROUTER)
@@ -579,76 +640,92 @@ mod imp {
                 // Roadmap: one copy of the hot experts instead of two. The NPU is handed its own, and the mmap keeps the CPU's
                 // as well: about 1 GB on a 32 GB machine. the hot experts: gate and up go straight from the mmap, and down too
                 // unless the NPU cannot take its type (then a Q8_0 copy, kept in conv until the upload)
-                for (l, &g) in groups.iter().enumerate().filter(|&(l, _)| own.contains(&(l as u32))) {
-                    for &e in pick.get(l).map_or(&[][..], |p| &p[..]) {
-                        let (slot, lay) = w.expert(g, e as u32).map_err(|e| e.to_string())?;
-                        let [gm, um, mut dm] = crate::moe::mats_of(slot, lay);
-                        let no_gate = gm.data.is_empty();
-                        if !no_gate {
-                            dims = (gm.cols, dm.rows);
+                let fallback_order: Vec<(usize, usize)>;
+                let upload_order: &[(usize, usize)] = if !order.is_empty() {
+                    order
+                } else {
+                    fallback_order = groups
+                        .iter()
+                        .enumerate()
+                        .filter(|&(l, _)| own.contains(&(l as u32)))
+                        .flat_map(|(l, _)| pick.get(l).map_or(&[][..], |p| &p[..]).iter().map(move |&e| (l, e)))
+                        .collect();
+                    &fallback_order
+                };
+                for &(l, e) in upload_order {
+                    if !own.contains(&(l as u32)) {
+                        continue;
+                    }
+                    let Some(&g) = groups.get(l) else { continue };
+                    let (slot, lay) = w.expert(g, e as u32).map_err(|e| e.to_string())?;
+                    let [gm, um, mut dm] = crate::moe::mats_of(slot, lay);
+                    let no_gate = gm.data.is_empty();
+                    if !no_gate {
+                        dims = (gm.cols, dm.rows);
+                    }
+                    let ref_rows = if no_gate { um.rows } else { gm.rows };
+                    let narrowed = dm.cols != ref_rows;
+                    if narrowed {
+                        if dm.ty != kernels::mix::IQ4_NL || dm.cols < ref_rows || ref_rows % 32 != 0 {
+                            return Err(format!("expert down {} x {} against a {}-wide hidden", dm.rows, dm.cols, ref_rows));
                         }
-                        let ref_rows = if no_gate { um.rows } else { gm.rows };
-                        let narrowed = dm.cols != ref_rows;
-                        if narrowed {
-                            if dm.ty != kernels::mix::IQ4_NL || dm.cols < ref_rows || ref_rows % 32 != 0 {
-                                return Err(format!("expert down {} x {} against a {}-wide hidden", dm.rows, dm.cols, ref_rows));
+                        dm.cols = ref_rows;
+                    }
+                    let exp_bytes: usize = if no_gate {
+                        [&um, &dm].iter().map(|mx| up_bytes(mx, up_ty(mx, narrowed && mx.data.as_ptr() == dm.data.as_ptr()))).sum()
+                    } else {
+                        [&gm, &um, &dm].iter().map(|mx| up_bytes(mx, up_ty(mx, narrowed && mx.data.as_ptr() == dm.data.as_ptr()))).sum()
+                    };
+                    if queued_bytes.saturating_add(exp_bytes) > max_dense_bytes {
+                        continue;
+                    }
+                    queued_bytes += exp_bytes;
+                    let mut put = |mx: &Mat, copy: bool| {
+                        let t = up_ty(mx, copy);
+                        if t == mx.ty {
+                            return (mx.ty, mx.data.as_ptr());
+                        }
+                        let (t, c) = if t == 14 {
+                            match iq3_to_q6k(mx) {
+                                Some(c) => (14, c),
+                                None => (8, to_q8_0(mx)),
                             }
-                            dm.cols = ref_rows;
-                        }
-                        let exp_bytes: usize = if no_gate {
-                            [&um, &dm].iter().map(|mx| up_bytes(mx, up_ty(mx, narrowed && mx.data.as_ptr() == dm.data.as_ptr()))).sum()
+                        } else if t == 2 {
+                            (2, to_q4_0(mx))
                         } else {
-                            [&gm, &um, &dm].iter().map(|mx| up_bytes(mx, up_ty(mx, narrowed && mx.data.as_ptr() == dm.data.as_ptr()))).sum()
+                            (8, to_q8_0(mx))
                         };
-                        if queued_bytes.saturating_add(exp_bytes) > max_dense_bytes {
-                            continue;
+                        conv.push(c);
+                        (t, conv.last().unwrap().as_ptr())
+                    };
+                    if no_gate {
+                        let ((uty, uptr), (dty, dptr)) = (put(&um, false), put(&dm, narrowed));
+                        // SAFETY: the mmap and conv's buffers outlive the upload below
+                        let (ub, db) = unsafe {
+                            (npu.weight(uty, uptr, um.rows, um.cols), npu.weight(dty, dptr, dm.rows, dm.cols))
+                        };
+                        if let (Some(b), Some(c)) = (ub, db) {
+                            pending.push((um.data.as_ptr() as usize, b, um.rows, um.cols));
+                            pending.push((dm.data.as_ptr() as usize, c, dm.rows, dm.cols));
+                            hot[l].push((e, [-1, b, c]));
                         }
-                        queued_bytes += exp_bytes;
-                        let mut put = |mx: &Mat, copy: bool| {
-                            let t = up_ty(mx, copy);
-                            if t == mx.ty {
-                                return (mx.ty, mx.data.as_ptr());
-                            }
-                            let (t, c) = if t == 14 {
-                                match iq3_to_q6k(mx) {
-                                    Some(c) => (14, c),
-                                    None => (8, to_q8_0(mx)),
-                                }
-                            } else if t == 2 {
-                                (2, to_q4_0(mx))
-                            } else {
-                                (8, to_q8_0(mx))
-                            };
-                            conv.push(c);
-                            (t, conv.last().unwrap().as_ptr())
+                    } else {
+                        let ((gty, gptr), (uty, uptr), (dty, dptr)) = (put(&gm, false), put(&um, false), put(&dm, narrowed));
+                        // SAFETY: the mmap and conv's buffers (growing conv does not move them) outlive the upload below
+                        let ids = unsafe {
+                            [
+                                npu.weight(gty, gptr, gm.rows, gm.cols),
+                                npu.weight(uty, uptr, um.rows, um.cols),
+                                npu.weight(dty, dptr, dm.rows, dm.cols),
+                            ]
                         };
-                        if no_gate {
-                            let ((uty, uptr), (dty, dptr)) = (put(&um, false), put(&dm, narrowed));
-                            // SAFETY: the mmap and conv's buffers outlive the upload below
-                            let (ub, db) = unsafe {
-                                (npu.weight(uty, uptr, um.rows, um.cols), npu.weight(dty, dptr, dm.rows, dm.cols))
-                            };
-                            if let (Some(b), Some(c)) = (ub, db) {
-                                pending.push((um.data.as_ptr() as usize, b, um.rows, um.cols));
-                                pending.push((dm.data.as_ptr() as usize, c, dm.rows, dm.cols));
-                                hot[l].push((e, [-1, b, c]));
-                            }
-                        } else {
-                            let ((gty, gptr), (uty, uptr), (dty, dptr)) = (put(&gm, false), put(&um, false), put(&dm, narrowed));
-                            // SAFETY: the mmap and conv's buffers (growing conv does not move them) outlive the upload below
-                            let ids = unsafe {
-                                [
-                                    npu.weight(gty, gptr, gm.rows, gm.cols),
-                                    npu.weight(uty, uptr, um.rows, um.cols),
-                                    npu.weight(dty, dptr, dm.rows, dm.cols),
-                                ]
-                            };
-                            if let [Some(a), Some(b), Some(c)] = ids {
-                                hot[l].push((e, [a, b, c]));
-                            }
+                        if let [Some(a), Some(b), Some(c)] = ids {
+                            hot[l].push((e, [a, b, c]));
                         }
                     }
-                    hot[l].sort_by_key(|h| h.0);
+                }
+                for hl in &mut hot {
+                    hl.sort_by_key(|h| h.0);
                 }
             }
         }
@@ -878,6 +955,26 @@ mod imp {
     }
 
     pub fn load(w: &Weights, n_layer: u32, groups: &[u32]) {
+        load_impl(w, None, n_layer, groups, None);
+    }
+
+    pub fn load_with_dense(
+        w: &Weights,
+        dense_mats: &[Mat<'_>],
+        n_layer: u32,
+        groups: &[u32],
+        exp_filter: Option<(usize, usize)>,
+    ) {
+        load_impl(w, Some(dense_mats), n_layer, groups, exp_filter);
+    }
+
+    fn load_impl(
+        w: &Weights,
+        dense_override: Option<&[Mat<'_>]>,
+        n_layer: u32,
+        groups: &[u32],
+        exp_filter: Option<(usize, usize)>,
+    ) {
         if TIER.get().is_some() || !configure() {
             return;
         }
@@ -956,7 +1053,7 @@ mod imp {
         HOT_ASKED.store(if dense { k } else { asked }, std::sync::atomic::Ordering::Relaxed);
         // TORC_NPU_HOT_MB: the hot experts by a budget of NPU memory across all layers instead of k a layer (choose)
         let mb = if dense || k == 0 { 0 } else { crate::switches::num::<usize>("TORC_NPU_HOT_MB").unwrap_or(0) };
-        let mut pick = choose(w, n_layer, groups, k, &profile, mb);
+        let (mut pick, mut order) = choose_ordered(w, n_layer, groups, k, &profile, mb, exp_filter);
         if mb > 0 {
             let n: usize = pick.iter().map(|p| p.len()).sum();
             let most = pick.iter().map(|p| p.len()).max().unwrap_or(0);
@@ -966,12 +1063,16 @@ mod imp {
         // a session maps far less than on Windows), step the budget down by 15% per attempt (keeping the hottest
         // experts per MiB globally when using TORC_NPU_HOT_MB) before falling back to the dense products alone.
         // Not when it stopped answering: a new session would go to the same DSP.
+        // When `dense_override` is given (e.g. TP=2 sharded Linux session), run a single pass respecting
+        // TORC_NPU_MAX_MB without attempting a second session after an IOVA fault.
+        let single_pass = dense_override.is_some();
         let mut cur_mb = mb;
         let mut waited_unmap = false;
         let t = loop {
-            match build(w, n_layer, groups, &pick) {
+            match build(w, dense_override, n_layer, groups, &pick, &order) {
                 Err(e)
-                    if !waited_unmap
+                    if !single_pass
+                        && !waited_unmap
                         && !kernels::npu::stopped()
                         && (e.contains("could not take it all")
                             || e.contains("upload failed")
@@ -983,7 +1084,8 @@ mod imp {
                     std::thread::sleep(std::time::Duration::from_millis(1500));
                 }
                 Err(e)
-                    if pick.iter().any(|p| !p.is_empty())
+                    if !single_pass
+                        && pick.iter().any(|p| !p.is_empty())
                         && !kernels::npu::stopped()
                         && (e.contains("could not take it all")
                             || e.contains("upload failed")
@@ -997,19 +1099,24 @@ mod imp {
                             for p in &mut pick {
                                 p.clear();
                             }
+                            order.clear();
                         } else {
-                            pick = choose(w, n_layer, groups, k, &profile, cur_mb);
+                            let (p2, o2) = choose_ordered(w, n_layer, groups, k, &profile, cur_mb, exp_filter);
+                            pick = p2;
+                            order = o2;
                             let after: usize = pick.iter().map(|p| p.len()).sum();
                             if after >= before {
                                 for p in &mut pick {
                                     p.truncate(p.len().saturating_sub(p.len().div_ceil(7)));
                                 }
+                                order.retain(|&(l, e)| pick.get(l).is_some_and(|v| v.contains(&e)));
                             }
                         }
                     } else {
                         for p in &mut pick {
                             p.truncate(p.len().saturating_sub(p.len().div_ceil(7)));
                         }
+                        order.retain(|&(l, e)| pick.get(l).is_some_and(|v| v.contains(&e)));
                     }
                     let n: usize = pick.iter().map(|p| p.len()).sum();
                     if n == 0 {
@@ -1644,6 +1751,7 @@ mod imp {
 mod imp {
     use super::{Ffn, Mat};
     pub fn load(_: &crate::weights::Weights, _: u32, _: &[u32]) {}
+    pub fn load_with_dense(_: &crate::weights::Weights, _: &[Mat<'_>], _: u32, _: &[u32], _: Option<(usize, usize)>) {}
     pub fn state() -> (&'static str, String) {
         ("off", "this build has no NPU support".into())
     }
@@ -1764,6 +1872,17 @@ pub fn nemo_hot_key(layer: usize, expert: usize, is_down: bool) -> usize {
 /// layer (groups[l] is layer l's EXPERTS record); otherwise does nothing.
 pub fn load(w: &crate::weights::Weights, n_layer: u32, groups: &[u32]) {
     imp::load(w, n_layer, groups)
+}
+
+/// Uploads explicit dense matrices (e.g. TP=2 sharded weights) plus filtered hot experts in one NPU session.
+pub fn load_with_dense(
+    w: &crate::weights::Weights,
+    dense_mats: &[Mat<'_>],
+    n_layer: u32,
+    groups: &[u32],
+    exp_filter: Option<(usize, usize)>,
+) {
+    imp::load_with_dense(w, dense_mats, n_layer, groups, exp_filter)
 }
 
 /// Uploads an explicit slice of dense matrices (e.g. TP=2 sharded FITQ2 slabs) onto the Hexagon NPU.

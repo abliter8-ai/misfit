@@ -745,6 +745,23 @@ int torc_rdma_wait_imm(TorcRdmaCtx *c, int rail_mask, uint32_t expected_imm) {
     return torc_rdma_wait_imm_tcp(c, rail_mask, expected_imm, -1);
 }
 
+int torc_rdma_drain_tx(TorcRdmaCtx *c, int all_rails) {
+    if (!c) return -1;
+    int limit = all_rails ? c->n_rails : 1;
+    for (int i = 0; i < limit; i++) {
+        TorcRdmaRail *r = &c->rails[i];
+        if (r->tx_was_async) {
+            int pe = wait_rail_tx_idle(r);
+            if (pe < 0) return pe;
+        }
+        if (r->tx_pending > 0) {
+            int dr = drain_scq(r, 0);
+            if (dr < 0) return dr;
+        }
+    }
+    return 0;
+}
+
 void torc_rdma_quiesce(TorcRdmaCtx *c) {
     if (!c) return;
     struct ibv_qp_attr attr;

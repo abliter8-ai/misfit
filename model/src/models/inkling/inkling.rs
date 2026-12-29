@@ -234,6 +234,155 @@ pub const PHASES: [&str; 9] = [
     "expert sums",
 ];
 
+/// Owned byte buffer for load-time unpacked dense or routed-expert weights (`Mat` view borrows from here).
+struct OwnedMat {
+    ty: u32,
+    rows: usize,
+    cols: usize,
+    data: Vec<u8>,
+}
+
+impl OwnedMat {
+    #[inline]
+    fn as_mat(&self) -> Mat<'_> {
+        Mat { ty: self.ty, rows: self.rows, cols: self.cols, data: &self.data }
+    }
+}
+
+/// Optional load-time unpacked dense attention matrices (`TORC_INK_DENSE_CACHE=q4_k|q5_k|q6_k`).
+#[derive(Default)]
+struct InkDenseCache {
+    q: Option<OwnedMat>,
+    k: Option<OwnedMat>,
+    v: Option<OwnedMat>,
+    gate: Option<OwnedMat>,
+    out: Option<OwnedMat>,
+}
+
+/// Optional load-time unpacked routed expert triple (`TORC_INK_EXP_CACHE=q4_k|q5_k|q6_k`).
+/// `gate`/`up` are `d_ff x d_model`; `down` is zero-padded along columns to `d_model x d_ff_pad`.
+struct InkExpTriple {
+    gate: OwnedMat,
+    up: OwnedMat,
+    down: OwnedMat,
+}
+
+fn parse_ink_cache_ty(key: &str, default_ty: u32) -> Option<u32> {
+    match crate::switches::get(key).as_deref() {
+        Some("q4_k") | Some("q4k") | Some("Q4_K") => Some(12),
+        Some("q5_k") | Some("q5k") | Some("Q5_K") => Some(13),
+        Some("q6_k") | Some("q6k") | Some("Q6_K") => Some(14),
+        Some("1") | Some("on") | Some("true") => Some(default_ty),
+        _ => None,
+    }
+}
+
+fn slice_ggml_cols_local(ty: u32, data: &[u8], rows: usize, cols_full: usize, c0: usize, c1: usize) -> Option<Vec<u8>> {
+    let (bs, qk) = kernels::dequant::block_geometry(ty)?;
+    if !cols_full.is_multiple_of(qk) || !c0.is_multiple_of(qk) || !c1.is_multiple_of(qk) || c0 > c1 || c1 > cols_full {
+        return None;
+    }
+    let rb_full = (cols_full / qk) * bs;
+    if rows * rb_full > data.len() {
+        return None;
+    }
+    let b0 = (c0 / qk) * bs;
+    let b1 = (c1 / qk) * bs;
+    let rb_out = b1 - b0;
+    let mut out = vec![0u8; rows * rb_out];
+    for r in 0..rows {
+        out[r * rb_out..(r + 1) * rb_out].copy_from_slice(&data[r * rb_full + b0..r * rb_full + b1]);
+    }
+    Some(out)
+}
+
+fn slice_row_owned(t: &crate::weights::TensorRef<'_>, r0: usize, r1: usize) -> Result<OwnedMat> {
+    if t.t.ty == kernels::TY_FITQ2 {
+        let data = kernels::fitq2::slice_fitq2_rows(t.data, r0, r1, None)
+            .ok_or_else(|| format::Error(format!("inkling tp: failed row slice {} [{r0}..{r1}]", t.t.name)))?;
+        Ok(OwnedMat { ty: kernels::TY_FITQ2, rows: r1 - r0, cols: t.shape().0, data })
+    } else {
+        let rb = t.row_bytes();
+        if r0 > r1 || r1 * rb > t.data.len() {
+            return err(format!("inkling tp: bad ggml row slice {} [{r0}..{r1}]", t.t.name));
+        }
+        Ok(OwnedMat { ty: t.t.ty, rows: r1 - r0, cols: t.shape().0, data: t.data[r0 * rb..r1 * rb].to_vec() })
+    }
+}
+
+fn slice_col_owned(t: &crate::weights::TensorRef<'_>, c0: usize, c1: usize) -> Result<OwnedMat> {
+    if t.t.ty == kernels::TY_FITQ2 {
+        let data = kernels::fitq2::slice_fitq2_cols(t.data, c0, c1)
+            .ok_or_else(|| format::Error(format!("inkling tp: failed col slice {} [{c0}..{c1}]", t.t.name)))?;
+        Ok(OwnedMat { ty: kernels::TY_FITQ2, rows: t.shape().1, cols: c1 - c0, data })
+    } else {
+        let data = slice_ggml_cols_local(t.t.ty, t.data, t.shape().1, t.shape().0, c0, c1)
+            .ok_or_else(|| format::Error(format!("inkling tp: failed ggml col slice {} [{c0}..{c1}]", t.t.name)))?;
+        Ok(OwnedMat { ty: t.t.ty, rows: t.shape().1, cols: c1 - c0, data })
+    }
+}
+
+struct InkTpDense {
+    q: OwnedMat,
+    k: OwnedMat,
+    v: OwnedMat,
+    gate: OwnedMat,
+    out: OwnedMat,
+    rel: OwnedMat,
+    sink: OwnedMat,
+    ktap: Option<OwnedMat>,
+    vtap: Option<OwnedMat>,
+}
+
+struct InkTpState {
+    comm: crate::tp::TpComm,
+    rank: usize,
+    world: usize,
+    dense: Vec<InkTpDense>,
+    head_half: OwnedMat,
+    nv_full: usize,
+    nv_half: usize,
+    marks: Vec<Option<Vec<f32>>>,
+    verify_snaps: Vec<f32>,
+}
+
+enum HeadMode<'a> {
+    None,
+    FullLogits(&'a mut [f32], bool),
+    Argmax(&'a mut Vec<u32>, bool),
+}
+
+fn alloc_pass(
+    h: &InkHp,
+    nkv: usize,
+    n_ctx: u32,
+    kvf: crate::attn::KvFmt,
+    ring: Option<usize>,
+    card: bool,
+) -> Vec<Pass> {
+    let (dm, kvd) = (h.d_model, nkv * h.head_dim);
+    let span = h.loop_end - h.loop_start;
+    (0..h.n_pass)
+        .map(|s| {
+            let l = if s < h.n_layer { s } else { h.loop_start + (s - h.n_layer) % span };
+            let cap = match ring {
+                Some(c) if h.swa[l] => c,
+                _ => n_ctx as usize,
+            };
+            let mut kc = crate::attn::KvCache::with_fmt(nkv, h.head_dim, cap, kvf);
+            kc.ring = cap < n_ctx as usize;
+            // Only full-attention passes use the Adreno GPU tier; SWA passes keep their compact ring buffer.
+            Pass { hist: vec![0.0; 3 * (2 * kvd + 2 * dm)], card: card && !h.swa[l] && !kc.ring, kc }
+        })
+        .collect()
+}
+
+fn ink_ring(h: &InkHp, n_ctx: u32) -> Option<usize> {
+    (!crate::switches::is("TORC_INK_RING", "0"))
+        .then_some((h.window + BLOCK_MAX + RING_SLACK).next_multiple_of(256))
+        .filter(|&c| c < n_ctx as usize)
+}
+
 pub struct Ink {
     pub h: InkHp,
     pub w: Weights,
@@ -248,6 +397,21 @@ pub struct Ink {
     ring: Option<usize>,
     /// optional DFlash/DFlash2 feature capture: ascending tap indices (`0..=n_calls()`), per-tap buffers, row cap.
     dcap: Option<(Vec<u32>, Vec<Vec<f32>>, usize)>,
+    /// optional unpacked dense attention weights (`TORC_INK_DENSE_CACHE`)
+    dense_cache: Vec<InkDenseCache>,
+    /// optional unpacked routed experts `[layer][expert]` (`TORC_INK_EXP_CACHE`; `None` for peer experts in TP=2)
+    exp_cache: Vec<Vec<Option<InkExpTriple>>>,
+    /// local attention head counts (equal to `h.n_head` / `h.n_head_kv` on single-box, halved in TP=2)
+    nh_local: usize,
+    nkv_local: usize,
+    /// optional 2-rank Tensor Parallelism state (`TORC_TP_WORLD=2`)
+    tp: Option<InkTpState>,
+    /// KV cache format and GPU-tier eligibility saved for `ensure_slots`
+    kvf: crate::attn::KvFmt,
+    card_enabled: bool,
+    /// Independent per-slot KV+conv states for continuous multi-slot batching (`ensure_slots` / `forward_batch_slots`).
+    slot_pass: Vec<Vec<Pass>>,
+    slot_ctx: u32,
 }
 
 /// What a token block's passes carry from one layer pass to the next (forward_range): the stream, the earlier
@@ -987,15 +1151,109 @@ fn convolve_snap(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn eval_ink_head(
+    h: &InkHp,
+    w: &Weights,
+    tp: Option<&mut InkTpState>,
+    xo_head: &[f32],
+    m: usize,
+    mode: HeadMode<'_>,
+) -> Result<()> {
+    let dm = h.d_model;
+    match mode {
+        HeadMode::None => Ok(()),
+        HeadMode::Argmax(out_ids, _) => {
+            out_ids.clear();
+            out_ids.reserve(m);
+            if let Some(tp_st) = tp {
+                let (nv_half, rank) = (tp_st.nv_half, tp_st.rank);
+                let mut local_half = vec![0.0f32; m * nv_half];
+                apply_group_multi(
+                    &mut [(tp_st.head_half.as_mat(), &mut local_half[..])],
+                    quant(xo_head, m, dm).view(),
+                    m,
+                );
+                let base = rank * nv_half;
+                let mut local_best = Vec::with_capacity(m);
+                for t in 0..m {
+                    let row = &local_half[t * nv_half..(t + 1) * nv_half];
+                    let valid = h.n_vocab.saturating_sub(base).min(nv_half);
+                    let (mut best_id, mut best_v) = (u32::MAX, f32::NEG_INFINITY);
+                    for (r, &v) in row[..valid].iter().enumerate() {
+                        if v > best_v {
+                            best_v = v;
+                            best_id = (base + r) as u32;
+                        }
+                    }
+                    local_best.push((best_id, best_v));
+                }
+                let reduced = tp_st.comm.reduce_argmax_rows(&local_best)?;
+                for (id, _) in reduced {
+                    out_ids.push(id);
+                }
+            } else {
+                let head = w.need("output.weight")?;
+                let nv = head.shape().1;
+                let mut full = vec![0.0f32; m * nv];
+                apply_group_multi(&mut [(Mat::of(&head), &mut full[..])], quant(xo_head, m, dm).view(), m);
+                for t in 0..m {
+                    let row = &full[t * nv..t * nv + h.n_vocab];
+                    out_ids.push(crate::ops::argmax(row) as u32);
+                }
+            }
+            Ok(())
+        }
+        HeadMode::FullLogits(logits, _) => {
+            if logits.len() < m * h.n_vocab {
+                return err("logits buffer too small");
+            }
+            if let Some(tp_st) = tp {
+                let (nv_full, nv_half, rank) = (tp_st.nv_full, tp_st.nv_half, tp_st.rank);
+                let mut local_half = vec![0.0f32; m * nv_half];
+                apply_group_multi(
+                    &mut [(tp_st.head_half.as_mat(), &mut local_half[..])],
+                    quant(xo_head, m, dm).view(),
+                    m,
+                );
+                let mut full = vec![0.0f32; if rank == 0 { m * nv_full } else { 0 }];
+                tp_st.comm.gather_vocab_halves(&local_half, &mut full, m, nv_full)?;
+                if rank == 0 {
+                    for t in 0..m {
+                        for (o, &v) in logits[t * h.n_vocab..(t + 1) * h.n_vocab].iter_mut().zip(&full[t * nv_full..]) {
+                            *o = if h.softcap != 0.0 { (v / h.softcap).tanh() * h.softcap } else { v };
+                        }
+                    }
+                }
+            } else {
+                let head = w.need("output.weight")?;
+                let nv = head.shape().1;
+                let mut full = vec![0.0f32; m * nv];
+                apply_group_multi(&mut [(Mat::of(&head), &mut full[..])], quant(xo_head, m, dm).view(), m);
+                for t in 0..m {
+                    for (o, &v) in logits[t * h.n_vocab..(t + 1) * h.n_vocab].iter_mut().zip(&full[t * nv..]) {
+                        *o = if h.softcap != 0.0 { (v / h.softcap).tanh() * h.softcap } else { v };
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 impl Ink {
     pub fn load(path: &str, n_ctx: u32) -> Result<Ink> {
-        // ARM: the experts on large pages by default (TORC_EXPERTS_LARGE=0 turns it off). Small pages make the first
-        // pass slow and leave the experts' products waiting on address translation when each token asks for other
-        // experts; the mapped pages are handed back after the copy there (weights.rs), so only one copy is held
-        if cfg!(target_arch = "aarch64") && !crate::switches::given("TORC_EXPERTS_LARGE") {
+        let dense_cache_ty = parse_ink_cache_ty("TORC_INK_DENSE_CACHE", 13);
+        let exp_cache_ty = parse_ink_cache_ty("TORC_INK_EXP_CACHE", 12);
+        // ARM: the experts on large pages by default (TORC_EXPERTS_LARGE=0 turns it off) when keeping raw FITQ2 experts.
+        // When `TORC_INK_EXP_CACHE` repacks all experts into KLAY, skip the duplicate 8.6 GiB raw THP copy.
+        if exp_cache_ty.is_none()
+            && cfg!(target_arch = "aarch64")
+            && !crate::switches::given("TORC_EXPERTS_LARGE")
+        {
             crate::switches::set("TORC_EXPERTS_LARGE", "1");
         }
-        let w = Weights::load(path)?;
+        let mut w = Weights::load(path)?;
         let h = InkHp::from_meta(&w.file.metadata)?;
         crate::pipe::set_ident(
             &w.file.header.model_id,
@@ -1103,35 +1361,946 @@ impl Ink {
         // keeps its rings
         let kvf = crate::attn::kv_switch()?.unwrap_or(crate::attn::KvFmt::I8);
         let card = card && kvf != crate::attn::KvFmt::F32;
-        let ring = (!crate::switches::is("TORC_INK_RING", "0") && !card)
-            .then_some((h.window + BLOCK_MAX + RING_SLACK).next_multiple_of(256))
-            .filter(|&c| c < n_ctx as usize);
-        let span = h.loop_end - h.loop_start;
-        let pass = (0..h.n_pass)
-            .map(|s| {
-                let l = if s < h.n_layer { s } else { h.loop_start + (s - h.n_layer) % span };
-                let cap = match ring {
-                    Some(c) if h.swa[l] => c,
-                    _ => n_ctx as usize,
-                };
-                let mut kc = crate::attn::KvCache::with_fmt(h.n_head_kv, h.head_dim, cap, kvf);
-                kc.ring = cap < n_ctx as usize;
-                Pass { hist: vec![0.0; 3 * (2 * kvd + 2 * dm)], card: card && !kc.ring, kc }
-            })
-            .collect();
+        let ring = ink_ring(&h, n_ctx);
         let tok_norm = w.need("token_embd_norm.weight")?.f32s()?;
         let out_norm = w.need("output_norm.weight")?.f32s()?;
         let out_query = w.need("output_res_query.weight")?.f32s()?;
+        let tp_cfg = crate::tp::TpConfig::from_env();
+        let (nh_local, nkv_local, mut tp) = if let Some(cfg) = tp_cfg {
+            if cfg.world != 2 || cfg.rank >= 2 {
+                return err(format!("inkling tp: unsupported rank={} world={} (expected world=2)", cfg.rank, cfg.world));
+            }
+            if crate::switches::given("TORC_PIPE") {
+                return err("inkling tp: TORC_TP_WORLD=2 cannot be combined with TORC_PIPE");
+            }
+            if !h.n_head.is_multiple_of(2) || !h.n_head_kv.is_multiple_of(2) {
+                return err("inkling tp: head counts must be divisible by 2");
+            }
+            let rank = cfg.rank;
+            let world = cfg.world;
+            let comm = crate::tp::TpComm::connect(cfg)?;
+            let nh_l = h.n_head / 2;
+            let nkv_l = h.n_head_kv / 2;
+            let qd_l = nh_l * h.head_dim;
+            let kvd_l = nkv_l * h.head_dim;
+            let nr = h.n_rel;
+            let t_tp = std::time::Instant::now();
+            let mut tp_dense: Vec<InkTpDense> = Vec::with_capacity(h.n_layer);
+            let mut dense_bytes = 0usize;
+            for (l, ly) in layers.iter_mut().enumerate() {
+                let lw = l as u32;
+                let q = slice_row_owned(&w.layer(lw, "attn_q.weight")?, rank * qd_l, (rank + 1) * qd_l)?;
+                let gate = slice_row_owned(&w.layer(lw, "attn_gate.weight")?, rank * qd_l, (rank + 1) * qd_l)?;
+                let k = slice_row_owned(&w.layer(lw, "attn_k.weight")?, rank * kvd_l, (rank + 1) * kvd_l)?;
+                let v = slice_row_owned(&w.layer(lw, "attn_v.weight")?, rank * kvd_l, (rank + 1) * kvd_l)?;
+                let out = slice_col_owned(&w.layer(lw, "attn_output.weight")?, rank * qd_l, (rank + 1) * qd_l)?;
+                let rel = slice_row_owned(&w.layer(lw, "attn_rel.weight")?, rank * nh_l * nr, (rank + 1) * nh_l * nr)?;
+                let sink = slice_row_owned(&w.layer(lw, "attn_sink_proj.weight")?, rank * nh_l, (rank + 1) * nh_l)?;
+                let (ktap, vtap) = if h.swa[l] {
+                    (None, None)
+                } else {
+                    (
+                        Some(slice_row_owned(
+                            &w.layer(lw, "attn_k_conv_proj.weight")?,
+                            rank * nkv_l * 4,
+                            (rank + 1) * nkv_l * 4,
+                        )?),
+                        Some(slice_row_owned(
+                            &w.layer(lw, "attn_v_conv_proj.weight")?,
+                            rank * nkv_l * 4,
+                            (rank + 1) * nkv_l * 4,
+                        )?),
+                    )
+                };
+                dense_bytes += q.data.len()
+                    + gate.data.len()
+                    + k.data.len()
+                    + v.data.len()
+                    + out.data.len()
+                    + rel.data.len()
+                    + sink.data.len()
+                    + ktap.as_ref().map_or(0, |m| m.data.len())
+                    + vtap.as_ref().map_or(0, |m| m.data.len());
+                ly.q_clip = ly.q_clip[rank * qd_l..(rank + 1) * qd_l].to_vec();
+                ly.rel_clip = ly.rel_clip[rank * nh_l * nr..(rank + 1) * nh_l * nr].to_vec();
+                ly.k_conv = ly.k_conv[rank * kvd_l * 4..(rank + 1) * kvd_l * 4].to_vec();
+                ly.v_conv = ly.v_conv[rank * kvd_l * 4..(rank + 1) * kvd_l * 4].to_vec();
+                tp_dense.push(InkTpDense { q, k, v, gate, out, rel, sink, ktap, vtap });
+            }
+            let head = w.need("output.weight")?;
+            let nv_full = head.shape().1;
+            if !nv_full.is_multiple_of(2) {
+                return err(format!("inkling tp: output vocab rows {nv_full} not divisible by 2"));
+            }
+            let nv_half = nv_full / 2;
+            let head_half = slice_row_owned(&head, rank * nv_half, (rank + 1) * nv_half)?;
+            eprintln!(
+                "inkling tp: rank {rank}/{world} sharded dense {:.1} MiB + head {:.1} MiB (nh={nh_l}, nkv={nkv_l}, nv_half={nv_half}) in {:.2} s",
+                dense_bytes as f64 / 1048576.0,
+                head_half.data.len() as f64 / 1048576.0,
+                t_tp.elapsed().as_secs_f64()
+            );
+            (
+                nh_l,
+                nkv_l,
+                Some(InkTpState {
+                    comm,
+                    rank,
+                    world,
+                    dense: tp_dense,
+                    head_half,
+                    nv_full,
+                    nv_half,
+                    marks: Vec::new(),
+                    verify_snaps: Vec::new(),
+                }),
+            )
+        } else {
+            (h.n_head, h.n_head_kv, None)
+        };
+        let pass = alloc_pass(&h, nkv_local, n_ctx, kvf, ring, card);
         // TORC_NPU=1: the dense products of big prompt blocks on the NPU (attention's q, gate, k, v and output),
         // uploaded once for every pass that uses them, and with a usage profile (TORC_NPU_PROFILE, or this machine's
         // own) each layer's most used experts too, whose feed-forwards the NPU runs with SITU; off, nothing changes
-        crate::npu::load(&w, h.n_layer as u32, &layers.iter().map(|ly: &ILayer| ly.group).collect::<Vec<_>>());
+        let groups: Vec<u32> = layers.iter().map(|ly: &ILayer| ly.group).collect();
+        if let Some(ref tp_st) = tp {
+            let mut dense_mats: Vec<Mat<'_>> = Vec::with_capacity(h.n_layer * 5);
+            for td in &tp_st.dense {
+                dense_mats.push(td.q.as_mat());
+                dense_mats.push(td.k.as_mat());
+                dense_mats.push(td.v.as_mat());
+                dense_mats.push(td.gate.as_mat());
+                dense_mats.push(td.out.as_mat());
+            }
+            crate::npu::load_with_dense(&w, &dense_mats, h.n_layer as u32, &groups, Some((tp_st.rank, tp_st.world)));
+        } else {
+            crate::npu::load(&w, h.n_layer as u32, &groups);
+        }
         if crate::npu::up() {
             let ok = crate::npu::set_situ(h.situ_beta, h.situ_lb);
             SITU_NPU.store(ok, std::sync::atomic::Ordering::Relaxed);
             eprintln!("npu: SITU feed-forwards {}", if ok { "on" } else { "not available: no experts there" });
         }
-        Ok(Ink { h, w, layers, pass, tok_norm, out_norm, out_query, n_ctx, ring, dcap: None })
+        // Build optional in-RAM GGML+KLAY dense & routed-expert caches AFTER `npu::load` so NPU keys stay pinned to
+        // the original mmap/sharded tensor addresses and raw mmap expert pages can be dropped once repacked.
+        let mut dense_cache: Vec<InkDenseCache> = Vec::new();
+        let mut exp_cache: Vec<Vec<Option<InkExpTriple>>> = Vec::new();
+        let exp_filter = tp.as_ref().map(|t| (t.rank, t.world));
+        #[cfg(target_arch = "aarch64")]
+        if crate::repack::klay_on() {
+            let rc_ok = crate::switches::num::<usize>("TORC_RC").unwrap_or(64).is_multiple_of(4);
+            if let Some(dty) = dense_cache_ty
+                && crate::repack::klay_type_on(dty)
+            {
+                let td = std::time::Instant::now();
+                let mut d_mats = 0usize;
+                dense_cache.reserve(h.n_layer);
+                let mut unpack_mat = |m: Mat<'_>| -> Option<OwnedMat> {
+                    if m.ty != kernels::TY_FITQ2 {
+                        return None;
+                    }
+                    let (ty, rows, cols, data) =
+                        crate::models::nemochonk::nemochonk::unpack_fitq2_to_ggml_padded(&m, dty, m.cols)?;
+                    d_mats += 1;
+                    Some(OwnedMat { ty, rows, cols, data })
+                };
+                if let Some(ref tp_st) = tp {
+                    for s in &tp_st.dense {
+                        dense_cache.push(InkDenseCache {
+                            q: unpack_mat(s.q.as_mat()),
+                            k: unpack_mat(s.k.as_mat()),
+                            v: unpack_mat(s.v.as_mat()),
+                            gate: unpack_mat(s.gate.as_mat()),
+                            out: unpack_mat(s.out.as_mat()),
+                        });
+                    }
+                } else {
+                    for l in 0..h.n_layer {
+                        let lw = l as u32;
+                        let mut unpack_opt = |name: &str| -> Option<OwnedMat> {
+                            let t = w.layer(lw, name).ok()?;
+                            unpack_mat(Mat::of(&t))
+                        };
+                        dense_cache.push(InkDenseCache {
+                            q: unpack_opt("attn_q.weight"),
+                            k: unpack_opt("attn_k.weight"),
+                            v: unpack_opt("attn_v.weight"),
+                            gate: unpack_opt("attn_gate.weight"),
+                            out: unpack_opt("attn_output.weight"),
+                        });
+                    }
+                }
+                let mut klay_batch: Vec<(&[u8], usize, usize, u32)> = Vec::new();
+                for dc in &dense_cache {
+                    for om in [&dc.q, &dc.k, &dc.v, &dc.gate, &dc.out].into_iter().flatten() {
+                        if om.rows.is_multiple_of(4) && crate::repack::find(&om.data, om.rows).is_none() {
+                            klay_batch.push((&om.data, om.rows, om.cols, om.ty));
+                        }
+                    }
+                }
+                let kb = if klay_batch.is_empty() { 0 } else { crate::repack::register_many_klay(&klay_batch) };
+                let mut dropped = 0usize;
+                if rc_ok {
+                    for (l, dc) in dense_cache.iter().enumerate() {
+                        for om in [&dc.q, &dc.k, &dc.v, &dc.gate, &dc.out].into_iter().flatten() {
+                            if om.rows.is_multiple_of(4) && crate::repack::find(&om.data, om.rows).is_some() {
+                                dropped += crate::models::nemochonk::nemochonk::release_shadow_pages(&om.data);
+                            }
+                        }
+                        // In TP=2, reclaim sharded FITQ2 source pages once repacked into KLAY; keep the Vec virtual
+                        // addresses alive as stable NPU lookup keys (npu::apply hashes pointers without reading data).
+                        if let Some(ref mut tp_st) = tp {
+                            let td = &mut tp_st.dense[l];
+                            for (cached, src) in [
+                                (&dc.q, &td.q),
+                                (&dc.k, &td.k),
+                                (&dc.v, &td.v),
+                                (&dc.gate, &td.gate),
+                                (&dc.out, &td.out),
+                            ] {
+                                if let Some(cm) = cached
+                                    && cm.rows.is_multiple_of(4)
+                                    && crate::repack::find(&cm.data, cm.rows).is_some()
+                                {
+                                    dropped += crate::models::nemochonk::nemochonk::release_shadow_pages(&src.data);
+                                }
+                            }
+                        }
+                    }
+                }
+                eprintln!(
+                    "inkling dense-klay: ty={dty} {d_mats} matrices ({:.1} MiB packed, {:.1} MiB shadow reclaimed) in {:.2} s",
+                    kb as f64 / 1048576.0,
+                    dropped as f64 / 1048576.0,
+                    td.elapsed().as_secs_f64()
+                );
+            }
+            if let Some(ety) = exp_cache_ty
+                && crate::repack::klay_type_on(ety)
+            {
+                // Stop the background mmap warm-up thread before releasing raw expert mmap pages.
+                w.stop_warm();
+                let te = std::time::Instant::now();
+                let mut total_packed = 0usize;
+                let mut total_shadow = 0usize;
+                #[allow(unused_mut)]
+                let mut total_mmap_drop = 0usize;
+                let mut local_count = 0usize;
+                let mut ok_all = true;
+                exp_cache.reserve(h.n_layer);
+                for ly in &layers {
+                    let mut le: Vec<Option<InkExpTriple>> = Vec::with_capacity(h.n_expert);
+                    let mut layer_ok = true;
+                    for e in 0..h.n_expert {
+                        if exp_filter.is_some_and(|(r, world)| e % world != r) {
+                            le.push(None);
+                            continue;
+                        }
+                        let Ok((slot, lay)) = w.expert(ly.group, e as u32) else {
+                            layer_ok = false;
+                            break;
+                        };
+                        let [gm, um, dm_raw] = crate::moe::mats_of(slot, lay);
+                        let (Some((gt, gr, gc, gd)), Some((ut, ur, uc, ud)), Some((dt, dr, dc, dd))) = (
+                            crate::models::nemochonk::nemochonk::unpack_fitq2_to_ggml_padded(&gm, ety, h.d_model),
+                            crate::models::nemochonk::nemochonk::unpack_fitq2_to_ggml_padded(&um, ety, h.d_model),
+                            crate::models::nemochonk::nemochonk::unpack_fitq2_to_ggml_padded(&dm_raw, ety, h.d_ff_pad),
+                        ) else {
+                            layer_ok = false;
+                            break;
+                        };
+                        le.push(Some(InkExpTriple {
+                            gate: OwnedMat { ty: gt, rows: gr, cols: gc, data: gd },
+                            up: OwnedMat { ty: ut, rows: ur, cols: uc, data: ud },
+                            down: OwnedMat { ty: dt, rows: dr, cols: dc, data: dd },
+                        }));
+                        local_count += 1;
+                    }
+                    if !layer_ok {
+                        ok_all = false;
+                        break;
+                    }
+                    let mut klay_batch: Vec<(&[u8], usize, usize, u32)> = Vec::with_capacity(h.n_expert * 3);
+                    for tr in le.iter().flatten() {
+                        for om in [&tr.gate, &tr.up, &tr.down] {
+                            if om.rows.is_multiple_of(4) && crate::repack::find(&om.data, om.rows).is_none() {
+                                klay_batch.push((&om.data, om.rows, om.cols, om.ty));
+                            }
+                        }
+                    }
+                    total_packed += crate::repack::register_many_klay(&klay_batch);
+                    if rc_ok {
+                        for tr in le.iter().flatten() {
+                            for om in [&tr.gate, &tr.up, &tr.down] {
+                                if om.rows.is_multiple_of(4) && crate::repack::find(&om.data, om.rows).is_some() {
+                                    total_shadow += crate::models::nemochonk::nemochonk::release_shadow_pages(&om.data);
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(target_os = "linux")]
+                    if w.is_mapped() {
+                        let (at, n_bytes) = w.file.experts[ly.group as usize].span();
+                        let base = (w.file.expert_region.offset + at) as usize;
+                        let end = base + n_bytes as usize;
+                        total_mmap_drop +=
+                            crate::models::nemochonk::nemochonk::release_shadow_pages(&w.mapped()[base..end]);
+                    }
+                    exp_cache.push(le);
+                }
+                if ok_all {
+                    eprintln!(
+                        "inkling exp-klay: ty={ety} {local_count} local experts across {} layers ({:.1} MiB packed, {:.1} MiB shadow + {:.1} MiB mmap reclaimed) in {:.2} s",
+                        h.n_layer,
+                        total_packed as f64 / 1048576.0,
+                        total_shadow as f64 / 1048576.0,
+                        total_mmap_drop as f64 / 1048576.0,
+                        te.elapsed().as_secs_f64()
+                    );
+                } else {
+                    eprintln!("inkling exp-klay: skipped (unexpected expert format in layer)");
+                    exp_cache.clear();
+                }
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = (dense_cache_ty, exp_cache_ty, exp_filter);
+        Ok(Ink {
+            h,
+            w,
+            layers,
+            pass,
+            tok_norm,
+            out_norm,
+            out_query,
+            n_ctx,
+            ring,
+            dcap: None,
+            dense_cache,
+            exp_cache,
+            nh_local,
+            nkv_local,
+            tp,
+            kvf,
+            card_enabled: card,
+            slot_pass: Vec::new(),
+            slot_ctx: n_ctx,
+        })
+    }
+
+    /// Returns `true` when 2-rank Tensor Parallelism (`TORC_TP_WORLD=2`) is active.
+    pub fn is_tp(&self) -> bool {
+        self.tp.is_some()
+    }
+
+    #[inline]
+    fn is_tp_rank0(&self) -> bool {
+        self.tp.as_ref().is_some_and(|t| t.rank == 0)
+    }
+
+    /// Allocates (non-destructively when `slot_ctx` matches) `n_slots` independent KV+conv states (SWA passes keep
+    /// their compact ring buffer when `slot_ctx` exceeds it) for coalesced multi-slot continuous batching.
+    pub fn ensure_slots(&mut self, n_slots: usize, slot_ctx: u32) {
+        if self.slot_ctx != slot_ctx {
+            let sring = ink_ring(&self.h, slot_ctx);
+            self.slot_pass = (0..n_slots)
+                .map(|_| alloc_pass(&self.h, self.nkv_local, slot_ctx, self.kvf, sring, self.card_enabled))
+                .collect();
+            self.slot_ctx = slot_ctx;
+        } else if self.slot_pass.len() < n_slots {
+            let sring = ink_ring(&self.h, slot_ctx);
+            let need = n_slots - self.slot_pass.len();
+            for _ in 0..need {
+                self.slot_pass.push(alloc_pass(&self.h, self.nkv_local, slot_ctx, self.kvf, sring, self.card_enabled));
+            }
+        }
+    }
+
+    /// Swaps `slot_id`'s KV+conv state with `self.pass` so `forward`, `ring_lost`, and `conv_state` operate on that slot.
+    pub fn swap_slot(&mut self, slot_id: usize, slot_ctx: u32) -> Result<()> {
+        if self.is_tp_rank0() {
+            self.tp.as_mut().unwrap().comm.send_cmd(&crate::tp::TpCmd {
+                op: crate::tp::OP_SLOT_SWAP,
+                pos0: slot_id as u32,
+                flags: slot_ctx,
+                tokens: Vec::new(),
+            })?;
+        }
+        self.swap_slot_local(slot_id, slot_ctx)
+    }
+
+    fn swap_slot_local(&mut self, slot_id: usize, slot_ctx: u32) -> Result<()> {
+        if slot_id >= self.slot_pass.len() {
+            return err(format!("inkling swap_slot: slot {slot_id} out of range ({})", self.slot_pass.len()));
+        }
+        std::mem::swap(&mut self.pass, &mut self.slot_pass[slot_id]);
+        self.n_ctx = slot_ctx;
+        self.ring = ink_ring(&self.h, slot_ctx);
+        Ok(())
+    }
+
+    /// Clears `slot_id`'s convolution history (KV rows are overwritten as positions are read again).
+    pub fn reset_slot(&mut self, slot_id: usize) {
+        if self.is_tp_rank0() {
+            let _ = self.tp.as_mut().unwrap().comm.send_cmd(&crate::tp::TpCmd {
+                op: crate::tp::OP_RESET,
+                pos0: slot_id as u32,
+                flags: 1,
+                tokens: Vec::new(),
+            });
+        }
+        self.reset_slot_local(slot_id);
+    }
+
+    fn reset_slot_local(&mut self, slot_id: usize) {
+        if let Some(passes) = self.slot_pass.get_mut(slot_id) {
+            for p in passes {
+                p.hist.fill(0.0);
+            }
+        }
+    }
+
+    /// Saves the active `self.pass` convolution state on TP rank 1 under `mark_id` (no-op on single-box).
+    pub fn save_mark(&mut self, mark_id: usize) -> Result<()> {
+        if self.is_tp_rank0() {
+            self.tp.as_mut().unwrap().comm.send_cmd(&crate::tp::TpCmd {
+                op: crate::tp::OP_MARK_SAVE,
+                pos0: mark_id as u32,
+                flags: 0,
+                tokens: Vec::new(),
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Restores `local_conv` on rank 0 (or single-box) and instructs TP rank 1 to restore its matching `mark_id`.
+    pub fn load_mark(&mut self, mark_id: usize, local_conv: &[f32]) -> Result<()> {
+        self.set_conv_state(local_conv)?;
+        if self.is_tp_rank0() {
+            self.tp.as_mut().unwrap().comm.send_cmd(&crate::tp::TpCmd {
+                op: crate::tp::OP_MARK_LOAD,
+                pos0: mark_id as u32,
+                flags: 0,
+                tokens: Vec::new(),
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Restores `local_snap` after speculative verify rejection and tells TP rank 1 to restore snapshot `acc`.
+    pub fn commit_verify_snap(&mut self, acc: usize, local_snap: &[f32]) -> Result<()> {
+        self.set_conv_state(local_snap)?;
+        if self.is_tp_rank0() {
+            self.tp.as_mut().unwrap().comm.send_cmd(&crate::tp::TpCmd {
+                op: crate::tp::OP_VERIFY_COMMIT,
+                pos0: acc as u32,
+                flags: 0,
+                tokens: Vec::new(),
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Coalesced multi-slot decode: runs one token per distinct slot in `slots` simultaneously, sharing all dense
+    /// projections, routed expert waves, and the output head scan across all `b = slots.len()` users while keeping
+    /// each slot's convolution history and KV cache strictly isolated. All slots must reside in `self.slot_pass`.
+    pub fn forward_batch_slots(
+        &mut self,
+        slots: &[usize],
+        tokens: &[u32],
+        positions: &[u32],
+        logits: &mut [f32],
+    ) -> Result<()> {
+        if self.is_tp_rank0() {
+            let mut payload = Vec::with_capacity(slots.len() * 3);
+            payload.extend(slots.iter().map(|&s| s as u32));
+            payload.extend_from_slice(positions);
+            payload.extend_from_slice(tokens);
+            self.tp.as_mut().unwrap().comm.send_cmd(&crate::tp::TpCmd {
+                op: crate::tp::OP_BATCH_FWD,
+                pos0: slots.len() as u32,
+                flags: (self.slot_ctx & 0x7FFF_FFFF) | 0x8000_0000,
+                tokens: payload,
+            })?;
+        }
+        self.forward_batch_slots_local(slots, tokens, positions, HeadMode::FullLogits(logits, true))
+    }
+
+    /// Greedy coalesced multi-slot decode returning only argmax token IDs (`b * 8` bytes over RDMA in TP=2).
+    pub fn forward_batch_slots_argmax(
+        &mut self,
+        slots: &[usize],
+        tokens: &[u32],
+        positions: &[u32],
+    ) -> Result<Vec<u32>> {
+        if self.is_tp_rank0() {
+            let mut payload = Vec::with_capacity(slots.len() * 3);
+            payload.extend(slots.iter().map(|&s| s as u32));
+            payload.extend_from_slice(positions);
+            payload.extend_from_slice(tokens);
+            self.tp.as_mut().unwrap().comm.send_cmd(&crate::tp::TpCmd {
+                op: crate::tp::OP_BATCH_FWD,
+                pos0: slots.len() as u32,
+                flags: self.slot_ctx & 0x7FFF_FFFF,
+                tokens: payload,
+            })?;
+        }
+        let mut ids = Vec::with_capacity(slots.len());
+        self.forward_batch_slots_local(slots, tokens, positions, HeadMode::Argmax(&mut ids, true))?;
+        Ok(ids)
+    }
+
+    fn forward_batch_slots_local(
+        &mut self,
+        slots: &[usize],
+        tokens: &[u32],
+        positions: &[u32],
+        head_mode: HeadMode<'_>,
+    ) -> Result<()> {
+        let b = slots.len();
+        if b == 0 || b != tokens.len() || b != positions.len() {
+            return err("inkling forward_batch_slots: mismatched batch lengths");
+        }
+        for (i, &sl) in slots.iter().enumerate() {
+            if sl >= self.slot_pass.len() {
+                return err(format!("inkling forward_batch_slots: slot {sl} out of range"));
+            }
+            if slots[..i].contains(&sl) {
+                return err(format!("inkling forward_batch_slots: duplicate slot {sl} in batch"));
+            }
+            if positions[i] as usize >= self.slot_ctx as usize {
+                return err(format!(
+                    "inkling forward_batch_slots: pos {} >= slot_ctx {}",
+                    positions[i], self.slot_ctx
+                ));
+            }
+        }
+        let h = self.h.clone();
+        let dm = h.d_model;
+        let _w = crate::pool::Width::decode();
+        for t in 0..b {
+            if positions[t] == 0 {
+                for p in &mut self.slot_pass[slots[t]] {
+                    p.hist.fill(0.0);
+                }
+            }
+        }
+        let emb = self.w.need("token_embd.weight")?;
+        let rb = emb.row_bytes();
+        let mut x = vec![0.0f32; b * dm];
+        let mut row = vec![0.0f32; emb.shape().0];
+        for (t, &tok) in tokens.iter().enumerate() {
+            if tok as usize >= h.n_vocab {
+                return err("token out of range");
+            }
+            kops::dequantize(emb.t.ty, &emb.data[tok as usize * rb..(tok as usize + 1) * rb], &mut row);
+            rms_norm(&mut x[t * dm..(t + 1) * dm], &row[..dm], &self.tok_norm, h.eps);
+        }
+        let mut c = Carry { x, blocks: Vec::new(), prelude: None, bank: None };
+        let total = self.n_calls();
+        for ci in 0..total {
+            let (s, l, pass) = self.call(ci);
+            if let Some(pass) = pass
+                && l == h.loop_start
+            {
+                if pass == 0 {
+                    c.prelude = Some((c.x.clone(), c.blocks.clone()));
+                } else {
+                    let (px, pb) = c.prelude.clone().unwrap();
+                    let nb0 = pb.len();
+                    c.bank = Some((c.blocks[nb0 + 1..].to_vec(), std::mem::replace(&mut c.x, px)));
+                    c.blocks = pb;
+                }
+            }
+            let msg = match (pass, &c.bank, &self.layers[l].looped) {
+                (Some(p), Some((bk, o)), Some(lp)) if p > 0 => Some(mix(bk, o, &lp.msg_query, b, dm)),
+                _ => None,
+            };
+            self.layer_batch_slots(slots, s, l, &mut c.x, &mut c.blocks, msg.as_deref(), positions)?;
+        }
+        let mixed = mix(&c.blocks, &c.x, &self.out_query, b, dm);
+        let mut xo = vec![0.0f32; b * dm];
+        for t in 0..b {
+            rms_norm(&mut xo[t * dm..(t + 1) * dm], &mixed[t * dm..(t + 1) * dm], &self.out_norm, h.eps);
+        }
+        eval_ink_head(&h, &self.w, self.tp.as_mut(), &xo, b, head_mode)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layer_batch_slots(
+        &mut self,
+        slots: &[usize],
+        s: usize,
+        l: usize,
+        x: &mut Vec<f32>,
+        blocks: &mut Vec<Vec<f32>>,
+        msg: Option<&[f32]>,
+        positions: &[u32],
+    ) -> Result<()> {
+        let h = &self.h;
+        let lw = l as u32;
+        let n = slots.len();
+        let (dm, hd, nh, nkv) = (h.d_model, h.head_dim, self.nh_local, self.nkv_local);
+        let (qd, kvd, nr) = (nh * hd, nkv * hd, h.n_rel);
+        let swa = h.swa[l];
+        let ly = &self.layers[l];
+        let mut ins: Vec<Vec<f32>> = if ly.attn_query.is_empty() {
+            vec![x.clone()]
+        } else {
+            let mixed = mix(blocks, x, &ly.attn_query, n, dm);
+            let nq = ly.attn_query.len() / dm;
+            (0..nq)
+                .map(|j| {
+                    let mut v = vec![0.0f32; n * dm];
+                    for t in 0..n {
+                        v[t * dm..(t + 1) * dm].copy_from_slice(&mixed[(t * nq + j) * dm..(t * nq + j + 1) * dm]);
+                    }
+                    v
+                })
+                .collect()
+        };
+        if let (Some(m), Some(lp)) = (msg, &ly.looped) {
+            while ins.len() < 3 {
+                ins.push(ins[0].clone());
+            }
+            for (j, v) in ins.iter_mut().enumerate() {
+                control(v, m, 4 * dm, j * dm, &lp.ctrl[j], n, dm, h.rank);
+            }
+        }
+        for (j, v) in ins.iter_mut().enumerate() {
+            let wn = &ly.in_norm[if ly.in_norm.len() == 3 { j } else { 0 }];
+            let vp = SyncPtr::new(v);
+            each(n, &|t| {
+                // SAFETY: item t owns token t's row
+                let r = unsafe { vp.slice(t * dm, dm) };
+                let mut tmp = crate::scratch::buf::<f32>("ink.norm_tmp", dm);
+                tmp.copy_from_slice(r);
+                rms_norm(r, &tmp, wn, h.eps);
+            });
+        }
+        let mut qs: Vec<Option<Q8>> = (0..ins.len()).map(|_| None).collect();
+        let dc = self.dense_cache.get(l);
+        let tp_d = self.tp.as_ref().map(|t| &t.dense[l]);
+        let (qi, ki, vi) = (0, (ins.len() - 1).min(1), ins.len() - 1);
+        let t_ = |name: &str| self.w.layer(lw, name);
+        let (mut q, mut rel, mut sink, mut gate) =
+            (vec![0.0f32; n * qd], vec![0.0f32; n * nh * nr], vec![0.0f32; n * nh], vec![0.0f32; n * qd]);
+        let (mut kk, mut vv) = (vec![0.0f32; n * kvd], vec![0.0f32; n * kvd]);
+        let (mut ktap, mut vtap) = (vec![0.0f32; n * nkv * 4], vec![0.0f32; n * nkv * 4]);
+        {
+            let xqi = qs[qi].get_or_insert_with(|| quant(&ins[qi], n, dm)).view();
+            if let Some(td) = tp_d {
+                let mq = dc.and_then(|d| d.q.as_ref()).map_or_else(|| td.q.as_mat(), OwnedMat::as_mat);
+                let mg = dc.and_then(|d| d.gate.as_ref()).map_or_else(|| td.gate.as_mat(), OwnedMat::as_mat);
+                apply_group_multi(
+                    &mut [(mq, &mut q[..]), (td.rel.as_mat(), &mut rel[..]), (td.sink.as_mat(), &mut sink[..]), (mg, &mut gate[..])],
+                    xqi,
+                    n,
+                );
+                let mk = dc.and_then(|d| d.k.as_ref()).map_or_else(|| td.k.as_mat(), OwnedMat::as_mat);
+                let mv = dc.and_then(|d| d.v.as_ref()).map_or_else(|| td.v.as_mat(), OwnedMat::as_mat);
+                if swa {
+                    let xki = qs[ki].get_or_insert_with(|| quant(&ins[ki], n, dm)).view();
+                    apply_group_multi(&mut [(mk, &mut kk[..])], xki, n);
+                    let xvi = qs[vi].get_or_insert_with(|| quant(&ins[vi], n, dm)).view();
+                    apply_group_multi(&mut [(mv, &mut vv[..])], xvi, n);
+                } else {
+                    let xki = qs[ki].get_or_insert_with(|| quant(&ins[ki], n, dm)).view();
+                    apply_group_multi(&mut [(mk, &mut kk[..]), (td.ktap.as_ref().unwrap().as_mat(), &mut ktap[..])], xki, n);
+                    let xvi = qs[vi].get_or_insert_with(|| quant(&ins[vi], n, dm)).view();
+                    apply_group_multi(&mut [(mv, &mut vv[..]), (td.vtap.as_ref().unwrap().as_mat(), &mut vtap[..])], xvi, n);
+                }
+            } else {
+                let (tq, tr, ts, tg) =
+                    (t_("attn_q.weight")?, t_("attn_rel.weight")?, t_("attn_sink_proj.weight")?, t_("attn_gate.weight")?);
+                let mq = dc.and_then(|d| d.q.as_ref()).map_or_else(|| Mat::of(&tq), OwnedMat::as_mat);
+                let mg = dc.and_then(|d| d.gate.as_ref()).map_or_else(|| Mat::of(&tg), OwnedMat::as_mat);
+                apply_group_multi(
+                    &mut [
+                        (mq, &mut q[..]),
+                        (Mat::of(&tr), &mut rel[..]),
+                        (Mat::of(&ts), &mut sink[..]),
+                        (mg, &mut gate[..]),
+                    ],
+                    xqi,
+                    n,
+                );
+                let (tk, tv) = (t_("attn_k.weight")?, t_("attn_v.weight")?);
+                let mk = dc.and_then(|d| d.k.as_ref()).map_or_else(|| Mat::of(&tk), OwnedMat::as_mat);
+                let mv = dc.and_then(|d| d.v.as_ref()).map_or_else(|| Mat::of(&tv), OwnedMat::as_mat);
+                if swa {
+                    let xki = qs[ki].get_or_insert_with(|| quant(&ins[ki], n, dm)).view();
+                    apply_group_multi(&mut [(mk, &mut kk[..])], xki, n);
+                    let xvi = qs[vi].get_or_insert_with(|| quant(&ins[vi], n, dm)).view();
+                    apply_group_multi(&mut [(mv, &mut vv[..])], xvi, n);
+                } else {
+                    let (pk, pv) = (t_("attn_k_conv_proj.weight")?, t_("attn_v_conv_proj.weight")?);
+                    let xki = qs[ki].get_or_insert_with(|| quant(&ins[ki], n, dm)).view();
+                    apply_group_multi(&mut [(mk, &mut kk[..]), (Mat::of(&pk), &mut ktap[..])], xki, n);
+                    let xvi = qs[vi].get_or_insert_with(|| quant(&ins[vi], n, dm)).view();
+                    apply_group_multi(&mut [(mv, &mut vv[..]), (Mat::of(&pv), &mut vtap[..])], xvi, n);
+                }
+            }
+        }
+        // Per-slot k/v convs, clips, norms, KV writes, and attention (each slot has its own ring/full KV and hist).
+        let mut att = vec![0.0f32; n * qd];
+        let (scale, win) = (1.0 / (hd as f32).sqrt(), if swa { h.window } else { 0 });
+        let f = crate::fattn::Fattn::new(nh, nkv, hd, Some(scale), win);
+        for t in 0..n {
+            let st = &mut self.slot_pass[slots[t]][s];
+            let (hk, rest) = st.hist.split_at_mut(3 * kvd);
+            let (hv, _) = rest.split_at_mut(3 * kvd);
+            convolve_snap(
+                &mut kk[t * kvd..(t + 1) * kvd],
+                1,
+                kvd,
+                &ly.k_conv,
+                (!swa).then_some((&ktap[t * nkv * 4..(t + 1) * nkv * 4], nkv)),
+                hk,
+                None,
+            );
+            convolve_snap(
+                &mut vv[t * kvd..(t + 1) * kvd],
+                1,
+                kvd,
+                &ly.v_conv,
+                (!swa).then_some((&vtap[t * nkv * 4..(t + 1) * nkv * 4], nkv)),
+                hv,
+                None,
+            );
+            let pos = positions[t] as usize;
+            let tau = if swa { 1.0 } else { 1.0 + h.log_alpha * ((pos + 1) as f32 / h.log_floor).max(1.0).ln() };
+            let qt = &mut q[t * qd..(t + 1) * qd];
+            let rt = &mut rel[t * nh * nr..(t + 1) * nh * nr];
+            for hh in 0..nh {
+                let qh = &mut qt[hh * hd..(hh + 1) * hd];
+                clip(qh, Some(&ly.q_clip[hh * hd..(hh + 1) * hd]), h.qk_clip);
+                let rh = &mut rt[hh * nr..(hh + 1) * nr];
+                clip(rh, Some(&ly.rel_clip[hh * nr..(hh + 1) * nr]), h.rel_clip);
+                for v in qh.iter_mut().chain(rh.iter_mut()) {
+                    *v *= tau;
+                }
+            }
+            let kt = &mut kk[t * kvd..(t + 1) * kvd];
+            let vt = &mut vv[t * kvd..(t + 1) * kvd];
+            for g in 0..nkv {
+                clip(&mut kt[g * hd..(g + 1) * hd], None, h.qk_clip);
+                let vh = &mut vt[g * hd..(g + 1) * hd];
+                let mut tmp = crate::scratch::buf::<f32>("ink.vnorm_tmp", hd);
+                tmp.copy_from_slice(vh);
+                rms(vh, &tmp, h.eps);
+                st.kc.put_row(g, pos, hd, &kt[g * hd..(g + 1) * hd], vh);
+            }
+            let ex = crate::fattn::Extras {
+                rel: &rel[t * nh * nr..(t + 1) * nh * nr],
+                relb: &ly.rel_bias,
+                nr,
+                ext: h.extent,
+                sink: &sink[t * nh..(t + 1) * nh],
+            };
+            f.run_block_ex(&st.kc, &q[t * qd..], qd, 1, positions[t], &mut att[t * qd..(t + 1) * qd], None, Some(&ex));
+        }
+        {
+            let gp = SyncPtr::new(&mut att);
+            each(n, &|t| {
+                // SAFETY: item t owns token t's row of att
+                let o = unsafe { gp.slice(t * qd, qd) };
+                for (a, g) in o.iter_mut().zip(&gate[t * qd..(t + 1) * qd]) {
+                    *a *= crate::act::sigmoid(*g);
+                }
+            });
+        }
+        let mut out = vec![0.0f32; n * dm];
+        {
+            let qatt = quant(&att, n, qd);
+            if let Some(td) = tp_d {
+                let mwo = dc.and_then(|d| d.out.as_ref()).map_or_else(|| td.out.as_mat(), OwnedMat::as_mat);
+                apply_group_multi(&mut [(mwo, &mut out[..])], qatt.view(), n);
+            } else {
+                let two = t_("attn_output.weight")?;
+                let mwo = dc.and_then(|d| d.out.as_ref()).map_or_else(|| Mat::of(&two), OwnedMat::as_mat);
+                apply_group_multi(&mut [(mwo, &mut out[..])], qatt.view(), n);
+            }
+        }
+        if let Some(tp_st) = self.tp.as_mut() {
+            tp_st.comm.all_reduce_sum(&mut out)?;
+        }
+        for t in 0..n {
+            let st = &mut self.slot_pass[slots[t]][s];
+            let ha = &mut st.hist[6 * kvd..6 * kvd + 3 * dm];
+            convolve_snap(&mut out[t * dm..(t + 1) * dm], 1, dm, &ly.attn_conv, None, ha, None);
+        }
+        if l.is_multiple_of(h.block) {
+            blocks.push(std::mem::replace(x, out));
+        } else {
+            for (a, b) in x.iter_mut().zip(&out) {
+                *a += b;
+            }
+        }
+        let mut xn = mix(blocks, x, &ly.ffn_query, n, dm);
+        if let (Some(m), Some(lp)) = (msg, &ly.looped) {
+            control(&mut xn, m, 4 * dm, 3 * dm, &lp.ctrl[3], n, dm, h.rank);
+        }
+        {
+            let vp = SyncPtr::new(&mut xn);
+            each(n, &|t| {
+                // SAFETY: item t owns token t's row
+                let r = unsafe { vp.slice(t * dm, dm) };
+                let mut tmp = crate::scratch::buf::<f32>("ink.norm_tmp", dm);
+                tmp.copy_from_slice(r);
+                rms_norm(r, &tmp, &ly.ffn_norm, h.eps);
+            });
+        }
+        let mut choice: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n];
+        {
+            let ne = h.n_expert;
+            let mut score = vec![0.0f32; n * ne];
+            sgemm_nt_f32(&xn, dm, &ly.router, dm, &mut score, ne, n, ne, dm);
+            for t in 0..n {
+                let row = &score[t * ne..(t + 1) * ne];
+                let mut lg: Vec<(usize, f32, f32)> = (0..ne)
+                    .map(|e| {
+                        let p = crate::act::sigmoid(row[e]);
+                        (e, p + ly.pick_bias[e], p)
+                    })
+                    .collect();
+                let k = h.n_used.min(ne);
+                let cmp = |a: &(usize, f32, f32), b: &(usize, f32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+                if k < ne && k > 0 {
+                    lg.select_nth_unstable_by(k - 1, cmp);
+                    lg.truncate(k);
+                }
+                lg.sort_by(cmp);
+                let sum: f32 = lg.iter().map(|c| c.2).sum::<f32>() + 1e-20;
+                choice[t] = lg.iter().map(|&(e, _, p)| (e, p / sum * h.w_scale)).collect();
+            }
+        }
+        let tp_rw = self.tp.as_ref().map(|t| (t.rank, t.world));
+        let keep_exp = |e: usize| tp_rw.is_none_or(|(r, world)| e % world == r);
+        let mut users: Vec<Vec<usize>> = vec![Vec::new(); h.n_expert];
+        for (t, c) in choice.iter().enumerate() {
+            for &(e, _) in c {
+                users[e].push(t);
+            }
+        }
+        let mut moe = vec![0.0f32; n * dm];
+        let (ff, ffp) = (h.d_ff, h.d_ff_pad);
+        let (beta, lb) = (h.situ_beta, h.situ_lb);
+        if n == 1
+            && let Some(ec) = self.exp_cache.get(l)
+        {
+            let local_choice: Vec<(usize, f32)> = choice[0].iter().copied().filter(|&(e, _)| keep_exp(e)).collect();
+            if !local_choice.is_empty() {
+                let ids: Vec<u32> = local_choice.iter().map(|c| c.0 as u32).collect();
+                let k = ids.len();
+                let xq = quant(&xn, 1, dm);
+                let mut gu = vec![0.0f32; 2 * k * ffp];
+                {
+                    let mut jobs: Vec<(Mat, &mut [f32])> = Vec::with_capacity(2 * k);
+                    for (i, part) in gu.chunks_mut(ffp).enumerate() {
+                        let tr = ec[ids[i / 2] as usize].as_ref().expect("local expert in exp_cache");
+                        let m = if i % 2 == 0 { tr.gate.as_mat() } else { tr.up.as_mat() };
+                        jobs.push((m, &mut part[..ff]));
+                    }
+                    crate::moe::apply_group(&mut jobs, xq.view());
+                }
+                let mut y = vec![0.0f32; k * dm];
+                {
+                    let yp = SyncPtr::new(&mut y);
+                    let gu_ref = &gu;
+                    each(k, &|i| {
+                        let (g, u) =
+                            (&gu_ref[2 * i * ffp..(2 * i + 1) * ffp], &gu_ref[(2 * i + 1) * ffp..(2 * i + 2) * ffp]);
+                        let mut row = vec![0.0f32; ffp];
+                        crate::act::situ_row(beta, lb, &g[..ff], &u[..ff], &mut row[..ff]);
+                        let mut hq = Q8::new(ffp / QK);
+                        kops::q8k_quantize(&row, hq.view_mut());
+                        let d = ec[ids[i] as usize].as_ref().expect("local expert in exp_cache").down.as_mat();
+                        // SAFETY: item i owns expert i's row of y
+                        let ys = unsafe { yp.slice(i * dm, dm) };
+                        crate::moe::dot_rows(d.ty, d.data, d.data.len() / d.rows, hq.view(), ys);
+                    });
+                }
+                for (i, &(_, wgt)) in local_choice.iter().enumerate() {
+                    kops::axpy_f32(&mut moe, wgt, &y[i * dm..(i + 1) * dm]);
+                }
+            }
+        } else {
+            let ids: Vec<u32> = (0..h.n_expert)
+                .filter(|&e| keep_exp(e) && !users[e].is_empty())
+                .map(|e| e as u32)
+                .collect();
+            if !ids.is_empty() {
+                let mut jobs = Vec::with_capacity(ids.len());
+                let mut g0 = 0;
+                if let Some(ec) = self.exp_cache.get(l) {
+                    for &e in &ids {
+                        let tr = ec[e as usize].as_ref().expect("local expert in exp_cache");
+                        let toks = users[e as usize].clone();
+                        let k = toks.len();
+                        jobs.push(crate::moe::EJob {
+                            mats: [tr.gate.as_mat(), tr.up.as_mat(), tr.down.as_mat()],
+                            toks,
+                            g0,
+                        });
+                        g0 += k;
+                    }
+                } else {
+                    let packs = self.w.experts_of(lw, ly.group, &ids)?;
+                    for (i, &e) in ids.iter().enumerate() {
+                        let (pk, pack) = packs[i];
+                        let toks = users[e as usize].clone();
+                        let k = toks.len();
+                        jobs.push(crate::moe::EJob { mats: crate::moe::mats_of(pk, pack), toks, g0 });
+                        g0 += k;
+                    }
+                }
+                let mut dall = vec![0.0f32; g0 * dm];
+                let situ = |g: &[f32], u: &[f32], hout: &mut [f32]| {
+                    crate::act::situ_row(beta, lb, g, u, hout);
+                };
+                if jobs.iter().all(|j| j.mats.iter().all(|m| m.ty == kernels::TY_FITQ2)) {
+                    crate::moe::run_ejobs_fitq2_f32(situ, &jobs, &xn, dm, &mut dall);
+                } else {
+                    let xq = quant(&xn, n, dm);
+                    crate::moe::run_ejobs_with(false, situ, &jobs, xq.view(), dm / QK, dm, &mut dall);
+                }
+                let mut picks = vec![(0u32, 0.0f32); n * h.n_used];
+                for (j, &e) in jobs.iter().zip(&ids) {
+                    let e = e as usize;
+                    for (i, &t) in j.toks.iter().enumerate() {
+                        if let Some((rank, &(_, wgt))) = choice[t].iter().enumerate().find(|(_, c)| c.0 == e) {
+                            picks[t * h.n_used + rank] = ((j.g0 + i) as u32, wgt);
+                        }
+                    }
+                }
+                let nu = h.n_used;
+                let mp = SyncPtr::new(&mut moe);
+                each(n, &|t| {
+                    // SAFETY: item t owns token t's row of moe.
+                    let dst = unsafe { mp.slice(t * dm, dm) };
+                    for rank in 0..nu {
+                        let (row, wgt) = picks[t * nu + rank];
+                        let ri = row as usize;
+                        if wgt != 0.0 {
+                            kops::axpy_f32(dst, wgt, &dall[ri * dm..(ri + 1) * dm]);
+                        }
+                    }
+                });
+            }
+        }
+        if let Some(tp_st) = self.tp.as_mut() {
+            tp_st.comm.all_reduce_sum(&mut moe)?;
+        }
+        for t in 0..n {
+            let st = &mut self.slot_pass[slots[t]][s];
+            let hf = &mut st.hist[6 * kvd + 3 * dm..];
+            convolve_snap(&mut moe[t * dm..(t + 1) * dm], 1, dm, &ly.ffn_conv, None, hf, None);
+        }
+        for (a, b) in x.iter_mut().zip(&moe) {
+            *a += b;
+        }
+        Ok(())
     }
 
     /// Whether positions written up to `upto` have overwritten what going back to a mark after `p` tokens would read:
@@ -1209,13 +2378,63 @@ impl Ink {
         logits: &mut [f32],
         snaps: &mut [f32],
     ) -> Result<()> {
+        if self.is_tp_rank0() {
+            self.tp.as_mut().unwrap().comm.send_cmd(&crate::tp::TpCmd {
+                op: crate::tp::OP_FWD,
+                pos0,
+                flags: 1 | 2 | 8,
+                tokens: tokens.to_vec(),
+            })?;
+        }
         let total = self.n_calls();
         let stride = self.conv_state_len();
         if snaps.len() < tokens.len() * stride {
             return err("verify_with_snaps: snapshot buffer too small");
         }
-        self.forward_range_snaps(tokens, pos0, None, 0, total, Some((logits, true)), Some((snaps, stride)))?;
+        self.forward_range_snaps_local(
+            tokens,
+            pos0,
+            None,
+            0,
+            total,
+            HeadMode::FullLogits(logits, true),
+            Some((snaps, stride)),
+        )?;
         Ok(())
+    }
+
+    /// Greedy speculative verification returning argmax token IDs (`tokens.len() * 8` bytes over RDMA in TP=2)
+    /// while recording per-position full `conv_state` snapshots for exact rollback via [`commit_verify_snap`].
+    pub fn verify_argmax_with_snaps(
+        &mut self,
+        tokens: &[u32],
+        pos0: u32,
+        snaps: &mut [f32],
+    ) -> Result<Vec<u32>> {
+        if self.is_tp_rank0() {
+            self.tp.as_mut().unwrap().comm.send_cmd(&crate::tp::TpCmd {
+                op: crate::tp::OP_FWD,
+                pos0,
+                flags: 1 | 2 | 4 | 8,
+                tokens: tokens.to_vec(),
+            })?;
+        }
+        let total = self.n_calls();
+        let stride = self.conv_state_len();
+        if snaps.len() < tokens.len() * stride {
+            return err("verify_argmax_with_snaps: snapshot buffer too small");
+        }
+        let mut ids = Vec::with_capacity(tokens.len());
+        self.forward_range_snaps_local(
+            tokens,
+            pos0,
+            None,
+            0,
+            total,
+            HeadMode::Argmax(&mut ids, true),
+            Some((snaps, stride)),
+        )?;
+        Ok(ids)
     }
 
     /// The positions of pass `s`'s cache a sequence going on from `npos` reads: every one before it on a full pass,
@@ -1232,7 +2451,7 @@ impl Ink {
     /// (kept_rows), a key head at a time. As bytes: npos and conv's length (u32), conv's f32s, then each row in its
     /// cache's format (attn::KvCache::put_row_bytes; f32 rows are 4 bytes a number).
     pub fn state_bytes_at(&self, npos: usize, conv: &[f32]) -> Vec<u8> {
-        let (nkv, hd) = (self.h.n_head_kv, self.h.head_dim);
+        let (nkv, hd) = (self.nkv_local, self.h.head_dim);
         let mut b = Vec::new();
         b.extend((npos as u32).to_le_bytes());
         b.extend((conv.len() as u32).to_le_bytes());
@@ -1260,7 +2479,7 @@ impl Ink {
     /// Puts state_bytes_at back: the convolution state, and the keys and values at their positions. Fails, writing
     /// nothing, if the bytes are not this model's at this context (every check comes before the first write).
     pub fn set_state_bytes_at(&mut self, npos: usize, b: &[u8]) -> Result<()> {
-        let (nkv, hd) = (self.h.n_head_kv, self.h.head_dim);
+        let (nkv, hd) = (self.nkv_local, self.h.head_dim);
         let word = |i: usize| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap()) as usize;
         let conv_len: usize = self.pass.iter().map(|p| p.hist.len()).sum();
         let kv_bytes: usize =
@@ -1295,17 +2514,68 @@ impl Ink {
     /// Forgets the sequence: every pass's convolution state back to zeros (keys and values are overwritten as the
     /// positions are read again).
     pub fn reset(&mut self) {
+        if self.is_tp_rank0() {
+            let _ = self.tp.as_mut().unwrap().comm.send_cmd(&crate::tp::TpCmd {
+                op: crate::tp::OP_RESET,
+                pos0: u32::MAX,
+                flags: 0,
+                tokens: Vec::new(),
+            });
+        }
+        self.reset_local();
+    }
+
+    fn reset_local(&mut self) {
         for p in &mut self.pass {
             p.hist.fill(0.0);
         }
+    }
+
+    /// Runs `tokens` without computing the output head (skips the 492 MB head GEMM and collective on prefill blocks).
+    pub fn forward_no_logits(&mut self, tokens: &[u32], pos0: u32) -> Result<()> {
+        if self.is_tp_rank0() {
+            self.tp.as_mut().unwrap().comm.send_cmd(&crate::tp::TpCmd {
+                op: crate::tp::OP_FWD,
+                pos0,
+                flags: 0,
+                tokens: tokens.to_vec(),
+            })?;
+        }
+        let total = self.n_calls();
+        self.forward_range_snaps_local(tokens, pos0, None, 0, total, HeadMode::None, None)?;
+        Ok(())
+    }
+
+    /// Greedy forward pass returning only the last row's argmax token ID (8 bytes over RDMA in TP=2).
+    pub fn forward_argmax(&mut self, tokens: &[u32], pos0: u32) -> Result<u32> {
+        if self.is_tp_rank0() {
+            self.tp.as_mut().unwrap().comm.send_cmd(&crate::tp::TpCmd {
+                op: crate::tp::OP_FWD,
+                pos0,
+                flags: 1 | 4,
+                tokens: tokens.to_vec(),
+            })?;
+        }
+        let total = self.n_calls();
+        let mut ids = Vec::with_capacity(1);
+        self.forward_range_snaps_local(tokens, pos0, None, 0, total, HeadMode::Argmax(&mut ids, false), None)?;
+        ids.into_iter().next().ok_or_else(|| format::Error("forward_argmax: missing argmax output".into()))
     }
 
     /// n tokens at positions pos0.. (1 to BLOCK_MAX of them; the convolution state must be the one after position
     /// pos0 - 1, as it is when the sequence is read in order, or put back by set_conv_state): writes the
     /// logits of the last one (or of all n when `all` is set, n x n_vocab) into logits.
     pub fn forward(&mut self, tokens: &[u32], pos0: u32, logits: &mut [f32], all: bool) -> Result<()> {
+        if self.is_tp_rank0() {
+            self.tp.as_mut().unwrap().comm.send_cmd(&crate::tp::TpCmd {
+                op: crate::tp::OP_FWD,
+                pos0,
+                flags: 1 | if all { 2 } else { 0 },
+                tokens: tokens.to_vec(),
+            })?;
+        }
         let total = self.n_calls();
-        self.forward_range(tokens, pos0, None, 0, total, Some((logits, all)))?;
+        self.forward_range_snaps_local(tokens, pos0, None, 0, total, HeadMode::FullLogits(logits, all), None)?;
         Ok(())
     }
 
@@ -1375,18 +2645,156 @@ impl Ink {
         to: usize,
         out: Option<(&mut [f32], bool)>,
     ) -> Result<Option<Carry>> {
-        self.forward_range_snaps(tokens, pos0, carry, from, to, out, None)
+        let mode = match out {
+            Some((lg, all)) => HeadMode::FullLogits(lg, all),
+            None => HeadMode::None,
+        };
+        self.forward_range_snaps_local(tokens, pos0, carry, from, to, mode, None)
+    }
+
+    /// Worker loop (`misfit-run <model> serve-tp`) for Inkling 2 Mini TP=2 rank 1.
+    pub fn serve_tp_worker(&mut self) -> Result<()> {
+        if self.tp.is_none() || self.is_tp_rank0() {
+            return err("inkling serve_tp_worker requires TORC_TP_WORLD=2 and TORC_TP_RANK=1");
+        }
+        let (rank, world) = self.tp.as_ref().map(|t| (t.rank, t.world)).unwrap();
+        eprintln!("misfit-run: Inkling 2 TP rank {rank}/{world} worker ready");
+        let nv = self.h.n_vocab;
+        let total = self.n_calls();
+        let stride = self.conv_state_len();
+        let mut dummy_logits: Vec<f32> = Vec::new();
+        let mut dummy_ids: Vec<u32> = Vec::new();
+        loop {
+            let cmd = self.tp.as_mut().unwrap().comm.recv_cmd()?;
+            match cmd.op {
+                crate::tp::OP_FWD => {
+                    let want_logits = (cmd.flags & 1) != 0;
+                    let all_logits = (cmd.flags & 2) != 0;
+                    let argmax_only = (cmd.flags & 4) != 0;
+                    let with_snaps = (cmd.flags & 8) != 0;
+                    let mut snaps_opt = if with_snaps {
+                        let mut s = std::mem::take(&mut self.tp.as_mut().unwrap().verify_snaps);
+                        let need = cmd.tokens.len() * stride;
+                        if s.len() < need {
+                            s.resize(need, 0.0);
+                        }
+                        Some(s)
+                    } else {
+                        None
+                    };
+                    let mode = if !want_logits {
+                        HeadMode::None
+                    } else if argmax_only {
+                        HeadMode::Argmax(&mut dummy_ids, all_logits)
+                    } else {
+                        let need = if all_logits { cmd.tokens.len() * nv } else { nv };
+                        if dummy_logits.len() < need {
+                            dummy_logits.resize(need, 0.0);
+                        }
+                        HeadMode::FullLogits(&mut dummy_logits[..need], all_logits)
+                    };
+                    let res = {
+                        let snap_arg = snaps_opt.as_deref_mut().map(|b| (b, stride));
+                        self.forward_range_snaps_local(&cmd.tokens, cmd.pos0, None, 0, total, mode, snap_arg)
+                    };
+                    if let Some(s) = snaps_opt {
+                        self.tp.as_mut().unwrap().verify_snaps = s;
+                    }
+                    res?;
+                }
+                crate::tp::OP_VERIFY_COMMIT => {
+                    let acc = cmd.pos0 as usize;
+                    let off = acc * stride;
+                    let snap = {
+                        let tp_st = self.tp.as_ref().unwrap();
+                        if off + stride > tp_st.verify_snaps.len() {
+                            return err("inkling tp: OP_VERIFY_COMMIT snapshot out of range");
+                        }
+                        tp_st.verify_snaps[off..off + stride].to_vec()
+                    };
+                    self.set_conv_state(&snap)?;
+                }
+                crate::tp::OP_RESET => {
+                    if cmd.flags == 1 {
+                        self.reset_slot_local(cmd.pos0 as usize);
+                    } else {
+                        self.reset_local();
+                    }
+                }
+                crate::tp::OP_MARK_SAVE => {
+                    let mark_id = cmd.pos0 as usize;
+                    let st = self.conv_state();
+                    let tp_st = self.tp.as_mut().unwrap();
+                    if tp_st.marks.len() <= mark_id {
+                        tp_st.marks.resize(mark_id + 1, None);
+                    }
+                    tp_st.marks[mark_id] = Some(st);
+                }
+                crate::tp::OP_MARK_LOAD => {
+                    let mark_id = cmd.pos0 as usize;
+                    let st = self
+                        .tp
+                        .as_ref()
+                        .unwrap()
+                        .marks
+                        .get(mark_id)
+                        .and_then(|o| o.clone())
+                        .ok_or_else(|| format::Error(format!("inkling tp: OP_MARK_LOAD missing mark {mark_id}")))?;
+                    self.set_conv_state(&st)?;
+                }
+                crate::tp::OP_SLOT_SWAP => {
+                    let slot_id = cmd.pos0 as usize;
+                    let slot_ctx = cmd.flags.max(2048);
+                    self.ensure_slots(slot_id + 1, slot_ctx);
+                    self.swap_slot_local(slot_id, slot_ctx)?;
+                }
+                crate::tp::OP_BATCH_FWD => {
+                    let b = cmd.pos0 as usize;
+                    let want_logits = (cmd.flags & 0x8000_0000) != 0;
+                    let slot_ctx = (cmd.flags & 0x7FFF_FFFF).max(2048);
+                    if cmd.tokens.len() != 3 * b {
+                        return err("inkling tp: OP_BATCH_FWD bad payload length");
+                    }
+                    let slot_ids: Vec<usize> = cmd.tokens[0..b].iter().map(|&x| x as usize).collect();
+                    let positions = &cmd.tokens[b..2 * b];
+                    let toks = &cmd.tokens[2 * b..3 * b];
+                    let max_slot = slot_ids.iter().copied().max().unwrap_or(0) + 1;
+                    self.ensure_slots(max_slot, slot_ctx);
+                    if want_logits {
+                        let need = b * nv;
+                        if dummy_logits.len() < need {
+                            dummy_logits.resize(need, 0.0);
+                        }
+                        self.forward_batch_slots_local(
+                            &slot_ids,
+                            toks,
+                            positions,
+                            HeadMode::FullLogits(&mut dummy_logits[..need], true),
+                        )?;
+                    } else {
+                        self.forward_batch_slots_local(
+                            &slot_ids,
+                            toks,
+                            positions,
+                            HeadMode::Argmax(&mut dummy_ids, true),
+                        )?;
+                    }
+                }
+                crate::tp::OP_SHUTDOWN => return Ok(()),
+                other => return err(format!("inkling tp: unexpected opcode {other}")),
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn forward_range_snaps(
+    fn forward_range_snaps_local(
         &mut self,
         tokens: &[u32],
         pos0: u32,
         carry: Option<Carry>,
         from: usize,
         to: usize,
-        out: Option<(&mut [f32], bool)>,
+        head_mode: HeadMode<'_>,
         mut snaps: Option<(&mut [f32], usize)>,
     ) -> Result<Option<Carry>> {
         let h = self.h.clone();
@@ -1406,7 +2814,7 @@ impl Ink {
             }
         }
         let emb = self.w.need("token_embd.weight")?;
-        let (rb, nv) = (emb.row_bytes(), emb.shape().1);
+        let rb = emb.row_bytes();
         let mut c = match carry {
             Some(c) if from > 0 => c,
             None if from == 0 => {
@@ -1464,13 +2872,17 @@ impl Ink {
             return Ok(Some(c));
         }
         let want_final_tap = self.dcap.as_ref().is_some_and(|(ls, _, _)| ls.binary_search(&(total as u32)).is_ok());
-        if out.is_none() && !want_final_tap {
+        let has_head = !matches!(head_mode, HeadMode::None);
+        if !has_head && !want_final_tap {
             return Ok(None);
         }
         // the output: the mix, the norm, the head, the soft cap
         let mut lap = crate::Laps::start(&PROF);
-        let all = out.as_ref().is_some_and(|(_, a)| *a);
-        let first = if all || want_final_tap { 0 } else { n - 1 };
+        let want_all = match &head_mode {
+            HeadMode::FullLogits(_, a) | HeadMode::Argmax(_, a) => *a,
+            HeadMode::None => false,
+        };
+        let first = if want_all || want_final_tap { 0 } else { n - 1 };
         let m_all = n - first;
         let mixed = mix(&c.blocks, &c.x, &self.out_query, n, dm);
         let mut xo = vec![0.0f32; m_all * dm];
@@ -1492,23 +2904,13 @@ impl Ink {
                 b.drain(..b.len() - *cap * dm);
             }
         }
-        let Some((logits, all)) = out else {
+        if !has_head {
             lap.lap(0);
             return Ok(None);
-        };
-        let xo_head = if all { &xo[..] } else { &xo[(m_all - 1) * dm..] };
-        let m = if all { n } else { 1 };
-        if logits.len() < m * h.n_vocab {
-            return err("logits buffer too small");
         }
-        let head = self.w.need("output.weight")?;
-        let mut full = vec![0.0f32; m * nv];
-        apply_group_multi(&mut [(Mat::of(&head), &mut full[..])], quant(xo_head, m, dm).view(), m);
-        for t in 0..m {
-            for (o, &v) in logits[t * h.n_vocab..(t + 1) * h.n_vocab].iter_mut().zip(&full[t * nv..]) {
-                *o = if h.softcap != 0.0 { (v / h.softcap).tanh() * h.softcap } else { v };
-            }
-        }
+        let xo_head = if want_all { &xo[..] } else { &xo[(m_all - 1) * dm..] };
+        let m = if want_all { n } else { 1 };
+        eval_ink_head(&h, &self.w, self.tp.as_mut(), xo_head, m, head_mode)?;
         lap.lap(0);
         Ok(None)
     }
@@ -1529,7 +2931,7 @@ impl Ink {
     ) -> Result<()> {
         let h = &self.h;
         let lw = l as u32;
-        let (dm, hd, nh, nkv) = (h.d_model, h.head_dim, h.n_head, h.n_head_kv);
+        let (dm, hd, nh, nkv) = (h.d_model, h.head_dim, self.nh_local, self.nkv_local);
         let (qd, kvd, nr) = (nh * hd, nkv * hd, h.n_rel);
         let swa = h.swa[l];
         let ly = &self.layers[l];
@@ -1572,7 +2974,9 @@ impl Ink {
                 rms_norm(r, &tmp, wn, h.eps);
             });
         }
-        let qs: Vec<Q8> = ins.iter().map(|v| quant(v, n, dm)).collect();
+        let mut qs: Vec<Option<Q8>> = (0..ins.len()).map(|_| None).collect();
+        let dc = self.dense_cache.get(l);
+        let tp_d = self.tp.as_ref().map(|t| &t.dense[l]);
         lap.lap(1);
         let (qi, ki, vi) = (0, (ins.len() - 1).min(1), ins.len() - 1);
         // 2. the products: queries, relative vectors, sinks and the output's gate from the query's input; keys and
@@ -1583,67 +2987,127 @@ impl Ink {
         let (mut kk, mut vv) = (vec![0.0f32; n * kvd], vec![0.0f32; n * kvd]);
         let (mut ktap, mut vtap) = (vec![0.0f32; n * nkv * 4], vec![0.0f32; n * nkv * 4]);
         {
-            let (tq, tr, ts, tg) =
-                (t_("attn_q.weight")?, t_("attn_rel.weight")?, t_("attn_sink_proj.weight")?, t_("attn_gate.weight")?);
-            // TORC_NPU=1 (npu.rs): a big prompt block's q, gate, k and v products on the NPU, from the f32 inputs (not
-            // bit-identical: checked by tolerance); the small ones (relative vectors, sinks, the taps) stay here
-            if crate::npu::apply(&mut [(Mat::of(&tq), &mut q[..]), (Mat::of(&tg), &mut gate[..])], &ins[qi], n) {
-                apply_group_multi(&mut [(Mat::of(&tr), &mut rel[..]), (Mat::of(&ts), &mut sink[..])], qs[qi].view(), n);
+            if let Some(td) = tp_d {
+                let mq = dc.and_then(|d| d.q.as_ref()).map_or_else(|| td.q.as_mat(), OwnedMat::as_mat);
+                let mg = dc.and_then(|d| d.gate.as_ref()).map_or_else(|| td.gate.as_mat(), OwnedMat::as_mat);
+                let xqi = qs[qi].get_or_insert_with(|| quant(&ins[qi], n, dm)).view();
+                if crate::npu::apply(&mut [(td.q.as_mat(), &mut q[..]), (td.gate.as_mat(), &mut gate[..])], &ins[qi], n) {
+                    apply_group_multi(&mut [(td.rel.as_mat(), &mut rel[..]), (td.sink.as_mat(), &mut sink[..])], xqi, n);
+                } else {
+                    apply_group_multi(
+                        &mut [(mq, &mut q[..]), (td.rel.as_mat(), &mut rel[..]), (td.sink.as_mat(), &mut sink[..]), (mg, &mut gate[..])],
+                        xqi,
+                        n,
+                    );
+                }
+                let mk = dc.and_then(|d| d.k.as_ref()).map_or_else(|| td.k.as_mat(), OwnedMat::as_mat);
+                let mv = dc.and_then(|d| d.v.as_ref()).map_or_else(|| td.v.as_mat(), OwnedMat::as_mat);
+                let (npu_k, npu_v) = if ki == vi {
+                    if crate::npu::apply(&mut [(td.k.as_mat(), &mut kk[..]), (td.v.as_mat(), &mut vv[..])], &ins[ki], n) {
+                        (true, true)
+                    } else {
+                        (
+                            crate::npu::apply(&mut [(td.k.as_mat(), &mut kk[..])], &ins[ki], n),
+                            crate::npu::apply(&mut [(td.v.as_mat(), &mut vv[..])], &ins[vi], n),
+                        )
+                    }
+                } else {
+                    (
+                        crate::npu::apply(&mut [(td.k.as_mat(), &mut kk[..])], &ins[ki], n),
+                        crate::npu::apply(&mut [(td.v.as_mat(), &mut vv[..])], &ins[vi], n),
+                    )
+                };
+                if swa {
+                    if !npu_k {
+                        let xki = qs[ki].get_or_insert_with(|| quant(&ins[ki], n, dm)).view();
+                        apply_group_multi(&mut [(mk, &mut kk[..])], xki, n);
+                    }
+                    if !npu_v {
+                        let xvi = qs[vi].get_or_insert_with(|| quant(&ins[vi], n, dm)).view();
+                        apply_group_multi(&mut [(mv, &mut vv[..])], xvi, n);
+                    }
+                } else {
+                    let pk = td.ktap.as_ref().unwrap().as_mat();
+                    let pv = td.vtap.as_ref().unwrap().as_mat();
+                    let xki = qs[ki].get_or_insert_with(|| quant(&ins[ki], n, dm)).view();
+                    if npu_k {
+                        apply_group_multi(&mut [(pk, &mut ktap[..])], xki, n);
+                    } else {
+                        apply_group_multi(&mut [(mk, &mut kk[..]), (pk, &mut ktap[..])], xki, n);
+                    }
+                    let xvi = qs[vi].get_or_insert_with(|| quant(&ins[vi], n, dm)).view();
+                    if npu_v {
+                        apply_group_multi(&mut [(pv, &mut vtap[..])], xvi, n);
+                    } else {
+                        apply_group_multi(&mut [(mv, &mut vv[..]), (pv, &mut vtap[..])], xvi, n);
+                    }
+                }
             } else {
-                apply_group_multi(
-                    &mut [
-                        (Mat::of(&tq), &mut q[..]),
-                        (Mat::of(&tr), &mut rel[..]),
-                        (Mat::of(&ts), &mut sink[..]),
-                        (Mat::of(&tg), &mut gate[..]),
-                    ],
-                    qs[qi].view(),
-                    n,
-                );
-            }
-            let (tk, tv) = (t_("attn_k.weight")?, t_("attn_v.weight")?);
-            let (npu_k, npu_v) = if ki == vi {
-                let both = crate::npu::apply(&mut [(Mat::of(&tk), &mut kk[..]), (Mat::of(&tv), &mut vv[..])], &ins[ki], n);
-                if both {
-                    (true, true)
+                let (tq, tr, ts, tg) =
+                    (t_("attn_q.weight")?, t_("attn_rel.weight")?, t_("attn_sink_proj.weight")?, t_("attn_gate.weight")?);
+                let mq = dc.and_then(|d| d.q.as_ref()).map_or_else(|| Mat::of(&tq), OwnedMat::as_mat);
+                let mg = dc.and_then(|d| d.gate.as_ref()).map_or_else(|| Mat::of(&tg), OwnedMat::as_mat);
+                // TORC_NPU=1 (npu.rs): a big prompt block's q, gate, k and v products on the NPU, from the f32 inputs (not
+                // bit-identical: checked by tolerance); the small ones (relative vectors, sinks, the taps) stay here.
+                // Always key NPU lookups off the original mmap `Mat::of(&t)` pointer.
+                let xqi = qs[qi].get_or_insert_with(|| quant(&ins[qi], n, dm)).view();
+                if crate::npu::apply(&mut [(Mat::of(&tq), &mut q[..]), (Mat::of(&tg), &mut gate[..])], &ins[qi], n) {
+                    apply_group_multi(&mut [(Mat::of(&tr), &mut rel[..]), (Mat::of(&ts), &mut sink[..])], xqi, n);
+                } else {
+                    apply_group_multi(
+                        &mut [
+                            (mq, &mut q[..]),
+                            (Mat::of(&tr), &mut rel[..]),
+                            (Mat::of(&ts), &mut sink[..]),
+                            (mg, &mut gate[..]),
+                        ],
+                        xqi,
+                        n,
+                    );
+                }
+                let (tk, tv) = (t_("attn_k.weight")?, t_("attn_v.weight")?);
+                let mk = dc.and_then(|d| d.k.as_ref()).map_or_else(|| Mat::of(&tk), OwnedMat::as_mat);
+                let mv = dc.and_then(|d| d.v.as_ref()).map_or_else(|| Mat::of(&tv), OwnedMat::as_mat);
+                let (npu_k, npu_v) = if ki == vi {
+                    let both = crate::npu::apply(&mut [(Mat::of(&tk), &mut kk[..]), (Mat::of(&tv), &mut vv[..])], &ins[ki], n);
+                    if both {
+                        (true, true)
+                    } else {
+                        (
+                            crate::npu::apply(&mut [(Mat::of(&tk), &mut kk[..])], &ins[ki], n),
+                            crate::npu::apply(&mut [(Mat::of(&tv), &mut vv[..])], &ins[vi], n),
+                        )
+                    }
                 } else {
                     (
                         crate::npu::apply(&mut [(Mat::of(&tk), &mut kk[..])], &ins[ki], n),
                         crate::npu::apply(&mut [(Mat::of(&tv), &mut vv[..])], &ins[vi], n),
                     )
-                }
-            } else {
-                (
-                    crate::npu::apply(&mut [(Mat::of(&tk), &mut kk[..])], &ins[ki], n),
-                    crate::npu::apply(&mut [(Mat::of(&tv), &mut vv[..])], &ins[vi], n),
-                )
-            };
-            if swa {
-                if !npu_k {
-                    apply_group_multi(&mut [(Mat::of(&tk), &mut kk[..])], qs[ki].view(), n);
-                }
-                if !npu_v {
-                    apply_group_multi(&mut [(Mat::of(&tv), &mut vv[..])], qs[vi].view(), n);
-                }
-            } else {
-                let (pk, pv) = (t_("attn_k_conv_proj.weight")?, t_("attn_v_conv_proj.weight")?);
-                if npu_k {
-                    apply_group_multi(&mut [(Mat::of(&pk), &mut ktap[..])], qs[ki].view(), n);
+                };
+                if swa {
+                    // Lazy Q8: when NPU handles k and v on SWA layers, ins[ki]/ins[vi] are never quantized on CPU.
+                    if !npu_k {
+                        let xki = qs[ki].get_or_insert_with(|| quant(&ins[ki], n, dm)).view();
+                        apply_group_multi(&mut [(mk, &mut kk[..])], xki, n);
+                    }
+                    if !npu_v {
+                        let xvi = qs[vi].get_or_insert_with(|| quant(&ins[vi], n, dm)).view();
+                        apply_group_multi(&mut [(mv, &mut vv[..])], xvi, n);
+                    }
                 } else {
-                    apply_group_multi(
-                        &mut [(Mat::of(&tk), &mut kk[..]), (Mat::of(&pk), &mut ktap[..])],
-                        qs[ki].view(),
-                        n,
-                    );
-                }
-                if npu_v {
-                    apply_group_multi(&mut [(Mat::of(&pv), &mut vtap[..])], qs[vi].view(), n);
-                } else {
-                    apply_group_multi(
-                        &mut [(Mat::of(&tv), &mut vv[..]), (Mat::of(&pv), &mut vtap[..])],
-                        qs[vi].view(),
-                        n,
-                    );
+                    let (pk, pv) = (t_("attn_k_conv_proj.weight")?, t_("attn_v_conv_proj.weight")?);
+                    let xki = qs[ki].get_or_insert_with(|| quant(&ins[ki], n, dm)).view();
+                    if npu_k {
+                        apply_group_multi(&mut [(Mat::of(&pk), &mut ktap[..])], xki, n);
+                    } else {
+                        apply_group_multi(&mut [(mk, &mut kk[..]), (Mat::of(&pk), &mut ktap[..])], xki, n);
+                    }
+                    let xvi = qs[vi].get_or_insert_with(|| quant(&ins[vi], n, dm)).view();
+                    if npu_v {
+                        apply_group_multi(&mut [(Mat::of(&pv), &mut vtap[..])], xvi, n);
+                    } else {
+                        apply_group_multi(&mut [(mv, &mut vv[..]), (Mat::of(&pv), &mut vtap[..])], xvi, n);
+                    }
                 }
             }
         }
@@ -1734,7 +3198,7 @@ impl Ink {
                         kc,
                         (nh, nkv, hd, scale, win),
                         &ink,
-                        0,
+                        4096,
                         &q,
                         qd,
                         n,
@@ -1765,10 +3229,21 @@ impl Ink {
         lap.lap(4);
         let mut out = vec![0.0f32; n * dm];
         {
-            let two = t_("attn_output.weight")?;
-            if !crate::npu::apply(&mut [(Mat::of(&two), &mut out[..])], &att, n) {
-                apply_group_multi(&mut [(Mat::of(&two), &mut out[..])], quant(&att, n, qd).view(), n);
+            if let Some(td) = tp_d {
+                let mwo = dc.and_then(|d| d.out.as_ref()).map_or_else(|| td.out.as_mat(), OwnedMat::as_mat);
+                if !crate::npu::apply(&mut [(td.out.as_mat(), &mut out[..])], &att, n) {
+                    apply_group_multi(&mut [(mwo, &mut out[..])], quant(&att, n, qd).view(), n);
+                }
+            } else {
+                let two = t_("attn_output.weight")?;
+                let mwo = dc.and_then(|d| d.out.as_ref()).map_or_else(|| Mat::of(&two), OwnedMat::as_mat);
+                if !crate::npu::apply(&mut [(Mat::of(&two), &mut out[..])], &att, n) {
+                    apply_group_multi(&mut [(mwo, &mut out[..])], quant(&att, n, qd).view(), n);
+                }
             }
+        }
+        if let Some(tp_st) = self.tp.as_mut() {
+            tp_st.comm.all_reduce_sum(&mut out)?;
         }
         convolve_snap(
             &mut out,
@@ -1889,89 +3364,127 @@ impl Ink {
                 users[e].push(t);
             }
         }
+        let tp_rw = self.tp.as_ref().map(|t| (t.rank, t.world));
+        let keep_exp = |e: usize| tp_rw.is_none_or(|(r, world)| e % world == r);
         let mut moe = vec![0.0f32; n * dm];
         let mut picks: Vec<(u8, u32, f32)> = if n > 1 { vec![(0, 0, 0.0); n * h.n_used] } else { Vec::new() };
         let mut dall: Vec<f32> = Vec::new();
         let (ff, ffp) = (h.d_ff, h.d_ff_pad);
         if n == 1 {
-            // one token: FITQ2 uses the same direct FP32 expert wave as verify (no Q8 round-trip, matches n > 1 parity)
-            let ids: Vec<u32> = choice[0].iter().map(|c| c.0 as u32).collect();
-            let packs = self.w.experts_of(lw, ly.group, &ids)?;
-            let k = ids.len();
-            if packs.iter().all(|(_, pack)| {
-                pack.gate.ty == kernels::TY_FITQ2
-                    && pack.up.ty == kernels::TY_FITQ2
-                    && pack.down.ty == kernels::TY_FITQ2
-            }) {
-                let mut jobs = Vec::with_capacity(k);
-                for (i, &(pk, pack)) in packs.iter().enumerate() {
-                    jobs.push(crate::moe::EJob {
-                        mats: crate::moe::mats_of(pk, pack),
-                        toks: vec![0],
-                        g0: i,
-                    });
-                }
-                let mut y = vec![0.0f32; k * dm];
-                let (beta, lb) = (h.situ_beta, h.situ_lb);
-                let situ = |gate: &[f32], up: &[f32], h_out: &mut [f32]| {
-                    crate::act::situ_row(beta, lb, gate, up, h_out);
-                };
-                crate::moe::run_ejobs_fitq2_f32(situ, &jobs, &xn, dm, &mut y);
-                for (i, &(_, wgt)) in choice[0].iter().enumerate() {
-                    kops::axpy_f32(&mut moe, wgt, &y[i * dm..(i + 1) * dm]);
-                }
-            } else {
-                fn piece<'a>(pk: &'a [u8], p: &format::Piece) -> Mat<'a> {
-                    Mat {
-                        ty: p.ty,
-                        rows: p.rows as usize,
-                        cols: p.cols as usize,
-                        data: &pk[p.at as usize..][..p.bytes as usize],
-                    }
-                }
-                let xq = quant(&xn, 1, dm);
-                let mut gu = vec![0.0f32; 2 * k * ffp];
-                {
-                    let mut jobs: Vec<(Mat, &mut [f32])> = Vec::with_capacity(2 * k);
-                    for (i, part) in gu.chunks_mut(ffp).enumerate() {
-                        let (pk, pack) = packs[i / 2];
-                        let mut m = piece(pk, if i % 2 == 0 { &pack.gate } else { &pack.up });
-                        if m.ty != kernels::TY_FITQ2 {
-                            // only the expert's ff real rows: the converter pads gate and up to ffp rows of zeros, whose
-                            // outputs SITU never reads (each real row is the same dot product, so the same bits)
-                            let rb = m.data.len() / m.rows;
-                            m.data = &m.data[..ff * rb];
-                            m.rows = ff;
+            // one token: use pre-unpacked KLAY experts when enabled, else raw FITQ2 direct FP32 expert wave.
+            let local_choice: Vec<(usize, f32)> = choice[0].iter().copied().filter(|&(e, _)| keep_exp(e)).collect();
+            if !local_choice.is_empty() {
+                let ids: Vec<u32> = local_choice.iter().map(|c| c.0 as u32).collect();
+                let k = ids.len();
+                if let Some(ec) = self.exp_cache.get(l) {
+                    let xq = quant(&xn, 1, dm);
+                    let mut gu = vec![0.0f32; 2 * k * ffp];
+                    {
+                        let mut jobs: Vec<(Mat, &mut [f32])> = Vec::with_capacity(2 * k);
+                        for (i, part) in gu.chunks_mut(ffp).enumerate() {
+                            let tr = ec[ids[i / 2] as usize].as_ref().expect("local expert in exp_cache");
+                            let m = if i % 2 == 0 { tr.gate.as_mat() } else { tr.up.as_mat() };
+                            jobs.push((m, &mut part[..ff]));
                         }
-                        jobs.push((m, part));
+                        crate::moe::apply_group(&mut jobs, xq.view());
                     }
-                    crate::moe::apply_group(&mut jobs, xq.view());
-                }
-                let mut y = vec![0.0f32; k * dm];
-                {
-                    let yp = SyncPtr::new(&mut y);
-                    let (gu, packs) = (&gu, &packs);
-                    let (beta, lb) = (h.situ_beta, h.situ_lb);
-                    each(k, &|i| {
-                        let (g, u) =
-                            (&gu[2 * i * ffp..(2 * i + 1) * ffp], &gu[(2 * i + 1) * ffp..(2 * i + 2) * ffp]);
-                        let mut row = vec![0.0f32; ffp];
-                        crate::act::situ_row(beta, lb, &g[..ff], &u[..ff], &mut row[..ff]);
-                        let mut hq = Q8::new(ffp / QK);
-                        kops::q8k_quantize(&row, hq.view_mut());
-                        let (pk, pack) = packs[i];
-                        let d = piece(pk, &pack.down);
-                        // SAFETY: item i owns expert i's row of y
-                        let ys = unsafe { yp.slice(i * dm, dm) };
-                        if d.ty == kernels::TY_FITQ2 {
-                            crate::moe::fitq2_dot_rows(&d, hq.view(), ys);
-                        } else {
+                    let mut y = vec![0.0f32; k * dm];
+                    {
+                        let yp = SyncPtr::new(&mut y);
+                        let gu_ref = &gu;
+                        let (beta, lb) = (h.situ_beta, h.situ_lb);
+                        each(k, &|i| {
+                            let (g, u) =
+                                (&gu_ref[2 * i * ffp..(2 * i + 1) * ffp], &gu_ref[(2 * i + 1) * ffp..(2 * i + 2) * ffp]);
+                            let mut row = vec![0.0f32; ffp];
+                            crate::act::situ_row(beta, lb, &g[..ff], &u[..ff], &mut row[..ff]);
+                            let mut hq = Q8::new(ffp / QK);
+                            kops::q8k_quantize(&row, hq.view_mut());
+                            let d = ec[ids[i] as usize].as_ref().expect("local expert in exp_cache").down.as_mat();
+                            // SAFETY: item i owns expert i's row of y
+                            let ys = unsafe { yp.slice(i * dm, dm) };
                             crate::moe::dot_rows(d.ty, d.data, d.data.len() / d.rows, hq.view(), ys);
+                        });
+                    }
+                    for (i, &(_, wgt)) in local_choice.iter().enumerate() {
+                        kops::axpy_f32(&mut moe, wgt, &y[i * dm..(i + 1) * dm]);
+                    }
+                } else {
+                    let packs = self.w.experts_of(lw, ly.group, &ids)?;
+                    if packs.iter().all(|(_, pack)| {
+                        pack.gate.ty == kernels::TY_FITQ2
+                            && pack.up.ty == kernels::TY_FITQ2
+                            && pack.down.ty == kernels::TY_FITQ2
+                    }) {
+                        let mut jobs = Vec::with_capacity(k);
+                        for (i, &(pk, pack)) in packs.iter().enumerate() {
+                            jobs.push(crate::moe::EJob {
+                                mats: crate::moe::mats_of(pk, pack),
+                                toks: vec![0],
+                                g0: i,
+                            });
                         }
-                    });
-                }
-                for (i, &(_, wgt)) in choice[0].iter().enumerate() {
-                    kops::axpy_f32(&mut moe, wgt, &y[i * dm..(i + 1) * dm]);
+                        let mut y = vec![0.0f32; k * dm];
+                        let (beta, lb) = (h.situ_beta, h.situ_lb);
+                        let situ = |gate: &[f32], up: &[f32], h_out: &mut [f32]| {
+                            crate::act::situ_row(beta, lb, gate, up, h_out);
+                        };
+                        crate::moe::run_ejobs_fitq2_f32(situ, &jobs, &xn, dm, &mut y);
+                        for (i, &(_, wgt)) in local_choice.iter().enumerate() {
+                            kops::axpy_f32(&mut moe, wgt, &y[i * dm..(i + 1) * dm]);
+                        }
+                    } else {
+                        fn piece<'a>(pk: &'a [u8], p: &format::Piece) -> Mat<'a> {
+                            Mat {
+                                ty: p.ty,
+                                rows: p.rows as usize,
+                                cols: p.cols as usize,
+                                data: &pk[p.at as usize..][..p.bytes as usize],
+                            }
+                        }
+                        let xq = quant(&xn, 1, dm);
+                        let mut gu = vec![0.0f32; 2 * k * ffp];
+                        {
+                            let mut jobs: Vec<(Mat, &mut [f32])> = Vec::with_capacity(2 * k);
+                            for (i, part) in gu.chunks_mut(ffp).enumerate() {
+                                let (pk, pack) = packs[i / 2];
+                                let mut m = piece(pk, if i % 2 == 0 { &pack.gate } else { &pack.up });
+                                if m.ty != kernels::TY_FITQ2 {
+                                    let rb = m.data.len() / m.rows;
+                                    m.data = &m.data[..ff * rb];
+                                    m.rows = ff;
+                                }
+                                jobs.push((m, part));
+                            }
+                            crate::moe::apply_group(&mut jobs, xq.view());
+                        }
+                        let mut y = vec![0.0f32; k * dm];
+                        {
+                            let yp = SyncPtr::new(&mut y);
+                            let (gu, packs) = (&gu, &packs);
+                            let (beta, lb) = (h.situ_beta, h.situ_lb);
+                            each(k, &|i| {
+                                let (g, u) =
+                                    (&gu[2 * i * ffp..(2 * i + 1) * ffp], &gu[(2 * i + 1) * ffp..(2 * i + 2) * ffp]);
+                                let mut row = vec![0.0f32; ffp];
+                                crate::act::situ_row(beta, lb, &g[..ff], &u[..ff], &mut row[..ff]);
+                                let mut hq = Q8::new(ffp / QK);
+                                kops::q8k_quantize(&row, hq.view_mut());
+                                let (pk, pack) = packs[i];
+                                let d = piece(pk, &pack.down);
+                                // SAFETY: item i owns expert i's row of y
+                                let ys = unsafe { yp.slice(i * dm, dm) };
+                                if d.ty == kernels::TY_FITQ2 {
+                                    crate::moe::fitq2_dot_rows(&d, hq.view(), ys);
+                                } else {
+                                    crate::moe::dot_rows(d.ty, d.data, d.data.len() / d.rows, hq.view(), ys);
+                                }
+                            });
+                        }
+                        for (i, &(_, wgt)) in local_choice.iter().enumerate() {
+                            kops::axpy_f32(&mut moe, wgt, &y[i * dm..(i + 1) * dm]);
+                        }
+                    }
                 }
             }
         }
@@ -1986,7 +3499,7 @@ impl Ink {
         // (expert, NPU ids, first staging row, rows)
         let mut on_npu: Vec<(usize, [i32; 3], usize, usize)> = Vec::new();
         let mut hot_rows = 0;
-        for &(e, ids) in hot.iter().filter(|h| users[h.0].len() >= hot_min).take(64) {
+        for &(e, ids) in hot.iter().filter(|h| keep_exp(h.0) && users[h.0].len() >= hot_min).take(64) {
             let pad = users[e].len().div_ceil(32).max(2) * 32;
             on_npu.push((e, ids, hot_rows, pad));
             hot_rows += pad;
@@ -2022,18 +3535,34 @@ impl Ink {
         // instead of an expert at a time with three fork-joins each. The same products and the same SITU, so the same
         // bits.
         if n > 1 {
-            let ids: Vec<u32> =
-                (0..h.n_expert).filter(|&e| !users[e].is_empty() && !skip[e]).map(|e| e as u32).collect();
+            let ids: Vec<u32> = (0..h.n_expert)
+                .filter(|&e| keep_exp(e) && !users[e].is_empty() && !skip[e])
+                .map(|e| e as u32)
+                .collect();
             if !ids.is_empty() {
-                let packs = self.w.experts_of(lw, ly.group, &ids)?;
                 let mut jobs = Vec::with_capacity(ids.len());
                 let mut g0 = 0;
-                for (i, &e) in ids.iter().enumerate() {
-                    let (pk, pack) = packs[i];
-                    let toks = users[e as usize].clone();
-                    let k = toks.len();
-                    jobs.push(crate::moe::EJob { mats: crate::moe::mats_of(pk, pack), toks, g0 });
-                    g0 += k;
+                if let Some(ec) = self.exp_cache.get(l) {
+                    for &e in &ids {
+                        let tr = ec[e as usize].as_ref().expect("local expert in exp_cache");
+                        let toks = users[e as usize].clone();
+                        let k = toks.len();
+                        jobs.push(crate::moe::EJob {
+                            mats: [tr.gate.as_mat(), tr.up.as_mat(), tr.down.as_mat()],
+                            toks,
+                            g0,
+                        });
+                        g0 += k;
+                    }
+                } else {
+                    let packs = self.w.experts_of(lw, ly.group, &ids)?;
+                    for (i, &e) in ids.iter().enumerate() {
+                        let (pk, pack) = packs[i];
+                        let toks = users[e as usize].clone();
+                        let k = toks.len();
+                        jobs.push(crate::moe::EJob { mats: crate::moe::mats_of(pk, pack), toks, g0 });
+                        g0 += k;
+                    }
                 }
                 dall.resize(g0 * dm, 0.0);
                 let (beta, lb) = (h.situ_beta, h.situ_lb);
@@ -2087,6 +3616,9 @@ impl Ink {
                     }
                 }
             });
+        }
+        if let Some(tp_st) = self.tp.as_mut() {
+            tp_st.comm.all_reduce_sum(&mut moe)?;
         }
         convolve_snap(
             &mut moe,
@@ -2207,5 +3739,279 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn padded_kquant_moe_matches_scalar_ref() {
+        let _g = crate::pool::one_caller();
+        // Verify Inkling's real padded shape: gate/up (1152 x 2304), down (2304 x 1152 zero-padded to 1280).
+        // Use a smaller shape multiple of 256 (dm=256, ff=384, ff_pad=512) to keep debug tests fast while exercising
+        // trailing zero-padding in `down`, `situ_row`, and both non-fused and KLAY/dot paths.
+        let (dm, ff, ffp) = (256usize, 384usize, 512usize);
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s & 0xffff) as f32 / 32768.0 - 1.0) * 0.2
+        };
+        let mut mk_fitq2 = |rows: usize, cols: usize| -> (Vec<u8>, Vec<f32>) {
+            // Build a valid minimal TY_FITQ2 slab (plain8 / f16 scales) via nemochonk's quantizer path is complex;
+            // instead test direct Q4_K / Q5_K padded quantization + moe::run_ejobs_with against scalar f32 ref.
+            let mut f = vec![0.0f32; rows * cols];
+            for v in &mut f {
+                *v = next();
+            }
+            (Vec::new(), f)
+        };
+        let (_, gw) = mk_fitq2(ff, dm);
+        let (_, uw) = mk_fitq2(ff, dm);
+        let (_, dw) = mk_fitq2(dm, ff);
+        // Zero-pad down rows from ff (384) -> ffp (512).
+        let mut dw_pad = vec![0.0f32; dm * ffp];
+        for r in 0..dm {
+            dw_pad[r * ffp..r * ffp + ff].copy_from_slice(&dw[r * ff..(r + 1) * ff]);
+        }
+        // Build Q4_K (ty=12) and Q5_K (ty=13) matrices via existing dequant/quantize helpers (check block geometry).
+        let pack_k = |w: &[f32], rows: usize, cols: usize, ty: u32| -> Vec<u8> {
+            let (bs, qk) = kernels::dequant::block_geometry(ty).unwrap();
+            let rb = (cols / qk) * bs;
+            let mut out = vec![0u8; rows * rb];
+            for r in 0..rows {
+                let row = &w[r * cols..(r + 1) * cols];
+                let dst = &mut out[r * rb..(r + 1) * rb];
+                for (b, o) in dst.chunks_exact_mut(bs).enumerate() {
+                    let v = &row[b * 256..b * 256 + 256];
+                    let mut s_sub = [0.0f32; 8];
+                    let mut m_sub = [0.0f32; 8];
+                    let (mut max_s, mut max_m) = (0.0f32, 0.0f32);
+                    let qmax = if ty == 13 { 31.0f32 } else { 15.0f32 };
+                    for j in 0..8 {
+                        let (mut xmin, mut xmax) = (0.0f32, 0.0f32);
+                        for l in 0..32 {
+                            let x = v[32 * j + l];
+                            xmin = xmin.min(x);
+                            xmax = xmax.max(x);
+                        }
+                        s_sub[j] = (xmax - xmin) / qmax;
+                        m_sub[j] = -xmin;
+                        max_s = max_s.max(s_sub[j]);
+                        max_m = max_m.max(m_sub[j]);
+                    }
+                    let dh = kops::fp32_to_fp16(max_s / 63.0);
+                    let dmh = kops::fp32_to_fp16(max_m / 63.0);
+                    let d_eff = kernels::f16_to_f32(dh);
+                    let dm_eff = kernels::f16_to_f32(dmh);
+                    let inv_d = if d_eff > 0.0 { 1.0 / d_eff } else { 0.0 };
+                    let inv_dm = if dm_eff > 0.0 { 1.0 / dm_eff } else { 0.0 };
+                    let mut ls = [0u8; 8];
+                    let mut lm = [0u8; 8];
+                    for j in 0..8 {
+                        ls[j] = (s_sub[j] * inv_d).round().clamp(0.0, 63.0) as u8;
+                        lm[j] = (m_sub[j] * inv_dm).round().clamp(0.0, 63.0) as u8;
+                    }
+                    o[0..2].copy_from_slice(&dh.to_le_bytes());
+                    o[2..4].copy_from_slice(&dmh.to_le_bytes());
+                    let sc = &mut o[4..16];
+                    for j in 0..4 {
+                        sc[j] = (ls[j] & 63) | ((ls[j + 4] >> 4) << 6);
+                        sc[j + 4] = (lm[j] & 63) | ((lm[j + 4] >> 4) << 6);
+                        sc[j + 8] = (ls[j + 4] & 0x0F) | ((lm[j + 4] & 0x0F) << 4);
+                    }
+                    if ty == 13 {
+                        let (qh, ql) = o[16..176].split_at_mut(32);
+                        qh.fill(0);
+                        for g in 0..4 {
+                            let d1 = d_eff * ls[2 * g] as f32;
+                            let m1 = dm_eff * lm[2 * g] as f32;
+                            let d2 = d_eff * ls[2 * g + 1] as f32;
+                            let m2 = dm_eff * lm[2 * g + 1] as f32;
+                            let i1 = if d1 > 0.0 { 1.0 / d1 } else { 0.0 };
+                            let i2 = if d2 > 0.0 { 1.0 / d2 } else { 0.0 };
+                            for l in 0..32 {
+                                let q1 = ((v[64 * g + l] + m1) * i1).round_ties_even().clamp(0.0, 31.0) as u8;
+                                let q2 = ((v[64 * g + 32 + l] + m2) * i2).round_ties_even().clamp(0.0, 31.0) as u8;
+                                ql[32 * g + l] = (q1 & 0x0F) | ((q2 & 0x0F) << 4);
+                                if q1 >= 16 { qh[l] |= 1u8 << (2 * g); }
+                                if q2 >= 16 { qh[l] |= 2u8 << (2 * g); }
+                            }
+                        }
+                    } else {
+                        let ql = &mut o[16..144];
+                        for g in 0..4 {
+                            let d1 = d_eff * ls[2 * g] as f32;
+                            let m1 = dm_eff * lm[2 * g] as f32;
+                            let d2 = d_eff * ls[2 * g + 1] as f32;
+                            let m2 = dm_eff * lm[2 * g + 1] as f32;
+                            let i1 = if d1 > 0.0 { 1.0 / d1 } else { 0.0 };
+                            let i2 = if d2 > 0.0 { 1.0 / d2 } else { 0.0 };
+                            for l in 0..32 {
+                                let q1 = ((v[64 * g + l] + m1) * i1).round_ties_even().clamp(0.0, 15.0) as u8;
+                                let q2 = ((v[64 * g + 32 + l] + m2) * i2).round_ties_even().clamp(0.0, 15.0) as u8;
+                                ql[32 * g + l] = (q1 & 0x0F) | ((q2 & 0x0F) << 4);
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let (beta, lb) = (1.0f32, 10.0f32);
+        let n = 4usize;
+        let x: Vec<f32> = (0..n * dm).map(|_| next()).collect();
+        let xq = quant(&x, n, dm);
+        let mut ref_y = vec![0.0f32; n * dm];
+        for t in 0..n {
+            let xt = &x[t * dm..(t + 1) * dm];
+            let mut gv = vec![0.0f32; ff];
+            let mut uv = vec![0.0f32; ff];
+            for r in 0..ff {
+                gv[r] = kops::dot_f32(&gw[r * dm..(r + 1) * dm], xt);
+                uv[r] = kops::dot_f32(&uw[r * dm..(r + 1) * dm], xt);
+            }
+            let mut hv = vec![0.0f32; ff];
+            crate::act::situ_row(beta, lb, &gv, &uv, &mut hv);
+            for r in 0..dm {
+                ref_y[t * dm + r] = kops::dot_f32(&dw[r * ff..(r + 1) * ff], &hv);
+            }
+        }
+        for ty in [12u32, 13u32] {
+            let gb = pack_k(&gw, ff, dm, ty);
+            let ub = pack_k(&uw, ff, dm, ty);
+            let db = pack_k(&dw_pad, dm, ffp, ty);
+            // Reference using dequantized Q4_K/Q5_K weights isolates padding/SITU/kernel correctness from 4-bit weight noise.
+            let deq_mat = |buf: &[u8], rows: usize, cols: usize| -> Vec<f32> {
+                let rb = buf.len() / rows;
+                let mut out = vec![0.0f32; rows * cols];
+                for r in 0..rows {
+                    kops::dequantize(ty, &buf[r * rb..(r + 1) * rb], &mut out[r * cols..(r + 1) * cols]);
+                }
+                out
+            };
+            let gd = deq_mat(&gb, ff, dm);
+            let ud = deq_mat(&ub, ff, dm);
+            let dd = deq_mat(&db, dm, ffp);
+            let mut ref_dq = vec![0.0f32; n * dm];
+            for t in 0..n {
+                let xt = &x[t * dm..(t + 1) * dm];
+                let mut gv = vec![0.0f32; ff];
+                let mut uv = vec![0.0f32; ff];
+                for r in 0..ff {
+                    gv[r] = kops::dot_f32(&gd[r * dm..(r + 1) * dm], xt);
+                    uv[r] = kops::dot_f32(&ud[r * dm..(r + 1) * dm], xt);
+                }
+                let mut hv = vec![0.0f32; ffp];
+                crate::act::situ_row(beta, lb, &gv, &uv, &mut hv[..ff]);
+                for r in 0..dm {
+                    ref_dq[t * dm + r] = kops::dot_f32(&dd[r * ffp..(r + 1) * ffp], &hv);
+                }
+            }
+            let jobs = [crate::moe::EJob {
+                mats: [
+                    Mat { ty, rows: ff, cols: dm, data: &gb },
+                    Mat { ty, rows: ff, cols: dm, data: &ub },
+                    Mat { ty, rows: dm, cols: ffp, data: &db },
+                ],
+                toks: (0..n).collect(),
+                g0: 0,
+            }];
+            let mut got = vec![0.0f32; n * dm];
+            crate::moe::run_ejobs_with(
+                false,
+                |g, u, h| crate::act::situ_row(beta, lb, g, u, h),
+                &jobs,
+                xq.view(),
+                dm / QK,
+                dm,
+                &mut got,
+            );
+            let rel_err = |a: &[f32], b: &[f32]| -> f64 {
+                let num: f64 = a.iter().zip(b).map(|(&x, &y)| ((x - y) as f64).powi(2)).sum();
+                let den: f64 = b.iter().map(|&y| (y as f64).powi(2)).sum();
+                (num / den.max(1e-12)).sqrt()
+            };
+            let rel_dq = rel_err(&got, &ref_dq);
+            let rel_fp = rel_err(&got, &ref_y);
+            assert!(rel_dq < 0.02, "ty={ty} rel_dq={rel_dq:.5} (vs dequantized weights) >= 0.02");
+            let lim = if ty == 12 { 0.16 } else { 0.09 };
+            assert!(rel_fp < lim, "ty={ty} rel_fp={rel_fp:.4} (compound 3-matrix vs f32) >= {lim}");
+        }
+    }
+
+    #[test]
+    fn tp_collectives_and_vocab_mask_parity() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        let mk_cfg = |rank: usize| crate::tp::TpConfig {
+            rank,
+            world: 2,
+            addr: addr.clone(),
+            next_addr: String::new(),
+            wire: crate::tp::WireDtype::F32,
+            wire_prefill: crate::tp::WireDtype::F32,
+            wire_q8_min: 32768,
+            mode: crate::tp::TpMode::Full,
+            overlap: false,
+            rdma_mode: "0".into(),
+            rdma_dev: String::new(),
+            rdma_ip: String::new(),
+            rdma_chunk: 256 * 1024,
+            rdma_rails: 1,
+            rdma_decode_dual: false,
+        };
+        let cfg0 = mk_cfg(0);
+        let cfg1 = mk_cfg(1);
+        let t0 = std::thread::spawn(move || -> (Vec<f32>, Vec<(u32, f32)>, Vec<f32>) {
+            let mut comm = crate::tp::TpComm::connect(cfg0).expect("r0 connect");
+            let mut v = vec![1.5f32, -2.0, 3.25, 0.0];
+            comm.all_reduce_sum(&mut v).expect("r0 all_reduce");
+            // Unpadded vocab is 10, padded nv_full is 16 (nv_half = 8); rank 0 owns 0..8 (all valid).
+            let (n_vocab, nv_full, nv_half) = (10usize, 16usize, 8usize);
+            let local_half = vec![0.1f32, 0.5, 4.2, -1.0, 0.3, 0.0, 2.0, 1.0];
+            let valid = n_vocab.min(nv_half);
+            let (mut bid, mut bv) = (u32::MAX, f32::NEG_INFINITY);
+            for (r, &x) in local_half[..valid].iter().enumerate() {
+                if x > bv {
+                    bv = x;
+                    bid = r as u32;
+                }
+            }
+            let reduced = comm.reduce_argmax_rows(&[(bid, bv)]).expect("r0 argmax");
+            let mut full = vec![0.0f32; nv_full];
+            comm.gather_vocab_halves(&local_half, &mut full, 1, nv_full).expect("r0 gather");
+            (v, reduced, full)
+        });
+        let t1 = std::thread::spawn(move || -> (Vec<f32>, Vec<(u32, f32)>) {
+            let mut comm = crate::tp::TpComm::connect(cfg1).expect("r1 connect");
+            let mut v = vec![2.5f32, 5.0, -0.25, 7.0];
+            comm.all_reduce_sum(&mut v).expect("r1 all_reduce");
+            // Rank 1 owns 8..16; valid are only 8, 9. Padded tail row 12 has +1000.0 and MUST be masked out!
+            let (n_vocab, nv_full, nv_half) = (10usize, 16usize, 8usize);
+            let local_half = vec![1.0f32, 9.5, -2.0, 0.0, 1000.0, 500.0, 0.0, 0.0];
+            let base = nv_half;
+            let valid = n_vocab.saturating_sub(base).min(nv_half);
+            let (mut bid, mut bv) = (u32::MAX, f32::NEG_INFINITY);
+            for (r, &x) in local_half[..valid].iter().enumerate() {
+                if x > bv {
+                    bv = x;
+                    bid = (base + r) as u32;
+                }
+            }
+            let reduced = comm.reduce_argmax_rows(&[(bid, bv)]).expect("r1 argmax");
+            let mut full = Vec::new();
+            comm.gather_vocab_halves(&local_half, &mut full, 1, nv_full).expect("r1 gather");
+            (v, reduced)
+        });
+        let (v0, arg0, full0) = t0.join().expect("r0 join");
+        let (v1, arg1) = t1.join().expect("r1 join");
+        assert_eq!(v0, vec![4.0, 3.0, 3.0, 7.0]);
+        assert_eq!(v1, vec![4.0, 3.0, 3.0, 7.0]);
+        // Must pick global id 9 (value 9.5), NOT padded tail id 12 (value 1000.0).
+        assert_eq!(arg0, vec![(9, 9.5)]);
+        assert_eq!(arg1, vec![(9, 9.5)]);
+        assert_eq!(full0[2], 4.2);
+        assert_eq!(full0[9], 9.5);
+        assert_eq!(full0[12], 1000.0);
     }
 }

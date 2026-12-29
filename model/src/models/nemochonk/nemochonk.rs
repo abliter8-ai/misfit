@@ -2585,6 +2585,66 @@ fn unpack_fitq2_to_ggml(m: &Mat<'_>, target_ty: u32) -> Option<OwnedMat> {
     Some(OwnedMat { ty: target_ty, rows: view.rows_n, cols: view.cols_k, data: out })
 }
 
+/// Unpacks a `TY_FITQ2` slab into GGML `(Q4_0/Q5_0/Q8_0/Q4_K/Q5_K/Q6_K)` with optional trailing zero-padding
+/// on input columns (`cols_pad >= view.cols_k`, multiple of `qk`).
+pub(crate) fn unpack_fitq2_to_ggml_padded(
+    m: &Mat<'_>,
+    target_ty: u32,
+    cols_pad: usize,
+) -> Option<(u32, usize, usize, Vec<u8>)> {
+    if m.ty != kernels::TY_FITQ2 {
+        return None;
+    }
+    let view = kernels::fitq2::Fitq2View::parse(m.data)?;
+    let (bs, qk) = kernels::dequant::block_geometry(target_ty)?;
+    if !view.rows_n.is_multiple_of(128)
+        || cols_pad < view.cols_k
+        || !cols_pad.is_multiple_of(qk)
+        || view.rot_out > 128
+        || !128usize.is_multiple_of(view.rot_out.max(1))
+    {
+        return None;
+    }
+    let ob = (cols_pad / qk) * bs;
+    let mut out = vec![0u8; view.rows_n * ob];
+    let k = view.cols_k;
+    let ng = view.rows_n / 128;
+    let op = SyncPtr::new(&mut out);
+    each(ng, &|g| {
+        let mut gbuf = vec![0.0f32; 128 * k];
+        if kernels::fitq2::fitq2_dequant_group128_f32(&view, g, &mut gbuf) {
+            let mut pad_row = if cols_pad > k { vec![0.0f32; cols_pad] } else { Vec::new() };
+            // SAFETY: each group `g` owns disjoint `128 * ob` bytes in `out`.
+            let chunk = unsafe { op.slice(g * 128 * ob, 128 * ob) };
+            for rl in 0..128 {
+                let row = if cols_pad > k {
+                    pad_row[..k].copy_from_slice(&gbuf[rl * k..(rl + 1) * k]);
+                    &pad_row[..]
+                } else {
+                    &gbuf[rl * k..(rl + 1) * k]
+                };
+                let dst = &mut chunk[rl * ob..(rl + 1) * ob];
+                match target_ty {
+                    2 => quantize_row_q4_0(row, dst),
+                    6 => quantize_row_q5_0(row, dst),
+                    8 => quantize_row_q8_0(row, dst),
+                    12 => quantize_row_q4_k(row, dst),
+                    13 => quantize_row_q5_k(row, dst),
+                    14 => quantize_row_q6_k(row, dst),
+                    _ => {}
+                }
+            }
+        }
+    });
+    if (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_DELTANET_24X3) != 0 && view.rows_n.is_multiple_of(72) {
+        reorder_rows_24x3(&mut out, view.rows_n, ob);
+    } else if (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_DELTANET_12X3) != 0 && view.rows_n.is_multiple_of(36) {
+        reorder_rows_12x3(&mut out, view.rows_n, ob);
+    }
+    advise_hugepage(&out);
+    Some((target_ty, view.rows_n, cols_pad, out))
+}
+
 struct Bf16OverrideEntry {
     rows: usize,
     cols: usize,
@@ -3509,7 +3569,7 @@ fn unpack_topk_logits(packed: &[u32], out_logits: &mut [f32], n_rows: usize, nv:
 }
 
 #[cfg(target_os = "linux")]
-fn release_shadow_pages(buf: &[u8]) -> usize {
+pub(crate) fn release_shadow_pages(buf: &[u8]) -> usize {
     const MADV_DONTNEED: i32 = 4;
     let start = buf.as_ptr() as usize;
     let end = start + buf.len();
@@ -3531,7 +3591,7 @@ fn release_shadow_pages(buf: &[u8]) -> usize {
 
 #[cfg(not(target_os = "linux"))]
 #[allow(dead_code)]
-fn release_shadow_pages(_buf: &[u8]) -> usize {
+pub(crate) fn release_shadow_pages(_buf: &[u8]) -> usize {
     0
 }
 
@@ -3681,7 +3741,7 @@ impl RemoteExpertReader {
 }
 
 #[cfg(target_os = "linux")]
-fn advise_hugepage(buf: &[u8]) {
+pub(crate) fn advise_hugepage(buf: &[u8]) {
     const MADV_HUGEPAGE: i32 = 14;
     unsafe extern "C" {
         fn madvise(addr: *mut core::ffi::c_void, length: usize, advice: i32) -> i32;
@@ -3698,7 +3758,7 @@ fn advise_hugepage(buf: &[u8]) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn advise_hugepage(_buf: &[u8]) {}
+pub(crate) fn advise_hugepage(_buf: &[u8]) {}
 
 fn slice_ggml_rows(ty: u32, data: &[u8], cols: usize, r0: usize, r1: usize) -> Option<Vec<u8>> {
     let (bs, qk) = kernels::dequant::block_geometry(ty)?;
