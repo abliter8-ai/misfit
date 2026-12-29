@@ -43,7 +43,7 @@ impl<'a> Mat<'a> {
             let mut a8 = kernels::fitq2::Fitq2A8::default();
             a8.prepare_from_q8g(x.g, 1, x.len(), view.cols_k, view.rot_in, view.suh_bits, false);
             let y = &mut y[..self.rows];
-            if self.data.len() < PAR_MIN_BYTES {
+            if self.data.len() < PAR_MIN_BYTES || kernels::fitq2::prefers_whole_matrix_dispatch() {
                 kernels::fitq2::fitq2_matmul_range(&view, &a8, y, self.rows, 0, view.rows_n / 16);
                 return;
             }
@@ -93,6 +93,9 @@ impl<'a> Mat<'a> {
 
     fn chunk_rows(&self) -> usize {
         if self.ty == kernels::TY_FITQ2 {
+            if kernels::fitq2::prefers_whole_matrix_dispatch() {
+                return self.rows;
+            }
             // Align chunk rows to 128-row Hadamard blocks so apply_chunk partitions FITQ2 matrices across all cores.
             let r = self.rows.div_ceil(pool::get().threads * 2).max(128);
             return r.div_ceil(128) * 128;
@@ -116,7 +119,8 @@ impl<'a> Mat<'a> {
                 return;
             }
             let rot_out = view.rot_out.max(16);
-            if (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) != 0
+            if kernels::fitq2::prefers_whole_matrix_dispatch()
+                || (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) != 0
                 || !r0.is_multiple_of(rot_out)
                 || !n.is_multiple_of(rot_out)
             {
@@ -452,7 +456,11 @@ pub fn apply_group_and(jobs: &mut [(Mat, &mut [f32])], x: Q8s, extra: usize, f: 
                 }
             };
             ftq_idx.push(Some(idx));
-            let gr = view.rot_out.max(16);
+            let gr = if kernels::fitq2::prefers_whole_matrix_dispatch() {
+                view.rows_n
+            } else {
+                view.rot_out.max(16)
+            };
             let mut r0 = 0;
             while r0 < view.rows_n {
                 let n = gr.min(view.rows_n - r0);
@@ -1437,7 +1445,11 @@ pub fn apply_group_multi_and(
                 }
             };
             ftq_idx.push(Some(idx));
-            let gr = view.rot_out.max(16);
+            let gr = if kernels::fitq2::prefers_whole_matrix_dispatch() {
+                view.rows_n
+            } else {
+                view.rot_out.max(16)
+            };
             let mut r0 = 0;
             while r0 < view.rows_n {
                 let n = gr.min(view.rows_n - r0);
@@ -2651,7 +2663,11 @@ pub(crate) fn run_ejobs_fitq2_f32<A: Fn(&[f32], &[f32], &mut [f32]) + Sync>(
         }
         for which in 0..2 {
             let v = kernels::fitq2::Fitq2View::parse(j.mats[which].data).expect("valid FTQ2");
-            let gr = v.rot_out.max(16);
+            let gr = if kernels::fitq2::prefers_whole_matrix_dispatch() {
+                v.rows_n
+            } else {
+                v.rot_out.max(16)
+            };
             for r0 in (0..v.rows_n).step_by(gr) {
                 gu_tasks.push((ji, which, r0));
             }
@@ -2670,7 +2686,11 @@ pub(crate) fn run_ejobs_fitq2_f32<A: Fn(&[f32], &[f32], &mut [f32]) + Sync>(
             } else {
                 gu_a8[ji][0].as_ref().unwrap()
             };
-            let rn = v.rot_out.max(16).min(v.rows_n - r0);
+            let rn = if kernels::fitq2::prefers_whole_matrix_dispatch() {
+                v.rows_n
+            } else {
+                v.rot_out.max(16).min(v.rows_n - r0)
+            };
             let ys_len = (nv - 1) * 2 * ffmax + v.rows_n;
             // SAFETY: each task owns disjoint rot_out-aligned rows for job `ji`'s `nv` tokens.
             let ys = unsafe { gp.slice(p0[ji] * 2 * ffmax + which * ffmax, ys_len) };
@@ -2722,7 +2742,11 @@ pub(crate) fn run_ejobs_fitq2_f32<A: Fn(&[f32], &[f32], &mut [f32]) + Sync>(
             continue;
         }
         let dv = kernels::fitq2::Fitq2View::parse(j.mats[2].data).expect("valid FTQ2 down");
-        let gr = dv.rot_out.max(16);
+        let gr = if kernels::fitq2::prefers_whole_matrix_dispatch() {
+            dv.rows_n
+        } else {
+            dv.rot_out.max(16)
+        };
         for r0 in (0..dv.rows_n).step_by(gr) {
             dtasks.push((ji, r0));
         }
@@ -2734,7 +2758,11 @@ pub(crate) fn run_ejobs_fitq2_f32<A: Fn(&[f32], &[f32], &mut [f32]) + Sync>(
         let nv = j.toks.len();
         let dv = kernels::fitq2::Fitq2View::parse(j.mats[2].data).expect("valid FTQ2 down");
         let a8 = down_a8[ji].as_ref().unwrap();
-        let rn = dv.rot_out.max(16).min(dv.rows_n - r0);
+        let rn = if kernels::fitq2::prefers_whole_matrix_dispatch() {
+            dv.rows_n
+        } else {
+            dv.rot_out.max(16).min(dv.rows_n - r0)
+        };
         // SAFETY: each task owns disjoint rot_out-aligned rows for job `ji`'s output rows.
         let ys = unsafe { dp.slice(j.g0 * dm, nv * dm) };
         kernels::fitq2::fitq2_matmul_range(&dv, a8, ys, dm, r0 / 16, (r0 + rn) / 16);
@@ -3749,7 +3777,9 @@ fn jobs_by_rows(
                     });
                     gu_meta[ji][which] = key;
                 }
-                if (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) != 0 {
+                if kernels::fitq2::prefers_whole_matrix_dispatch()
+                    || (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) != 0
+                {
                     tasks.push((ji, which, 0));
                 } else {
                     let gr = view.rot_out.max(16);
@@ -3814,7 +3844,9 @@ fn jobs_by_rows(
                 if nv > 0 {
                     let view = kernels::fitq2::Fitq2View::parse(m.data).expect("valid FTQ2 slab");
                     let a8 = gu_ftq[ji][which].as_ref().unwrap_or_else(|| gu_ftq[ji][0].as_ref().unwrap());
-                    let rn = if (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) != 0 {
+                    let rn = if kernels::fitq2::prefers_whole_matrix_dispatch()
+                        || (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) != 0
+                    {
                         view.rows_n
                     } else {
                         view.rot_out.max(16).min(view.rows_n - r0)
@@ -3919,7 +3951,9 @@ fn jobs_by_rows(
                 let hnb = hv.len() / nv;
                 prepare_fitq2_a8_from_q8(hv, nv, hnb, &view, nv >= 2)
             });
-            if (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) != 0 {
+            if kernels::fitq2::prefers_whole_matrix_dispatch()
+                || (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) != 0
+            {
                 dtasks.push((ji, 0));
             } else {
                 let gr = view.rot_out.max(16);
@@ -3978,7 +4012,9 @@ fn jobs_by_rows(
                 if nv > 0 {
                     let view = kernels::fitq2::Fitq2View::parse(m.data).expect("valid FTQ2 slab");
                     let a8 = down_ftq[ji].as_ref().unwrap();
-                    let rn = if (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) != 0 {
+                    let rn = if kernels::fitq2::prefers_whole_matrix_dispatch()
+                        || (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) != 0
+                    {
                         view.rows_n
                     } else {
                         view.rot_out.max(16).min(view.rows_n - r0)
@@ -4423,7 +4459,9 @@ pub fn moe_token_with(
         if m.ty == kernels::TY_FITQ2 {
             let view = kernels::fitq2::Fitq2View::parse(m.data).expect("valid FTQ2 slab");
             let gr = view.rot_out.max(16);
-            let parallel_ok = drc.is_multiple_of(gr) && (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) == 0;
+            let parallel_ok = !kernels::fitq2::prefers_whole_matrix_dispatch()
+                && drc.is_multiple_of(gr)
+                && (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) == 0;
             if parallel_ok || r0 == 0 {
                 let a8 = down_a8[job].get_or_init(|| {
                     // SAFETY: hidden activations for `job` are already complete and immutable.
@@ -4477,7 +4515,9 @@ pub fn moe_token_with(
             if m.ty == kernels::TY_FITQ2 {
                 let view = kernels::fitq2::Fitq2View::parse(m.data).expect("valid FTQ2 slab");
                 let gr = view.rot_out.max(16);
-                let parallel_ok = grc.is_multiple_of(gr) && (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) == 0;
+                let parallel_ok = !kernels::fitq2::prefers_whole_matrix_dispatch()
+                    && grc.is_multiple_of(gr)
+                    && (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) == 0;
                 if r0 < view.rows_n && (parallel_ok || r0 == 0) {
                     let a8 = gu_a8[job][which].as_ref().unwrap();
                     let (tb, te) = if parallel_ok {

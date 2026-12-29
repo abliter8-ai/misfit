@@ -1197,7 +1197,7 @@ fn mm_group_cpu(jobs: &mut [(Mat<'_>, &mut [f32])], x: &[f32], cols: usize, n: u
         let mm2x8 = if fitq2_batch_exact() { n > 8 } else { n > 1 };
         if same_rot {
             let a8 = prepare_fitq2_a8_from_f32(x, cols, n, &v0, mm2x8);
-            if jobs.len() == 1 || crate::pool::in_job() {
+            if jobs.len() == 1 || crate::pool::in_job() || kernels::fitq2::prefers_whole_matrix_dispatch() {
                 for (m, y) in jobs.iter_mut() {
                     let view = kernels::fitq2::Fitq2View::parse(m.data).expect("FTQ2 view");
                     fitq2_mm_par(&view, &a8, y, m.rows, n);
@@ -1311,7 +1311,11 @@ fn fitq2_mm_par(view: &kernels::fitq2::Fitq2View<'_>, a8: &kernels::fitq2::Fitq2
     let n_tiles = view.rows_n / 16;
     let gt = (view.rot_out / 16).max(1);
     let ng = n_tiles / gt;
-    if ng < 2 || crate::pool::in_job() || (n == 1 && view.rows_n * view.cols_k < 512 * 1024) {
+    if ng < 2
+        || crate::pool::in_job()
+        || kernels::fitq2::prefers_whole_matrix_dispatch()
+        || (n == 1 && view.rows_n * view.cols_k < 512 * 1024)
+    {
         kernels::fitq2::fitq2_matmul_range(view, a8, y, rows, 0, n_tiles);
         return;
     }
@@ -10712,6 +10716,32 @@ impl Nemo {
                 let uv = kernels::fitq2::Fitq2View::parse(&u.data).expect("FTQ2 up");
                 let dv = kernels::fitq2::Fitq2View::parse(&d.data).expect("FTQ2 dn");
                 let a8_in = &a8_in_ref[if same_up_suh { 0 } else { ai }];
+                if kernels::fitq2::prefers_whole_matrix_dispatch() {
+                    if ci != 0 {
+                        return;
+                    }
+                    thread_local! {
+                        static H_SCRATCH_W: core::cell::RefCell<Vec<f32>> = const { core::cell::RefCell::new(Vec::new()) };
+                    }
+                    H_SCRATCH_W.with(|cell| {
+                        let mut hb = cell.borrow_mut();
+                        if hb.len() < d_ff_exp {
+                            hb.resize(d_ff_exp, 0.0);
+                        }
+                        kernels::fitq2::fitq2_matmul_range(&uv, a8_in, &mut hb[..d_ff_exp], d_ff_exp, 0, uv.rows_n / 16);
+                        for c in 0..up_chunks {
+                            let cr0 = c * 512;
+                            let sub = &mut hb[cr0..cr0 + 512];
+                            clamped_relu2_inplace(sub, clamp);
+                            let q_dst = unsafe { hqp.slice(ai * d_ff_exp + cr0, 512) };
+                            let sx_dst = unsafe { hsp.slice(ai * n_blk_h + c * 4, 4) };
+                            let sum_dst = unsafe { hmp.slice(ai * n_blk_h + c * 4, 4) };
+                            let suh_c = dv.suh_bits.map(|sb| &sb[cr0 / 32..(cr0 + 512) / 32]);
+                            kernels::fitq2::Fitq2A8::finish_row_slice(sub, q_dst, sx_dst, sum_dst, 128, 128, suh_c);
+                        }
+                    });
+                    return;
+                }
                 let r0 = ci * 512;
                 let nt0 = r0 / 16;
                 let nt1 = (r0 + 512) / 16;
@@ -10756,12 +10786,16 @@ impl Nemo {
                     a8_h.q8_linear.copy_from_slice(&hq_ref[ai * d_ff_exp..(ai + 1) * d_ff_exp]);
                     a8_h.sx.copy_from_slice(&hs_ref[ai * n_blk_h..(ai + 1) * n_blk_h]);
                     a8_h.sum_a.copy_from_slice(&hm_ref[ai * n_blk_h..(ai + 1) * n_blk_h]);
+                    let whole = kernels::fitq2::prefers_whole_matrix_dispatch();
+                    if whole && ci != 0 {
+                        return;
+                    }
                     let r0 = ci * 128;
-                    let nt0 = r0 / 16;
-                    let nt1 = (r0 + 128) / 16;
+                    let (nt0, nt1) = if whole { (0, dv.rows_n / 16) } else { (r0 / 16, (r0 + 128) / 16) };
                     let dst_full = unsafe { pp.slice(ai * lat, lat) };
                     kernels::fitq2::fitq2_matmul_range(&dv, &a8_h, dst_full, lat, nt0, nt1);
-                    for v in &mut dst_full[r0..r0 + 128] {
+                    let range = if whole { 0..lat } else { r0..r0 + 128 };
+                    for v in &mut dst_full[range] {
                         *v *= wt;
                     }
                 });
@@ -10919,6 +10953,23 @@ impl Nemo {
                                     if hb.len() < d_ff_exp {
                                         hb.resize(d_ff_exp, 0.0);
                                     }
+                                    if kernels::fitq2::prefers_whole_matrix_dispatch() {
+                                        if ci != 0 {
+                                            return;
+                                        }
+                                        kernels::fitq2::fitq2_matmul_range(&uv, a8_in, &mut hb[..d_ff_exp], d_ff_exp, 0, uv.rows_n / 16);
+                                        for c in 0..up_chunks {
+                                            let cr0 = c * 512;
+                                            let sub = &mut hb[cr0..cr0 + 512];
+                                            clamped_relu2_inplace(sub, clamp);
+                                            let q_dst = unsafe { hqp.slice(ai * d_ff_exp + cr0, 512) };
+                                            let sx_dst = unsafe { hsp.slice(ai * n_blk_h128 + c * 4, 4) };
+                                            let sum_dst = unsafe { hmp.slice(ai * n_blk_h128 + c * 4, 4) };
+                                            let suh_c = dv.suh_bits.map(|sb| &sb[cr0 / 32..(cr0 + 512) / 32]);
+                                            kernels::fitq2::Fitq2A8::finish_row_slice(sub, q_dst, sx_dst, sum_dst, 128, 128, suh_c);
+                                        }
+                                        return;
+                                    }
                                     kernels::fitq2::fitq2_matmul_range(&uv, a8_in, &mut hb[..d_ff_exp], d_ff_exp, r0 / 16, (r0 + 512) / 16);
                                     let sub = &mut hb[r0..r0 + 512];
                                     clamped_relu2_inplace(sub, clamp);
@@ -10987,9 +11038,15 @@ impl Nemo {
                                     a8_h.q8_linear.copy_from_slice(&hq_ref[ai * d_ff_exp..(ai + 1) * d_ff_exp]);
                                     a8_h.sx.copy_from_slice(&hs_ref[ai * n_blk_h128..(ai + 1) * n_blk_h128]);
                                     a8_h.sum_a.copy_from_slice(&hm_ref[ai * n_blk_h128..(ai + 1) * n_blk_h128]);
+                                    let whole = kernels::fitq2::prefers_whole_matrix_dispatch();
+                                    if whole && ci != 0 {
+                                        return;
+                                    }
                                     let dst_full = unsafe { pp.slice(ai * lat, lat) };
-                                    kernels::fitq2::fitq2_matmul_range(&dv, &a8_h, dst_full, lat, r0 / 16, (r0 + 128) / 16);
-                                    for v in &mut dst_full[r0..r0 + 128] { *v *= wt; }
+                                    let (nt0, nt1) = if whole { (0, dv.rows_n / 16) } else { (r0 / 16, (r0 + 128) / 16) };
+                                    kernels::fitq2::fitq2_matmul_range(&dv, &a8_h, dst_full, lat, nt0, nt1);
+                                    let range = if whole { 0..lat } else { r0..r0 + 128 };
+                                    for v in &mut dst_full[range] { *v *= wt; }
                                 });
                             }
                         }
@@ -12562,6 +12619,23 @@ fn run_routed_small_batch_zero_ulp(
                         }
                         for m in 0..cnt {
                             let pidx = g.pairs[m] as usize;
+                            if kernels::fitq2::prefers_whole_matrix_dispatch() {
+                                if ci != 0 {
+                                    return;
+                                }
+                                kernels::fitq2::fitq2_matmul_range(&uv, &a8_list[m], &mut hb[..d_ff_exp], d_ff_exp, 0, uv.rows_n / 16);
+                                for c in 0..up_chunks {
+                                    let cr0 = c * 512;
+                                    let sub = &mut hb[cr0..cr0 + 512];
+                                    clamped_relu2_inplace(sub, clamp);
+                                    let q_dst = unsafe { hqp.slice(pidx * d_ff_exp + cr0, 512) };
+                                    let sx_dst = unsafe { hsp.slice(pidx * n_blk_h128 + c * 4, 4) };
+                                    let sum_dst = unsafe { hmp.slice(pidx * n_blk_h128 + c * 4, 4) };
+                                    let suh_c = dv.suh_bits.map(|sb| &sb[cr0 / 32..(cr0 + 512) / 32]);
+                                    kernels::fitq2::Fitq2A8::finish_row_slice(sub, q_dst, sx_dst, sum_dst, 128, 128, suh_c);
+                                }
+                                continue;
+                            }
                             kernels::fitq2::fitq2_matmul_range(&uv, &a8_list[m], &mut hb[..d_ff_exp], d_ff_exp, r0 / 16, (r0 + 512) / 16);
                             let sub = &mut hb[r0..r0 + 512];
                             clamped_relu2_inplace(sub, clamp);
@@ -12676,6 +12750,10 @@ fn run_routed_small_batch_zero_ulp(
                     SBDN_A8_TL.with(|cell| {
                         let mut a8_h = cell.borrow_mut();
                         a8_h.prepare_space(1, d_ff_exp, 128, false);
+                        let whole = kernels::fitq2::prefers_whole_matrix_dispatch();
+                        if whole && ci != 0 {
+                            return;
+                        }
                         for m in 0..cnt {
                             let pidx = g.pairs[m] as usize;
                             let wt = pair_wt[pidx];
@@ -12683,8 +12761,10 @@ fn run_routed_small_batch_zero_ulp(
                             a8_h.sx.copy_from_slice(&hs_ref[pidx * n_blk_h128..(pidx + 1) * n_blk_h128]);
                             a8_h.sum_a.copy_from_slice(&hm_ref[pidx * n_blk_h128..(pidx + 1) * n_blk_h128]);
                             let dst_full = unsafe { pp.slice(pidx * lat, lat) };
-                            kernels::fitq2::fitq2_matmul_range(&dv, &a8_h, dst_full, lat, r0 / 16, (r0 + dn_step) / 16);
-                            for v in &mut dst_full[r0..r0 + dn_step] {
+                            let (nt0, nt1) = if whole { (0, dv.rows_n / 16) } else { (r0 / 16, (r0 + dn_step) / 16) };
+                            kernels::fitq2::fitq2_matmul_range(&dv, &a8_h, dst_full, lat, nt0, nt1);
+                            let range = if whole { 0..lat } else { r0..r0 + dn_step };
+                            for v in &mut dst_full[range] {
                                 *v *= wt;
                             }
                         }

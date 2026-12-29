@@ -33,9 +33,11 @@ pub use platform::cpu::{fvec, mix};
 #[cfg(target_arch = "aarch64")]
 pub use platform::cpu::{neon, neon_fitq2, neon_mm};
 #[cfg(target_arch = "x86_64")]
-pub use platform::cpu::{x86, x86_gemm};
+pub use platform::cpu::{x86, x86_fitq2, x86_gemm};
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
 pub use platform::cpu::{x86_512, x86_512hc, x86dot, x86mm};
+#[cfg(fitq2_hip)]
+pub use platform::hip;
 pub use quant::bf16::*;
 pub use quant::f16::*;
 pub use quant::fitq2::{self, TY_FITQ2};

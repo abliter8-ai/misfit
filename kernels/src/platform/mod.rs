@@ -2,5 +2,7 @@
 //! file per instruction set or backend. The quant types they read are defined in crate::quant.
 
 pub mod cpu;
+#[cfg(fitq2_hip)]
+pub mod hip;
 #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(windows, target_os = "linux")))]
 pub mod npu;

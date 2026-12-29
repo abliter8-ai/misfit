@@ -460,12 +460,281 @@ pub fn hadamard_f32_scalar(x: &mut [f32], block_size: usize) {
     }
 }
 
+/// Selected FITQ 2.0 execution backend (resolved once outside hot loops).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fitq2Backend {
+    Scalar,
+    NeonDotProd,
+    NeonI8mm,
+    X86Avx2,
+    X86AvxVnni,
+    X86Avx512Vnni,
+    Hip,
+}
+
+impl Fitq2Backend {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Fitq2Backend::Scalar => "scalar",
+            Fitq2Backend::NeonDotProd => "neon-dotprod",
+            Fitq2Backend::NeonI8mm => "neon-i8mm",
+            Fitq2Backend::X86Avx2 => "x86-avx2",
+            Fitq2Backend::X86AvxVnni => "x86-avx-vnni",
+            Fitq2Backend::X86Avx512Vnni => "x86-avx512-vnni",
+            Fitq2Backend::Hip => "hip",
+        }
+    }
+}
+
+/// Resolved backend capabilities and fallback provenance for FITQ 2.0 execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fitq2BackendInfo {
+    pub selected: Fitq2Backend,
+    pub compiled_hip: bool,
+    pub hip_available: bool,
+    pub hip_device_name: Option<String>,
+    pub hip_arch: Option<String>,
+    pub fallback_reason: Option<String>,
+}
+
+fn best_cpu_backend() -> Fitq2Backend {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("i8mm") && std::arch::is_aarch64_feature_detected!("dotprod") {
+            return Fitq2Backend::NeonI8mm;
+        }
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            return Fitq2Backend::NeonDotProd;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let vnni_allowed = !crate::switches::is("TORC_VNNI", "0");
+        // Zen 5 exposes both avxvnni and avx512vnni; prefer 512-bit AVX-512 VNNI over 256-bit AVX-VNNI.
+        if vnni_allowed
+            && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("avx512vnni")
+        {
+            return Fitq2Backend::X86Avx512Vnni;
+        }
+        if vnni_allowed
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("avxvnni")
+        {
+            return Fitq2Backend::X86AvxVnni;
+        }
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            return Fitq2Backend::X86Avx2;
+        }
+    }
+    Fitq2Backend::Scalar
+}
+
+fn probe_hip() -> (bool, Option<String>, Option<String>, Option<String>) {
+    #[cfg(fitq2_hip)]
+    {
+        match crate::hip::device_info() {
+            Ok(info) => (true, Some(info.name), Some(info.arch), None),
+            Err(e) => (false, None, None, Some(e)),
+        }
+    }
+    #[cfg(not(fitq2_hip))]
+    {
+        (false, None, None, Some("binary compiled without --features hip".to_string()))
+    }
+}
+
+/// Resolves a FITQ 2.0 backend explicitly or from `TORC_FITQ2_BACKEND` (`MISFIT_FITQ2_BACKEND`).
+///
+/// Explicit backend requests never fall back silently: if a requested backend is not compiled or
+/// not supported on the current hardware, this returns `Err(diagnostic)`.
+pub fn resolve_backend(requested: Option<&str>) -> Result<Fitq2BackendInfo, String> {
+    let env_req;
+    let raw = match requested {
+        Some(s) => s,
+        None => {
+            env_req = crate::switches::get("TORC_FITQ2_BACKEND");
+            env_req.as_deref().unwrap_or("auto")
+        }
+    };
+    let req = raw.trim().to_ascii_lowercase();
+    let compiled_hip = cfg!(fitq2_hip);
+
+    if req.is_empty() || req == "auto" {
+        if crate::switches::on("TORC_HIP") {
+            let (hip_ok, hip_name, hip_arch, hip_err) = probe_hip();
+            if hip_ok {
+                return Ok(Fitq2BackendInfo {
+                    selected: Fitq2Backend::Hip,
+                    compiled_hip,
+                    hip_available: true,
+                    hip_device_name: hip_name,
+                    hip_arch,
+                    fallback_reason: None,
+                });
+            }
+            return Ok(Fitq2BackendInfo {
+                selected: best_cpu_backend(),
+                compiled_hip,
+                hip_available: false,
+                hip_device_name: None,
+                hip_arch: None,
+                fallback_reason: hip_err,
+            });
+        }
+        return Ok(Fitq2BackendInfo {
+            selected: best_cpu_backend(),
+            compiled_hip,
+            hip_available: false,
+            hip_device_name: None,
+            hip_arch: None,
+            fallback_reason: None,
+        });
+    }
+
+    let cpu_info = |selected: Fitq2Backend| Fitq2BackendInfo {
+        selected,
+        compiled_hip,
+        hip_available: false,
+        hip_device_name: None,
+        hip_arch: None,
+        fallback_reason: None,
+    };
+
+    match req.as_str() {
+        "scalar" => Ok(cpu_info(Fitq2Backend::Scalar)),
+        "neon-dotprod" => {
+            #[cfg(target_arch = "aarch64")]
+            if std::arch::is_aarch64_feature_detected!("dotprod") {
+                return Ok(cpu_info(Fitq2Backend::NeonDotProd));
+            }
+            Err("requested FITQ2 backend 'neon-dotprod' is not supported on this CPU".to_string())
+        }
+        "neon-i8mm" => {
+            #[cfg(target_arch = "aarch64")]
+            if std::arch::is_aarch64_feature_detected!("i8mm") && std::arch::is_aarch64_feature_detected!("dotprod") {
+                return Ok(cpu_info(Fitq2Backend::NeonI8mm));
+            }
+            Err("requested FITQ2 backend 'neon-i8mm' requires aarch64 FEAT_I8MM + FEAT_DotProd".to_string())
+        }
+        "avx2" | "x86-avx2" => {
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+                return Ok(cpu_info(Fitq2Backend::X86Avx2));
+            }
+            Err("requested FITQ2 backend 'x86-avx2' requires x86_64 AVX2 + FMA".to_string())
+        }
+        "avx-vnni" | "avxvnni" | "x86-avx-vnni" => {
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+                && std::arch::is_x86_feature_detected!("avxvnni")
+            {
+                return Ok(cpu_info(Fitq2Backend::X86AvxVnni));
+            }
+            Err("requested FITQ2 backend 'x86-avx-vnni' requires x86_64 AVX2 + FMA + AVX-VNNI".to_string())
+        }
+        "avx512" | "avx512vnni" | "avx512-vnni" | "x86-avx512-vnni" => {
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+                && std::arch::is_x86_feature_detected!("avx512vnni")
+            {
+                return Ok(cpu_info(Fitq2Backend::X86Avx512Vnni));
+            }
+            Err(
+                "requested FITQ2 backend 'x86-avx512-vnni' requires x86_64 AVX-512 F/BW/VL/VNNI"
+                    .to_string(),
+            )
+        }
+        "hip" => {
+            #[cfg(fitq2_hip)]
+            {
+                let info = crate::hip::device_info()?;
+                Ok(Fitq2BackendInfo {
+                    selected: Fitq2Backend::Hip,
+                    compiled_hip: true,
+                    hip_available: true,
+                    hip_device_name: Some(info.name),
+                    hip_arch: Some(info.arch),
+                    fallback_reason: None,
+                })
+            }
+            #[cfg(not(fitq2_hip))]
+            {
+                Err("requested FITQ2 backend 'hip' is unavailable: binary was built without --features hip".to_string())
+            }
+        }
+        _ => Err(format!(
+            "unknown FITQ2 backend '{raw}'; expected auto, scalar, neon-dotprod, neon-i8mm, x86-avx2, x86-avx-vnni, x86-avx512-vnni, or hip"
+        )),
+    }
+}
+
+fn cached_backend() -> &'static Result<Fitq2BackendInfo, String> {
+    static BACKEND: std::sync::OnceLock<Result<Fitq2BackendInfo, String>> = std::sync::OnceLock::new();
+    BACKEND.get_or_init(|| resolve_backend(None))
+}
+
+/// Returns the cached FITQ 2.0 backend resolution result (preserving explicit forced-backend errors).
+pub fn backend_status() -> Result<Fitq2BackendInfo, String> {
+    cached_backend().clone()
+}
+
+/// Returns cached FITQ 2.0 backend metadata; if an explicit backend failed to resolve, surfaces the error in `fallback_reason`.
+pub fn backend_info() -> Fitq2BackendInfo {
+    match cached_backend() {
+        Ok(info) => info.clone(),
+        Err(msg) => Fitq2BackendInfo {
+            selected: Fitq2Backend::Scalar,
+            compiled_hip: cfg!(fitq2_hip),
+            hip_available: false,
+            hip_device_name: None,
+            hip_arch: None,
+            fallback_reason: Some(msg.clone()),
+        },
+    }
+}
+
+/// Returns the active FITQ 2.0 backend selected at startup.
+pub fn active_backend() -> Fitq2Backend {
+    match cached_backend() {
+        Ok(info) => info.selected,
+        Err(msg) => panic!("FITQ2 backend configuration error: {msg}"),
+    }
+}
+
+/// Returns `true` when callers should dispatch full matrices in one call rather than splitting row tiles across CPU threads.
+#[inline]
+pub fn prefers_whole_matrix_dispatch() -> bool {
+    matches!(cached_backend(), Ok(info) if info.selected == Fitq2Backend::Hip)
+}
+
 #[inline]
 pub fn hadamard_f32(x: &mut [f32], block_size: usize) {
     #[cfg(target_arch = "aarch64")]
-    if block_size >= 4 && block_size.is_power_of_two() && std::arch::is_aarch64_feature_detected!("dotprod") {
+    if block_size >= 4
+        && block_size.is_power_of_two()
+        && !matches!(cached_backend(), Ok(info) if info.selected == Fitq2Backend::Scalar)
+        && std::arch::is_aarch64_feature_detected!("dotprod")
+    {
         // SAFETY: dotprod implies standard NEON; block_size is a power of two >= 4.
         unsafe { crate::neon_fitq2::hadamard_neon_f32(x, block_size) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if block_size >= 8
+        && block_size.is_power_of_two()
+        && !matches!(cached_backend(), Ok(info) if info.selected == Fitq2Backend::Scalar)
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+    {
+        // SAFETY: avx2 and fma were just detected; block_size is a power of two >= 8.
+        unsafe { crate::x86_fitq2::hadamard_avx2_f32(x, block_size) };
         return;
     }
     hadamard_f32_scalar(x, block_size);
@@ -632,7 +901,23 @@ impl Fitq2A8 {
                 }
                 #[cfg(not(target_arch = "aarch64"))]
                 {
-                    quantize_block_a8_scalar(src, dst)
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        if a8_block.is_multiple_of(16)
+                            && !matches!(cached_backend(), Ok(info) if info.selected == Fitq2Backend::Scalar)
+                            && std::arch::is_x86_feature_detected!("avx2")
+                            && std::arch::is_x86_feature_detected!("fma")
+                        {
+                            // SAFETY: avx2 and fma were just detected; a8_block is a multiple of 16.
+                            unsafe { crate::x86_fitq2::quantize_block_avx2_a8(src, dst) }
+                        } else {
+                            quantize_block_a8_scalar(src, dst)
+                        }
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        quantize_block_a8_scalar(src, dst)
+                    }
                 }
             };
             sx_out[blk] = sx;
@@ -666,6 +951,7 @@ impl Fitq2A8 {
         let k = self.k;
         let m = self.m;
         let n_blk = self.blocks_per_row;
+        #[cfg(target_arch = "aarch64")]
         let k8_per_blk = b / 8;
         #[cfg(target_arch = "aarch64")]
         if k8_per_blk.is_multiple_of(2) && std::arch::is_aarch64_feature_detected!("dotprod") {
@@ -918,6 +1204,74 @@ pub fn fitq2_matmul_range_scalar(
     apply_output_epilogue(view, a8.m, dst, y_stride, nt_begin, nt_end);
 }
 
+/// Executes FITQ 2.0 matmul over tile range `nt_begin..nt_end` on the resolved backend, propagating errors.
+pub fn try_fitq2_matmul_range(
+    view: &Fitq2View<'_>,
+    a8: &Fitq2A8,
+    dst: &mut [f32],
+    y_stride: usize,
+    nt_begin: usize,
+    nt_end: usize,
+) -> Result<(), String> {
+    if nt_begin >= nt_end || a8.m == 0 {
+        return Ok(());
+    }
+    let backend = match cached_backend() {
+        Ok(info) => info.selected,
+        Err(msg) => return Err(msg.clone()),
+    };
+    match backend {
+        Fitq2Backend::Scalar => {
+            fitq2_matmul_range_scalar(view, a8, dst, y_stride, nt_begin, nt_end);
+            Ok(())
+        }
+        #[cfg(target_arch = "aarch64")]
+        Fitq2Backend::NeonI8mm => {
+            // SAFETY: resolve_backend verified FEAT_I8MM + FEAT_DotProd.
+            unsafe {
+                crate::neon_fitq2::fitq2_i8mm_range(view, a8, dst, y_stride, nt_begin, nt_end);
+            }
+            Ok(())
+        }
+        #[cfg(target_arch = "aarch64")]
+        Fitq2Backend::NeonDotProd => {
+            // SAFETY: resolve_backend verified FEAT_DotProd.
+            unsafe {
+                crate::neon_fitq2::fitq2_dotprod_range(view, a8, dst, y_stride, nt_begin, nt_end);
+            }
+            Ok(())
+        }
+        #[cfg(target_arch = "x86_64")]
+        Fitq2Backend::X86Avx512Vnni => {
+            // SAFETY: resolve_backend verified AVX-512 F/BW/VL/VNNI.
+            unsafe {
+                crate::x86_fitq2::fitq2_avx512vnni_range(view, a8, dst, y_stride, nt_begin, nt_end);
+            }
+            Ok(())
+        }
+        #[cfg(target_arch = "x86_64")]
+        Fitq2Backend::X86AvxVnni => {
+            // SAFETY: resolve_backend verified AVX2 + FMA + AVX-VNNI.
+            unsafe {
+                crate::x86_fitq2::fitq2_avxvnni_range(view, a8, dst, y_stride, nt_begin, nt_end);
+            }
+            Ok(())
+        }
+        #[cfg(target_arch = "x86_64")]
+        Fitq2Backend::X86Avx2 => {
+            // SAFETY: resolve_backend verified AVX2 + FMA.
+            unsafe {
+                crate::x86_fitq2::fitq2_avx2_range(view, a8, dst, y_stride, nt_begin, nt_end);
+            }
+            Ok(())
+        }
+        #[cfg(fitq2_hip)]
+        Fitq2Backend::Hip => crate::hip::fitq2_hip_matmul_range(view, a8, dst, y_stride, nt_begin, nt_end),
+        #[allow(unreachable_patterns)]
+        other => Err(format!("FITQ2 backend '{}' is not compiled for this target", other.name())),
+    }
+}
+
 /// Runtime-dispatched FITQ 2.0 matmul over tile range `nt_begin..nt_end` (`rot_out / 16` aligned!).
 pub fn fitq2_matmul_range(
     view: &Fitq2View<'_>,
@@ -927,27 +1281,9 @@ pub fn fitq2_matmul_range(
     nt_begin: usize,
     nt_end: usize,
 ) {
-    if nt_begin >= nt_end || a8.m == 0 {
-        return;
+    if let Err(e) = try_fitq2_matmul_range(view, a8, dst, y_stride, nt_begin, nt_end) {
+        panic!("FITQ2 execution failed: {e}");
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("i8mm") && std::arch::is_aarch64_feature_detected!("dotprod") {
-            // SAFETY: i8mm and dotprod were just detected.
-            unsafe {
-                crate::neon_fitq2::fitq2_i8mm_range(view, a8, dst, y_stride, nt_begin, nt_end);
-            }
-            return;
-        }
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
-            // SAFETY: dotprod was just detected.
-            unsafe {
-                crate::neon_fitq2::fitq2_dotprod_range(view, a8, dst, y_stride, nt_begin, nt_end);
-            }
-            return;
-        }
-    }
-    fitq2_matmul_range_scalar(view, a8, dst, y_stride, nt_begin, nt_end);
 }
 
 /// Slices an `FTQ2` slab along output rows `[r0..r1]` (column-parallel TP shard).
@@ -1401,6 +1737,31 @@ mod tests {
                         assert_eq!(got, ref_s32, "{}: i8mm raw MAC mismatch m={m}", meta.name);
                     }
                 }
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+                        let mut got = vec![0i32; m * n];
+                        unsafe { crate::x86_fitq2::fitq2_raw_mac_avx2_s32(&view, &a8_raw, &mut got) };
+                        assert_eq!(got, ref_s32, "{}: avx2 raw MAC mismatch m={m}", meta.name);
+                    }
+                    if std::arch::is_x86_feature_detected!("avx2")
+                        && std::arch::is_x86_feature_detected!("fma")
+                        && std::arch::is_x86_feature_detected!("avxvnni")
+                    {
+                        let mut got = vec![0i32; m * n];
+                        unsafe { crate::x86_fitq2::fitq2_raw_mac_avxvnni_s32(&view, &a8_raw, &mut got) };
+                        assert_eq!(got, ref_s32, "{}: avxvnni raw MAC mismatch m={m}", meta.name);
+                    }
+                    if std::arch::is_x86_feature_detected!("avx512f")
+                        && std::arch::is_x86_feature_detected!("avx512bw")
+                        && std::arch::is_x86_feature_detected!("avx512vl")
+                        && std::arch::is_x86_feature_detected!("avx512vnni")
+                    {
+                        let mut got = vec![0i32; m * n];
+                        unsafe { crate::x86_fitq2::fitq2_raw_mac_avx512vnni_s32(&view, &a8_raw, &mut got) };
+                        assert_eq!(got, ref_s32, "{}: avx512vnni raw MAC mismatch m={m}", meta.name);
+                    }
+                }
 
                 // 2. End-to-end FP32 vs FP64 reference (Hadamard-128 in/out + suh/svh/svh_zero)
                 let x: Vec<f32> = (0..m * k)
@@ -1435,6 +1796,47 @@ mod tests {
                 let max_sr = y_sc.iter().zip(y_rt.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
                 assert!(max_sr < 1e-4, "{}: scalar vs runtime diff {max_sr} m={m}", meta.name);
 
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let check_x86 = |label: &str, y_got: &[f32]| {
+                        let c = cosine(y_got, &y_ref);
+                        assert!(c > 0.9995, "{}: {label} cosine {c} m={m}", meta.name);
+                        let d = y_sc.iter().zip(y_got.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                        assert!(d < 1e-4, "{}: {label} vs scalar diff {d} m={m}", meta.name);
+                    };
+                    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+                        let mut y_avx2 = vec![0.0f32; m * n];
+                        unsafe { crate::x86_fitq2::fitq2_avx2_range(&view, &a8, &mut y_avx2, n, 0, n / 16) };
+                        check_x86("avx2", &y_avx2);
+                        if matches!(m, 1 | 4 | 8 | 17) {
+                            let ys = n + 32;
+                            let mut y_str = vec![-777.0f32; m * ys];
+                            unsafe { crate::x86_fitq2::fitq2_avx2_range(&view, &a8, &mut y_str, ys, 0, n / 16) };
+                            for mi in 0..m {
+                                assert_eq!(&y_str[mi * ys..mi * ys + n], &y_avx2[mi * n..(mi + 1) * n]);
+                                assert!(y_str[mi * ys + n..mi * ys + ys].iter().all(|&v| v == -777.0));
+                            }
+                        }
+                    }
+                    if std::arch::is_x86_feature_detected!("avx2")
+                        && std::arch::is_x86_feature_detected!("fma")
+                        && std::arch::is_x86_feature_detected!("avxvnni")
+                    {
+                        let mut y_vn = vec![0.0f32; m * n];
+                        unsafe { crate::x86_fitq2::fitq2_avxvnni_range(&view, &a8, &mut y_vn, n, 0, n / 16) };
+                        check_x86("avxvnni", &y_vn);
+                    }
+                    if std::arch::is_x86_feature_detected!("avx512f")
+                        && std::arch::is_x86_feature_detected!("avx512bw")
+                        && std::arch::is_x86_feature_detected!("avx512vl")
+                        && std::arch::is_x86_feature_detected!("avx512vnni")
+                    {
+                        let mut y_512 = vec![0.0f32; m * n];
+                        unsafe { crate::x86_fitq2::fitq2_avx512vnni_range(&view, &a8, &mut y_512, n, 0, n / 16) };
+                        check_x86("avx512vnni", &y_512);
+                    }
+                }
+
                 // 3. Non-contiguous y_stride check on m = 1, 4, 8, 17
                 if matches!(m, 1 | 4 | 8 | 17) {
                     let ys = n + 32;
@@ -1446,8 +1848,8 @@ mod tests {
                     }
                 }
 
-                // 4. Bit-exact m-invariance vs m=1 on aarch64
-                #[cfg(target_arch = "aarch64")]
+                // 4. Bit-exact m-invariance vs m=1 on aarch64 and x86_64
+                #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
                 if matches!(ci, 0 | 5 | 7 | 11 | 15) && matches!(m, 2 | 3 | 4 | 5 | 6 | 9 | 17 | 65) {
                     for mi in 0..m {
                         let mut a1 = Fitq2A8::default();
@@ -1503,5 +1905,189 @@ mod tests {
                 assert!(((p0[i] + p1[i]) - y_full[i]).abs() < 1e-4, "cid={cid} idx={i}: {} vs {}", p0[i] + p1[i], y_full[i]);
             }
         }
+    }
+
+    #[test]
+    fn backend_resolution_and_forced_failure() {
+        assert!(resolve_backend(Some("bogus-backend")).is_err());
+        assert_eq!(resolve_backend(Some("scalar")).unwrap().selected, Fitq2Backend::Scalar);
+        #[cfg(not(fitq2_hip))]
+        {
+            let err = resolve_backend(Some("hip")).expect_err("forced hip must fail without hip feature");
+            assert!(err.contains("hip"), "unexpected error: {err}");
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+                && std::arch::is_x86_feature_detected!("avx512vnni")
+            {
+                assert_eq!(
+                    resolve_backend(Some("avx512vnni")).unwrap().selected,
+                    Fitq2Backend::X86Avx512Vnni
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wide_u8_no_maddubs_saturation_all_backends() {
+        let (n, k) = (128usize, 256usize);
+        for &cid in &[CODE_FQ5, CODE_FQ5P5, CODE_FQ6, CODE_PLAIN8] {
+            let mut slab = build_test_slab(cid, n, k, 128, 128, 0xFACE + cid as u64, false);
+            if cid == CODE_PLAIN8 {
+                let v = Fitq2View::parse(&slab).unwrap();
+                let off_tiles = rd_u32(&slab, 48) as usize;
+                let tlen = v.tiles_bytes.len();
+                slab[off_tiles..off_tiles + tlen].fill(0xFF);
+            }
+            let view = Fitq2View::parse(&slab).unwrap();
+            for &m in &[1usize, 3, 5, 17] {
+                let a_s8: Vec<i8> = (0..m * k).map(|i| if (i & 1) == 0 { -128i8 } else { 127i8 }).collect();
+                let a8_raw = Fitq2A8::from_raw_int8(&a_s8, m, k, 128);
+                let mut ref_s32 = vec![0i32; m * n];
+                fitq2_raw_mac_scalar_s32(&view, &a8_raw, &mut ref_s32);
+
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+                        let mut got = vec![0i32; m * n];
+                        unsafe { crate::x86_fitq2::fitq2_raw_mac_avx2_s32(&view, &a8_raw, &mut got) };
+                        assert_eq!(got, ref_s32, "avx2 saturation cid={cid} m={m}");
+                    }
+                    if std::arch::is_x86_feature_detected!("avx2")
+                        && std::arch::is_x86_feature_detected!("fma")
+                        && std::arch::is_x86_feature_detected!("avxvnni")
+                    {
+                        let mut got = vec![0i32; m * n];
+                        unsafe { crate::x86_fitq2::fitq2_raw_mac_avxvnni_s32(&view, &a8_raw, &mut got) };
+                        assert_eq!(got, ref_s32, "avxvnni saturation cid={cid} m={m}");
+                    }
+                    if std::arch::is_x86_feature_detected!("avx512f")
+                        && std::arch::is_x86_feature_detected!("avx512bw")
+                        && std::arch::is_x86_feature_detected!("avx512vl")
+                        && std::arch::is_x86_feature_detected!("avx512vnni")
+                    {
+                        let mut got = vec![0i32; m * n];
+                        unsafe { crate::x86_fitq2::fitq2_raw_mac_avx512vnni_s32(&view, &a8_raw, &mut got) };
+                        assert_eq!(got, ref_s32, "avx512vnni saturation cid={cid} m={m}");
+                    }
+                }
+                #[cfg(fitq2_hip)]
+                {
+                    let mut got_g = vec![0i32; m * n];
+                    crate::hip::fitq2_hip_raw_mac_s32(&view, &a8_raw, &mut got_g, false).unwrap();
+                    assert_eq!(got_g, ref_s32, "hip gemv saturation cid={cid} m={m}");
+                    let mut got_w = vec![0i32; m * n];
+                    crate::hip::fitq2_hip_raw_mac_s32(&view, &a8_raw, &mut got_w, true).unwrap();
+                    assert_eq!(got_w, ref_s32, "hip wmma saturation cid={cid} m={m}");
+                }
+            }
+        }
+        #[cfg(fitq2_hip)]
+        crate::hip::clear_weight_cache();
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn hadamard_and_quantize_x86_parity() {
+        if !std::arch::is_x86_feature_detected!("avx2") || !std::arch::is_x86_feature_detected!("fma") {
+            return;
+        }
+        for &b in &[16usize, 32, 64, 128] {
+            let mut ref_h: Vec<f32> = (0..b).map(|i| (((i * 29 + 3) % 97) as f32 / 48.0) - 1.0).collect();
+            let mut got_h = ref_h.clone();
+            hadamard_f32_scalar(&mut ref_h, b);
+            unsafe { crate::x86_fitq2::hadamard_avx2_f32(&mut got_h, b) };
+            let max_d = ref_h.iter().zip(&got_h).map(|(a, c)| (a - c).abs()).fold(0.0f32, f32::max);
+            assert!(max_d < 1e-5, "hadamard b={b} max_d={max_d}");
+
+            let cases: [Vec<f32>; 4] = [
+                vec![0.0f32; b],
+                (0..b).map(|i| (i as f32 - (b as f32) * 0.5) * 1e-30).collect(),
+                (0..b).map(|i| (i as f32 % 32.0) - 15.5).collect(),
+                (0..b).map(|i| if i == 3 { 300.0 } else { (((i * 17) % 101) as f32 / 50.0) - 1.0 }).collect(),
+            ];
+            for (ci, x) in cases.iter().enumerate() {
+                let mut q_ref = vec![0i8; b];
+                let mut q_got = vec![0i8; b];
+                let (sx_ref, sum_ref) = quantize_block_a8_scalar(x, &mut q_ref);
+                let (sx_got, sum_got) = unsafe { crate::x86_fitq2::quantize_block_avx2_a8(x, &mut q_got) };
+                assert!((sx_ref - sx_got).abs() <= 1e-6 * sx_ref.abs().max(1.0), "case={ci} b={b} sx");
+                assert_eq!(sum_got, q_got.iter().map(|&v| v as i32).sum::<i32>(), "case={ci} b={b} sum integrity");
+                let max_q = q_ref.iter().zip(&q_got).map(|(&a, &c)| (a as i32 - c as i32).abs()).max().unwrap();
+                assert!(max_q <= 1, "case={ci} b={b} max_q={max_q} (sum_ref={sum_ref} sum_got={sum_got})");
+            }
+        }
+    }
+
+    #[cfg(fitq2_hip)]
+    #[test]
+    fn hip_all_16_codes_gemv_and_wmma_parity() {
+        crate::hip::clear_weight_cache();
+        let (n, k) = (128usize, 256usize);
+        for (ci, meta) in CODE_TABLE.iter().enumerate() {
+            let slab = build_test_slab(meta.code_id, n, k, 128, 128, 0x4242 + ci as u64 * 31, true);
+            let view = Fitq2View::parse(&slab).expect("valid slab");
+            let mut w_f64 = vec![0.0f64; n * k];
+            fitq2_dequantize_f64(&view, &mut w_f64);
+
+            for &m in &[1usize, 2, 3, 4, 5, 16, 17, 33, 65] {
+                let a_s8: Vec<i8> = (0..m * k).map(|i| (((i * 37 + ci * 13 + 7) % 251) as i32 - 125) as i8).collect();
+                let a8_raw = Fitq2A8::from_raw_int8(&a_s8, m, k, 128);
+                let mut ref_s32 = vec![0i32; m * n];
+                fitq2_raw_mac_scalar_s32(&view, &a8_raw, &mut ref_s32);
+
+                let mut got_g = vec![0i32; m * n];
+                crate::hip::fitq2_hip_raw_mac_s32(&view, &a8_raw, &mut got_g, false).unwrap();
+                assert_eq!(got_g, ref_s32, "{}: hip gemv raw MAC mismatch m={m}", meta.name);
+
+                let mut got_w = vec![0i32; m * n];
+                crate::hip::fitq2_hip_raw_mac_s32(&view, &a8_raw, &mut got_w, true).unwrap();
+                assert_eq!(got_w, ref_s32, "{}: hip wmma raw MAC mismatch m={m}", meta.name);
+
+                let x: Vec<f32> = (0..m * k)
+                    .map(|i| (((i * 53 + ci * 19) % 1009) as f32 / 504.0) - 1.0)
+                    .collect();
+                let mut y_ref = vec![0.0f32; m * n];
+                for mi in 0..m {
+                    for r in 0..n {
+                        let mut acc = 0.0f64;
+                        for c in 0..k {
+                            acc += w_f64[r * k + c] * x[mi * k + c] as f64;
+                        }
+                        y_ref[mi * n + r] = acc as f32;
+                    }
+                }
+                let mut a8 = Fitq2A8::default();
+                a8.prepare_from_f32(&x, k, m, k, view.rot_in, view.suh_bits, false);
+                let ys = n + 32;
+                let mut y_hip = vec![-555.0f32; m * ys];
+                crate::hip::fitq2_hip_matmul_range(&view, &a8, &mut y_hip, ys, 0, n / 16).unwrap();
+                let mut y_tight = vec![0.0f32; m * n];
+                for mi in 0..m {
+                    assert_eq!(y_hip[mi * ys + 3], 0.0, "{}: dead row nonzero m={m}", meta.name);
+                    assert!(y_hip[mi * ys + n..mi * ys + ys].iter().all(|&v| v == -555.0));
+                    y_tight[mi * n..(mi + 1) * n].copy_from_slice(&y_hip[mi * ys..mi * ys + n]);
+                }
+                let cs = cosine(&y_tight, &y_ref);
+                assert!(cs > 0.9995, "{}: hip cosine {cs} m={m}", meta.name);
+            }
+        }
+        // DeltaNet row-reorder flag check (144 divisible by 72 and 36)
+        let mut slab_r = build_test_slab(CODE_FQ3P5, 144, 256, 128, 1, 0x7777, false);
+        slab_r[60..64].copy_from_slice(&FITQ2_FLAG_REORDER_DELTANET_24X3.to_le_bytes());
+        let vr = Fitq2View::parse(&slab_r).unwrap();
+        let x: Vec<f32> = (0..3 * 256).map(|i| (((i * 23) % 97) as f32 / 48.0) - 1.0).collect();
+        let mut a8 = Fitq2A8::default();
+        a8.prepare_from_f32(&x, 256, 3, 256, vr.rot_in, vr.suh_bits, false);
+        let mut y_sc = vec![0.0f32; 3 * 144];
+        let mut y_hp = vec![0.0f32; 3 * 144];
+        fitq2_matmul_range_scalar(&vr, &a8, &mut y_sc, 144, 0, 144 / 16);
+        crate::hip::fitq2_hip_matmul_range(&vr, &a8, &mut y_hp, 144, 0, 144 / 16).unwrap();
+        let diff = y_sc.iter().zip(&y_hp).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(diff < 1e-4, "hip deltanet reorder diff={diff}");
+        crate::hip::clear_weight_cache();
     }
 }

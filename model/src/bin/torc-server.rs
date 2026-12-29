@@ -1349,6 +1349,31 @@ pub fn main() {
     let threads = model::pool::init(asked).threads as i32;
     eprintln!("misfit-server: threads {threads}{}", if asked == 0 { " (auto: the fastest cores)" } else { "" });
     eprintln!("misfit-server: switches {}", model::switches::listed());
+    match kernels::fitq2::backend_status() {
+        Ok(info) => {
+            if model::switches::given("TORC_HIP")
+                || model::switches::given("TORC_FITQ2_BACKEND")
+                || info.selected == kernels::fitq2::Fitq2Backend::Hip
+                || info.fallback_reason.is_some()
+            {
+                let mut line = format!("misfit-server: fitq2 backend={}", info.selected.name());
+                if let Some(arch) = info.hip_arch.as_deref() {
+                    line.push_str(&format!(" arch={arch}"));
+                }
+                if let Some(dev) = info.hip_device_name.as_deref() {
+                    line.push_str(&format!(" device=\"{dev}\""));
+                }
+                if let Some(why) = info.fallback_reason.as_deref() {
+                    line.push_str(&format!(" fallback=\"{why}\""));
+                }
+                eprintln!("{line}");
+            }
+        }
+        Err(msg) => {
+            eprintln!("misfit-server: fitq2 backend error: {msg}");
+            std::process::exit(2);
+        }
+    }
     let ctx: usize = a.get(4).and_then(|v| v.parse().ok()).unwrap_or(8192);
     // each family answers through its own module (serve.rs), chosen by the file's architecture
     let meta = format::read::Model::open(&a[1]).ok().and_then(|f| format::meta::Meta::parse(&f.metadata).ok());

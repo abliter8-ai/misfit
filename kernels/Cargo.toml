@@ -9,6 +9,9 @@ description = "Quantised dot-product kernels in native Rust, every path of a typ
 [lib]
 name = "kernels"
 
+[features]
+hip = []
+
 [lints]
 workspace = true
 

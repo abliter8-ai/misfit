@@ -4,7 +4,9 @@
 fn main() {
     println!("cargo:rerun-if-changed=src/platform/npu/guard.cpp");
     println!("cargo:rerun-if-changed=src/platform/npu/guard_win.c");
+    println!("cargo:rerun-if-changed=src/platform/hip/fitq2_hip.hip");
     println!("cargo:rustc-check-cfg=cfg(npu_guard)");
+    println!("cargo:rustc-check-cfg=cfg(fitq2_hip)");
     let var = |name: &str| std::env::var(name).unwrap_or_default();
     let (os, arch, env) = (var("CARGO_CFG_TARGET_OS"), var("CARGO_CFG_TARGET_ARCH"), var("CARGO_CFG_TARGET_ENV"));
     if os == "linux" && (arch == "aarch64" || arch == "x86_64") {
@@ -25,4 +27,78 @@ fn main() {
             ),
         }
     }
+    if std::env::var_os("CARGO_FEATURE_HIP").is_some() {
+        build_hip();
+    }
+}
+
+fn build_hip() {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    println!("cargo:rerun-if-env-changed=HIPCC");
+    println!("cargo:rerun-if-env-changed=ROCM_PATH");
+    println!("cargo:rerun-if-env-changed=MISFIT_HIP_ARCH");
+    println!("cargo:rerun-if-env-changed=AMDGPU_TARGETS");
+
+    let rocm_env = std::env::var("ROCM_PATH").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let hipcc = std::env::var("HIPCC")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| rocm_env.as_ref().map(|r| r.join("bin/hipcc")).filter(|p| p.is_file()))
+        .or_else(|| {
+            let p = PathBuf::from("/opt/rocm/bin/hipcc");
+            p.is_file().then_some(p)
+        })
+        .unwrap_or_else(|| PathBuf::from("hipcc"));
+
+    let hip_check = Command::new(&hipcc).arg("--version").output();
+    if !matches!(hip_check, Ok(ref o) if o.status.success()) {
+        panic!("feature `hip` enabled, but hipcc ({}) could not be executed", hipcc.display());
+    }
+
+    let rocm_path = rocm_env
+        .or_else(|| {
+            hipcc.parent().and_then(Path::parent).filter(|p| p.join("lib").is_dir()).map(Path::to_path_buf)
+        })
+        .unwrap_or_else(|| PathBuf::from("/opt/rocm"));
+
+    let targets = std::env::var("MISFIT_HIP_ARCH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("AMDGPU_TARGETS").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "gfx1151".to_string());
+
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set"));
+    let obj_path = out_dir.join("fitq2_hip.o");
+    let lib_path = out_dir.join("libtorc_fitq2_hip.a");
+
+    let mut cmd = Command::new(&hipcc);
+    cmd.args(["-O3", "-std=c++17", "-fPIC"]);
+    for arch in targets.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).filter(|s| !s.is_empty()) {
+        cmd.arg(format!("--offload-arch={arch}"));
+    }
+    cmd.args(["-c", "src/platform/hip/fitq2_hip.hip", "-o"]).arg(&obj_path);
+    let status = cmd.status().expect("failed to invoke hipcc");
+    if !status.success() {
+        panic!("hipcc failed to compile fitq2_hip.hip (status: {status})");
+    }
+
+    let ar_status = Command::new("ar")
+        .args(["rcs"])
+        .arg(&lib_path)
+        .arg(&obj_path)
+        .status()
+        .expect("failed to invoke ar");
+    if !ar_status.success() {
+        panic!("ar failed to archive libtorc_fitq2_hip.a (status: {ar_status})");
+    }
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=torc_fitq2_hip");
+    println!("cargo:rustc-link-search=native={}", rocm_path.join("lib").display());
+    println!("cargo:rustc-link-lib=dylib=amdhip64");
+    println!("cargo:rustc-link-lib=dylib=stdc++");
+    println!("cargo:rustc-cfg=fitq2_hip");
 }
