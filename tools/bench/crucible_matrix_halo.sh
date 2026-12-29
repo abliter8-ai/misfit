@@ -22,13 +22,15 @@ umask 077
 : "${KL_PARITY_CMD:?Set command/script for full-logit KL parity gate (takes <torc> <out_json>)}"
 
 : "${PYTHON_BIN:=python3}"
+: "${HIP_ARCH:=gfx1151}"
+: "${HIP_DEV:=$HIP_ARCH}"
 : "${BIN_DIR:=$WORK_ROOT/build/hip/release}"
 : "${CPU_BIN_DIR:=$WORK_ROOT/build/cpu/release}"
 : "${PORT:=18731}"
 : "${THREADS:=8}"
 : "${AVAIL_FLOOR_GIB:=8}"
 : "${PAIRED_REPEATS:=3}"
-: "${RUN_ID:=crucible-matrix-$(date -u +%Y%m%dT%H%M%SZ)}"
+: "${RUN_ID:=crucible-matrix-${HIP_ARCH}-$(date -u +%Y%m%dT%H%M%SZ)}"
 
 if [ "$PAIRED_REPEATS" -lt 3 ]; then
   echo "FAIL: PAIRED_REPEATS must be >= 3 (got $PAIRED_REPEATS)" >&2
@@ -98,47 +100,55 @@ fi
 # 3. Execute unit, switches, importer, and gfx1151 0-spill ISA gates
 # ---------------------------------------------------------------------------
 echo "gate_unit_and_isa" > "$RUN/phase"
-echo "=== 0. EXECUTING UNIT, SWITCHES, IMPORTER & 0-SPILL ISA GATES ==="
+echo "=== 0. EXECUTING UNIT, SWITCHES, IMPORTER & 0-SPILL ISA GATES ($HIP_ARCH) ==="
 (
   cd "$MISFIT_SRC"
-  CARGO_TARGET_DIR="$WORK_ROOT/build/hip" MISFIT_HIP_ARCH=gfx1151 MISFIT_HIP_DEV=gfx1151 \
+  CARGO_TARGET_DIR="$WORK_ROOT/build/hip" MISFIT_HIP_ARCH="$HIP_ARCH" MISFIT_HIP_DEV="$HIP_DEV" \
     cargo test --locked --release -p torc-kernels --features hip --lib fitq2 | tee "$RUN/gate_fitq2.log"
-  CARGO_TARGET_DIR="$WORK_ROOT/build/hip" MISFIT_HIP_ARCH=gfx1151 MISFIT_HIP_DEV=gfx1151 \
+  CARGO_TARGET_DIR="$WORK_ROOT/build/hip" MISFIT_HIP_ARCH="$HIP_ARCH" MISFIT_HIP_DEV="$HIP_DEV" \
     cargo test --locked --release -p torc-kernels --features hip --lib hip_dense_gdp_batch_slots_parity | tee "$RUN/gate_gdp_batch.log"
-  CARGO_TARGET_DIR="$WORK_ROOT/build/hip" MISFIT_HIP_ARCH=gfx1151 MISFIT_HIP_DEV=gfx1151 \
+  CARGO_TARGET_DIR="$WORK_ROOT/build/hip" MISFIT_HIP_ARCH="$HIP_ARCH" MISFIT_HIP_DEV="$HIP_DEV" \
     cargo test --locked --release -p torc-kernels --features hip --lib hip_dense_gdp_fitq2_mixed_parity | tee "$RUN/gate_gdp_fitq2.log"
-  CARGO_TARGET_DIR="$WORK_ROOT/build/hip" MISFIT_HIP_ARCH=gfx1151 MISFIT_HIP_DEV=gfx1151 \
+  CARGO_TARGET_DIR="$WORK_ROOT/build/hip" MISFIT_HIP_ARCH="$HIP_ARCH" MISFIT_HIP_DEV="$HIP_DEV" \
     cargo test --locked --release -p torc-kernels --features hip --lib hip_mqa_batch_slots_parity | tee "$RUN/gate_mqa_batch.log"
-  CARGO_TARGET_DIR="$WORK_ROOT/build/hip" MISFIT_HIP_ARCH=gfx1151 MISFIT_HIP_DEV=gfx1151 \
+  CARGO_TARGET_DIR="$WORK_ROOT/build/hip" MISFIT_HIP_ARCH="$HIP_ARCH" MISFIT_HIP_DEV="$HIP_DEV" \
     cargo test --locked --release -p torc-model --features hip --test switches | tee "$RUN/gate_switches.log"
   "$PYTHON_BIN" "$MISFIT_SRC/tools/test_fitq2_import.py" -v | tee "$RUN/gate_importer.log"
 )
 
-# Verify zero-spill ISA on gfx1151 if llvm-objdump is installed (fail on any non-zero ScratchSize).
-if command -v /opt/rocm/llvm/bin/llvm-objdump >/dev/null 2>&1; then
-  "$PYTHON_BIN" - "$BIN_DIR/misfit-server" "$RUN/gate_isa_spills.json" <<'PY'
+# Verify zero-spill ISA on target HIP arch (auto-detect llvm-objdump; fail on any non-zero ScratchSize).
+OBJDUMP_BIN="${LLVM_OBJDUMP:-}"
+if [ -z "$OBJDUMP_BIN" ]; then
+  if [ -x /opt/rocm/llvm/bin/llvm-objdump ]; then
+    OBJDUMP_BIN=/opt/rocm/llvm/bin/llvm-objdump
+  elif command -v llvm-objdump >/dev/null 2>&1; then
+    OBJDUMP_BIN="$(command -v llvm-objdump)"
+  fi
+fi
+if [ -n "$OBJDUMP_BIN" ] && [ -x "$OBJDUMP_BIN" ]; then
+  "$PYTHON_BIN" - "$BIN_DIR/misfit-server" "$RUN/gate_isa_spills.json" "$OBJDUMP_BIN" "$HIP_ARCH" <<'PY'
 import json, re, subprocess, sys
-bin_path, out_json = sys.argv[1], sys.argv[2]
-out = subprocess.check_output(
-    ["/opt/rocm/llvm/bin/llvm-objdump", "--disassemble-zeroes", "--section=.note", "-s", bin_path],
+bin_path, out_json, objdump_bin, hip_arch = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+_ = subprocess.check_output(
+    [objdump_bin, "--disassemble-zeroes", "--section=.note", "-s", bin_path],
     text=True, errors="ignore",
 )
-# Also inspect embedded AMDGPU metadata via readelf/strings for ScratchSize / PrivateSegmentFixedSize.
+# Also inspect embedded AMDGPU metadata for ScratchSize / PrivateSegmentFixedSize.
 raw = subprocess.check_output(["strings", bin_path], text=True, errors="ignore")
 spills = []
 for m in re.finditer(r"\.private_segment_fixed_size:\s*(\d+)", raw):
     val = int(m.group(1))
     if val > 0:
         spills.append(val)
-res = {"binary": bin_path, "nonzero_scratch_count": len(spills), "max_scratch": max(spills, default=0)}
+res = {"binary": bin_path, "hip_arch": hip_arch, "nonzero_scratch_count": len(spills), "max_scratch": max(spills, default=0)}
 with open(out_json, "w") as f:
     json.dump(res, f, indent=2)
 if spills:
-    sys.stderr.write(f"FAIL: detected {len(spills)} non-zero gfx1151 scratch allocations (max={max(spills)})\n")
+    sys.stderr.write(f"FAIL: detected {len(spills)} non-zero {hip_arch} scratch allocations (max={max(spills)})\n")
     sys.exit(1)
 PY
 else
-  echo "FAIL: /opt/rocm/llvm/bin/llvm-objdump not found for gfx1151 0-spill gate" >&2
+  echo "FAIL: llvm-objdump not found for $HIP_ARCH 0-spill gate (set LLVM_OBJDUMP)" >&2
   exit 1
 fi
 
@@ -266,7 +276,7 @@ run_server_case() {
   echo "$tag" > "$RUN/phase"
   echo "=== CASE $tag (slots=$slots ctx=$ctx mtp=$mtp suffix=$suffix gdp_batch=$gdp_batch dense_m=$dense_batch_m gdp_verify=$gdp_verify mqa_batch=$mqa_batch) ==="
   MISFIT_FITQ2_BACKEND=hip \
-  MISFIT_HIP_DEV=gfx1151 \
+  MISFIT_HIP_DEV="$HIP_DEV" \
   MISFIT_HIP_PREWARM=1 \
   MISFIT_HIP_PROF=1 \
   MISFIT_HIP_MOE_BATCH=1 \
@@ -318,9 +328,9 @@ run_server_case() {
   fi
   echo "$health_json" > "$RUN/${tag}.health.json"
 
-  # Assert requested HIP/gfx1151 backend is active and MTP head is present when mtp > 0.
-  if ! grep -qi "gfx1151" "$log"; then
-    echo "FAIL: requested gfx1151 HIP backend not confirmed in $log" >&2
+  # Assert requested HIP backend is active and MTP head is present when mtp > 0.
+  if ! grep -qi "$HIP_DEV" "$log"; then
+    echo "FAIL: requested $HIP_DEV HIP backend not confirmed in $log" >&2
     exit 1
   fi
   if [ "$mtp" -gt 0 ]; then
