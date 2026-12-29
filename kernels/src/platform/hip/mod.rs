@@ -406,6 +406,17 @@ unsafe extern "C" {
         err_cap: i32,
     ) -> i32;
 
+    fn misfit_mqa_hip_forward_batch_slots(
+        reqs: *const MqaSlotReqRaw,
+        n_slots: i32,
+        nh: i32,
+        top_k: i32,
+        attn_scale: f32,
+        out_gpu_ns: *mut u64,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
+
     fn misfit_mqa_hip_reset_scratch();
 
     fn misfit_gdp_hip_alloc_state(
@@ -427,6 +438,12 @@ unsafe extern "C" {
         handle: *mut c_void,
         h_conv: *mut f32,
         h_ssm: *mut f32,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
+    fn misfit_gdp_hip_copy_state(
+        dst_handle: *mut c_void,
+        src_handle: *mut c_void,
         err_buf: *mut c_char,
         err_cap: i32,
     ) -> i32;
@@ -465,15 +482,13 @@ unsafe extern "C" {
         x_f32: *const f32,
         m: i32,
         cols_k: i32,
-        in_jobs: *const DenseJobRaw,
+        in_jobs: *const DenseGdpProjRaw,
         gdp_state: *mut c_void,
         gdp_weights: *mut c_void,
         ng: i32,
         decay_min: f32,
         rms_eps: f32,
-        out_slab: *mut c_void,
-        out_ty: u32,
-        rows_out: i32,
+        out_proj: *const DenseGdpProjRaw,
         y_out: *mut f32,
         out_gpu_ns: *mut u64,
         err_buf: *mut c_char,
@@ -483,15 +498,13 @@ unsafe extern "C" {
         x_f32: *const f32,
         n_slots: i32,
         cols_k: i32,
-        in_jobs: *const DenseJobRaw,
+        in_jobs: *const DenseGdpProjRaw,
         gdp_states: *const *mut c_void,
         gdp_weights: *mut c_void,
         ng: i32,
         decay_min: f32,
         rms_eps: f32,
-        out_slab: *mut c_void,
-        out_ty: u32,
-        rows_out: i32,
+        out_proj: *const DenseGdpProjRaw,
         y_out: *mut f32,
         out_gpu_ns: *mut u64,
         err_buf: *mut c_char,
@@ -506,6 +519,39 @@ struct DenseJobRaw {
     ty: u32,
     rows_n: i32,
     dst: *mut f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DenseGdpProjRaw {
+    slab: *mut c_void,
+    ty: u32,
+    rows_n: i32,
+    code_idx: i32,
+    rot_in: i32,
+    rot_out: i32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MqaSlotReqRaw {
+    cache_handle: *mut c_void,
+    h_k: *const i8,
+    h_v: *const i8,
+    h_ks: *const f32,
+    h_vs: *const f32,
+    h_ik: *const i8,
+    h_iks: *const f32,
+    sync_lo: i32,
+    sync_hi: i32,
+    h_q: *const f32,
+    h_qi8: *const i8,
+    h_qwt: *const f32,
+    pos0: i32,
+    n: i32,
+    kv_start: i32,
+    h_att_out: *mut f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -627,9 +673,24 @@ pub fn hip_gdp_enabled() -> bool {
     !crate::switches::is("TORC_HIP_GDP", "0")
 }
 
-/// Returns `true` when fused multi-slot parallel HIP GDP batching is enabled (`TORC_HIP_GDP_BATCH`, default `1`).
+/// Returns `true` when opt-in fused multi-slot parallel HIP GDP batching is enabled (`TORC_HIP_GDP_BATCH=1`, default `0` until hardware qualification).
 pub fn hip_gdp_batch_enabled() -> bool {
-    hip_gdp_enabled() && hip_dense_enabled() && !crate::switches::is("TORC_HIP_GDP_BATCH", "0")
+    hip_gdp_enabled() && hip_dense_enabled() && crate::switches::is("TORC_HIP_GDP_BATCH", "1")
+}
+
+/// Returns `true` when opt-in GPU-resident speculative GDP verification & rollback is enabled (`TORC_HIP_GDP_VERIFY=1`, default `0` until hardware qualification).
+pub fn hip_gdp_verify_enabled() -> bool {
+    hip_gdp_enabled() && crate::switches::is("TORC_HIP_GDP_VERIFY", "1")
+}
+
+/// Returns `true` when opt-in multi-slot batched HIP MQA execution (1 sync/layer) is enabled (`TORC_HIP_MQA_BATCH=1`, default `0` until hardware qualification).
+pub fn hip_mqa_batch_enabled() -> bool {
+    hip_mqa_mode() != 0 && crate::switches::is("TORC_HIP_MQA_BATCH", "1")
+}
+
+/// Returns `true` when opt-in multi-row `M=2..8` dense GEMV fusion is enabled (`TORC_HIP_DENSE_BATCH_M=1`, default `0` until hardware qualification).
+pub fn hip_dense_batch_m_enabled() -> bool {
+    hip_dense_fast_enabled() && crate::switches::is("TORC_HIP_DENSE_BATCH_M", "1")
 }
 
 /// Per-layer device-resident GDP state (`conv [3, ch]` + `ssm [ng, 64, 128]`).
@@ -693,6 +754,18 @@ impl HipGdpState {
         let mut ssm = vec![0.0f32; self.ssm_len];
         self.download(&mut conv, &mut ssm)?;
         Ok((conv, ssm))
+    }
+
+    /// Device-to-device copy of GDP state (`conv` + `ssm`) from `src` into `self` with zero host round-trip.
+    pub fn copy_from(&self, src: &HipGdpState) -> Result<(), String> {
+        if self.ng != src.ng {
+            return Err(format!("HipGdpState::copy_from ng mismatch: {} vs {}", self.ng, src.ng));
+        }
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            misfit_gdp_hip_copy_state(self.ptr, src.ptr, err_buf.as_mut_ptr(), err_buf.len() as i32)
+        };
+        if rc != 0 { Err(err_str(&err_buf)) } else { Ok(()) }
     }
 
     pub fn ng(&self) -> usize {
@@ -799,6 +872,7 @@ pub fn hip_gdp_scan(
         let in_b = ((q.len() + k.len() + v.len() + gate.len() + beta.len() + alpha.len()) * 4) as u64;
         let out_b = (rec_out.len() * 4) as u64;
         PROF.gdp_calls.fetch_add(1, Ordering::Relaxed);
+        PROF.sync_calls.fetch_add(1, Ordering::Relaxed);
         PROF.h2d_bytes.fetch_add(in_b, Ordering::Relaxed);
         PROF.d2h_bytes.fetch_add(out_b, Ordering::Relaxed);
         PROF.wall_ns.fetch_add(st.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -809,7 +883,59 @@ pub fn hip_gdp_scan(
     Ok(())
 }
 
+fn prepare_gdp_proj(
+    ty: u32,
+    data: &[u8],
+    rows_n: usize,
+    cols_k: usize,
+    dense_handles: &mut Vec<Arc<DenseSlabHandle>>,
+    fitq2_handles: &mut Vec<Arc<HipSlabHandle>>,
+    q6: &mut u64,
+    q8: &mut u64,
+    fq: &mut u64,
+) -> Result<DenseGdpProjRaw, String> {
+    if ty == 40 {
+        let view = Fitq2View::parse(data).ok_or_else(|| "invalid FITQ2 tensor header in GDP projection".to_string())?;
+        if view.rows_n != rows_n || view.cols_k != cols_k {
+            return Err(format!(
+                "FITQ2 GDP projection shape mismatch: header {}x{}, expected {}x{}",
+                view.rows_n, view.cols_k, rows_n, cols_k
+            ));
+        }
+        let h = get_or_upload_slab(&view)?;
+        let raw = DenseGdpProjRaw {
+            slab: h.ptr,
+            ty: 40,
+            rows_n: rows_n as i32,
+            code_idx: view.code_idx as i32,
+            rot_in: view.rot_in as i32,
+            rot_out: view.rot_out as i32,
+            flags: view.flags,
+        };
+        fitq2_handles.push(h);
+        *fq += 1;
+        Ok(raw)
+    } else if ty == 8 || ty == 14 {
+        let h = get_or_upload_dense_slab(ty, data, rows_n, cols_k)?;
+        let raw = DenseGdpProjRaw {
+            slab: h.ptr,
+            ty,
+            rows_n: rows_n as i32,
+            code_idx: 0,
+            rot_in: 0,
+            rot_out: 0,
+            flags: 0,
+        };
+        dense_handles.push(h);
+        if ty == 14 { *q6 += 1; } else { *q8 += 1; }
+        Ok(raw)
+    } else {
+        Err(format!("unsupported GDP projection tensor type {ty}"))
+    }
+}
+
 /// Fused device-resident GDP layer: `x -> [q,k,v,gate,beta,alpha] -> gdp_scan_kernel -> attn_output -> y_out` (1 sync!).
+/// Supports mixed `Q8_0 (8)`, `Q6_K (14)`, and native `TY_FITQ2 (40)` projections (including DeltaNet 24x3/12x3 reorder on GPU).
 #[allow(clippy::too_many_arguments)]
 pub fn hip_dense_gdp_layer(
     x_f32: &[f32],
@@ -831,20 +957,18 @@ pub fn hip_dense_gdp_layer(
     }
     let pl = prof_level();
     let t0 = (pl > 0).then(Instant::now);
-    let mut in_handles: Vec<Arc<DenseSlabHandle>> = Vec::with_capacity(6);
-    let mut raw_jobs: [DenseJobRaw; 6] = [DenseJobRaw { slab: core::ptr::null_mut(), ty: 0, rows_n: 0, dst: core::ptr::null_mut() }; 6];
-    let mut q6 = 0u64;
-    let mut q8 = 0u64;
+    let mut dense_handles: Vec<Arc<DenseSlabHandle>> = Vec::with_capacity(7);
+    let mut fitq2_handles: Vec<Arc<HipSlabHandle>> = Vec::with_capacity(7);
+    let mut raw_jobs: [DenseGdpProjRaw; 6] = [DenseGdpProjRaw {
+        slab: core::ptr::null_mut(), ty: 0, rows_n: 0, code_idx: 0, rot_in: 0, rot_out: 0, flags: 0,
+    }; 6];
+    let (mut q6, mut q8, mut fq) = (0u64, 0u64, 0u64);
     for i in 0..6 {
         let (ty, data, rn) = in_mats[i];
-        let h = get_or_upload_dense_slab(ty, data, rn, cols_k)?;
-        raw_jobs[i] = DenseJobRaw { slab: h.ptr, ty, rows_n: rn as i32, dst: core::ptr::null_mut() };
-        in_handles.push(h);
-        if ty == 14 { q6 += 1; } else if ty == 8 { q8 += 1; }
+        raw_jobs[i] = prepare_gdp_proj(ty, data, rn, cols_k, &mut dense_handles, &mut fitq2_handles, &mut q6, &mut q8, &mut fq)?;
     }
     let d_g = ng * 64;
-    let out_h = get_or_upload_dense_slab(out_ty, out_data, rows_out, d_g)?;
-    if out_ty == 14 { q6 += 1; } else if out_ty == 8 { q8 += 1; }
+    let out_raw = prepare_gdp_proj(out_ty, out_data, rows_out, d_g, &mut dense_handles, &mut fitq2_handles, &mut q6, &mut q8, &mut fq)?;
     let mut gpu_ns = 0u64;
     let mut err_buf = [0 as c_char; 512];
     let gpu_ns_ptr = if pl >= 2 { &mut gpu_ns as *mut u64 } else { core::ptr::null_mut() };
@@ -859,24 +983,27 @@ pub fn hip_dense_gdp_layer(
             ng as i32,
             decay_min,
             rms_eps,
-            out_h.ptr,
-            out_ty,
-            rows_out as i32,
+            &out_raw,
             y_out.as_mut_ptr(),
             gpu_ns_ptr,
             err_buf.as_mut_ptr(),
             err_buf.len() as i32,
         )
     };
-    drop(out_h);
-    drop(in_handles);
+    drop(fitq2_handles);
+    drop(dense_handles);
     if rc != 0 {
         return Err(err_str(&err_buf));
     }
     if let Some(st) = t0 {
         if q6 > 0 { PROF.q6k_calls.fetch_add(q6, Ordering::Relaxed); }
         if q8 > 0 { PROF.q8_0_calls.fetch_add(q8, Ordering::Relaxed); }
+        if fq > 0 { PROF.gdp_fitq2_projs.fetch_add(fq, Ordering::Relaxed); }
+        if m >= 2 && m <= 8 && hip_dense_batch_m_enabled() && (q6 + q8) > 0 {
+            PROF.dense_batch_m_calls.fetch_add(1, Ordering::Relaxed);
+        }
         PROF.gdp_calls.fetch_add(1, Ordering::Relaxed);
+        PROF.sync_calls.fetch_add(1, Ordering::Relaxed);
         PROF.h2d_bytes.fetch_add((m * cols_k * 4) as u64, Ordering::Relaxed);
         PROF.d2h_bytes.fetch_add((m * rows_out * 4) as u64, Ordering::Relaxed);
         PROF.wall_ns.fetch_add(st.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -889,6 +1016,7 @@ pub fn hip_dense_gdp_layer(
 
 /// Fused device-resident multi-slot GDP layer: runs 6 batched input projections (`M = states.len()`),
 /// parallel `gdp_scan_batch_slots_kernel` across all independent slot states, and `attn_output` in ONE sync.
+/// Supports mixed `Q8_0 (8)`, `Q6_K (14)`, and native `TY_FITQ2 (40)` projections.
 #[allow(clippy::too_many_arguments)]
 pub fn hip_dense_gdp_batch_slots(
     x_f32: &[f32],
@@ -913,20 +1041,18 @@ pub fn hip_dense_gdp_batch_slots(
     }
     let pl = prof_level();
     let t0 = (pl > 0).then(Instant::now);
-    let mut in_handles = Vec::with_capacity(6);
-    let mut raw_jobs = [DenseJobRaw { slab: core::ptr::null_mut(), ty: 0, rows_n: 0, dst: core::ptr::null_mut() }; 6];
-    let mut q6 = 0u64;
-    let mut q8 = 0u64;
+    let mut dense_handles: Vec<Arc<DenseSlabHandle>> = Vec::with_capacity(7);
+    let mut fitq2_handles: Vec<Arc<HipSlabHandle>> = Vec::with_capacity(7);
+    let mut raw_jobs: [DenseGdpProjRaw; 6] = [DenseGdpProjRaw {
+        slab: core::ptr::null_mut(), ty: 0, rows_n: 0, code_idx: 0, rot_in: 0, rot_out: 0, flags: 0,
+    }; 6];
+    let (mut q6, mut q8, mut fq) = (0u64, 0u64, 0u64);
     for i in 0..6 {
         let (ty, data, rn) = in_mats[i];
-        let h = get_or_upload_dense_slab(ty, data, rn, cols_k)?;
-        raw_jobs[i] = DenseJobRaw { slab: h.ptr, ty, rows_n: rn as i32, dst: core::ptr::null_mut() };
-        in_handles.push(h);
-        if ty == 14 { q6 += 1; } else if ty == 8 { q8 += 1; }
+        raw_jobs[i] = prepare_gdp_proj(ty, data, rn, cols_k, &mut dense_handles, &mut fitq2_handles, &mut q6, &mut q8, &mut fq)?;
     }
     let d_g = ng * 64;
-    let out_h = get_or_upload_dense_slab(out_ty, out_data, rows_out, d_g)?;
-    if out_ty == 14 { q6 += 1; } else if out_ty == 8 { q8 += 1; }
+    let out_raw = prepare_gdp_proj(out_ty, out_data, rows_out, d_g, &mut dense_handles, &mut fitq2_handles, &mut q6, &mut q8, &mut fq)?;
     let mut state_ptrs = [core::ptr::null_mut::<c_void>(); 16];
     for (i, s) in states.iter().enumerate() {
         state_ptrs[i] = s.ptr;
@@ -945,24 +1071,28 @@ pub fn hip_dense_gdp_batch_slots(
             ng as i32,
             decay_min,
             rms_eps,
-            out_h.ptr,
-            out_ty,
-            rows_out as i32,
+            &out_raw,
             y_out.as_mut_ptr(),
             gpu_ns_ptr,
             err_buf.as_mut_ptr(),
             err_buf.len() as i32,
         )
     };
-    drop(out_h);
-    drop(in_handles);
+    drop(fitq2_handles);
+    drop(dense_handles);
     if rc != 0 {
         return Err(err_str(&err_buf));
     }
     if let Some(st) = t0 {
         if q6 > 0 { PROF.q6k_calls.fetch_add(q6, Ordering::Relaxed); }
         if q8 > 0 { PROF.q8_0_calls.fetch_add(q8, Ordering::Relaxed); }
+        if fq > 0 { PROF.gdp_fitq2_projs.fetch_add(fq, Ordering::Relaxed); }
+        if n_slots >= 2 && n_slots <= 8 && hip_dense_batch_m_enabled() && (q6 + q8) > 0 {
+            PROF.dense_batch_m_calls.fetch_add(1, Ordering::Relaxed);
+        }
         PROF.gdp_calls.fetch_add(1, Ordering::Relaxed);
+        PROF.gdp_batch_calls.fetch_add(1, Ordering::Relaxed);
+        PROF.sync_calls.fetch_add(1, Ordering::Relaxed);
         PROF.h2d_bytes.fetch_add((n_slots * cols_k * 4) as u64, Ordering::Relaxed);
         PROF.d2h_bytes.fetch_add((n_slots * rows_out * 4) as u64, Ordering::Relaxed);
         PROF.wall_ns.fetch_add(st.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1090,8 +1220,107 @@ pub fn hip_mqa_forward(
         let kv_bytes = (sync_n * 652) as u64;
         let qi_bytes = (qi8.len() + qwt.len() * 4) as u64;
         PROF.mqa_calls.fetch_add(1, Ordering::Relaxed);
+        PROF.sync_calls.fetch_add(1, Ordering::Relaxed);
         PROF.h2d_bytes.fetch_add(q_bytes + kv_bytes + qi_bytes, Ordering::Relaxed);
         PROF.d2h_bytes.fetch_add(q_bytes, Ordering::Relaxed);
+        PROF.wall_ns.fetch_add(st.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if pl >= 2 {
+            PROF.gpu_ns.fetch_add(gpu_ns, Ordering::Relaxed);
+        }
+    }
+    Ok(())
+}
+
+/// Per-slot descriptor for `hip_mqa_forward_batch_slots`.
+pub struct MqaSlotReq<'a> {
+    pub cache: &'a HipMqaCache,
+    pub k: &'a [i8],
+    pub v: &'a [i8],
+    pub ks: &'a [f32],
+    pub vs: &'a [f32],
+    pub ik: &'a [i8],
+    pub iks: &'a [f32],
+    pub sync_lo: usize,
+    pub sync_hi: usize,
+    pub q: &'a [f32],
+    pub qi8: &'a [i8],
+    pub qwt: &'a [f32],
+    pub pos0: usize,
+    pub n: usize,
+    pub kv_start: usize,
+    pub att_out: &'a mut [f32],
+}
+
+/// Runs native HIP sparse NoPE MQA + exact int8 Lightning Indexer across up to 16 independent slots in ONE stream sync.
+pub fn hip_mqa_forward_batch_slots(
+    reqs: &mut [MqaSlotReq<'_>],
+    nh: usize,
+    top_k: usize,
+    attn_scale: f32,
+) -> Result<(), String> {
+    let n_slots = reqs.len();
+    if n_slots == 0 || nh == 0 {
+        return Ok(());
+    }
+    if n_slots > 16 {
+        return Err(format!("hip_mqa_forward_batch_slots supports up to 16 slots, got {n_slots}"));
+    }
+    let pl = prof_level();
+    let t0 = (pl > 0).then(Instant::now);
+    let mut raw_reqs: Vec<MqaSlotReqRaw> = Vec::with_capacity(n_slots);
+    let mut h2d_bytes = 0u64;
+    let mut d2h_bytes = 0u64;
+    for r in reqs.iter_mut() {
+        raw_reqs.push(MqaSlotReqRaw {
+            cache_handle: r.cache.ptr,
+            h_k: r.k.as_ptr(),
+            h_v: r.v.as_ptr(),
+            h_ks: r.ks.as_ptr(),
+            h_vs: r.vs.as_ptr(),
+            h_ik: r.ik.as_ptr(),
+            h_iks: r.iks.as_ptr(),
+            sync_lo: r.sync_lo as i32,
+            sync_hi: r.sync_hi as i32,
+            h_q: r.q.as_ptr(),
+            h_qi8: if r.qi8.is_empty() { core::ptr::null() } else { r.qi8.as_ptr() },
+            h_qwt: if r.qwt.is_empty() { core::ptr::null() } else { r.qwt.as_ptr() },
+            pos0: r.pos0 as i32,
+            n: r.n as i32,
+            kv_start: r.kv_start as i32,
+            h_att_out: r.att_out.as_mut_ptr(),
+        });
+        if pl > 0 {
+            let q_b = (r.n * nh * 256 * 4) as u64;
+            let kv_b = (r.sync_hi.saturating_sub(r.sync_lo) * 652) as u64;
+            let qi_b = (r.qi8.len() + r.qwt.len() * 4) as u64;
+            h2d_bytes += q_b + kv_b + qi_b;
+            d2h_bytes += q_b;
+        }
+    }
+    let mut gpu_ns = 0u64;
+    let mut err_buf = [0 as c_char; 512];
+    let gpu_ns_ptr = if pl >= 2 { &mut gpu_ns as *mut u64 } else { core::ptr::null_mut() };
+    let rc = unsafe {
+        misfit_mqa_hip_forward_batch_slots(
+            raw_reqs.as_ptr(),
+            n_slots as i32,
+            nh as i32,
+            top_k as i32,
+            attn_scale,
+            gpu_ns_ptr,
+            err_buf.as_mut_ptr(),
+            err_buf.len() as i32,
+        )
+    };
+    if rc != 0 {
+        return Err(err_str(&err_buf));
+    }
+    if let Some(st) = t0 {
+        PROF.mqa_calls.fetch_add(n_slots as u64, Ordering::Relaxed);
+        PROF.mqa_batch_calls.fetch_add(1, Ordering::Relaxed);
+        PROF.sync_calls.fetch_add(1, Ordering::Relaxed);
+        PROF.h2d_bytes.fetch_add(h2d_bytes, Ordering::Relaxed);
+        PROF.d2h_bytes.fetch_add(d2h_bytes, Ordering::Relaxed);
         PROF.wall_ns.fetch_add(st.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if pl >= 2 {
             PROF.gpu_ns.fetch_add(gpu_ns, Ordering::Relaxed);
@@ -1211,6 +1440,10 @@ pub fn hip_dense_mm_group(
     if let Some(st) = t0 {
         if q6k_cnt > 0 { PROF.q6k_calls.fetch_add(q6k_cnt, Ordering::Relaxed); }
         if q80_cnt > 0 { PROF.q8_0_calls.fetch_add(q80_cnt, Ordering::Relaxed); }
+        if m >= 2 && m <= 8 && hip_dense_batch_m_enabled() && (q6k_cnt + q80_cnt) > 0 {
+            PROF.dense_batch_m_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        PROF.sync_calls.fetch_add(1, Ordering::Relaxed);
         PROF.h2d_bytes.fetch_add((m * cols_k * 4) as u64, Ordering::Relaxed);
         PROF.d2h_bytes.fetch_add(d2h_bytes, Ordering::Relaxed);
         PROF.wall_ns.fetch_add(st.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1277,6 +1510,7 @@ pub fn hip_dense_ffn_relu2(
         if down_ty == 14 { q6 += 1; } else if down_ty == 8 { q8 += 1; }
         if q6 > 0 { PROF.q6k_calls.fetch_add(q6, Ordering::Relaxed); }
         if q8 > 0 { PROF.q8_0_calls.fetch_add(q8, Ordering::Relaxed); }
+        PROF.sync_calls.fetch_add(1, Ordering::Relaxed);
         PROF.h2d_bytes.fetch_add((m * cols_k * 4) as u64, Ordering::Relaxed);
         PROF.d2h_bytes.fetch_add((m * rows_out * 4) as u64, Ordering::Relaxed);
         PROF.wall_ns.fetch_add(st.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1357,6 +1591,7 @@ pub fn hip_dense_moe_shared_and_up(
         }
         if q6 > 0 { PROF.q6k_calls.fetch_add(q6, Ordering::Relaxed); }
         if q8 > 0 { PROF.q8_0_calls.fetch_add(q8, Ordering::Relaxed); }
+        PROF.sync_calls.fetch_add(1, Ordering::Relaxed);
         PROF.h2d_bytes.fetch_add(((m * dm + m * lat + lat) * 4) as u64, Ordering::Relaxed);
         PROF.d2h_bytes.fetch_add((m * dm * 4) as u64, Ordering::Relaxed);
         PROF.wall_ns.fetch_add(st.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1367,7 +1602,7 @@ pub fn hip_dense_moe_shared_and_up(
     Ok(())
 }
 
-// Optional lightweight profiling (`TORC_HIP_PROF=1` host/bytes/cache, `=2` adds HIP event GPU ns).
+// Optional lightweight profiling (`TORC_HIP_PROF=1` host/bytes/cache/fallbacks, `=2` adds HIP event GPU ns).
 struct HipProf {
     fitq2_gemv_calls: AtomicU64,
     fitq2_wmma_calls: AtomicU64,
@@ -1376,7 +1611,14 @@ struct HipProf {
     q6k_calls: AtomicU64,
     q8_0_calls: AtomicU64,
     mqa_calls: AtomicU64,
+    mqa_batch_calls: AtomicU64,
     gdp_calls: AtomicU64,
+    gdp_batch_calls: AtomicU64,
+    gdp_fitq2_projs: AtomicU64,
+    gdp_verify_calls: AtomicU64,
+    gdp_verify_rollbacks: AtomicU64,
+    dense_batch_m_calls: AtomicU64,
+    sync_calls: AtomicU64,
     h2d_bytes: AtomicU64,
     d2h_bytes: AtomicU64,
     slab_hits: AtomicU64,
@@ -1396,7 +1638,14 @@ static PROF: HipProf = HipProf {
     q6k_calls: AtomicU64::new(0),
     q8_0_calls: AtomicU64::new(0),
     mqa_calls: AtomicU64::new(0),
+    mqa_batch_calls: AtomicU64::new(0),
     gdp_calls: AtomicU64::new(0),
+    gdp_batch_calls: AtomicU64::new(0),
+    gdp_fitq2_projs: AtomicU64::new(0),
+    gdp_verify_calls: AtomicU64::new(0),
+    gdp_verify_rollbacks: AtomicU64::new(0),
+    dense_batch_m_calls: AtomicU64::new(0),
+    sync_calls: AtomicU64::new(0),
     h2d_bytes: AtomicU64::new(0),
     d2h_bytes: AtomicU64::new(0),
     slab_hits: AtomicU64::new(0),
@@ -1407,6 +1656,32 @@ static PROF: HipProf = HipProf {
     gpu_ns: AtomicU64::new(0),
     cached_bytes: AtomicUsize::new(0),
 };
+
+fn fallback_map() -> &'static std::sync::Mutex<HashMap<&'static str, u64>> {
+    static MAP: OnceLock<std::sync::Mutex<HashMap<&'static str, u64>>> = OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Records an explicit reason why a HIP fused/batched path fell back to a slower or CPU path (reported by `MISFIT_HIP_PROF=1`).
+pub fn record_fallback(reason: &'static str) {
+    if prof_level() == 0 {
+        return;
+    }
+    if let Ok(mut m) = fallback_map().lock() {
+        *m.entry(reason).or_insert(0) += 1;
+    }
+}
+
+/// Records a GPU-resident speculative GDP verification pass (and whether a partial rollback occurred).
+pub fn record_gdp_verify(rollback: bool) {
+    if prof_level() == 0 {
+        return;
+    }
+    PROF.gdp_verify_calls.fetch_add(1, Ordering::Relaxed);
+    if rollback {
+        PROF.gdp_verify_rollbacks.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 #[inline]
 pub(crate) fn prof_level() -> u8 {
@@ -1430,7 +1705,14 @@ pub fn prof_summary_and_reset() -> Option<String> {
     let q6k = PROF.q6k_calls.swap(0, Ordering::Relaxed);
     let q80 = PROF.q8_0_calls.swap(0, Ordering::Relaxed);
     let mqa = PROF.mqa_calls.swap(0, Ordering::Relaxed);
+    let mqab = PROF.mqa_batch_calls.swap(0, Ordering::Relaxed);
     let gdp = PROF.gdp_calls.swap(0, Ordering::Relaxed);
+    let gdpb = PROF.gdp_batch_calls.swap(0, Ordering::Relaxed);
+    let gdpfq = PROF.gdp_fitq2_projs.swap(0, Ordering::Relaxed);
+    let gdpv = PROF.gdp_verify_calls.swap(0, Ordering::Relaxed);
+    let gdpr = PROF.gdp_verify_rollbacks.swap(0, Ordering::Relaxed);
+    let dbm = PROF.dense_batch_m_calls.swap(0, Ordering::Relaxed);
+    let syncs = PROF.sync_calls.swap(0, Ordering::Relaxed);
     let h2d = PROF.h2d_bytes.swap(0, Ordering::Relaxed);
     let d2h = PROF.d2h_bytes.swap(0, Ordering::Relaxed);
     let hits = PROF.slab_hits.swap(0, Ordering::Relaxed);
@@ -1440,10 +1722,23 @@ pub fn prof_summary_and_reset() -> Option<String> {
     let wall_ns = PROF.wall_ns.swap(0, Ordering::Relaxed);
     let gpu_ns = PROF.gpu_ns.swap(0, Ordering::Relaxed);
     let cached_mb = PROF.cached_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+    let fb_str = if let Ok(mut m) = fallback_map().lock() {
+        if m.is_empty() {
+            String::from("none")
+        } else {
+            let mut items: Vec<(&'static str, u64)> = m.drain().collect();
+            items.sort_by_key(|(k, _)| *k);
+            items.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",")
+        }
+    } else {
+        String::from("err")
+    };
     Some(format!(
-        "hip_prof: gemv={gemv} wmma={wmma} moe_m1={moe1} moe_batch={moeb} q6k={q6k} q8_0={q80} mqa={mqa} gdp={gdp} \
+        "hip_prof: gemv={gemv} wmma={wmma} moe_m1={moe1} moe_batch={moeb} q6k={q6k} q8_0={q80} \
+         mqa={mqa} mqa_batch={mqab} gdp={gdp} gdp_batch={gdpb} gdp_fitq2={gdpfq} \
+         gdp_verify={gdpv} gdp_rollback={gdpr} dense_batch_m={dbm} syncs={syncs} \
          h2d_mb={:.2} d2h_mb={:.2} hits={hits} miss={miss} allocs={allocs} evict={evict} \
-         cached_mb={cached_mb:.1} wall_ms={:.2} gpu_ms={:.2}",
+         cached_mb={cached_mb:.1} wall_ms={:.2} gpu_ms={:.2} fallbacks=[{fb_str}]",
         h2d as f64 / (1024.0 * 1024.0),
         d2h as f64 / (1024.0 * 1024.0),
         wall_ns as f64 / 1e6,
@@ -3367,6 +3662,153 @@ mod tests {
             ).expect("hip_dense_gdp_batch_slots");
             let cs = cosine_f32(&y_got, &y_ref);
             assert!(cs > 0.9998, "gdp_batch_slots step={step}: cs={cs}");
+        }
+        clear_weight_cache();
+    }
+
+    #[test]
+    fn hip_dense_gdp_fitq2_mixed_parity() {
+        let _tg = test_lock();
+        clear_weight_cache();
+        let (ng, d, v, r) = (12usize, 128usize, 64usize, 3usize);
+        let (cols_k, rows_out) = (512usize, 512usize);
+        let (d_q, d_k, d_v, d_g) = (ng * d, r * ng * d, r * ng * v, ng * v);
+        let ch = d_q + d_k + d_v;
+        let rms_eps = 1e-6f32;
+
+        // Native FITQ2 projections (CRUCIBLE 3.15 style) mixed with Q8_0 narrow beta/alpha projections.
+        let code_id = crate::fitq2::CODE_TABLE[7].code_id; // fq3p5
+        let fq_q = build_test_slab(code_id, d_q, cols_k, 128, 128, 0xF101, true);
+        let mut fq_k = build_test_slab(code_id, d_k, cols_k, 128, 128, 0xF102, true);
+        let mut fq_v = build_test_slab(code_id, d_v, cols_k, 128, 128, 0xF103, true);
+        // Set FITQ2_FLAG_REORDER_DELTANET_12X3 (bit 1 = 2) on k and v to verify GPU reorder kernel.
+        fq_k[20..24].copy_from_slice(&(2u32).to_le_bytes());
+        fq_v[20..24].copy_from_slice(&(2u32).to_le_bytes());
+        let fq_g = build_test_slab(code_id, d_g, cols_k, 128, 128, 0xF104, true);
+        let raw_b = make_q8_0_raw(r * ng, cols_k, 0xF105);
+        let raw_a = make_q8_0_raw(ng, cols_k, 0xF106);
+        let fq_o = build_test_slab(code_id, rows_out, d_g, 128, 128, 0xF107, true);
+
+        let conv1d: Vec<f32> = (0..ch * 4).map(|i| (((i * 19 + 3) % 101) as f32 / 100.0) - 0.5).collect();
+        let a_vec: Vec<f32> = (0..ng).map(|i| -0.05 - (i as f32) * 0.01).collect();
+        let dt_bias: Vec<f32> = (0..ng).map(|i| ((i as f32) * 0.07) - 0.3).collect();
+        let ssm_norm: Vec<f32> = (0..d_g).map(|i| 0.8 + ((i % 13) as f32) * 0.03).collect();
+        let w_gpu = HipGdpWeights::new(ng, &conv1d, &a_vec, &dt_bias, &ssm_norm).expect("weights");
+
+        let conv0: Vec<f32> = (0..3 * ch).map(|i| (((i * 13 + 7) % 97) as f32 / 194.0) - 0.25).collect();
+        let ssm0: Vec<f32> = (0..ng * v * d).map(|i| (((i * 7 + 11) % 89) as f32 / 356.0) - 0.125).collect();
+        let st_single = HipGdpState::new(ng).expect("single state");
+        let st_copy = HipGdpState::new(ng).expect("copy state");
+        st_single.upload(&conv0, &ssm0).expect("upload");
+        st_copy.copy_from(&st_single).expect("copy_from");
+
+        let in_mats = [
+            (40, fq_q.as_slice(), d_q),
+            (40, fq_k.as_slice(), d_k),
+            (40, fq_v.as_slice(), d_v),
+            (40, fq_g.as_slice(), d_g),
+            (8, raw_b.as_slice(), r * ng),
+            (8, raw_a.as_slice(), ng),
+        ];
+
+        let x: Vec<f32> = (0..2 * cols_k).map(|i| (((i * 31 + 5) % 997) as f32 / 498.0) - 1.0).collect();
+        let mut y_single = vec![0.0f32; rows_out];
+        hip_dense_gdp_layer(
+            &x[..cols_k], 1, cols_k, &in_mats, &st_single, &w_gpu, ng, -10.0, rms_eps,
+            40, &fq_o, rows_out, &mut y_single,
+        ).expect("hip_dense_gdp_layer fitq2");
+
+        let mut y_batch = vec![0.0f32; rows_out];
+        let refs = [&st_copy];
+        hip_dense_gdp_batch_slots(
+            &x[..cols_k], cols_k, &in_mats, &refs, &w_gpu, ng, -10.0, rms_eps,
+            40, &fq_o, rows_out, &mut y_batch,
+        ).expect("hip_dense_gdp_batch_slots fitq2");
+        let cs = cosine_f32(&y_single, &y_batch);
+        assert!(cs > 0.99999, "fitq2 gdp single vs batch_slots(1): cs={cs}");
+        clear_weight_cache();
+    }
+
+    #[test]
+    fn hip_mqa_batch_slots_parity() {
+        let _tg = test_lock();
+        clear_weight_cache();
+        let (nh, top_k, cap) = (8usize, 32usize, 64usize);
+        let attn_scale = (256.0f32).powf(-0.5);
+        let n_slots = 4usize;
+
+        let mut caches = Vec::new();
+        let mut ks = Vec::new();
+        let mut vs = Vec::new();
+        let mut kss = Vec::new();
+        let mut vss = Vec::new();
+        let mut iks = Vec::new();
+        let mut ikss = Vec::new();
+        let mut qs = Vec::new();
+        let mut qi8s = Vec::new();
+        let mut qwts = Vec::new();
+        let mut pos0s = Vec::new();
+        let mut att_refs = Vec::new();
+
+        for s in 0..n_slots {
+            let pos0 = if s % 2 == 0 { 12 + s * 3 } else { 40 + s * 4 }; // mix dense (<=top_k) and sparse (>top_k)
+            let c1 = HipMqaCache::new(cap).expect("cache");
+            let c2 = HipMqaCache::new(cap).expect("cache2");
+            let k: Vec<i8> = (0..cap * 256).map(|i| (((i * 13 + s * 7) % 127) as i8) - 63).collect();
+            let v: Vec<i8> = (0..cap * 256).map(|i| (((i * 17 + s * 11) % 127) as i8) - 63).collect();
+            let ks_v: Vec<f32> = (0..cap).map(|i| 0.01 + ((i % 7) as f32) * 0.002).collect();
+            let vs_v: Vec<f32> = (0..cap).map(|i| 0.01 + ((i % 5) as f32) * 0.003).collect();
+            let ik: Vec<i8> = (0..cap * 128).map(|i| (((i * 19 + s * 5) % 127) as i8) - 63).collect();
+            let iks_v: Vec<f32> = (0..cap).map(|i| 0.02 + ((i % 9) as f32) * 0.001).collect();
+            let q: Vec<f32> = (0..nh * 256).map(|i| (((i * 23 + s * 29) % 199) as f32 / 99.5) - 1.0).collect();
+            let qi8: Vec<i8> = (0..4 * 128).map(|i| (((i * 7 + s * 13) % 127) as i8) - 63).collect();
+            let qwt: Vec<f32> = vec![0.25; 4];
+            let mut att_ref = vec![0.0f32; nh * 256];
+            hip_mqa_forward(
+                &c1, &k, &v, &ks_v, &vs_v, &ik, &iks_v, 0, pos0 + 1,
+                &q, &qi8, &qwt, pos0, 1, nh, 0, top_k, attn_scale, &mut att_ref,
+            ).expect("seq mqa");
+            caches.push(c2);
+            ks.push(k);
+            vs.push(v);
+            kss.push(ks_v);
+            vss.push(vs_v);
+            iks.push(ik);
+            ikss.push(iks_v);
+            qs.push(q);
+            qi8s.push(qi8);
+            qwts.push(qwt);
+            pos0s.push(pos0);
+            att_refs.push(att_ref);
+        }
+
+        let mut att_gots: Vec<Vec<f32>> = (0..n_slots).map(|_| vec![0.0f32; nh * 256]).collect();
+        let mut reqs: Vec<MqaSlotReq<'_>> = Vec::with_capacity(n_slots);
+        for (s, att_got) in att_gots.iter_mut().enumerate() {
+            reqs.push(MqaSlotReq {
+                cache: &caches[s],
+                k: &ks[s],
+                v: &vs[s],
+                ks: &kss[s],
+                vs: &vss[s],
+                ik: &iks[s],
+                iks: &ikss[s],
+                sync_lo: 0,
+                sync_hi: pos0s[s] + 1,
+                q: &qs[s],
+                qi8: &qi8s[s],
+                qwt: &qwts[s],
+                pos0: pos0s[s],
+                n: 1,
+                kv_start: 0,
+                att_out: att_got.as_mut_slice(),
+            });
+        }
+        hip_mqa_forward_batch_slots(&mut reqs, nh, top_k, attn_scale).expect("batch mqa");
+        for s in 0..n_slots {
+            let cs = cosine_f32(&att_gots[s], &att_refs[s]);
+            let err = att_gots[s].iter().zip(&att_refs[s]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(cs > 0.999999 && err < 1e-5, "mqa_batch_slots slot={s}: cs={cs} err={err}");
         }
         clear_weight_cache();
     }

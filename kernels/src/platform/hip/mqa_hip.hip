@@ -1017,6 +1017,327 @@ int misfit_mqa_hip_forward(
     return 0;
 }
 
+struct MqaSlotReqRaw {
+    void* cache_handle;
+    const int8_t* h_k;
+    const int8_t* h_v;
+    const float* h_ks;
+    const float* h_vs;
+    const int8_t* h_ik;
+    const float* h_iks;
+    int32_t sync_lo;
+    int32_t sync_hi;
+    const float* h_q;
+    const int8_t* h_qi8;
+    const float* h_qwt;
+    int32_t pos0;
+    int32_t n;
+    int32_t kv_start;
+    float* h_att_out;
+};
+
+// Multi-slot batched MQA forward: stages KV/Q/indexer inputs for all `n_slots` on one HIP stream,
+// launches per-slot KV upload + optional Lightning Indexer + sparse/dense MQA kernels in FIFO order,
+// and performs ONE single `hipStreamSynchronize` across the whole batch.
+int misfit_mqa_hip_forward_batch_slots(
+    const MqaSlotReqRaw* reqs,
+    int32_t n_slots,
+    int32_t nh,
+    int32_t top_k,
+    float attn_scale,
+    uint64_t* out_gpu_ns,
+    char* err_buf,
+    int err_cap) {
+    if (!reqs || n_slots <= 0 || n_slots > 16 || nh <= 0 || nh > kMqaMaxHeads || top_k <= 0) {
+        m_write_err(err_buf, err_cap, "invalid arguments in misfit_mqa_hip_forward_batch_slots");
+        return -1;
+    }
+
+    size_t total_q_elems = 0;
+    size_t total_kv_stage = 0;
+    size_t total_qi8_bytes = 0;
+    size_t total_qwt_elems = 0;
+    size_t max_score_need = 0;
+    size_t max_sel_need = 0;
+    size_t max_part_ms_cnt = 0;
+
+    size_t q_off[16]{};
+    size_t kv_off[16]{};
+    size_t qi8_off[16]{};
+    size_t qwt_off[16]{};
+    int slot_splits[16]{};
+    int slot_q_chunk[16]{};
+    bool slot_need_sparse[16]{};
+    bool slot_use_kv_stage[16]{};
+
+    for (int s = 0; s < n_slots; ++s) {
+        const MqaSlotReqRaw& r = reqs[s];
+        if (!r.cache_handle || !r.h_k || !r.h_v || !r.h_ks || !r.h_vs || !r.h_ik || !r.h_iks || !r.h_q || !r.h_att_out) {
+            m_write_err(err_buf, err_cap, "null pointer in misfit_mqa_hip_forward_batch_slots");
+            return -1;
+        }
+        auto* mc = static_cast<MqaHipCache*>(r.cache_handle);
+        if (r.n <= 0 || r.pos0 < 0 || r.kv_start < 0 || r.pos0 + r.n > mc->cap ||
+            r.sync_lo < 0 || r.sync_hi < r.sync_lo || r.sync_hi > mc->cap) {
+            m_write_err(err_buf, err_cap, "invalid slot dimensions in misfit_mqa_hip_forward_batch_slots");
+            return -1;
+        }
+        const int max_pos = r.pos0 + r.n;
+        const int span = max_pos - r.kv_start;
+        if (span <= 0) {
+            std::memset(r.h_att_out, 0, static_cast<size_t>(r.n) * static_cast<size_t>(nh) * kMqaHeadDim * sizeof(float));
+            slot_splits[s] = 0;
+            continue;
+        }
+        const bool need_sparse = (span > top_k);
+        if (need_sparse && (!r.h_qi8 || !r.h_qwt)) {
+            m_write_err(err_buf, err_cap, "missing qi8/qwt for sparse slot in misfit_mqa_hip_forward_batch_slots");
+            return -1;
+        }
+        slot_need_sparse[s] = need_sparse;
+        q_off[s] = total_q_elems;
+        total_q_elems += static_cast<size_t>(r.n) * static_cast<size_t>(nh) * kMqaHeadDim;
+
+        const int sync_n = r.sync_hi - r.sync_lo;
+        if (sync_n > 0 && total_kv_stage + static_cast<size_t>(sync_n) <= static_cast<size_t>(kMqaMaxStageRows)) {
+            slot_use_kv_stage[s] = true;
+            kv_off[s] = total_kv_stage;
+            total_kv_stage += static_cast<size_t>(sync_n);
+        }
+        if (need_sparse) {
+            qi8_off[s] = total_qi8_bytes;
+            qwt_off[s] = total_qwt_elems;
+            total_qi8_bytes += static_cast<size_t>(r.n) * kMqaIdxHeads * kMqaIdxDim;
+            total_qwt_elems += static_cast<size_t>(r.n) * kMqaIdxHeads;
+            const int q_chunk = std::clamp<int>(static_cast<int>(kMqaMaxScoreFloats / static_cast<size_t>(span)), 1, r.n);
+            slot_q_chunk[s] = q_chunk;
+            max_score_need = std::max(max_score_need, static_cast<size_t>(q_chunk) * static_cast<size_t>(span));
+            max_sel_need = std::max(max_sel_need, static_cast<size_t>(r.n) * static_cast<size_t>(top_k));
+        }
+        const int eff_count = std::min(span, top_k);
+        int splits = 1;
+        if (r.n == 1 && eff_count >= 256) splits = std::min(32, (eff_count + 63) / 64);
+        else if (r.n == 2 && eff_count >= 256) splits = std::min(16, (eff_count + 63) / 64);
+        else if (r.n <= 4 && eff_count >= 256) splits = std::min(8, (eff_count + 63) / 64);
+        else if (r.n <= 16 && eff_count >= 512) splits = std::min(4, (eff_count + 63) / 64);
+        splits = std::min(splits, kMqaMaxSplits);
+        slot_splits[s] = splits;
+        if (splits > 1) {
+            max_part_ms_cnt = std::max(
+                max_part_ms_cnt,
+                static_cast<size_t>(r.n) * static_cast<size_t>(nh) * static_cast<size_t>(splits));
+        }
+    }
+
+    if (total_q_elems == 0) {
+        if (out_gpu_ns) *out_gpu_ns = 0;
+        return 0;
+    }
+
+    std::lock_guard<std::mutex> lk(g_mqa.mu);
+    m_set_dev();
+    if (!m_ensure_stream(err_buf, err_cap)) return -2;
+    const bool want_events = (out_gpu_ns != nullptr) && m_ensure_events();
+    if (out_gpu_ns) *out_gpu_ns = 0;
+    hipStream_t stream = g_mqa.stream;
+    auto fail_sync = [&](const char* prefix, hipError_t st, int code) -> int {
+        (void)hipStreamSynchronize(stream);
+        m_write_hip_err(err_buf, err_cap, prefix, st);
+        return code;
+    };
+
+    const bool want_uma = m_uma_enabled();
+    const bool uma_q = want_uma && m_ensure_pinned(&g_mqa.h_q, &g_mqa.h_q_dev, &g_mqa.h_q_cap, total_q_elems, true);
+    const bool uma_att = want_uma && m_ensure_pinned(&g_mqa.h_att, &g_mqa.h_att_dev, &g_mqa.h_att_cap, total_q_elems, true);
+    if (!uma_q) {
+        if (!m_ensure_pinned(&g_mqa.h_q, &g_mqa.h_q_dev, &g_mqa.h_q_cap, total_q_elems, false)) return -3;
+        if (!m_ensure_buf(&g_mqa.d_q, &g_mqa.d_q_cap, total_q_elems, err_buf, err_cap)) return -3;
+    }
+    if (!uma_att) {
+        if (!m_ensure_pinned(&g_mqa.h_att, &g_mqa.h_att_dev, &g_mqa.h_att_cap, total_q_elems, false)) return -3;
+        if (!m_ensure_buf(&g_mqa.d_att, &g_mqa.d_att_cap, total_q_elems, err_buf, err_cap)) return -3;
+    }
+
+    for (int s = 0; s < n_slots; ++s) {
+        if (slot_splits[s] == 0) continue;
+        const size_t qn = static_cast<size_t>(reqs[s].n) * static_cast<size_t>(nh) * kMqaHeadDim;
+        std::memcpy(g_mqa.h_q + q_off[s], reqs[s].h_q, qn * sizeof(float));
+    }
+    hipError_t st = hipSuccess;
+    const float* dq_base = uma_q ? g_mqa.h_q_dev : g_mqa.d_q;
+    if (!uma_q) {
+        st = hipMemcpyAsync(g_mqa.d_q, g_mqa.h_q, total_q_elems * sizeof(float), hipMemcpyHostToDevice, stream);
+        if (st != hipSuccess) return fail_sync("mqa_batch H2D q failed", st, -4);
+    }
+
+    const MqaKvRowRaw* d_kv_stage_base = nullptr;
+    if (total_kv_stage > 0) {
+        const bool uma_kv = want_uma && m_ensure_pinned(&g_mqa.h_kv, &g_mqa.h_kv_dev, &g_mqa.h_kv_cap, total_kv_stage, true);
+        if (uma_kv || m_ensure_pinned(&g_mqa.h_kv, &g_mqa.h_kv_dev, &g_mqa.h_kv_cap, total_kv_stage, false)) {
+            for (int s = 0; s < n_slots; ++s) {
+                if (!slot_use_kv_stage[s]) continue;
+                const MqaSlotReqRaw& r = reqs[s];
+                const int sync_n = r.sync_hi - r.sync_lo;
+                for (int i = 0; i < sync_n; ++i) {
+                    const size_t p = static_cast<size_t>(r.sync_lo + i);
+                    MqaKvRowRaw& dst = g_mqa.h_kv[kv_off[s] + static_cast<size_t>(i)];
+                    std::memcpy(dst.k, r.h_k + p * kMqaHeadDim, kMqaHeadDim);
+                    std::memcpy(dst.v, r.h_v + p * kMqaHeadDim, kMqaHeadDim);
+                    std::memcpy(dst.ik, r.h_ik + p * kMqaIdxDim, kMqaIdxDim);
+                    dst.ks = r.h_ks[p];
+                    dst.vs = r.h_vs[p];
+                    dst.iks = r.h_iks[p];
+                    dst.pad = 0u;
+                }
+            }
+            if (uma_kv) {
+                d_kv_stage_base = g_mqa.h_kv_dev;
+            } else if (m_ensure_buf(&g_mqa.d_kv, &g_mqa.d_kv_cap, total_kv_stage, err_buf, err_cap)) {
+                st = hipMemcpyAsync(g_mqa.d_kv, g_mqa.h_kv, total_kv_stage * sizeof(MqaKvRowRaw), hipMemcpyHostToDevice, stream);
+                if (st != hipSuccess) return fail_sync("mqa_batch H2D kv stage failed", st, -4);
+                d_kv_stage_base = g_mqa.d_kv;
+            }
+        }
+    }
+    for (int s = 0; s < n_slots; ++s) {
+        if (slot_splits[s] == 0) continue;
+        const MqaSlotReqRaw& r = reqs[s];
+        const int sync_n = r.sync_hi - r.sync_lo;
+        if (sync_n > 0 && (!slot_use_kv_stage[s] || !d_kv_stage_base)) {
+            auto* mc = static_cast<MqaHipCache*>(r.cache_handle);
+            const size_t lo = static_cast<size_t>(r.sync_lo);
+            const size_t sn = static_cast<size_t>(sync_n);
+            if (st == hipSuccess) st = hipMemcpyAsync(mc->d_k + lo * kMqaHeadDim, r.h_k + lo * kMqaHeadDim, sn * kMqaHeadDim, hipMemcpyHostToDevice, stream);
+            if (st == hipSuccess) st = hipMemcpyAsync(mc->d_v + lo * kMqaHeadDim, r.h_v + lo * kMqaHeadDim, sn * kMqaHeadDim, hipMemcpyHostToDevice, stream);
+            if (st == hipSuccess) st = hipMemcpyAsync(mc->d_ks + lo, r.h_ks + lo, sn * sizeof(float), hipMemcpyHostToDevice, stream);
+            if (st == hipSuccess) st = hipMemcpyAsync(mc->d_vs + lo, r.h_vs + lo, sn * sizeof(float), hipMemcpyHostToDevice, stream);
+            if (st == hipSuccess) st = hipMemcpyAsync(mc->d_ik + lo * kMqaIdxDim, r.h_ik + lo * kMqaIdxDim, sn * kMqaIdxDim, hipMemcpyHostToDevice, stream);
+            if (st == hipSuccess) st = hipMemcpyAsync(mc->d_iks + lo, r.h_iks + lo, sn * sizeof(float), hipMemcpyHostToDevice, stream);
+            if (st != hipSuccess) return fail_sync("mqa_batch bulk H2D kv failed", st, -4);
+        }
+    }
+
+    const int8_t* dqi8_base = nullptr;
+    const float* dqwt_base = nullptr;
+    if (total_qi8_bytes > 0) {
+        const bool uma_qi8 = want_uma && m_ensure_pinned(&g_mqa.h_qi8, &g_mqa.h_qi8_dev, &g_mqa.h_qi8_cap, total_qi8_bytes, true);
+        const bool uma_qwt = want_uma && m_ensure_pinned(&g_mqa.h_qwt, &g_mqa.h_qwt_dev, &g_mqa.h_qwt_cap, total_qwt_elems, true);
+        if (!uma_qi8) {
+            if (!m_ensure_pinned(&g_mqa.h_qi8, &g_mqa.h_qi8_dev, &g_mqa.h_qi8_cap, total_qi8_bytes, false)) return -3;
+            if (!m_ensure_buf(&g_mqa.d_qi8, &g_mqa.d_qi8_cap, total_qi8_bytes, err_buf, err_cap)) return -3;
+        }
+        if (!uma_qwt) {
+            if (!m_ensure_pinned(&g_mqa.h_qwt, &g_mqa.h_qwt_dev, &g_mqa.h_qwt_cap, total_qwt_elems, false)) return -3;
+            if (!m_ensure_buf(&g_mqa.d_qwt, &g_mqa.d_qwt_cap, total_qwt_elems, err_buf, err_cap)) return -3;
+        }
+        for (int s = 0; s < n_slots; ++s) {
+            if (!slot_need_sparse[s]) continue;
+            const size_t qb = static_cast<size_t>(reqs[s].n) * kMqaIdxHeads * kMqaIdxDim;
+            const size_t qe = static_cast<size_t>(reqs[s].n) * kMqaIdxHeads;
+            std::memcpy(g_mqa.h_qi8 + qi8_off[s], reqs[s].h_qi8, qb);
+            std::memcpy(g_mqa.h_qwt + qwt_off[s], reqs[s].h_qwt, qe * sizeof(float));
+        }
+        if (uma_qi8) {
+            dqi8_base = g_mqa.h_qi8_dev;
+        } else {
+            st = hipMemcpyAsync(g_mqa.d_qi8, g_mqa.h_qi8, total_qi8_bytes, hipMemcpyHostToDevice, stream);
+            if (st != hipSuccess) return fail_sync("mqa_batch H2D qi8 failed", st, -4);
+            dqi8_base = g_mqa.d_qi8;
+        }
+        if (uma_qwt) {
+            dqwt_base = g_mqa.h_qwt_dev;
+        } else {
+            st = hipMemcpyAsync(g_mqa.d_qwt, g_mqa.h_qwt, total_qwt_elems * sizeof(float), hipMemcpyHostToDevice, stream);
+            if (st != hipSuccess) return fail_sync("mqa_batch H2D qwt failed", st, -4);
+            dqwt_base = g_mqa.d_qwt;
+        }
+        if (!m_ensure_buf(&g_mqa.d_scores, &g_mqa.scores_cap, max_score_need, err_buf, err_cap)) return -3;
+        if (!m_ensure_buf(&g_mqa.d_sel_ids, &g_mqa.sel_ids_cap, max_sel_need, err_buf, err_cap)) return -3;
+    }
+
+    if (max_part_ms_cnt > 0) {
+        if (!m_ensure_buf(&g_mqa.d_part_acc, &g_mqa.part_acc_cap, max_part_ms_cnt * kMqaHeadDim, err_buf, err_cap)) return -3;
+        if (!m_ensure_buf(&g_mqa.d_part_ms, &g_mqa.part_ms_cap, max_part_ms_cnt * 2u, err_buf, err_cap)) return -3;
+    }
+
+    float* datt_base = uma_att ? g_mqa.h_att_dev : g_mqa.d_att;
+    if (want_events) (void)hipEventRecord(g_mqa.ev_start, stream);
+
+    for (int s = 0; s < n_slots; ++s) {
+        if (slot_splits[s] == 0) continue;
+        const MqaSlotReqRaw& r = reqs[s];
+        auto* mc = static_cast<MqaHipCache*>(r.cache_handle);
+        const int sync_n = r.sync_hi - r.sync_lo;
+        if (sync_n > 0 && slot_use_kv_stage[s] && d_kv_stage_base) {
+            mqa_upload_kv_kernel<<<dim3(sync_n, 1, 1), dim3(256, 1, 1), 0, stream>>>(
+                d_kv_stage_base + kv_off[s], mc->d_k, mc->d_v, mc->d_ks, mc->d_vs, mc->d_ik, mc->d_iks, r.sync_lo);
+            st = hipGetLastError();
+            if (st != hipSuccess) return fail_sync("mqa_batch upload_kv launch failed", st, -5);
+        }
+        const int max_pos = r.pos0 + r.n;
+        const int span = max_pos - r.kv_start;
+        if (slot_need_sparse[s]) {
+            const int q_chunk = slot_q_chunk[s];
+            const int8_t* dqi8_ptr = dqi8_base + qi8_off[s];
+            const float* dqwt_ptr = dqwt_base + qwt_off[s];
+            for (int q_off_i = 0; q_off_i < r.n; q_off_i += q_chunk) {
+                const int cur_n = std::min(q_chunk, r.n - q_off_i);
+                if (cur_n >= 4) {
+                    const int gx = (span + 63) / 64;
+                    const int gy = (cur_n + 15) / 16;
+                    mqa_idx_score_wmma_kernel<<<dim3(gx, gy, 1), dim3(128, 1, 1), 0, stream>>>(
+                        mc->d_ik, mc->d_iks, dqi8_ptr, dqwt_ptr, g_mqa.d_scores,
+                        r.pos0, q_off_i, cur_n, r.kv_start, max_pos, span);
+                } else {
+                    const int gx = (span + 31) / 32;
+                    mqa_idx_score_small_kernel<<<dim3(gx, cur_n, 1), dim3(256, 1, 1), 0, stream>>>(
+                        mc->d_ik, mc->d_iks, dqi8_ptr, dqwt_ptr, g_mqa.d_scores,
+                        r.pos0, q_off_i, r.kv_start, span);
+                }
+                st = hipGetLastError();
+                if (st != hipSuccess) return fail_sync("mqa_batch idx score launch failed", st, -5);
+                mqa_select_topk_kernel<<<dim3(cur_n, 1, 1), dim3(256, 1, 1), 0, stream>>>(
+                    g_mqa.d_scores, g_mqa.d_sel_ids, r.pos0, q_off_i, r.kv_start, span, top_k);
+                st = hipGetLastError();
+                if (st != hipSuccess) return fail_sync("mqa_batch select topk launch failed", st, -5);
+            }
+        }
+        const int splits = slot_splits[s];
+        mqa_attn_i8_kernel<<<dim3(splits, r.n, 1), dim3(512, 1, 1), 0, stream>>>(
+            dq_base + q_off[s], mc->d_k, mc->d_v, mc->d_ks, mc->d_vs, g_mqa.d_sel_ids, datt_base + q_off[s],
+            g_mqa.d_part_acc, g_mqa.d_part_ms, r.pos0, r.n, nh, r.kv_start, top_k, attn_scale, splits);
+        st = hipGetLastError();
+        if (st != hipSuccess) return fail_sync("mqa_batch attn_i8 launch failed", st, -5);
+        if (splits > 1) {
+            mqa_merge_splits_kernel<<<dim3(r.n * nh, 1, 1), dim3(256, 1, 1), 0, stream>>>(
+                g_mqa.d_part_acc, g_mqa.d_part_ms, datt_base + q_off[s], splits);
+            st = hipGetLastError();
+            if (st != hipSuccess) return fail_sync("mqa_batch merge_splits launch failed", st, -5);
+        }
+    }
+
+    if (want_events) (void)hipEventRecord(g_mqa.ev_stop, stream);
+    if (!uma_att) {
+        st = hipMemcpyAsync(g_mqa.h_att, g_mqa.d_att, total_q_elems * sizeof(float), hipMemcpyDeviceToHost, stream);
+        if (st != hipSuccess) return fail_sync("mqa_batch D2H att failed", st, -6);
+    }
+    st = hipStreamSynchronize(stream);
+    if (st != hipSuccess) return fail_sync("mqa_batch stream sync failed", st, -7);
+
+    for (int s = 0; s < n_slots; ++s) {
+        if (slot_splits[s] == 0) continue;
+        const size_t qn = static_cast<size_t>(reqs[s].n) * static_cast<size_t>(nh) * kMqaHeadDim;
+        std::memcpy(reqs[s].h_att_out, g_mqa.h_att + q_off[s], qn * sizeof(float));
+    }
+    if (want_events) {
+        float ms = 0.0f;
+        if (hipEventElapsedTime(&ms, g_mqa.ev_start, g_mqa.ev_stop) == hipSuccess && ms >= 0.0f) {
+            *out_gpu_ns = static_cast<uint64_t>(ms * 1e6f);
+        }
+    }
+    return 0;
+}
+
 void misfit_mqa_hip_reset_scratch() {
     std::lock_guard<std::mutex> lk(g_mqa.mu);
     m_set_dev();

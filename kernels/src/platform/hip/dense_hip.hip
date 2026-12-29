@@ -51,6 +51,25 @@ extern "C" int misfit_gdp_hip_launch_scan_batch_slots(
     void* stream_ptr,
     char* err_buf,
     int err_cap);
+extern "C" int misfit_fitq2_hip_launch_matmul_f32_dev(
+    void* slab_handle,
+    int32_t code_idx,
+    int32_t rows_n,
+    int32_t cols_k,
+    int32_t rot_in,
+    int32_t rot_out,
+    uint32_t flags,
+    int32_t m,
+    const float* d_x_f32,
+    uint16_t* d_x_f16,
+    int32_t x_pitch,
+    float* d_y_out,
+    float* d_reorder_tmp,
+    int32_t mode,
+    void* stream_ptr,
+    int32_t* out_is_wmma,
+    char* err_buf,
+    int err_cap);
 
 namespace {
 
@@ -1512,6 +1531,17 @@ struct DenseJobRaw {
     float* dst;
 };
 
+// Projection descriptor for fused GDP layers supporting mixed Q8_0 (8), Q6_K (14), and native FITQ2 (40).
+struct DenseGdpProjRaw {
+    void* slab;
+    uint32_t ty;
+    int32_t rows_n;
+    int32_t code_idx;
+    int32_t rot_in;
+    int32_t rot_out;
+    uint32_t flags;
+};
+
 struct DenseScratch {
     std::mutex mu;
     hipStream_t stream = nullptr;
@@ -1521,6 +1551,8 @@ struct DenseScratch {
     bool use_uma = false;
     int fast_checked = 0;
     bool use_fast = true;
+    int batch_m_checked = 0;
+    bool use_batch_m = false;
     int wmma256_checked = 0;
     bool use_wmma256 = true;
     int q6k_contig_checked = 0;
@@ -1531,6 +1563,8 @@ struct DenseScratch {
     size_t x_f16_cap = 0;
     float* d_ffn_mid = nullptr;
     size_t ffn_mid_cap = 0;
+    float* d_reorder_tmp = nullptr;
+    size_t reorder_tmp_cap = 0;
     float* d_y = nullptr;
     size_t y_cap = 0;
     float* d_gdp_out = nullptr;
@@ -1591,6 +1625,16 @@ bool d_fast_enabled() {
     const char* env_t = std::getenv("TORC_HIP_DENSE_FAST");
     g_dense.use_fast = !((env_m && env_m[0] == '0') || (env_t && env_t[0] == '0'));
     return g_dense.use_fast;
+}
+
+// Opt-in switch for M=2..8 multi-row batched Q6_K/Q8_0 GEMV fusion (`MISFIT_HIP_DENSE_BATCH_M=1`, default 0).
+bool d_batch_m_enabled() {
+    if (g_dense.batch_m_checked) return g_dense.use_batch_m;
+    g_dense.batch_m_checked = 1;
+    const char* env_m = std::getenv("MISFIT_HIP_DENSE_BATCH_M");
+    const char* env_t = std::getenv("TORC_HIP_DENSE_BATCH_M");
+    g_dense.use_batch_m = (env_m && env_m[0] == '1') || (env_t && env_t[0] == '1');
+    return g_dense.use_batch_m;
 }
 
 bool d_wmma256_enabled() {
@@ -2001,7 +2045,7 @@ int misfit_dense_hip_mm_group(
         if (st != hipSuccess) return fail_sync("dense f32_to_f16 launch failed", st, -5);
     }
 
-    if (d_fast_enabled() && m >= 2 && m <= 8 && n_jobs > 1) {
+    if (d_fast_enabled() && d_batch_m_enabled() && m >= 2 && m <= 8 && n_jobs > 1) {
         DenseQ6BatchM1Contig q6bc{};
         DenseQ8BatchM1 q8b{};
         q6bc.cols_k = cols_k;
@@ -2325,36 +2369,38 @@ int misfit_dense_hip_ffn_relu2(
     return 0;
 }
 
-int misfit_dense_hip_gdp_layer(
+static int run_dense_gdp_common(
     const float* x_f32,
     int32_t m,
     int32_t cols_k,
-    const DenseJobRaw* in_jobs,
-    void* gdp_state,
+    const DenseGdpProjRaw* in_jobs,
+    void* single_state,
+    void* const* batch_states,
     void* gdp_weights,
     int32_t ng,
     float decay_min,
     float rms_eps,
-    void* out_slab,
-    uint32_t out_ty,
-    int32_t rows_out,
+    const DenseGdpProjRaw* out_proj,
     float* y_out,
     uint64_t* out_gpu_ns,
     char* err_buf,
     int err_cap) {
-    if (!x_f32 || !in_jobs || !gdp_state || !gdp_weights || !out_slab || !y_out ||
-        m <= 0 || cols_k <= 0 || rows_out <= 0 || (ng != 12 && ng != 24)) {
-        d_write_err(err_buf, err_cap, "invalid dense gdp_layer arguments");
+    const bool is_batch = (batch_states != nullptr);
+    const char* tag = is_batch ? "dense gdp_batch_slots" : "dense gdp_layer";
+    if (!x_f32 || !in_jobs || (!single_state && !batch_states) || !gdp_weights || !out_proj || !out_proj->slab || !y_out ||
+        m <= 0 || (is_batch && m > 16) || cols_k <= 0 || out_proj->rows_n <= 0 || (ng != 12 && ng != 24)) {
+        d_write_err(err_buf, err_cap, "invalid dense gdp arguments");
         return -1;
     }
+    auto valid_ty = [](uint32_t ty) { return ty == 8 || ty == 14 || ty == 40; };
     for (int i = 0; i < 6; ++i) {
-        if (!in_jobs[i].slab || in_jobs[i].rows_n <= 0 || (in_jobs[i].ty != 8 && in_jobs[i].ty != 14)) {
-            d_write_err(err_buf, err_cap, "invalid dense gdp_layer input job");
+        if (!in_jobs[i].slab || in_jobs[i].rows_n <= 0 || !valid_ty(in_jobs[i].ty)) {
+            d_write_err(err_buf, err_cap, "invalid dense gdp input job");
             return -1;
         }
     }
-    if (out_ty != 8 && out_ty != 14) {
-        d_write_err(err_buf, err_cap, "unsupported dense gdp_layer out_ty");
+    if (!valid_ty(out_proj->ty)) {
+        d_write_err(err_buf, err_cap, "unsupported dense gdp out_ty");
         return -1;
     }
     const int d_q = ng * 128;
@@ -2363,12 +2409,25 @@ int misfit_dense_hip_gdp_layer(
     const int d_g = ng * 64;
     const int d_beta = 3 * ng;
     const int d_alpha = ng;
+    const int rows_out = out_proj->rows_n;
     const int expected_rows[6] = {d_q, d_k, d_v, d_g, d_beta, d_alpha};
+    bool has_in_fitq2 = false;
+    size_t max_reorder_elems = 0;
     for (int i = 0; i < 6; ++i) {
         if (in_jobs[i].rows_n != expected_rows[i]) {
-            d_write_err(err_buf, err_cap, "dense gdp_layer projection row mismatch");
+            d_write_err(err_buf, err_cap, "dense gdp projection row mismatch");
             return -1;
         }
+        if (in_jobs[i].ty == 40) {
+            has_in_fitq2 = true;
+            if ((in_jobs[i].flags & 3u) != 0u) {
+                max_reorder_elems = std::max(max_reorder_elems, static_cast<size_t>(m) * static_cast<size_t>(in_jobs[i].rows_n));
+            }
+        }
+    }
+    const bool has_out_fitq2 = (out_proj->ty == 40);
+    if (has_out_fitq2 && (out_proj->flags & 3u) != 0u) {
+        max_reorder_elems = std::max(max_reorder_elems, static_cast<size_t>(m) * static_cast<size_t>(rows_out));
     }
 
     std::lock_guard<std::mutex> lk(g_dense.mu);
@@ -2379,7 +2438,9 @@ int misfit_dense_hip_gdp_layer(
     hipStream_t stream = g_dense.stream;
     auto fail_sync = [&](const char* prefix, hipError_t st, int code) -> int {
         (void)hipStreamSynchronize(stream);
-        d_write_hip_err(err_buf, err_cap, prefix, st);
+        char msg[256];
+        std::snprintf(msg, sizeof(msg), "%s %s", tag, prefix);
+        d_write_hip_err(err_buf, err_cap, msg, st);
         return code;
     };
 
@@ -2396,6 +2457,8 @@ int misfit_dense_hip_gdp_layer(
 
     const int x_pitch = d_choose_x_pitch(cols_k);
     const int g_pitch = d_choose_x_pitch(d_g);
+    const bool need_f16_in = (m >= 9) || has_in_fitq2;
+    const bool need_f16_out = (m >= 9) || has_out_fitq2;
     const bool want_uma = d_uma_enabled();
     const bool uma_x = want_uma && d_ensure_pinned(&g_dense.h_x, &g_dense.h_x_dev, &g_dense.h_x_cap, x_n, true);
     const bool uma_y = want_uma && d_ensure_pinned(&g_dense.h_y, &g_dense.h_y_dev, &g_dense.h_y_cap, y_total, true);
@@ -2403,9 +2466,14 @@ int misfit_dense_hip_gdp_layer(
     if (!uma_x && !d_ensure_buf(&g_dense.d_x, &g_dense.x_cap, x_n, err_buf, err_cap)) return -3;
     if (!d_ensure_buf(&g_dense.d_y, &g_dense.y_cap, in_total, err_buf, err_cap)) return -3;
     if (!d_ensure_buf(&g_dense.d_ffn_mid, &g_dense.ffn_mid_cap, mid_n, err_buf, err_cap)) return -3;
-    if (m >= 9) {
-        const size_t f16_need = std::max(static_cast<size_t>(m) * x_pitch, static_cast<size_t>(m) * g_pitch);
+    if (need_f16_in || need_f16_out) {
+        size_t f16_need = 0;
+        if (need_f16_in) f16_need = std::max(f16_need, static_cast<size_t>(m) * static_cast<size_t>(x_pitch));
+        if (need_f16_out) f16_need = std::max(f16_need, static_cast<size_t>(m) * static_cast<size_t>(g_pitch));
         if (!d_ensure_buf(&g_dense.d_x_f16, &g_dense.x_f16_cap, f16_need, err_buf, err_cap)) return -3;
+    }
+    if (max_reorder_elems > 0) {
+        if (!d_ensure_buf(&g_dense.d_reorder_tmp, &g_dense.reorder_tmp_cap, max_reorder_elems, err_buf, err_cap)) return -3;
     }
     if (!uma_y && !d_ensure_buf(&g_dense.d_gdp_out, &g_dense.gdp_out_cap, y_total, err_buf, err_cap)) return -3;
 
@@ -2421,7 +2489,7 @@ int misfit_dense_hip_gdp_layer(
             src_x = g_dense.h_x;
         }
         st = hipMemcpyAsync(g_dense.d_x, src_x, x_n * sizeof(float), hipMemcpyHostToDevice, stream);
-        if (st != hipSuccess) return fail_sync("dense gdp H2D x failed", st, -4);
+        if (st != hipSuccess) return fail_sync("H2D x failed", st, -4);
     }
     float* dy_out = uma_y ? g_dense.h_y_dev : g_dense.d_gdp_out;
     const size_t offs[6] = {oq, ok, ov, og, ob, oa};
@@ -2431,10 +2499,17 @@ int misfit_dense_hip_gdp_layer(
         dense_f32_to_f16_kernel<<<dim3((cols_k + 255) / 256, m, 1), dim3(256, 1, 1), 0, stream>>>(
             dx_ptr, g_dense.d_x_f16, m, cols_k, x_pitch);
         st = hipGetLastError();
-        if (st != hipSuccess) return fail_sync("dense gdp f32_to_f16 x failed", st, -5);
+        if (st != hipSuccess) return fail_sync("f32_to_f16 x failed", st, -5);
     }
 
-    if (d_fast_enabled() && m == 1) {
+    auto launch_fitq2_proj = [&](const DenseGdpProjRaw& p, const float* x_in, int32_t k_in, int32_t pitch_in, float* y_dst) -> int {
+        return misfit_fitq2_hip_launch_matmul_f32_dev(
+            p.slab, p.code_idx, p.rows_n, k_in, p.rot_in, p.rot_out, p.flags,
+            m, x_in, g_dense.d_x_f16, pitch_in, y_dst, g_dense.d_reorder_tmp,
+            0, static_cast<void*>(stream), nullptr, err_buf, err_cap);
+    };
+
+    if (!is_batch && d_fast_enabled() && m == 1) {
         DenseQ6BatchM1 q6b{};
         DenseQ6BatchM1Contig q6bc{};
         DenseQ8BatchM1 q8b{};
@@ -2442,6 +2517,14 @@ int misfit_dense_hip_gdp_layer(
         q6bc.cols_k = cols_k;
         q8b.cols_k = cols_k;
         for (int i = 0; i < 6; ++i) {
+            if (in_jobs[i].ty == 40) {
+                int frc = launch_fitq2_proj(in_jobs[i], dx_ptr, cols_k, x_pitch, g_dense.d_y + offs[i]);
+                if (frc != 0) {
+                    (void)hipStreamSynchronize(stream);
+                    return frc;
+                }
+                continue;
+            }
             const auto* s = static_cast<const DenseHipSlab*>(in_jobs[i].slab);
             if (in_jobs[i].ty == 14 && s->is_contig) {
                 const int k = q6bc.n_jobs;
@@ -2491,181 +2574,20 @@ int misfit_dense_hip_gdp_layer(
                 q8_0_gemv_batch_m1_kernel<<<dim3((tot + 3) / 4, 1, 1), dim3(128, 1, 1), 0, stream>>>(q8b, dx_ptr, g_dense.d_y);
             }
         }
-    } else {
-        for (int i = 0; i < 6; ++i) {
-            const auto* s = static_cast<const DenseHipSlab*>(in_jobs[i].slab);
-            float* dst = g_dense.d_y + offs[i];
-            if (in_jobs[i].ty == 8) {
-                launch_q8_0(s, dx_ptr, g_dense.d_x_f16, x_pitch, dst, m, in_jobs[i].rows_n, cols_k, stream);
-            } else {
-                launch_q6_k(s, dx_ptr, g_dense.d_x_f16, x_pitch, dst, m, in_jobs[i].rows_n, cols_k, stream);
-            }
-        }
-    }
-    st = hipGetLastError();
-    if (st != hipSuccess) return fail_sync("dense gdp input projections launch failed", st, -5);
-
-    int rc = misfit_gdp_hip_launch_scan(
-        gdp_state, gdp_weights,
-        g_dense.d_y + oq, g_dense.d_y + ok, g_dense.d_y + ov,
-        g_dense.d_y + og, g_dense.d_y + ob, g_dense.d_y + oa,
-        g_dense.d_ffn_mid, m, ng, decay_min, rms_eps, stream, err_buf, err_cap);
-    if (rc != 0) {
-        (void)hipStreamSynchronize(stream);
-        return rc;
-    }
-
-    if (m >= 9) {
-        dense_f32_to_f16_kernel<<<dim3((d_g + 255) / 256, m, 1), dim3(256, 1, 1), 0, stream>>>(
-            g_dense.d_ffn_mid, g_dense.d_x_f16, m, d_g, g_pitch);
-        st = hipGetLastError();
-        if (st != hipSuccess) return fail_sync("dense gdp f32_to_f16 rec failed", st, -5);
-    }
-    const auto* out_s = static_cast<const DenseHipSlab*>(out_slab);
-    if (out_ty == 8) {
-        launch_q8_0(out_s, g_dense.d_ffn_mid, g_dense.d_x_f16, g_pitch, dy_out, m, rows_out, d_g, stream);
-    } else {
-        launch_q6_k(out_s, g_dense.d_ffn_mid, g_dense.d_x_f16, g_pitch, dy_out, m, rows_out, d_g, stream);
-    }
-    st = hipGetLastError();
-    if (st != hipSuccess) return fail_sync("dense gdp output projection launch failed", st, -5);
-    if (want_events) (void)hipEventRecord(g_dense.ev_stop, stream);
-
-    const bool use_pin_y = !uma_y && d_ensure_pinned(&g_dense.h_y, &g_dense.h_y_dev, &g_dense.h_y_cap, y_total, false);
-    if (!uma_y) {
-        st = hipMemcpyAsync(use_pin_y ? g_dense.h_y : y_out, g_dense.d_gdp_out, y_total * sizeof(float), hipMemcpyDeviceToHost, stream);
-        if (st != hipSuccess) return fail_sync("dense gdp D2H out failed", st, -6);
-    }
-    st = hipStreamSynchronize(stream);
-    if (st != hipSuccess) return fail_sync("dense gdp stream sync failed", st, -7);
-    if (uma_y || use_pin_y) {
-        std::memcpy(y_out, g_dense.h_y, y_total * sizeof(float));
-    }
-    if (want_events) {
-        float ms = 0.0f;
-        if (hipEventElapsedTime(&ms, g_dense.ev_start, g_dense.ev_stop) == hipSuccess && ms >= 0.0f) {
-            *out_gpu_ns = static_cast<uint64_t>(ms * 1e6f);
-        }
-    }
-    return 0;
-}
-
-int misfit_dense_hip_gdp_batch_slots(
-    const float* x_f32,
-    int32_t n_slots,
-    int32_t cols_k,
-    const DenseJobRaw* in_jobs,
-    void* const* gdp_states,
-    void* gdp_weights,
-    int32_t ng,
-    float decay_min,
-    float rms_eps,
-    void* out_slab,
-    uint32_t out_ty,
-    int32_t rows_out,
-    float* y_out,
-    uint64_t* out_gpu_ns,
-    char* err_buf,
-    int err_cap) {
-    if (!x_f32 || !in_jobs || !gdp_states || !gdp_weights || !out_slab || !y_out ||
-        n_slots <= 0 || n_slots > 16 || cols_k <= 0 || rows_out <= 0 || (ng != 12 && ng != 24)) {
-        d_write_err(err_buf, err_cap, "invalid dense gdp_batch_slots arguments");
-        return -1;
-    }
-    for (int i = 0; i < 6; ++i) {
-        if (!in_jobs[i].slab || in_jobs[i].rows_n <= 0 || (in_jobs[i].ty != 8 && in_jobs[i].ty != 14)) {
-            d_write_err(err_buf, err_cap, "invalid dense gdp_batch_slots input job");
-            return -1;
-        }
-    }
-    if (out_ty != 8 && out_ty != 14) {
-        d_write_err(err_buf, err_cap, "unsupported dense gdp_batch_slots out_ty");
-        return -1;
-    }
-    const int d_q = ng * 128;
-    const int d_k = 3 * ng * 128;
-    const int d_v = 3 * ng * 64;
-    const int d_g = ng * 64;
-    const int d_beta = 3 * ng;
-    const int d_alpha = ng;
-    const int expected_rows[6] = {d_q, d_k, d_v, d_g, d_beta, d_alpha};
-    for (int i = 0; i < 6; ++i) {
-        if (in_jobs[i].rows_n != expected_rows[i]) {
-            d_write_err(err_buf, err_cap, "dense gdp_batch_slots projection row mismatch");
-            return -1;
-        }
-    }
-
-    std::lock_guard<std::mutex> lk(g_dense.mu);
-    d_set_dev();
-    if (!d_ensure_stream(err_buf, err_cap)) return -2;
-    const bool want_events = (out_gpu_ns != nullptr) && d_ensure_events(err_buf, err_cap);
-    if (out_gpu_ns) *out_gpu_ns = 0;
-    hipStream_t stream = g_dense.stream;
-    auto fail_sync = [&](const char* prefix, hipError_t st, int code) -> int {
-        (void)hipStreamSynchronize(stream);
-        d_write_hip_err(err_buf, err_cap, prefix, st);
-        return code;
-    };
-
-    const int32_t m = n_slots;
-    const size_t x_n = static_cast<size_t>(m) * static_cast<size_t>(cols_k);
-    const size_t oq = 0;
-    const size_t ok = oq + static_cast<size_t>(m) * d_q;
-    const size_t ov = ok + static_cast<size_t>(m) * d_k;
-    const size_t og = ov + static_cast<size_t>(m) * d_v;
-    const size_t ob = og + static_cast<size_t>(m) * d_g;
-    const size_t oa = ob + static_cast<size_t>(m) * d_beta;
-    const size_t in_total = oa + static_cast<size_t>(m) * d_alpha;
-    const size_t mid_n = static_cast<size_t>(m) * d_g;
-    const size_t y_total = static_cast<size_t>(m) * static_cast<size_t>(rows_out);
-
-    const int x_pitch = d_choose_x_pitch(cols_k);
-    const int g_pitch = d_choose_x_pitch(d_g);
-    const bool want_uma = d_uma_enabled();
-    const bool uma_x = want_uma && d_ensure_pinned(&g_dense.h_x, &g_dense.h_x_dev, &g_dense.h_x_cap, x_n, true);
-    const bool uma_y = want_uma && d_ensure_pinned(&g_dense.h_y, &g_dense.h_y_dev, &g_dense.h_y_cap, y_total, true);
-
-    if (!uma_x && !d_ensure_buf(&g_dense.d_x, &g_dense.x_cap, x_n, err_buf, err_cap)) return -3;
-    if (!d_ensure_buf(&g_dense.d_y, &g_dense.y_cap, in_total, err_buf, err_cap)) return -3;
-    if (!d_ensure_buf(&g_dense.d_ffn_mid, &g_dense.ffn_mid_cap, mid_n, err_buf, err_cap)) return -3;
-    if (m >= 9) {
-        const size_t f16_need = std::max(static_cast<size_t>(m) * x_pitch, static_cast<size_t>(m) * g_pitch);
-        if (!d_ensure_buf(&g_dense.d_x_f16, &g_dense.x_f16_cap, f16_need, err_buf, err_cap)) return -3;
-    }
-    if (!uma_y && !d_ensure_buf(&g_dense.d_gdp_out, &g_dense.gdp_out_cap, y_total, err_buf, err_cap)) return -3;
-
-    const float* dx_ptr = g_dense.d_x;
-    hipError_t st = hipSuccess;
-    if (uma_x) {
-        std::memcpy(g_dense.h_x, x_f32, x_n * sizeof(float));
-        dx_ptr = g_dense.h_x_dev;
-    } else {
-        const void* src_x = x_f32;
-        if (d_ensure_pinned(&g_dense.h_x, &g_dense.h_x_dev, &g_dense.h_x_cap, x_n, false)) {
-            std::memcpy(g_dense.h_x, x_f32, x_n * sizeof(float));
-            src_x = g_dense.h_x;
-        }
-        st = hipMemcpyAsync(g_dense.d_x, src_x, x_n * sizeof(float), hipMemcpyHostToDevice, stream);
-        if (st != hipSuccess) return fail_sync("dense gdp_batch_slots H2D x failed", st, -4);
-    }
-    float* dy_out = uma_y ? g_dense.h_y_dev : g_dense.d_gdp_out;
-    const size_t offs[6] = {oq, ok, ov, og, ob, oa};
-
-    if (want_events) (void)hipEventRecord(g_dense.ev_start, stream);
-    if (m >= 9) {
-        dense_f32_to_f16_kernel<<<dim3((cols_k + 255) / 256, m, 1), dim3(256, 1, 1), 0, stream>>>(
-            dx_ptr, g_dense.d_x_f16, m, cols_k, x_pitch);
-        st = hipGetLastError();
-        if (st != hipSuccess) return fail_sync("dense gdp_batch_slots f32_to_f16 x failed", st, -5);
-    }
-
-    if (d_fast_enabled() && m >= 2 && m <= 8) {
+    } else if (d_fast_enabled() && d_batch_m_enabled() && m >= 2 && m <= 8) {
         DenseQ6BatchM1Contig q6bc{};
         DenseQ8BatchM1 q8b{};
         q6bc.cols_k = cols_k;
         q8b.cols_k = cols_k;
         for (int i = 0; i < 6; ++i) {
+            if (in_jobs[i].ty == 40) {
+                int frc = launch_fitq2_proj(in_jobs[i], dx_ptr, cols_k, x_pitch, g_dense.d_y + offs[i]);
+                if (frc != 0) {
+                    (void)hipStreamSynchronize(stream);
+                    return frc;
+                }
+                continue;
+            }
             const auto* s = static_cast<const DenseHipSlab*>(in_jobs[i].slab);
             if (in_jobs[i].ty == 14 && s->is_contig) {
                 const int k = q6bc.n_jobs;
@@ -2698,51 +2620,76 @@ int misfit_dense_hip_gdp_batch_slots(
         }
     } else {
         for (int i = 0; i < 6; ++i) {
-            const auto* s = static_cast<const DenseHipSlab*>(in_jobs[i].slab);
             float* dst = g_dense.d_y + offs[i];
-            if (in_jobs[i].ty == 8) {
-                launch_q8_0(s, dx_ptr, g_dense.d_x_f16, x_pitch, dst, m, in_jobs[i].rows_n, cols_k, stream);
+            if (in_jobs[i].ty == 40) {
+                int frc = launch_fitq2_proj(in_jobs[i], dx_ptr, cols_k, x_pitch, dst);
+                if (frc != 0) {
+                    (void)hipStreamSynchronize(stream);
+                    return frc;
+                }
             } else {
-                launch_q6_k(s, dx_ptr, g_dense.d_x_f16, x_pitch, dst, m, in_jobs[i].rows_n, cols_k, stream);
+                const auto* s = static_cast<const DenseHipSlab*>(in_jobs[i].slab);
+                if (in_jobs[i].ty == 8) {
+                    launch_q8_0(s, dx_ptr, g_dense.d_x_f16, x_pitch, dst, m, in_jobs[i].rows_n, cols_k, stream);
+                } else {
+                    launch_q6_k(s, dx_ptr, g_dense.d_x_f16, x_pitch, dst, m, in_jobs[i].rows_n, cols_k, stream);
+                }
             }
         }
     }
     st = hipGetLastError();
-    if (st != hipSuccess) return fail_sync("dense gdp_batch_slots input projections launch failed", st, -5);
+    if (st != hipSuccess) return fail_sync("input projections launch failed", st, -5);
 
-    int rc = misfit_gdp_hip_launch_scan_batch_slots(
-        gdp_states, m, gdp_weights,
-        g_dense.d_y + oq, g_dense.d_y + ok, g_dense.d_y + ov,
-        g_dense.d_y + og, g_dense.d_y + ob, g_dense.d_y + oa,
-        g_dense.d_ffn_mid, ng, decay_min, rms_eps, stream, err_buf, err_cap);
+    int rc = 0;
+    if (is_batch) {
+        rc = misfit_gdp_hip_launch_scan_batch_slots(
+            batch_states, m, gdp_weights,
+            g_dense.d_y + oq, g_dense.d_y + ok, g_dense.d_y + ov,
+            g_dense.d_y + og, g_dense.d_y + ob, g_dense.d_y + oa,
+            g_dense.d_ffn_mid, ng, decay_min, rms_eps, stream, err_buf, err_cap);
+    } else {
+        rc = misfit_gdp_hip_launch_scan(
+            single_state, gdp_weights,
+            g_dense.d_y + oq, g_dense.d_y + ok, g_dense.d_y + ov,
+            g_dense.d_y + og, g_dense.d_y + ob, g_dense.d_y + oa,
+            g_dense.d_ffn_mid, m, ng, decay_min, rms_eps, stream, err_buf, err_cap);
+    }
     if (rc != 0) {
         (void)hipStreamSynchronize(stream);
         return rc;
     }
 
-    if (m >= 9) {
-        dense_f32_to_f16_kernel<<<dim3((d_g + 255) / 256, m, 1), dim3(256, 1, 1), 0, stream>>>(
-            g_dense.d_ffn_mid, g_dense.d_x_f16, m, d_g, g_pitch);
-        st = hipGetLastError();
-        if (st != hipSuccess) return fail_sync("dense gdp_batch_slots f32_to_f16 rec failed", st, -5);
-    }
-    const auto* out_s = static_cast<const DenseHipSlab*>(out_slab);
-    if (out_ty == 8) {
-        launch_q8_0(out_s, g_dense.d_ffn_mid, g_dense.d_x_f16, g_pitch, dy_out, m, rows_out, d_g, stream);
+    if (out_proj->ty == 40) {
+        int frc = launch_fitq2_proj(*out_proj, g_dense.d_ffn_mid, d_g, g_pitch, dy_out);
+        if (frc != 0) {
+            (void)hipStreamSynchronize(stream);
+            return frc;
+        }
     } else {
-        launch_q6_k(out_s, g_dense.d_ffn_mid, g_dense.d_x_f16, g_pitch, dy_out, m, rows_out, d_g, stream);
+        if (m >= 9) {
+            dense_f32_to_f16_kernel<<<dim3((d_g + 255) / 256, m, 1), dim3(256, 1, 1), 0, stream>>>(
+                g_dense.d_ffn_mid, g_dense.d_x_f16, m, d_g, g_pitch);
+            st = hipGetLastError();
+            if (st != hipSuccess) return fail_sync("f32_to_f16 rec failed", st, -5);
+        }
+        const auto* out_s = static_cast<const DenseHipSlab*>(out_proj->slab);
+        if (out_proj->ty == 8) {
+            launch_q8_0(out_s, g_dense.d_ffn_mid, g_dense.d_x_f16, g_pitch, dy_out, m, rows_out, d_g, stream);
+        } else {
+            launch_q6_k(out_s, g_dense.d_ffn_mid, g_dense.d_x_f16, g_pitch, dy_out, m, rows_out, d_g, stream);
+        }
     }
     st = hipGetLastError();
-    if (st != hipSuccess) return fail_sync("dense gdp_batch_slots output projection launch failed", st, -5);
+    if (st != hipSuccess) return fail_sync("output projection launch failed", st, -5);
     if (want_events) (void)hipEventRecord(g_dense.ev_stop, stream);
 
     const bool use_pin_y = !uma_y && d_ensure_pinned(&g_dense.h_y, &g_dense.h_y_dev, &g_dense.h_y_cap, y_total, false);
     if (!uma_y) {
         st = hipMemcpyAsync(use_pin_y ? g_dense.h_y : y_out, g_dense.d_gdp_out, y_total * sizeof(float), hipMemcpyDeviceToHost, stream);
-        if (st != hipSuccess) return fail_sync("dense gdp_batch_slots D2H out failed", st, -6);
+        if (st != hipSuccess) return fail_sync("D2H out failed", st, -6);
     }
     st = hipStreamSynchronize(stream);
-    if (st != hipSuccess) return fail_sync("dense gdp_batch_slots sync failed", st, -7);
+    if (st != hipSuccess) return fail_sync("stream sync failed", st, -7);
     if (uma_y || use_pin_y) {
         std::memcpy(y_out, g_dense.h_y, y_total * sizeof(float));
     }
@@ -2753,6 +2700,46 @@ int misfit_dense_hip_gdp_batch_slots(
         }
     }
     return 0;
+}
+
+int misfit_dense_hip_gdp_layer(
+    const float* x_f32,
+    int32_t m,
+    int32_t cols_k,
+    const DenseGdpProjRaw* in_jobs,
+    void* gdp_state,
+    void* gdp_weights,
+    int32_t ng,
+    float decay_min,
+    float rms_eps,
+    const DenseGdpProjRaw* out_proj,
+    float* y_out,
+    uint64_t* out_gpu_ns,
+    char* err_buf,
+    int err_cap) {
+    return run_dense_gdp_common(
+        x_f32, m, cols_k, in_jobs, gdp_state, nullptr, gdp_weights,
+        ng, decay_min, rms_eps, out_proj, y_out, out_gpu_ns, err_buf, err_cap);
+}
+
+int misfit_dense_hip_gdp_batch_slots(
+    const float* x_f32,
+    int32_t n_slots,
+    int32_t cols_k,
+    const DenseGdpProjRaw* in_jobs,
+    void* const* gdp_states,
+    void* gdp_weights,
+    int32_t ng,
+    float decay_min,
+    float rms_eps,
+    const DenseGdpProjRaw* out_proj,
+    float* y_out,
+    uint64_t* out_gpu_ns,
+    char* err_buf,
+    int err_cap) {
+    return run_dense_gdp_common(
+        x_f32, n_slots, cols_k, in_jobs, nullptr, gdp_states, gdp_weights,
+        ng, decay_min, rms_eps, out_proj, y_out, out_gpu_ns, err_buf, err_cap);
 }
 
 int misfit_dense_hip_moe_shared_and_up(
@@ -2924,6 +2911,7 @@ void misfit_dense_hip_reset_scratch() {
     if (g_dense.d_x) { (void)hipFree(g_dense.d_x); g_dense.d_x = nullptr; g_dense.x_cap = 0; }
     if (g_dense.d_x_f16) { (void)hipFree(g_dense.d_x_f16); g_dense.d_x_f16 = nullptr; g_dense.x_f16_cap = 0; }
     if (g_dense.d_ffn_mid) { (void)hipFree(g_dense.d_ffn_mid); g_dense.d_ffn_mid = nullptr; g_dense.ffn_mid_cap = 0; }
+    if (g_dense.d_reorder_tmp) { (void)hipFree(g_dense.d_reorder_tmp); g_dense.d_reorder_tmp = nullptr; g_dense.reorder_tmp_cap = 0; }
     if (g_dense.d_y) { (void)hipFree(g_dense.d_y); g_dense.d_y = nullptr; g_dense.y_cap = 0; }
     if (g_dense.d_gdp_out) { (void)hipFree(g_dense.d_gdp_out); g_dense.d_gdp_out = nullptr; g_dense.gdp_out_cap = 0; }
     if (g_dense.h_x) { (void)hipHostFree(g_dense.h_x); g_dense.h_x = nullptr; g_dense.h_x_dev = nullptr; g_dense.h_x_cap = 0; }
@@ -2932,6 +2920,8 @@ void misfit_dense_hip_reset_scratch() {
     g_dense.use_uma = false;
     g_dense.fast_checked = 0;
     g_dense.use_fast = true;
+    g_dense.batch_m_checked = 0;
+    g_dense.use_batch_m = false;
     g_dense.wmma256_checked = 0;
     g_dense.use_wmma256 = true;
     g_dense.q6k_contig_checked = 0;

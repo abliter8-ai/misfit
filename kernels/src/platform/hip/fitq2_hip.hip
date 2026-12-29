@@ -1727,6 +1727,26 @@ __global__ void __launch_bounds__(256) fitq2_epilogue_signs_kernel(
     else if (read_bit(svh_bits, idx)) y[i] = -y[i];
 }
 
+// Out-of-place DeltaNet 24x3 / 12x3 row-chunk reorder on device (matches apply_deltanet_reorder).
+__global__ void __launch_bounds__(256) fitq2_deltanet_reorder_kernel(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    int m_cnt,
+    int rows_n,
+    int ng) {
+    const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int total = m_cnt * rows_n;
+    if (idx >= total) return;
+    const int m = idx / rows_n;
+    const int r_in = idx - m * rows_n;
+    const int total_chunks = ng * 3;
+    const int block = rows_n / total_chunks;
+    const int c_in = r_in / block;
+    const int off = r_in - c_in * block;
+    const int c_out = (c_in % 3) * ng + (c_in / 3);
+    dst[static_cast<size_t>(m) * rows_n + static_cast<size_t>(c_out) * block + off] = src[idx];
+}
+
 // =================================================================================================
 // On-Device Batched FITQ 2.0 MoE Pipeline (0 bytes LDS, 0 scratch spills, Wave32)
 // =================================================================================================
@@ -3464,6 +3484,81 @@ int misfit_fitq2_hip_matmul_f32(
         }
     }
     if (out_did_epilogue) *out_did_epilogue = did_epilogue;
+    return 0;
+}
+
+// Device-resident A16 FITQ 2.0 matmul launch on a caller-provided stream with zero host sync.
+// Supports WHT-128 / sign epilogues and DeltaNet 24x3 / 12x3 reorder (via d_reorder_tmp).
+int misfit_fitq2_hip_launch_matmul_f32_dev(
+    void* slab_handle,
+    int32_t code_idx,
+    int32_t rows_n,
+    int32_t cols_k,
+    int32_t rot_in,
+    int32_t rot_out,
+    uint32_t flags,
+    int32_t m,
+    const float* d_x_f32,
+    uint16_t* d_x_f16,
+    int32_t x_pitch,
+    float* d_y_out,
+    float* d_reorder_tmp,
+    int32_t mode,
+    void* stream_ptr,
+    int32_t* out_is_wmma,
+    char* err_buf,
+    int err_cap) {
+    if (!slab_handle || !d_x_f32 || !d_x_f16 || !d_y_out || code_idx < 0 || code_idx >= 16 ||
+        rows_n <= 0 || cols_k <= 0 || (rows_n & 15) != 0 || (cols_k & 127) != 0 || m <= 0) {
+        write_err(err_buf, err_cap, "invalid arguments in misfit_fitq2_hip_launch_matmul_f32_dev");
+        return -1;
+    }
+    int reorder_ng = 0;
+    if ((flags & 1u) != 0u && (rows_n % 72) == 0) reorder_ng = 24;
+    else if ((flags & 2u) != 0u && (rows_n % 36) == 0) reorder_ng = 12;
+    if (reorder_ng > 0 && !d_reorder_tmp) {
+        write_err(err_buf, err_cap, "missing d_reorder_tmp for DeltaNet FITQ2 reorder");
+        return -1;
+    }
+    if (rot_out > 1 && rot_out != 128) {
+        write_err(err_buf, err_cap, "unsupported rot_out in dev FITQ2 launch (expected 1 or 128)");
+        return -1;
+    }
+    auto* slab = static_cast<HipSlab*>(slab_handle);
+    hipStream_t stream = static_cast<hipStream_t>(stream_ptr);
+    float* dy_work = (reorder_ng > 0) ? d_reorder_tmp : d_y_out;
+
+    fitq2_prepare_f16_0213_kernel<<<dim3(cols_k / 128, m, 1), dim3(32, 1, 1), 0, stream>>>(
+        d_x_f32, slab->d_suh_bits, d_x_f16, cols_k, x_pitch, rot_in);
+    hipError_t st = hipGetLastError();
+    if (st != hipSuccess) { write_hip_err(err_buf, err_cap, "FITQ2 dev prepare launch failed", st); return -5; }
+
+    DISPATCH_CODE_16(
+        code_idx, launch_matmul_a16_code, slab, d_x_f16, x_pitch, dy_work,
+        m, cols_k, 0, rows_n / 16, rows_n, mode, stream, out_is_wmma);
+    st = hipGetLastError();
+    if (st != hipSuccess) { write_hip_err(err_buf, err_cap, "FITQ2 dev matmul launch failed", st); return -5; }
+
+    const bool has_svh = (slab->d_svh_bits != nullptr || slab->d_svh_zero != nullptr);
+    if (rot_out == 128 && (rows_n % 128) == 0) {
+        fitq2_epilogue_wht128_kernel<<<dim3(rows_n / 128, m, 1), dim3(32, 1, 1), 0, stream>>>(
+            dy_work, slab->d_svh_bits, slab->d_svh_zero, 0, rows_n);
+        st = hipGetLastError();
+        if (st != hipSuccess) { write_hip_err(err_buf, err_cap, "FITQ2 dev WHT128 epilogue failed", st); return -5; }
+    } else if (rot_out <= 1 && has_svh) {
+        const int total = m * rows_n;
+        fitq2_epilogue_signs_kernel<<<dim3((total + 255) / 256, 1, 1), dim3(256, 1, 1), 0, stream>>>(
+            dy_work, slab->d_svh_bits, slab->d_svh_zero, 0, rows_n, m);
+        st = hipGetLastError();
+        if (st != hipSuccess) { write_hip_err(err_buf, err_cap, "FITQ2 dev sign epilogue failed", st); return -5; }
+    }
+    if (reorder_ng > 0) {
+        const int total = m * rows_n;
+        fitq2_deltanet_reorder_kernel<<<dim3((total + 255) / 256, 1, 1), dim3(256, 1, 1), 0, stream>>>(
+            dy_work, d_y_out, m, rows_n, reorder_ng);
+        st = hipGetLastError();
+        if (st != hipSuccess) { write_hip_err(err_buf, err_cap, "FITQ2 dev deltanet reorder failed", st); return -5; }
+    }
     return 0;
 }
 

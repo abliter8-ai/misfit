@@ -1836,6 +1836,12 @@ struct GdpState {
     #[cfg(feature = "hip")]
     hip_state: Option<kernels::hip::HipGdpState>,
     #[cfg(feature = "hip")]
+    hip_verify_base: Option<kernels::hip::HipGdpState>,
+    #[cfg(feature = "hip")]
+    hip_verify_active: bool,
+    #[cfg(feature = "hip")]
+    hip_verify_x: Vec<f32>,
+    #[cfg(feature = "hip")]
     gpu_ahead: bool,
     #[cfg(feature = "hip")]
     gpu_stale: bool,
@@ -1856,6 +1862,12 @@ impl GdpState {
             #[cfg(feature = "hip")]
             hip_state: None,
             #[cfg(feature = "hip")]
+            hip_verify_base: None,
+            #[cfg(feature = "hip")]
+            hip_verify_active: false,
+            #[cfg(feature = "hip")]
+            hip_verify_x: Vec::new(),
+            #[cfg(feature = "hip")]
             gpu_ahead: false,
             #[cfg(feature = "hip")]
             gpu_stale: false,
@@ -1869,6 +1881,8 @@ impl GdpState {
         self.log_n = 0;
         #[cfg(feature = "hip")]
         {
+            self.hip_verify_active = false;
+            self.hip_verify_x.clear();
             self.gpu_ahead = false;
             self.gpu_stale = true;
         }
@@ -6306,9 +6320,37 @@ impl Nemo {
     }
 
     fn verify_begin_local(&mut self) {
+        #[cfg(feature = "hip")]
+        let want_gpu_verify = kernels::hip::hip_gdp_verify_enabled()
+            && kernels::fitq2::active_backend() == kernels::fitq2::Fitq2Backend::Hip
+            && self.tp.is_none();
         for g in self.gdp.iter_mut().flatten() {
             #[cfg(feature = "hip")]
-            let _ = g.ensure_host_current();
+            if want_gpu_verify && g.hip_state.is_some() && !g.gpu_stale {
+                let ng = g.hip_state.as_ref().unwrap().ng();
+                if g.hip_verify_base.is_none() {
+                    if let Ok(base) = kernels::hip::HipGdpState::new(ng) {
+                        g.hip_verify_base = Some(base);
+                    }
+                }
+                if let (Some(hs), Some(base)) = (g.hip_state.as_ref(), g.hip_verify_base.as_ref())
+                    && base.copy_from(hs).is_ok()
+                {
+                    g.hip_verify_active = true;
+                    g.hip_verify_x.clear();
+                    g.verifying = true;
+                    g.log_n = 0;
+                    continue;
+                }
+                kernels::hip::record_fallback("gdp_verify_d2d_copy_failed");
+            } else if !want_gpu_verify && g.hip_state.is_some() {
+                kernels::hip::record_fallback("gdp_verify_opt_in_off");
+            }
+            #[cfg(feature = "hip")]
+            {
+                g.hip_verify_active = false;
+                let _ = g.ensure_host_current();
+            }
             if g.base_conv.len() != g.conv.len() {
                 g.base_conv = vec![0.0; g.conv.len()];
             }
@@ -6321,9 +6363,20 @@ impl Nemo {
     }
 
     fn clear_verifying_local(&mut self) {
+        #[cfg(feature = "hip")]
+        let had_gpu_verify = self.gdp.iter().flatten().any(|g| g.hip_verify_active);
+        #[cfg(feature = "hip")]
+        if had_gpu_verify {
+            kernels::hip::record_gdp_verify(false);
+        }
         for g in self.gdp.iter_mut().flatten() {
             g.verifying = false;
             g.log_n = 0;
+            #[cfg(feature = "hip")]
+            {
+                g.hip_verify_active = false;
+                g.hip_verify_x.clear();
+            }
         }
     }
 
@@ -6355,7 +6408,88 @@ impl Nemo {
         let r = self.h.ssm_r;
         let ng_full = self.h.ssm_n_group;
         let q_scale = 1.0f32 / (d as f32).sqrt();
-        // Roll back + replay all GDP layers in parallel across 8 cores (per-layer sharding for Full/Smart/MoeOnly).
+
+        // Opt-in GPU-resident speculative GDP rollback: D2D restore + GPU replay of `0..kept` tokens with zero host state download.
+        #[cfg(feature = "hip")]
+        {
+            let dm = self.h.d_model;
+            let gpu_todo: Vec<usize> = self
+                .gdp
+                .iter()
+                .enumerate()
+                .filter_map(|(l, g)| g.as_ref().filter(|x| x.hip_verify_active && x.verifying && kept < x.log_n).map(|_| l))
+                .collect();
+            if !gpu_todo.is_empty() {
+                kernels::hip::record_gdp_verify(true);
+                let mut dummy_out = vec![0.0f32; kept * dm];
+                for l in gpu_todo {
+                    let lu = l as u32;
+                    let ng = ng_full;
+                    let mut restored = false;
+                    if let Some(g) = self.gdp[l].as_mut()
+                        && let (Some(hs), Some(base)) = (g.hip_state.as_ref(), g.hip_verify_base.as_ref())
+                        && hs.copy_from(base).is_ok()
+                    {
+                        if kept == 0 {
+                            restored = true;
+                        } else if g.hip_verify_x.len() >= kept * dm
+                            && let Some(wg) = self.hip_gdp_weights[l].as_ref()
+                        {
+                            let dc = &self.dense_cache[l];
+                            let (tq_r, tk_r, tv_r, tg_r, to_r);
+                            let load_ok = (|| -> Result<()> {
+                                let mq = if let Some(ref om) = dc.attn_q { om.as_mat() } else { tq_r = self.w.layer(lu, "attn_q.weight")?; Mat::of(&tq_r) };
+                                let mk = if let Some(ref om) = dc.attn_k { om.as_mat() } else { tk_r = self.w.layer(lu, "attn_k.weight")?; Mat::of(&tk_r) };
+                                let mv = if let Some(ref om) = dc.attn_v { om.as_mat() } else { tv_r = self.w.layer(lu, "attn_v.weight")?; Mat::of(&tv_r) };
+                                let mg = if let Some(ref om) = dc.attn_gate { om.as_mat() } else { tg_r = self.w.layer(lu, "attn_gate.weight")?; Mat::of(&tg_r) };
+                                let mo = if let Some(ref om) = dc.attn_output { om.as_mat() } else { to_r = self.w.layer(lu, "attn_output.weight")?; Mat::of(&to_r) };
+                                let tb = self.w.layer(lu, "ssm_beta.weight")?;
+                                let ta = self.w.layer(lu, "ssm_alpha.weight")?;
+                                let in_mats = [
+                                    (mq.ty, mq.data, mq.rows),
+                                    (mk.ty, mk.data, mk.rows),
+                                    (mv.ty, mv.data, mv.rows),
+                                    (mg.ty, mg.data, mg.rows),
+                                    (tb.t.ty, tb.data, tb.shape().1),
+                                    (ta.t.ty, ta.data, ta.shape().1),
+                                ];
+                                kernels::hip::hip_dense_gdp_layer(
+                                    &g.hip_verify_x[..kept * dm],
+                                    kept,
+                                    dm,
+                                    &in_mats,
+                                    hs,
+                                    wg,
+                                    ng,
+                                    self.h.ssm_decay_min,
+                                    self.h.rms_eps,
+                                    mo.ty,
+                                    mo.data,
+                                    mo.rows,
+                                    &mut dummy_out,
+                                )
+                                .map_err(|e| crate::error::Error::Msg(e))
+                            })();
+                            restored = load_ok.is_ok();
+                        }
+                    }
+                    if let Some(g) = self.gdp[l].as_mut() {
+                        g.hip_verify_active = false;
+                        g.hip_verify_x.clear();
+                        if restored {
+                            g.verifying = false;
+                            g.log_n = 0;
+                            g.gpu_ahead = true;
+                            g.gpu_stale = false;
+                        } else {
+                            kernels::hip::record_fallback("gdp_verify_gpu_replay_failed");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Roll back + replay any remaining CPU-verified GDP layers in parallel across cores.
         let todo: Vec<(usize, bool)> = self
             .gdp
             .iter()
@@ -7197,98 +7331,111 @@ impl Nemo {
             #[cfg(feature = "hip")]
             if !sharded
                 && n <= 16
-                && kernels::hip::hip_gdp_batch_enabled()
+                && kernels::hip::hip_gdp_enabled()
+                && kernels::hip::hip_dense_enabled()
                 && kernels::fitq2::active_backend() == kernels::fitq2::Fitq2Backend::Hip
-                && d == 128
-                && v == 64
-                && r == 3
-                && (ng == 24 || ng == 12)
-                && dm.is_multiple_of(256)
-                && d_g.is_multiple_of(256)
             {
-                let dc = &self.dense_cache[l];
-                let (tq_r, tk_r, tv_r, tg_r, to_r);
-                let mq = if let Some(ref om) = dc.attn_q { om.as_mat() } else { tq_r = self.w.layer(lu, "attn_q.weight")?; Mat::of(&tq_r) };
-                let mk = if let Some(ref om) = dc.attn_k { om.as_mat() } else { tk_r = self.w.layer(lu, "attn_k.weight")?; Mat::of(&tk_r) };
-                let mv = if let Some(ref om) = dc.attn_v { om.as_mat() } else { tv_r = self.w.layer(lu, "attn_v.weight")?; Mat::of(&tv_r) };
-                let mg = if let Some(ref om) = dc.attn_gate { om.as_mat() } else { tg_r = self.w.layer(lu, "attn_gate.weight")?; Mat::of(&tg_r) };
-                let mo = if let Some(ref om) = dc.attn_output { om.as_mat() } else { to_r = self.w.layer(lu, "attn_output.weight")?; Mat::of(&to_r) };
-                let t_beta = self.w.layer(lu, "ssm_beta.weight")?;
-                let t_alpha = self.w.layer(lu, "ssm_alpha.weight")?;
-                let is_hip_d = |ty: u32| ty == 8 || ty == 14;
-                if is_hip_d(mq.ty)
-                    && is_hip_d(mk.ty)
-                    && is_hip_d(mv.ty)
-                    && is_hip_d(mg.ty)
-                    && is_hip_d(t_beta.t.ty)
-                    && is_hip_d(t_alpha.t.ty)
-                    && is_hip_d(mo.ty)
+                if !kernels::hip::hip_gdp_batch_enabled() {
+                    kernels::hip::record_fallback("gdp_batch_opt_in_off");
+                } else if d == 128
+                    && v == 64
+                    && r == 3
+                    && (ng == 24 || ng == 12)
+                    && dm.is_multiple_of(128)
+                    && d_g.is_multiple_of(128)
                 {
-                    if self.hip_gdp_weights[l].is_none() {
-                        let MixerWeights::Gdp { conv1d, a, dt_bias, ssm_norm } = &self.layers[l].mixer else { unreachable!() };
-                        match kernels::hip::HipGdpWeights::new(ng, conv1d, a, dt_bias, ssm_norm) {
-                            Ok(w) => self.hip_gdp_weights[l] = Some(w),
-                            Err(e) => return err(format!("hip gdp batch_slots weights alloc failed: {e}")),
-                        }
-                    }
-                    // Ensure all slot states are allocated and uploaded to GPU before fused launch.
-                    for &sid in slot_ids {
-                        let state = self.slot_gdp[sid][l].as_mut().expect("slot GDP state");
-                        if state.hip_state.is_none() {
-                            match kernels::hip::HipGdpState::new(ng) {
-                                Ok(hs) => state.hip_state = Some(hs),
-                                Err(e) => return err(format!("hip gdp batch_slots state alloc failed: {e}")),
+                    let dc = &self.dense_cache[l];
+                    let (tq_r, tk_r, tv_r, tg_r, to_r);
+                    let mq = if let Some(ref om) = dc.attn_q { om.as_mat() } else { tq_r = self.w.layer(lu, "attn_q.weight")?; Mat::of(&tq_r) };
+                    let mk = if let Some(ref om) = dc.attn_k { om.as_mat() } else { tk_r = self.w.layer(lu, "attn_k.weight")?; Mat::of(&tk_r) };
+                    let mv = if let Some(ref om) = dc.attn_v { om.as_mat() } else { tv_r = self.w.layer(lu, "attn_v.weight")?; Mat::of(&tv_r) };
+                    let mg = if let Some(ref om) = dc.attn_gate { om.as_mat() } else { tg_r = self.w.layer(lu, "attn_gate.weight")?; Mat::of(&tg_r) };
+                    let mo = if let Some(ref om) = dc.attn_output { om.as_mat() } else { to_r = self.w.layer(lu, "attn_output.weight")?; Mat::of(&to_r) };
+                    let t_beta = self.w.layer(lu, "ssm_beta.weight")?;
+                    let t_alpha = self.w.layer(lu, "ssm_alpha.weight")?;
+                    let is_hip_proj = |ty: u32, cols: usize| -> bool {
+                        (ty == 8 && cols.is_multiple_of(32))
+                            || (ty == 14 && cols.is_multiple_of(256))
+                            || (ty == 40 && cols.is_multiple_of(128))
+                    };
+                    if is_hip_proj(mq.ty, dm)
+                        && is_hip_proj(mk.ty, dm)
+                        && is_hip_proj(mv.ty, dm)
+                        && is_hip_proj(mg.ty, dm)
+                        && is_hip_proj(t_beta.t.ty, dm)
+                        && is_hip_proj(t_alpha.t.ty, dm)
+                        && is_hip_proj(mo.ty, d_g)
+                    {
+                        if self.hip_gdp_weights[l].is_none() {
+                            let MixerWeights::Gdp { conv1d, a, dt_bias, ssm_norm } = &self.layers[l].mixer else { unreachable!() };
+                            match kernels::hip::HipGdpWeights::new(ng, conv1d, a, dt_bias, ssm_norm) {
+                                Ok(w) => self.hip_gdp_weights[l] = Some(w),
+                                Err(e) => return err(format!("hip gdp batch_slots weights alloc failed: {e}")),
                             }
                         }
-                        if state.gpu_stale {
-                            let hs = state.hip_state.as_ref().unwrap();
-                            if let Err(e) = hs.upload(&state.conv, &state.ssm) {
-                                return err(format!("hip gdp batch_slots state upload failed: {e}"));
-                            }
-                            state.gpu_stale = false;
-                        }
-                    }
-                    let wg = self.hip_gdp_weights[l].as_ref().unwrap();
-                    let state_refs: Vec<&kernels::hip::HipGdpState> = slot_ids
-                        .iter()
-                        .map(|&sid| self.slot_gdp[sid][l].as_ref().unwrap().hip_state.as_ref().unwrap())
-                        .collect();
-                    let in_mats = [
-                        (mq.ty, mq.data, mq.rows),
-                        (mk.ty, mk.data, mk.rows),
-                        (mv.ty, mv.data, mv.rows),
-                        (mg.ty, mg.data, mg.rows),
-                        (t_beta.t.ty, t_beta.data, t_beta.shape().1),
-                        (t_alpha.t.ty, t_alpha.data, t_alpha.shape().1),
-                    ];
-                    if let Err(e) = kernels::hip::hip_dense_gdp_batch_slots(
-                        x,
-                        dm,
-                        &in_mats,
-                        &state_refs,
-                        wg,
-                        ng,
-                        self.h.ssm_decay_min,
-                        self.h.rms_eps,
-                        mo.ty,
-                        mo.data,
-                        mo.rows,
-                        out,
-                    ) {
+                        // Ensure all slot states are allocated and uploaded to GPU before fused launch.
                         for &sid in slot_ids {
                             let state = self.slot_gdp[sid][l].as_mut().expect("slot GDP state");
-                            state.gpu_ahead = false;
-                            state.gpu_stale = true;
+                            if state.hip_state.is_none() {
+                                match kernels::hip::HipGdpState::new(ng) {
+                                    Ok(hs) => state.hip_state = Some(hs),
+                                    Err(e) => return err(format!("hip gdp batch_slots state alloc failed: {e}")),
+                                }
+                            }
+                            if state.gpu_stale {
+                                let hs = state.hip_state.as_ref().unwrap();
+                                if let Err(e) = hs.upload(&state.conv, &state.ssm) {
+                                    return err(format!("hip gdp batch_slots state upload failed: {e}"));
+                                }
+                                state.gpu_stale = false;
+                            }
                         }
-                        return err(format!("hip dense gdp_batch_slots failed: {e}"));
+                        let wg = self.hip_gdp_weights[l].as_ref().unwrap();
+                        let state_refs: Vec<&kernels::hip::HipGdpState> = slot_ids
+                            .iter()
+                            .map(|&sid| self.slot_gdp[sid][l].as_ref().unwrap().hip_state.as_ref().unwrap())
+                            .collect();
+                        let in_mats = [
+                            (mq.ty, mq.data, mq.rows),
+                            (mk.ty, mk.data, mk.rows),
+                            (mv.ty, mv.data, mv.rows),
+                            (mg.ty, mg.data, mg.rows),
+                            (t_beta.t.ty, t_beta.data, t_beta.shape().1),
+                            (t_alpha.t.ty, t_alpha.data, t_alpha.shape().1),
+                        ];
+                        if let Err(e) = kernels::hip::hip_dense_gdp_batch_slots(
+                            x,
+                            dm,
+                            &in_mats,
+                            &state_refs,
+                            wg,
+                            ng,
+                            self.h.ssm_decay_min,
+                            self.h.rms_eps,
+                            mo.ty,
+                            mo.data,
+                            mo.rows,
+                            out,
+                        ) {
+                            for &sid in slot_ids {
+                                let state = self.slot_gdp[sid][l].as_mut().expect("slot GDP state");
+                                state.gpu_ahead = false;
+                                state.gpu_stale = true;
+                            }
+                            return err(format!("hip dense gdp_batch_slots failed: {e}"));
+                        }
+                        for &sid in slot_ids {
+                            let state = self.slot_gdp[sid][l].as_mut().expect("slot GDP state");
+                            state.gpu_ahead = true;
+                            state.gpu_stale = false;
+                        }
+                        prof_add(1, t0);
+                        return Ok(());
+                    } else {
+                        kernels::hip::record_fallback("gdp_batch_unsupported_ty");
                     }
-                    for &sid in slot_ids {
-                        let state = self.slot_gdp[sid][l].as_mut().expect("slot GDP state");
-                        state.gpu_ahead = true;
-                        state.gpu_stale = false;
-                    }
-                    prof_add(1, t0);
-                    return Ok(());
+                } else {
+                    kernels::hip::record_fallback("gdp_batch_shape");
                 }
             }
             if sharded {
@@ -7577,7 +7724,118 @@ impl Nemo {
             #[cfg(not(feature = "hip"))]
             let batch_iq_pre = false;
             let mut ik_n = [0.0f32; 256];
-            for b in 0..n {
+            #[cfg(feature = "hip")]
+            let mut did_hip_batch = false;
+            #[cfg(feature = "hip")]
+            if n > 1
+                && n <= 16
+                && hip_mqa_m > 0
+                && kernels::fitq2::active_backend() == kernels::fitq2::Fitq2Backend::Hip
+                && hd == 256
+                && nh <= 16
+                && inh == 4
+                && idim == 128
+            {
+                if !kernels::hip::hip_mqa_batch_enabled() {
+                    kernels::hip::record_fallback("mqa_batch_opt_in_off");
+                } else {
+                    let min_avail = kernels::hip::hip_mqa_min_avail();
+                    let all_ok = (0..n).all(|b| {
+                        let avail = positions[b] as usize + 1;
+                        let mqa = self.slot_mqa[slot_ids[b]][l].as_ref().expect("slot MQA state");
+                        mqa.kv.fmt() == crate::layers::attn::KvFmt::I8
+                            && !mqa.kv.ring
+                            && (hip_mqa_m >= 2 || avail >= min_avail)
+                    });
+                    if all_ok {
+                        let mut slot_qi8: Vec<[i8; 4 * 128]> = vec![[0i8; 4 * 128]; n];
+                        let mut slot_qwt: Vec<[f32; 4]> = vec![[0.0f32; 4]; n];
+                        let mut slot_sparse: Vec<bool> = vec![false; n];
+                        let mut slot_sync_lo: Vec<usize> = vec![0; n];
+                        let mut slot_kv_s: Vec<usize> = vec![0; n];
+                        let w_scale = 1.0f32 / ((idim * inh) as f32).sqrt();
+                        for b in 0..n {
+                            let pos = positions[b] as usize;
+                            let avail = pos + 1;
+                            let mqa = self.slot_mqa[slot_ids[b]][l].as_mut().expect("slot MQA state");
+                            mqa.kv.put_row(0, pos, hd, &k[b * hd..(b + 1) * hd], &v[b * hd..(b + 1) * hd]);
+                            layer_norm(&mut ik_n[..idim], &ik[b * idim..(b + 1) * idim], &ikn, &iknb, self.h.ln_eps);
+                            mqa.put_idx_k(pos, &ik_n[..idim]);
+                            let kv_s = mqa.kv_start.min(avail);
+                            slot_kv_s[b] = kv_s;
+                            slot_sync_lo[b] = mqa.kv.gpu_lo.min(pos);
+                            if mqa.hip_cache.is_none() {
+                                match kernels::hip::HipMqaCache::new(mqa.kv.cap) {
+                                    Ok(c) => mqa.hip_cache = Some(c),
+                                    Err(e) => return err(format!("hip mqa batch cache alloc failed: {e}")),
+                                }
+                            }
+                            if avail.saturating_sub(kv_s) > top_k {
+                                slot_sparse[b] = true;
+                                let iqb = &mut iq[b * inh * idim..(b + 1) * inh * idim];
+                                if !batch_iq_pre {
+                                    let xl = &mut x_ln[b * dm..(b + 1) * dm];
+                                    layer_norm(xl, &x[b * dm..(b + 1) * dm], &iqn, &iqnb, self.h.ln_eps);
+                                    let t_iq = self.w.layer(lu, "indexer.attn_q_b.weight")?;
+                                    mm_any(&t_iq, xl, iqb, 1);
+                                }
+                                let iwb = &mut iw[b * inh..(b + 1) * inh];
+                                if !fuse_ip {
+                                    mm_any(t_ip.as_ref().unwrap(), &x[b * dm..(b + 1) * dm], iwb, 1);
+                                }
+                                for hi in 0..inh {
+                                    let qs = quant8(&iqb[hi * idim..(hi + 1) * idim], &mut slot_qi8[b][hi * idim..(hi + 1) * idim]);
+                                    slot_qwt[b][hi] = qs * (iwb[hi] * w_scale);
+                                }
+                            }
+                        }
+                        let scale = 1.0f32 / (hd as f32).sqrt();
+                        let mut reqs: Vec<kernels::hip::MqaSlotReq<'_>> = Vec::with_capacity(n);
+                        for (b, att_slot) in att.chunks_exact_mut(qd).enumerate() {
+                            let pos = positions[b] as usize;
+                            let avail = pos + 1;
+                            let mqa = self.slot_mqa[slot_ids[b]][l].as_ref().expect("slot MQA state");
+                            reqs.push(kernels::hip::MqaSlotReq {
+                                cache: mqa.hip_cache.as_ref().unwrap(),
+                                k: &mqa.kv.k,
+                                v: &mqa.kv.v,
+                                ks: &mqa.kv.k_scale,
+                                vs: &mqa.kv.v_scale,
+                                ik: &mqa.idx_k,
+                                iks: &mqa.idx_ks,
+                                sync_lo: slot_sync_lo[b],
+                                sync_hi: avail,
+                                q: &q[b * qd..(b + 1) * qd],
+                                qi8: if slot_sparse[b] { &slot_qi8[b] } else { &[] },
+                                qwt: if slot_sparse[b] { &slot_qwt[b] } else { &[] },
+                                pos0: pos,
+                                n: 1,
+                                kv_start: slot_kv_s[b],
+                                att_out: att_slot,
+                            });
+                        }
+                        match kernels::hip::hip_mqa_forward_batch_slots(&mut reqs, nh, top_k, scale) {
+                            Ok(()) => {
+                                for b in 0..n {
+                                    self.slot_mqa[slot_ids[b]][l].as_mut().unwrap().kv.gpu_lo = positions[b] as usize + 1;
+                                }
+                                did_hip_batch = true;
+                            }
+                            Err(e) => {
+                                for b in 0..n {
+                                    self.slot_mqa[slot_ids[b]][l].as_mut().unwrap().kv.gpu_lo = 0;
+                                }
+                                return err(format!("hip mqa_batch_slots failed: {e}"));
+                            }
+                        }
+                    } else {
+                        kernels::hip::record_fallback("mqa_batch_ineligible");
+                    }
+                }
+            }
+            #[cfg(not(feature = "hip"))]
+            let did_hip_batch = false;
+            for b in if did_hip_batch { n..n } else { 0..n } {
                 let pos = positions[b] as usize;
                 let avail = pos + 1;
                 let mqa = self.slot_mqa[slot_ids[b]][l].as_mut().expect("slot MQA state");
@@ -9092,83 +9350,102 @@ impl Nemo {
             let q_scale = 1.0f32 / (d as f32).sqrt();
 
             #[cfg(feature = "hip")]
+            let gpu_verify_active = self.gdp[l].as_ref().is_some_and(|g| g.hip_verify_active);
+            #[cfg(feature = "hip")]
             if kernels::hip::hip_gdp_enabled()
                 && kernels::hip::hip_dense_enabled()
                 && kernels::fitq2::active_backend() == kernels::fitq2::Fitq2Backend::Hip
                 && !use_pipe
-                && !verifying
                 && !defer_out_finish
                 && d == 128
                 && v == 64
                 && r == 3
                 && (ng == 24 || ng == 12)
                 && has_npu_ba
-                && [mq.ty, mk.ty, mv.ty, mg.ty, mb.ty, ma.ty].iter().all(|&ty| ty == 8 || ty == 14)
             {
-                let to_r_hip;
-                let to_hip = if sharded {
-                    self.tp.as_ref().unwrap().layers[l].attn_output.as_ref().unwrap().as_mat()
-                } else if let Some(ref om) = self.dense_cache[l].attn_output {
-                    om.as_mat()
-                } else {
-                    to_r_hip = self.w.layer(lu, "attn_output.weight")?;
-                    Mat::of(&to_r_hip)
+                let is_hip_proj = |ty: u32, cols: usize| -> bool {
+                    (ty == 8 && cols.is_multiple_of(32))
+                        || (ty == 14 && cols.is_multiple_of(256))
+                        || (ty == 40 && cols.is_multiple_of(128))
                 };
-                if to_hip.ty == 8 || to_hip.ty == 14 {
-                    let t0 = std::time::Instant::now();
-                    if self.hip_gdp_weights[l].is_none() {
-                        let MixerWeights::Gdp { conv1d, a, dt_bias, ssm_norm: sn } = &self.layers[l].mixer else { unreachable!() };
-                        match kernels::hip::HipGdpWeights::new(ng, conv1d, a, dt_bias, sn) {
-                            Ok(w) => self.hip_gdp_weights[l] = Some(w),
-                            Err(e) => return err(format!("hip gdp weights alloc failed: {e}")),
+                if verifying && !gpu_verify_active {
+                    kernels::hip::record_fallback("gdp_single_verifying_cpu");
+                } else if ![mq.ty, mk.ty, mv.ty, mg.ty, mb.ty, ma.ty].iter().all(|&ty| is_hip_proj(ty, dm)) {
+                    kernels::hip::record_fallback("gdp_single_unsupported_in_ty");
+                } else {
+                    let to_r_hip;
+                    let to_hip = if sharded {
+                        self.tp.as_ref().unwrap().layers[l].attn_output.as_ref().unwrap().as_mat()
+                    } else if let Some(ref om) = self.dense_cache[l].attn_output {
+                        om.as_mat()
+                    } else {
+                        to_r_hip = self.w.layer(lu, "attn_output.weight")?;
+                        Mat::of(&to_r_hip)
+                    };
+                    if is_hip_proj(to_hip.ty, d_g) {
+                        let t0 = std::time::Instant::now();
+                        if self.hip_gdp_weights[l].is_none() {
+                            let MixerWeights::Gdp { conv1d, a, dt_bias, ssm_norm: sn } = &self.layers[l].mixer else { unreachable!() };
+                            match kernels::hip::HipGdpWeights::new(ng, conv1d, a, dt_bias, sn) {
+                                Ok(w) => self.hip_gdp_weights[l] = Some(w),
+                                Err(e) => return err(format!("hip gdp weights alloc failed: {e}")),
+                            }
                         }
-                    }
-                    let wg = self.hip_gdp_weights[l].as_ref().unwrap();
-                    let state = self.gdp[l].as_mut().expect("GDP state");
-                    if state.hip_state.is_none() {
-                        match kernels::hip::HipGdpState::new(ng) {
-                            Ok(hs) => state.hip_state = Some(hs),
-                            Err(e) => return err(format!("hip gdp state alloc failed: {e}")),
+                        let wg = self.hip_gdp_weights[l].as_ref().unwrap();
+                        let state = self.gdp[l].as_mut().expect("GDP state");
+                        if state.hip_state.is_none() {
+                            match kernels::hip::HipGdpState::new(ng) {
+                                Ok(hs) => state.hip_state = Some(hs),
+                                Err(e) => return err(format!("hip gdp state alloc failed: {e}")),
+                            }
                         }
-                    }
-                    let hs = state.hip_state.as_ref().unwrap();
-                    if state.gpu_stale {
-                        if let Err(e) = hs.upload(&state.conv, &state.ssm) {
-                            return err(format!("hip gdp state upload failed: {e}"));
+                        if state.gpu_stale {
+                            let hs = state.hip_state.as_ref().unwrap();
+                            if let Err(e) = hs.upload(&state.conv, &state.ssm) {
+                                return err(format!("hip gdp state upload failed: {e}"));
+                            }
+                            state.gpu_stale = false;
                         }
+                        if gpu_verify_active {
+                            state.hip_verify_x.clear();
+                            state.hip_verify_x.extend_from_slice(&x[..n * dm]);
+                            state.log_n = n;
+                        }
+                        let hs = state.hip_state.as_ref().unwrap();
+                        let in_mats: [(u32, &[u8], usize); 6] = [
+                            (mq.ty, mq.data, mq.rows),
+                            (mk.ty, mk.data, mk.rows),
+                            (mv.ty, mv.data, mv.rows),
+                            (mg.ty, mg.data, mg.rows),
+                            (mb.ty, mb.data, mb.rows),
+                            (ma.ty, ma.data, ma.rows),
+                        ];
+                        if let Err(e) = kernels::hip::hip_dense_gdp_layer(
+                            x,
+                            n,
+                            dm,
+                            &in_mats,
+                            hs,
+                            wg,
+                            ng,
+                            self.h.ssm_decay_min,
+                            self.h.rms_eps,
+                            to_hip.ty,
+                            to_hip.data,
+                            to_hip.rows,
+                            out,
+                        ) {
+                            state.gpu_ahead = false;
+                            state.gpu_stale = true;
+                            return err(format!("hip gdp fused layer failed: {e}"));
+                        }
+                        state.gpu_ahead = true;
                         state.gpu_stale = false;
+                        prof_add(1, t0);
+                        return Ok((false, false));
+                    } else {
+                        kernels::hip::record_fallback("gdp_single_unsupported_out_ty");
                     }
-                    let in_mats: [(u32, &[u8], usize); 6] = [
-                        (mq.ty, mq.data, mq.rows),
-                        (mk.ty, mk.data, mk.rows),
-                        (mv.ty, mv.data, mv.rows),
-                        (mg.ty, mg.data, mg.rows),
-                        (mb.ty, mb.data, mb.rows),
-                        (ma.ty, ma.data, ma.rows),
-                    ];
-                    if let Err(e) = kernels::hip::hip_dense_gdp_layer(
-                        x,
-                        n,
-                        dm,
-                        &in_mats,
-                        hs,
-                        wg,
-                        ng,
-                        self.h.ssm_decay_min,
-                        self.h.rms_eps,
-                        to_hip.ty,
-                        to_hip.data,
-                        to_hip.rows,
-                        out,
-                    ) {
-                        state.gpu_ahead = false;
-                        state.gpu_stale = true;
-                        return err(format!("hip gdp fused layer failed: {e}"));
-                    }
-                    state.gpu_ahead = true;
-                    state.gpu_stale = false;
-                    prof_add(1, t0);
-                    return Ok((false, false));
                 }
             }
 

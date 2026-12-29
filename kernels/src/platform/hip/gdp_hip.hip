@@ -659,6 +659,30 @@ int misfit_gdp_hip_download_state(
     return 0;
 }
 
+int misfit_gdp_hip_copy_state(
+    void* dst_handle,
+    void* src_handle,
+    char* err_buf,
+    int err_cap) {
+    if (!dst_handle || !src_handle) {
+        g_write_err(err_buf, err_cap, "null handle in misfit_gdp_hip_copy_state");
+        return -1;
+    }
+    auto* dst = static_cast<GdpHipState*>(dst_handle);
+    auto* src = static_cast<GdpHipState*>(src_handle);
+    if (dst->alloc_bytes != src->alloc_bytes || dst->ng != src->ng) {
+        g_write_err(err_buf, err_cap, "gdp copy_state size/ng mismatch");
+        return -1;
+    }
+    g_set_dev();
+    hipError_t st = hipMemcpy(dst->d_blob, src->d_blob, src->alloc_bytes, hipMemcpyDeviceToDevice);
+    if (st != hipSuccess) {
+        g_write_hip_err(err_buf, err_cap, "gdp copy_state D2D failed", st);
+        return -2;
+    }
+    return 0;
+}
+
 int misfit_gdp_hip_upload_weights(
     int32_t ng,
     const float* h_conv1d,

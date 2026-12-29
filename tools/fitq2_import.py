@@ -1344,10 +1344,13 @@ def import_manifest_v2(
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Missing fitq_manifest.json in {pack_dir}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    fmt = str(manifest.get("format") or manifest.get("fitq_format") or "").lower()
-    ver = str(manifest.get("version") or manifest.get("fitq_format") or "")
-    if ver not in ("2", "2.0") and not fmt.startswith("fitq"):
-        raise ValueError(f"Unsupported manifest format={fmt!r} version={ver!r}")
+    fmt = str(manifest.get("format") or manifest.get("fitq_format") or "").strip().lower()
+    if not fmt or not fmt.startswith("fitq"):
+        raise ValueError(f"Unsupported manifest format={fmt!r} (expected 'fitq*')")
+    ver_raw = manifest.get("version")
+    ver = "" if ver_raw is None else str(ver_raw).strip()
+    if ver not in ("2", "2.0"):
+        raise ValueError(f"Unsupported manifest version={ver!r} (expected '2' or '2.0')")
     if manifest.get("tile_order", "input_major") != "input_major":
         raise ValueError(f"Unsupported tile_order={manifest.get('tile_order')!r}")
 

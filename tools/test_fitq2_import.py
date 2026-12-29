@@ -435,6 +435,35 @@ class Fitq2ImportTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 imp.import_manifest_v2(pack, root / "should_fail.gguf", root / "fail.json")
 
+    def test_manifest_v2_independent_format_and_version_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            cases = [
+                # Valid format, unsupported version -> must reject
+                {"format": "fitq2", "version": "3.0", "tile_order": "input_major", "tensors": []},
+                {"format": "FITQ", "version": 1, "tile_order": "input_major", "tensors": []},
+                {"format": "fitq2", "tile_order": "input_major", "tensors": []},
+                # Unknown/missing format, valid version -> must reject
+                {"format": "gguf", "version": "2.0", "tile_order": "input_major", "tensors": []},
+                {"format": "", "version": 2, "tile_order": "input_major", "tensors": []},
+                {"version": "2.0", "tile_order": "input_major", "tensors": []},
+                # Unsupported tile_order -> must reject
+                {"format": "fitq2", "version": "2.0", "tile_order": "output_major", "tensors": []},
+                # Duplicate record names -> must reject
+                {
+                    "format": "fitq2",
+                    "version": "2.0",
+                    "tile_order": "input_major",
+                    "tensors": [{"name": "dup.w", "kind": "exact"}, {"name": "dup.w", "kind": "exact"}],
+                },
+            ]
+            for idx, bad_manifest in enumerate(cases):
+                pdir = root / f"bad_{idx}"
+                pdir.mkdir()
+                (pdir / "fitq_manifest.json").write_text(json.dumps(bad_manifest), encoding="utf-8")
+                with self.assertRaises(ValueError, msg=f"case {idx} should fail: {bad_manifest}"):
+                    imp.import_manifest_v2(pdir, root / f"out_{idx}.gguf", root / f"rec_{idx}.json")
+
 
 if __name__ == "__main__":
     unittest.main()
