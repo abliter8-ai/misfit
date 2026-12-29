@@ -624,6 +624,11 @@ pub fn hip_dense_enabled() -> bool {
     !crate::switches::is("TORC_HIP_DENSE", "0")
 }
 
+/// Returns the configured GTT slab pool chunk size in MiB (`TORC_HIP_SLAB_POOL_MB`, default `64`, `0` disables pooling).
+pub fn hip_slab_pool_mb() -> usize {
+    crate::switches::num::<usize>("TORC_HIP_SLAB_POOL_MB").unwrap_or(64)
+}
+
 /// Returns `true` when UMA coherent zero-copy mapped staging is enabled (`TORC_HIP_UMA`, default `1` on integrated GPUs).
 pub fn hip_uma_enabled() -> bool {
     !crate::switches::is("TORC_HIP_UMA", "0")
