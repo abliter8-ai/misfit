@@ -4,5 +4,7 @@
 pub mod cpu;
 #[cfg(fitq2_hip)]
 pub mod hip;
+#[cfg(fitq2_metal)]
+pub mod metal;
 #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(windows, target_os = "linux")))]
 pub mod npu;
