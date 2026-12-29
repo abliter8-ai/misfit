@@ -8,3 +8,5 @@ node_modules/
 desktop/gen/
 docs/h-handoffs/
 docs/reference/strix-kernels/
+internal-only/
+.DS_Store
