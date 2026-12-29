@@ -1,0 +1,1607 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Unified streaming FITQ 2.0 safetensors importer for MISFIT (.gguf / .torc).
+
+Supports two source layouts without a second lossy quantisation:
+  - ``exl3_fitq``: EXL3-layout safetensors checkpoints (``quantization_config.json``
+    + ``model.safetensors.index.json``, e.g. NemoChonk-Nano ``1.90`` / ``3.15``),
+    preserving native ``FTQ2`` v2 dense slabs, ``FTQG`` 4 KiB-aligned routed expert
+    groups, DeltaNet ``24x3`` reorder flags, dead-row ``svh_zero`` masks, and optional
+    SHA-256-verified BF16 MTP ``blk.40`` overlays.
+  - ``manifest_v2``: canonical FITQ 2.0 ``fitq_manifest.json`` v2.0 (``input_major``
+    tiles, e.g. dense ``qwen35`` text models), converting ``int8row`` embeddings
+    losslessly to ``Q8_0`` and preserving exact norms/conv/gates in ``F32``.
+
+All code IDs use the canonical MISFIT/FITQ 2.0 wire IDs from
+``kernels/src/quant/fitq2.rs`` (never table ordinals; e.g. ``plain8`` is wire ID ``8``,
+table index ``15``).
+
+Design properties:
+  - Two-pass streaming writer: Pass 1 validates metadata, shard bounds, codebooks,
+    and geometry before allocating or writing payload bytes; Pass 2 streams one
+    tensor/expert-group at a time via read-only ``mmap`` into an atomic temp file.
+  - Zero runtime dependencies beyond the Python standard library and NumPy.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import mmap
+import os
+import pathlib
+import re
+import struct
+import subprocess
+import sys
+import time
+from typing import Any, Callable
+
+import numpy as np
+
+# ── Canonical FTQ2 v2 constants (must match kernels/src/quant/fitq2.rs) ───────
+
+FITQ2_MAGIC = 0x3251_5446  # "FTQ2" little-endian
+FITQ2_VERSION = 2
+FITQ2_SWIZZLE_ORYON_NT_KT_V1 = 1
+FITQ2_FLAG_REORDER_DELTANET_24X3 = 1
+PAGE_ALIGN = 4096
+
+# (wire_code_id, name, k_x4, words_u32, centre_x2, unit_bits)
+CODE_TABLE: list[tuple[int, str, int, int, int, int]] = [
+    (20050, "fq0p5",   2,  4,   3, 0x3F40_BFF2),
+    (20075, "fq0p75",  3,  6,   2, 0x3FA4_3882),
+    (20100, "fq1",     4,  8,  15, 0x3E56_958A),
+    (20125, "fq1p25",  5, 10,  30, 0x3E18_AD25),
+    (20150, "fq1p5",   6, 12,  30, 0x3E19_EED5),
+    (20175, "fq1p75",  7, 14,  30, 0x3E24_ED9B),
+    (2020,  "fq2",     8, 16,  45, 0x3E00_4030),
+    (10325, "fq2p5",  10, 20,  45, 0x3E05_617A),
+    (2030,  "fq3",    12, 24,  38, 0x3E18_A01C),
+    (10235, "fq3p5",  14, 28,  42, 0x3E14_F4B8),
+    (4,     "fq4",    16, 32,  57, 0x3DF6_2ACF),
+    (10345, "fq4p5",  18, 36,  57, 0x3DFC_E181),
+    (1035,  "fq5",    20, 40, 229, 0x3D07_3D59),
+    (10355, "fq5p5",  22, 44, 195, 0x3D1D_DC2B),
+    (1046,  "fq6",    24, 48, 240, 0x3D11_6618),
+    (8,     "plain8", 32, 64, 256, 0x3F80_0000),
+]
+CODE_BY_ID: dict[int, tuple[str, int, int, int, int]] = {
+    cid: (name, kx4, words, centre, unit) for cid, name, kx4, words, centre, unit in CODE_TABLE
+}
+CODE_BY_NAME: dict[str, tuple[int, int, int, int, int]] = {
+    name: (cid, kx4, words, centre, unit) for cid, name, kx4, words, centre, unit in CODE_TABLE
+}
+
+# GGML tensor type IDs
+GGML_TYPE_F32 = 0
+GGML_TYPE_F16 = 1
+GGML_TYPE_Q4_1 = 3
+GGML_TYPE_Q5_0 = 6
+GGML_TYPE_Q5_1 = 7
+GGML_TYPE_Q8_0 = 8
+GGML_TYPE_Q4_K = 12
+GGML_TYPE_Q5_K = 13
+GGML_TYPE_Q6_K = 14
+GGML_TYPE_Q8_K = 15
+GGML_TYPE_IQ2_XXS = 16
+GGML_TYPE_IQ2_XS = 17
+GGML_TYPE_IQ3_XXS = 18
+GGML_TYPE_IQ1_S = 19
+GGML_TYPE_IQ3_S = 21
+GGML_TYPE_IQ2_S = 22
+GGML_TYPE_IQ4_XS = 23
+GGML_TYPE_IQ1_M = 29
+GGML_TYPE_IQ4_NL = 20
+
+# Sorted ascending by byte footprint per 256 elements: (ggml_type, bytes_per_256, block_k)
+ENVELOPES: list[tuple[int, int, int]] = [
+    (GGML_TYPE_IQ1_S,   50, 256),
+    (GGML_TYPE_IQ1_M,   56, 256),
+    (GGML_TYPE_IQ2_XXS, 66, 256),
+    (GGML_TYPE_IQ2_XS,  74, 256),
+    (GGML_TYPE_IQ2_S,   82, 256),
+    (GGML_TYPE_IQ3_XXS, 98, 256),
+    (GGML_TYPE_IQ3_S,  110, 256),
+    (GGML_TYPE_IQ4_XS, 136, 256),
+    (GGML_TYPE_Q4_K,   144, 256),
+    (GGML_TYPE_Q4_1,   160,  32),
+    (GGML_TYPE_Q5_0,   176,  32),
+    (GGML_TYPE_Q5_K,   176, 256),
+    (GGML_TYPE_Q5_1,   192,  32),
+    (GGML_TYPE_Q6_K,   210, 256),
+    (GGML_TYPE_Q8_0,   272,  32),
+    (GGML_TYPE_Q8_K,   292, 256),
+    (GGML_TYPE_F16,    512,   1),
+    (GGML_TYPE_F32,   1024,   1),
+]
+
+# GGUF v3 metadata value types
+GGUF_UINT8 = 0
+GGUF_INT8 = 1
+GGUF_UINT16 = 2
+GGUF_INT16 = 3
+GGUF_UINT32 = 4
+GGUF_INT32 = 5
+GGUF_FLOAT32 = 6
+GGUF_BOOL = 7
+GGUF_STRING = 8
+GGUF_ARRAY = 9
+GGUF_UINT64 = 10
+GGUF_INT64 = 11
+GGUF_FLOAT64 = 12
+
+DEFAULT_S125_SHA256 = "f592a88a876e62ede9e4c6746e5d4e63eb07b89de5059cea25d99f399231c488"
+
+_ST_DTYPE_MAP: dict[str, tuple[Any, int]] = {
+    "F32":  (np.float32, 4),
+    "F16":  (np.float16, 2),
+    "BF16": (np.uint16,  2),
+    "I32":  (np.int32,   4),
+    "U32":  (np.uint32,  4),
+    "I16":  (np.int16,   2),
+    "U16":  (np.uint16,  2),
+    "I8":   (np.int8,    1),
+    "U8":   (np.uint8,   1),
+}
+
+_NEMO_DENSE_MAP: dict[str, str] = {
+    "attention_norm": "attn_norm",
+    "ffn_norm": "ffn_norm",
+    "ffn.w1": "ffn_up",
+    "ffn.w2": "ffn_down",
+    "ffn.shared_w1": "ffn_up_shexp",
+    "ffn.shared_w2": "ffn_down_shexp",
+    "ffn.gate": "ffn_gate_inp",
+    "ffn.routed_expert_up_proj": "ffn_latent_up",
+    "ffn.routed_expert_down_proj": "ffn_latent_down",
+    "ffn.routed_expert_norm": "ffn_routed_norm",
+    "ffn.router_biases": "exp_probs_b",
+    "ffn.shortcut_moe_pre_norm": "ffn_pre_exp_norm",
+    "ffn.shortcut_moe_reader.read_logit": "hc_moe_read",
+    "mixer.q_proj": "attn_q",
+    "mixer.k_proj": "attn_k",
+    "mixer.v_proj": "attn_v",
+    "mixer.o_proj": "attn_output",
+    "mixer.o_gate_proj": "attn_gate",
+    "mixer.A_log": "ssm_a",
+    "mixer.beta_proj": "ssm_beta",
+    "mixer.decay_proj": "ssm_alpha",
+    "mixer.conv1d": "ssm_conv1d",
+    "mixer.o_norm": "ssm_norm",
+    "mixer.dt_bias": "ssm_dt",
+    "mixer.indexer_k_norm": "indexer.k_norm",
+    "mixer.indexer_q_input_norm": "indexer.q_norm",
+    "mixer.indexer_weights_proj": "indexer.proj",
+    "mixer.indexer_wk": "indexer.attn_k",
+    "mixer.indexer_wq_b": "indexer.attn_q_b",
+}
+for _src, _dst in (("attention", "attn"), ("ffn", "ffn")):
+    for _logit, _kind in (("reader.read", "read"), ("writer.retention", "mix"), ("writer.write", "write")):
+        _NEMO_DENSE_MAP[f"{_src}_connection.{_logit}_logit"] = f"hc_{_dst}_{_kind}"
+
+S125_TO_HF_OVERLAY: dict[str, str] = {
+    "mtp_norm_e.weight": "mtp.pre_fc_norm_embedding.weight",
+    "mtp_norm_h.weight": "mtp.pre_fc_norm_hidden.weight",
+    "mtp_linear.weight": "mtp.fc.weight",
+    "mtp_norm.weight": "mtp.norm.weight",
+    "mtp_layers.0.attention_norm.weight": "mtp.layers.0.attention_norm.weight",
+    "mtp_layers.0.attention.wq.weight": "mtp.layers.0.mixer.q_proj.weight",
+    "mtp_layers.0.attention.wk.weight": "mtp.layers.0.mixer.k_proj.weight",
+    "mtp_layers.0.attention.wv.weight": "mtp.layers.0.mixer.v_proj.weight",
+    "mtp_layers.0.attention.wo.weight": "mtp.layers.0.mixer.o_proj.weight",
+    "mtp_layers.0.ffn_norm.weight": "mtp.layers.0.ffn_norm.weight",
+    "mtp_layers.0.shortcut_moe_pre_norm.weight": "mtp.layers.0.ffn.shortcut_moe_pre_norm.weight",
+    "mtp_layers.0.gate.weight": "mtp.layers.0.ffn.gate.weight",
+    "mtp_layers.0.router_biases": "mtp.layers.0.ffn.router_biases",
+    "mtp_layers.0.routed_expert_down_proj.weight": "mtp.layers.0.ffn.routed_expert_down_proj.weight",
+    "mtp_layers.0.routed_expert_norm.weight": "mtp.layers.0.ffn.routed_expert_norm.weight",
+    "mtp_layers.0.routed_expert_up_proj.weight": "mtp.layers.0.ffn.routed_expert_up_proj.weight",
+    "mtp_layers.0.shared_experts.w1.weight": "mtp.layers.0.ffn.shared_w1.weight",
+    "mtp_layers.0.shared_experts.w2.weight": "mtp.layers.0.ffn.shared_w2.weight",
+}
+
+MTP_DENSE_SPECS: dict[str, tuple[str, str]] = {
+    "mtp.pre_fc_norm_embedding.weight": ("blk.40.nextn.enorm.weight", "F32"),
+    "mtp.pre_fc_norm_hidden.weight": ("blk.40.nextn.hnorm.weight", "F32"),
+    "mtp.fc.weight": ("blk.40.nextn.eh_proj.weight", "Q8_0"),
+    "mtp.norm.weight": ("blk.40.nextn.shared_head_norm.weight", "F32"),
+    "mtp.layers.0.attention_norm.weight": ("blk.40.attn_norm.weight", "F32"),
+    "mtp.layers.0.mixer.q_proj.weight": ("blk.40.attn_q.weight", "Q8_0"),
+    "mtp.layers.0.mixer.k_proj.weight": ("blk.40.attn_k.weight", "Q8_0"),
+    "mtp.layers.0.mixer.v_proj.weight": ("blk.40.attn_v.weight", "Q8_0"),
+    "mtp.layers.0.mixer.o_proj.weight": ("blk.40.attn_output.weight", "Q8_0"),
+    "mtp.layers.0.mixer.indexer_k_norm.weight": ("blk.40.indexer.k_norm.weight", "F32"),
+    "mtp.layers.0.mixer.indexer_k_norm.bias": ("blk.40.indexer.k_norm.bias", "F32"),
+    "mtp.layers.0.mixer.indexer_q_input_norm.weight": ("blk.40.indexer.q_norm.weight", "F32"),
+    "mtp.layers.0.mixer.indexer_q_input_norm.bias": ("blk.40.indexer.q_norm.bias", "F32"),
+    "mtp.layers.0.mixer.indexer_weights_proj.weight": ("blk.40.indexer.proj.weight", "F32"),
+    "mtp.layers.0.mixer.indexer_wk.weight": ("blk.40.indexer.attn_k.weight", "Q8_0"),
+    "mtp.layers.0.mixer.indexer_wq_b.weight": ("blk.40.indexer.attn_q_b.weight", "Q8_0"),
+    "mtp.layers.0.ffn_norm.weight": ("blk.40.ffn_norm.weight", "F32"),
+    "mtp.layers.0.ffn.shortcut_moe_pre_norm.weight": ("blk.40.ffn_pre_exp_norm.weight", "F32"),
+    "mtp.layers.0.ffn.gate.weight": ("blk.40.ffn_gate_inp.weight", "F32"),
+    "mtp.layers.0.ffn.routed_expert_down_proj.weight": ("blk.40.ffn_latent_down.weight", "Q8_0"),
+    "mtp.layers.0.ffn.routed_expert_norm.weight": ("blk.40.ffn_routed_norm.weight", "F32"),
+    "mtp.layers.0.ffn.routed_expert_up_proj.weight": ("blk.40.ffn_latent_up.weight", "Q8_0"),
+    "mtp.layers.0.ffn.router_biases": ("blk.40.exp_probs_b.bias", "F32"),
+    "mtp.layers.0.ffn.shared_w1.weight": ("blk.40.ffn_up_shexp.weight", "Q8_0"),
+    "mtp.layers.0.ffn.shared_w2.weight": ("blk.40.ffn_down_shexp.weight", "Q8_0"),
+}
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+def align_up(x: int, a: int) -> int:
+    return (x + a - 1) & ~(a - 1)
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def pack_str(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return struct.pack("<Q", len(b)) + b
+
+
+def kv_bytes(key: str, typ: int, val: Any) -> bytes:
+    hdr = pack_str(key) + struct.pack("<I", typ)
+    if typ == GGUF_UINT8:
+        return hdr + struct.pack("<B", int(val))
+    if typ == GGUF_INT8:
+        return hdr + struct.pack("<b", int(val))
+    if typ == GGUF_UINT32:
+        return hdr + struct.pack("<I", int(val))
+    if typ == GGUF_INT32:
+        return hdr + struct.pack("<i", int(val))
+    if typ == GGUF_FLOAT32:
+        return hdr + struct.pack("<f", float(val))
+    if typ == GGUF_BOOL:
+        return hdr + struct.pack("<B", 1 if val else 0)
+    if typ == GGUF_STRING:
+        return hdr + pack_str(str(val))
+    if typ == GGUF_UINT64:
+        return hdr + struct.pack("<Q", int(val))
+    if typ == GGUF_INT64:
+        return hdr + struct.pack("<q", int(val))
+    raise ValueError(f"Unsupported GGUF scalar KV type {typ} for key {key!r}")
+
+
+def kv_array(key: str, elem_type: int, vals: list[Any]) -> bytes:
+    hdr = pack_str(key) + struct.pack("<IIQ", GGUF_ARRAY, elem_type, len(vals))
+    if elem_type == GGUF_STRING:
+        return hdr + b"".join(pack_str(str(v)) for v in vals)
+    if elem_type == GGUF_INT32:
+        return hdr + np.asarray(vals, dtype="<i4").tobytes()
+    if elem_type == GGUF_UINT32:
+        return hdr + np.asarray(vals, dtype="<u4").tobytes()
+    raise ValueError(f"Unsupported GGUF array elem type {elem_type} for key {key!r}")
+
+
+def pick_envelope(rows_n: int, cols_k: int, min_bytes: int, *, block_table: list[tuple[int, int, int]] = ENVELOPES) -> tuple[int, int]:
+    """Select the smallest valid GGML tensor envelope holding ``min_bytes``."""
+    for ggml_ty, b256, blk_k in block_table:
+        if cols_k % blk_k != 0:
+            continue
+        env_len = (rows_n * cols_k * b256) // 256
+        if env_len >= min_bytes:
+            return ggml_ty, env_len
+    raise ValueError(f"No GGML envelope fits ({rows_n}x{cols_k}, {min_bytes} bytes)")
+
+
+def quantize_q8_0(arr_f32: np.ndarray) -> bytes:
+    """Standard GGML Q8_0 block-32 symmetric quantisation (f16 scale + 32 x i8)."""
+    a = np.ascontiguousarray(arr_f32, dtype=np.float32)
+    flat = a.reshape(-1)
+    if flat.size % 32 != 0:
+        raise ValueError(f"quantize_q8_0: element count {flat.size} not divisible by 32")
+    blocks = flat.reshape(-1, 32)
+    amax = np.max(np.abs(blocks), axis=1)
+    d_f32 = amax / np.float32(127.0)
+    d_f16 = d_f32.astype("<f2")
+    inv_d = np.where(d_f32 != 0.0, np.float32(1.0) / d_f32, np.float32(0.0))
+    scaled = blocks * inv_d[:, None]
+    # Round half away from zero to match ggml_quantize_q8_0
+    q = np.where(scaled >= 0.0, np.floor(scaled + 0.5), np.ceil(scaled - 0.5))
+    q_i8 = np.clip(q, -128.0, 127.0).astype(np.int8)
+    out = np.empty((blocks.shape[0], 34), dtype=np.uint8)
+    out[:, :2] = d_f16.view(np.uint8).reshape(-1, 2)
+    out[:, 2:] = q_i8.view(np.uint8)
+    return out.tobytes()
+
+
+def int8row_to_q8_0(q_u8: np.ndarray, scales_f16: np.ndarray) -> bytes:
+    """Lossless conversion of FITQ2 ``int8row`` [R, K] -> GGML ``Q8_0``."""
+    r, k = q_u8.shape
+    if k % 32 != 0:
+        raise ValueError(f"int8row_to_q8_0: width {k} not divisible by 32")
+    if scales_f16.shape != (r,):
+        raise ValueError(f"int8row_to_q8_0: scale shape {scales_f16.shape} != ({r},)")
+    nb = k // 32
+    q_i8 = (q_u8.astype(np.int16) - 128).astype(np.int8).reshape(r, nb, 32)
+    s_u16 = scales_f16.astype("<f2").view(np.uint16).reshape(r, 1, 1)
+    s_bytes = np.broadcast_to(s_u16, (r, nb, 1)).copy().view(np.uint8)
+    out = np.concatenate([s_bytes, q_i8.view(np.uint8)], axis=2)
+    return out.tobytes()
+
+
+def pack_sign_bits(mask: np.ndarray) -> bytes:
+    raw = np.packbits(np.asarray(mask, dtype=bool).reshape(-1), bitorder="little").tobytes()
+    return raw.ljust(align_up(len(raw), 4), b"\x00")
+
+
+def ftq2_slab_size(rows_n: int, cols_k: int, words_u32: int, has_suh: bool, has_svh: bool, has_zero: bool) -> int:
+    pos = 64
+    if has_suh:
+        pos = align_up(pos, 4) + align_up((cols_k + 31) // 32 * 4, 4)
+    if has_svh:
+        pos = align_up(pos, 4) + align_up((rows_n + 31) // 32 * 4, 4)
+    if has_zero:
+        pos = align_up(pos, 4) + align_up((rows_n + 31) // 32 * 4, 4)
+    pos = align_up(pos, 4) + rows_n * 4
+    pos = align_up(pos, 64) + (rows_n // 16) * (cols_k // 16) * words_u32 * 4
+    return pos
+
+
+def build_ftq2_slab(
+    code_id: int,
+    rows_n: int,
+    cols_k: int,
+    rot_in: int,
+    rot_out: int,
+    s_row_f32: np.ndarray,
+    tiles_nt_kt_w_u32: np.ndarray,
+    suh_bits: bytes | None,
+    svh_bits: bytes | None,
+    svh_zero_bits: bytes | None,
+    flags: int = 0,
+) -> bytes:
+    """Build a 64-byte-header ``FTQ2`` v2 slab matching ``Fitq2View::parse``."""
+    if code_id not in CODE_BY_ID:
+        raise ValueError(f"Unknown FITQ2 wire code_id: {code_id}")
+    _name, _kx4, words_u32, centre_x2, unit_bits = CODE_BY_ID[code_id]
+    if rows_n <= 0 or cols_k <= 0 or rows_n % 16 != 0 or cols_k % 16 != 0:
+        raise ValueError(f"FTQ2 dims must be positive multiples of 16, got ({rows_n}, {cols_k})")
+    if rot_in > 1 and cols_k % rot_in != 0:
+        raise ValueError(f"FTQ2 cols_k={cols_k} not divisible by rot_in={rot_in}")
+    if rot_out > 1 and rows_n % rot_out != 0:
+        raise ValueError(f"FTQ2 rows_n={rows_n} not divisible by rot_out={rot_out}")
+    expected_shape = (rows_n // 16, cols_k // 16, words_u32)
+    if tiles_nt_kt_w_u32.shape != expected_shape:
+        raise ValueError(f"FTQ2 tiles shape {tiles_nt_kt_w_u32.shape} != expected {expected_shape}")
+    srow = np.ascontiguousarray(s_row_f32, dtype="<f4")
+    if srow.shape != (rows_n,):
+        raise ValueError(f"FTQ2 s_row shape {srow.shape} != ({rows_n},)")
+    if not np.isfinite(srow).all() or np.any(srow <= 0.0):
+        raise ValueError("FTQ2 s_row must contain only finite positive values")
+
+    raw = bytearray(64)
+    pos = 64
+
+    def put(data: bytes, align: int = 4) -> int:
+        nonlocal pos
+        q = align_up(pos, align)
+        if q > pos:
+            raw.extend(b"\x00" * (q - pos))
+        raw.extend(data)
+        pos = q + len(data)
+        return q
+
+    off_suh = put(suh_bits) if suh_bits is not None else 0
+    off_svh = put(svh_bits) if svh_bits is not None else 0
+    off_zero = put(svh_zero_bits) if svh_zero_bits is not None else 0
+    off_srow = put(srow.tobytes())
+    off_tiles = put(np.ascontiguousarray(tiles_nt_kt_w_u32, dtype="<u4").tobytes(), 64)
+    total = len(raw)
+
+    hdr = struct.pack(
+        "<IHH iIIHhIHHIIIIIIII",
+        FITQ2_MAGIC,
+        FITQ2_VERSION,
+        FITQ2_SWIZZLE_ORYON_NT_KT_V1,
+        code_id,
+        rows_n,
+        cols_k,
+        words_u32,
+        centre_x2,
+        unit_bits,
+        rot_in,
+        rot_out,
+        off_suh,
+        off_svh,
+        off_zero,
+        off_srow,
+        off_tiles,
+        total,
+        0,
+        flags,
+    )
+    assert len(hdr) == 64
+    raw[:64] = hdr
+    return bytes(raw)
+
+
+def _reorder_updates(a: np.ndarray) -> np.ndarray:
+    """GGML DeltaNet groups updates first, then the 24 heads."""
+    return a.reshape(24, 3, -1, a.shape[1]).transpose(1, 0, 2, 3).reshape(a.shape)
+
+
+# ── Safe, validated zero-dependency safetensors reader ────────────────────────
+
+class SafetensorsShard:
+    """Validated read-only mmap reader for a single ``.safetensors`` file."""
+
+    def __init__(self, path: pathlib.Path):
+        self.path = path
+        self.size = path.stat().st_size
+        if self.size < 8:
+            raise ValueError(f"{path}: truncated safetensors (<8 bytes)")
+        self._fp = path.open("rb")
+        self._mm = mmap.mmap(self._fp.fileno(), 0, access=mmap.ACCESS_READ)
+        hdr_len = struct.unpack_from("<Q", self._mm, 0)[0]
+        if hdr_len == 0 or 8 + hdr_len > self.size:
+            self.close()
+            raise ValueError(f"{path}: invalid or truncated safetensors header (len={hdr_len}, file={self.size})")
+        try:
+            self.header: dict[str, Any] = json.loads(self._mm[8:8 + hdr_len].decode("utf-8"))
+        except Exception as exc:
+            self.close()
+            raise ValueError(f"{path}: invalid safetensors JSON header: {exc}") from exc
+        self.data_base = 8 + hdr_len
+        data_len = self.size - self.data_base
+        # Validate every tensor offset lies inside file bounds (catches truncated shards pre-allocation).
+        for k, meta in self.header.items():
+            if k == "__metadata__":
+                continue
+            dt = meta.get("dtype")
+            sh = meta.get("shape")
+            offs = meta.get("data_offsets")
+            if dt not in _ST_DTYPE_MAP:
+                self.close()
+                raise ValueError(f"{path}: unsupported dtype {dt!r} on tensor {k!r}")
+            if not isinstance(sh, list) or not isinstance(offs, list) or len(offs) != 2:
+                self.close()
+                raise ValueError(f"{path}: malformed metadata on tensor {k!r}")
+            a, b = int(offs[0]), int(offs[1])
+            if a < 0 or b < a or b > data_len:
+                self.close()
+                raise ValueError(f"{path}: truncated tensor {k!r} offsets=[{a},{b}] data_len={data_len}")
+            n_elem = 1
+            for d in sh:
+                if int(d) < 0:
+                    self.close()
+                    raise ValueError(f"{path}: negative dim in shape {sh} for {k!r}")
+                n_elem *= int(d)
+            need_bytes = n_elem * _ST_DTYPE_MAP[dt][1]
+            if b - a != need_bytes:
+                self.close()
+                raise ValueError(f"{path}: byte length mismatch on {k!r}: {b - a} != {need_bytes} ({dt} {sh})")
+
+    def keys(self) -> list[str]:
+        return [k for k in self.header if k != "__metadata__"]
+
+    def meta(self, key: str) -> tuple[str, list[int], int, int]:
+        x = self.header[key]
+        a, b = int(x["data_offsets"][0]), int(x["data_offsets"][1])
+        return x["dtype"], [int(d) for d in x["shape"]], self.data_base + a, self.data_base + b
+
+    def raw_bytes(self, key: str) -> bytes:
+        _, _, a, b = self.meta(key)
+        return bytes(self._mm[a:b])
+
+    def array(self, key: str) -> np.ndarray:
+        dt, sh, a, b = self.meta(key)
+        np_dt, itemsize = _ST_DTYPE_MAP[dt]
+        cnt = (b - a) // itemsize
+        return np.frombuffer(self._mm, dtype=np_dt, count=cnt, offset=a).reshape(sh)
+
+    def array_f32(self, key: str) -> np.ndarray:
+        dt, _sh, _a, _b = self.meta(key)
+        arr = self.array(key)
+        if dt == "BF16":
+            return (arr.astype(np.uint32) << 16).view(np.float32)
+        return arr.astype(np.float32)
+
+    def close(self) -> None:
+        if getattr(self, "_mm", None) is not None:
+            self._mm.close()
+            self._mm = None
+        if getattr(self, "_fp", None) is not None:
+            self._fp.close()
+            self._fp = None
+
+
+class ShardPool:
+    """Bounded cache of open safetensors shards (header-validated at construction)."""
+
+    def __init__(self, root: pathlib.Path, max_open: int = 8):
+        self.root = root
+        self.max_open = max_open
+        idx_path = root / "model.safetensors.index.json"
+        if idx_path.is_file():
+            idx = json.loads(idx_path.read_text(encoding="utf-8"))
+            self.weight_map: dict[str, str] = idx["weight_map"]
+            self.shard_names = sorted(set(self.weight_map.values()))
+        elif (root / "model.safetensors").is_file():
+            sf = SafetensorsShard(root / "model.safetensors")
+            self.weight_map = {k: "model.safetensors" for k in sf.keys()}
+            self.shard_names = ["model.safetensors"]
+            sf.close()
+        else:
+            raise FileNotFoundError(f"No model.safetensors or index found in {root}")
+        self._open: dict[str, SafetensorsShard] = {}
+        self._order: list[str] = []
+        self.tensor_meta: dict[str, tuple[str, str, list[int]]] = {}
+        # Validate every shard header up front (zero payload reads!)
+        for sname in self.shard_names:
+            sp = root / sname
+            if not sp.is_file():
+                raise FileNotFoundError(f"Missing shard: {sp}")
+            sf = SafetensorsShard(sp)
+            for k in sf.keys():
+                dt, sh, _, _ = sf.meta(k)
+                self.tensor_meta[k] = (sname, dt, sh)
+            sf.close()
+        # Verify every index entry exists in the declared shard
+        for k, sname in self.weight_map.items():
+            if k not in self.tensor_meta or self.tensor_meta[k][0] != sname:
+                raise ValueError(f"Index mismatch for tensor {k!r} (expected in {sname})")
+
+    def get_shard(self, sname: str) -> SafetensorsShard:
+        if sname in self._open:
+            self._order.remove(sname)
+            self._order.append(sname)
+            return self._open[sname]
+        while len(self._order) >= self.max_open:
+            evict = self._order.pop(0)
+            self._open.pop(evict).close()
+        sf = SafetensorsShard(self.root / sname)
+        self._open[sname] = sf
+        self._order.append(sname)
+        return sf
+
+    def has(self, key: str) -> bool:
+        return key in self.tensor_meta
+
+    def meta(self, key: str) -> tuple[str, list[int]]:
+        _sn, dt, sh = self.tensor_meta[key]
+        return dt, sh
+
+    def array(self, key: str) -> np.ndarray:
+        return self.get_shard(self.weight_map[key]).array(key)
+
+    def array_f32(self, key: str) -> np.ndarray:
+        return self.get_shard(self.weight_map[key]).array_f32(key)
+
+    def close(self) -> None:
+        for sf in self._open.values():
+            sf.close()
+        self._open.clear()
+        self._order.clear()
+
+
+# ── GGUF template metadata copy (optional for byte-identical tokenizers) ──────
+
+def _skip_gguf_val(mm: mmap.mmap, pos: int, typ: int) -> int:
+    sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    if typ in sizes:
+        return pos + sizes[typ]
+    if typ == GGUF_STRING:
+        n = struct.unpack_from("<Q", mm, pos)[0]
+        return pos + 8 + n
+    if typ == GGUF_ARRAY:
+        et, cnt = struct.unpack_from("<IQ", mm, pos)
+        pos += 12
+        for _ in range(cnt):
+            pos = _skip_gguf_val(mm, pos, et)
+        return pos
+    raise ValueError(f"Unsupported GGUF metadata type {typ}")
+
+
+def read_template_meta(path: pathlib.Path, *, include_mtp: bool) -> tuple[list[bytes], dict[str, list[int]]]:
+    with path.open("rb") as fp:
+        mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            if mm[:4] != b"GGUF":
+                raise ValueError(f"{path}: not a GGUF file")
+            nt, nkv = struct.unpack_from("<QQ", mm, 8)
+            pos = 24
+            raw_kvs: list[bytes] = []
+            append_arrs = {
+                "nemochonk.feed_forward_length": 0,
+                "nemochonk.attention.head_count_kv": 1,
+                "nemochonk.expert_feed_forward_length": 4096,
+            }
+            for _ in range(nkv):
+                start = pos
+                klen = struct.unpack_from("<Q", mm, pos)[0]
+                key = bytes(mm[pos + 8:pos + 8 + klen]).decode("utf-8")
+                pos += 8 + klen
+                val_start = pos
+                typ = struct.unpack_from("<I", mm, pos)[0]
+                pos = _skip_gguf_val(mm, pos + 4, typ)
+                if include_mtp and key == "nemochonk.nextn_predict_layers":
+                    continue
+                if key.startswith(("nemochonk.", "tokenizer.")) or key == "general.architecture":
+                    if include_mtp and key == "nemochonk.block_count" and typ in (GGUF_UINT32, GGUF_INT32):
+                        fmt = "<i" if typ == GGUF_INT32 else "<I"
+                        cur = struct.unpack_from(fmt, mm, val_start + 4)[0]
+                        if cur != 40:
+                            raise ValueError(f"Expected template block_count=40, got {cur}")
+                        raw_kvs.append(kv_bytes(key, typ, 41))
+                    elif include_mtp and key in append_arrs and typ == GGUF_ARRAY:
+                        et, cnt = struct.unpack_from("<IQ", mm, val_start + 4)
+                        if et not in (GGUF_UINT32, GGUF_INT32) or cnt != 40:
+                            raise ValueError(f"Expected int/uint32[40] for {key}, got et={et} len={cnt}")
+                        ch = "i" if et == GGUF_INT32 else "I"
+                        vals = list(struct.unpack_from(f"<{cnt}{ch}", mm, val_start + 16))
+                        vals.append(append_arrs[key])
+                        raw_kvs.append(kv_array(key, et, vals))
+                    else:
+                        raw_kvs.append(bytes(mm[start:pos]))
+            layout: dict[str, list[int]] = {}
+            for _ in range(nt):
+                nlen = struct.unpack_from("<Q", mm, pos)[0]
+                name = bytes(mm[pos + 8:pos + 8 + nlen]).decode("utf-8")
+                pos += 8 + nlen
+                nd = struct.unpack_from("<I", mm, pos)[0]
+                pos += 4
+                layout[name] = list(reversed(struct.unpack_from(f"<{nd}Q", mm, pos)))
+                pos += 8 * nd + 12
+            return raw_kvs, layout
+        finally:
+            mm.close()
+
+
+# ── Two-pass streaming GGUF v3 writer ─────────────────────────────────────────
+
+class StreamingTensorPlan:
+    def __init__(self, name: str, shape_c: list[int], ggml_type: int, nbytes: int, producer: Callable[[], bytes]):
+        self.name = name
+        self.shape_c = shape_c
+        self.ggml_type = ggml_type
+        self.nbytes = nbytes
+        self.producer = producer
+
+
+def write_gguf_streaming(
+    out_path: pathlib.Path,
+    kv_entries: list[bytes],
+    plans: list[StreamingTensorPlan],
+    alignment: int = PAGE_ALIGN,
+) -> tuple[int, str]:
+    """Write GGUF v3 atomically, streaming one tensor/group payload at a time."""
+    names = [p.name for p in plans]
+    if len(names) != len(set(names)):
+        dups = [n for n in names if names.count(n) > 1]
+        raise ValueError(f"Duplicate GGUF tensor names: {dups[:5]}")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+    h = hashlib.sha256()
+
+    offsets: list[int] = []
+    pos = 0
+    for p in plans:
+        pos = align_up(pos, alignment)
+        offsets.append(pos)
+        pos += p.nbytes
+
+    def emit(f, data: bytes) -> None:
+        f.write(data)
+        h.update(data)
+
+    try:
+        with tmp_path.open("wb") as f:
+            emit(f, b"GGUF" + struct.pack("<IQQ", 3, len(plans), len(kv_entries)))
+            for kv in kv_entries:
+                emit(f, kv)
+            for p, off in zip(plans, offsets):
+                dims_gguf = list(reversed(p.shape_c))
+                emit(
+                    f,
+                    pack_str(p.name)
+                    + struct.pack("<I", len(dims_gguf))
+                    + b"".join(struct.pack("<Q", int(d)) for d in dims_gguf)
+                    + struct.pack("<IQ", int(p.ggml_type), off),
+                )
+            hdr_end = f.tell()
+            data_start = align_up(hdr_end, alignment)
+            if data_start > hdr_end:
+                emit(f, b"\x00" * (data_start - hdr_end))
+
+            cur = 0
+            for p, off in zip(plans, offsets):
+                if off > cur:
+                    emit(f, b"\x00" * (off - cur))
+                    cur = off
+                payload = p.producer()
+                if len(payload) != p.nbytes:
+                    raise ValueError(f"Tensor {p.name!r}: produced {len(payload)} bytes != planned {p.nbytes}")
+                emit(f, payload)
+                cur += len(payload)
+        os.replace(tmp_path, out_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+    return out_path.stat().st_size, h.hexdigest()
+
+
+# ── Format 1: EXL3-layout FITQ 2.0 (NemoChonk-Nano CRUCIBLE etc.) ─────────────
+
+def _native_expert_key(prefix: str) -> tuple[int, str, int] | None:
+    lm = re.search(r"(?:^|\.)layers\.(\d+)\.", prefix)
+    em = re.search(r"(?:^|\.)(?:experts|expert)\.(\d+)(?:\.|$)", prefix)
+    if not lm or not em:
+        return None
+    low = prefix.lower()
+    if any(x in low for x in ("w1", "up_proj", "up_projection", "gate_up", "gate")):
+        role = "up"
+    elif any(x in low for x in ("w2", "down_proj", "down_projection", "down")):
+        role = "down"
+    else:
+        return None
+    return int(lm.group(1)), role, int(em.group(1))
+
+
+def _nemo_dense_key(key: str) -> str:
+    short = key.removeprefix("model.language_model.").removesuffix(".weight").removesuffix(".bias")
+    if short.startswith("layers."):
+        _, layer, role = short.split(".", 2)
+        if role not in _NEMO_DENSE_MAP:
+            raise KeyError(f"Unmapped NemoChonk dense tensor role: {role!r} (from {key!r})")
+        suffix = "bias" if key.endswith(".bias") or role in ("ffn.router_biases", "mixer.dt_bias") else "weight"
+        return f"blk.{layer}.{_NEMO_DENSE_MAP[role]}.{suffix}"
+    top = {
+        "embed_tokens": "token_embd",
+        "norm": "output_norm",
+        "lm_head": "output",
+        "wide_residual_readout.read_logit": "hc_head_read",
+    }
+    if short not in top:
+        raise KeyError(f"Unmapped NemoChonk top-level tensor: {short!r} (from {key!r})")
+    return top[short] + ".weight"
+
+
+def _inspect_exl3_fitq_meta(pool: ShardPool, prefix: str) -> tuple[int, int, int, int, bool]:
+    """Validate an EXL3 FITQ2 matrix using headers + small metadata tensors only."""
+    for sfx in ("fitq", "suh", "svh", "fitq_srow", "trellis"):
+        if not pool.has(f"{prefix}.{sfx}"):
+            raise KeyError(f"{prefix}: missing required tensor '{prefix}.{sfx}'")
+    cid_arr = pool.array(f"{prefix}.fitq").reshape(-1)
+    if cid_arr.size != 1:
+        raise ValueError(f"{prefix}.fitq: expected scalar code ID, got shape {cid_arr.shape}")
+    cid = int(cid_arr[0])
+    if cid not in CODE_BY_ID:
+        raise ValueError(f"{prefix}: unknown FITQ2 wire code_id={cid}")
+    _name, _kx4, words, _centre, _unit = CODE_BY_ID[cid]
+    _suh_dt, suh_sh = pool.meta(f"{prefix}.suh")
+    _svh_dt, svh_sh = pool.meta(f"{prefix}.svh")
+    _sr_dt, sr_sh = pool.meta(f"{prefix}.fitq_srow")
+    tr_dt, tr_sh = pool.meta(f"{prefix}.trellis")
+    n = math.prod(svh_sh)
+    k = math.prod(suh_sh)
+    if math.prod(sr_sh) != n:
+        raise ValueError(f"{prefix}: fitq_srow length {math.prod(sr_sh)} != rows_n {n}")
+    if n <= 0 or k <= 0 or n % 128 != 0 or k % 128 != 0:
+        raise ValueError(f"{prefix}: shape ({n}, {k}) must be positive and 128-aligned")
+    if cid == 8 and tr_dt == "U8" and tr_sh == [n, k]:
+        pass
+    elif tr_dt == "I16" and tr_sh == [k // 16, n // 16, words * 2]:
+        pass
+    elif tr_dt in ("U32", "I32") and tr_sh == [k // 16, n // 16, words]:
+        pass
+    else:
+        raise ValueError(f"{prefix}: unexpected trellis shape={tr_sh} dtype={tr_dt} for code_id={cid} (words={words})")
+    svh = np.asarray(pool.array_f32(f"{prefix}.svh")).reshape(-1)
+    has_zero = bool(np.any(svh == 0.0))
+    return cid, n, k, words, has_zero
+
+
+def _pack_exl3_fitq_blob(pool: ShardPool, prefix: str, *, flags: int = 0) -> tuple[bytes, int, int, int]:
+    cid = int(pool.array(f"{prefix}.fitq").reshape(-1)[0])
+    if cid not in CODE_BY_ID:
+        raise ValueError(f"{prefix}: unknown FITQ2 wire code_id={cid}")
+    _name, _kx4, words, _centre, _unit = CODE_BY_ID[cid]
+    suh = np.asarray(pool.array_f32(f"{prefix}.suh")).reshape(-1)
+    svh = np.asarray(pool.array_f32(f"{prefix}.svh")).reshape(-1)
+    srow = np.asarray(pool.array_f32(f"{prefix}.fitq_srow")).reshape(-1)
+    n, k = len(svh), len(suh)
+    if not (np.all(np.abs(suh) == 1.0) and np.isin(svh, (-1.0, 0.0, 1.0)).all()):
+        raise ValueError(f"{prefix}: invalid suh/svh signs (must be +/-1, svh may be 0 for dead rows)")
+    if len(srow) != n or not np.isfinite(srow).all() or np.any(srow <= 0.0):
+        raise ValueError(f"{prefix}: invalid fitq_srow")
+    tr_dt, tr_sh = pool.meta(f"{prefix}.trellis")
+    trel = pool.array(f"{prefix}.trellis")
+    if cid == 8 and tr_dt == "U8" and tr_sh == [n, k]:
+        tiles = np.ascontiguousarray(
+            trel.reshape(n // 16, 16, k // 16, 16).transpose(0, 2, 1, 3)
+        ).view("<u4").reshape(n // 16, k // 16, 64)
+    elif tr_dt == "I16" and tr_sh == [k // 16, n // 16, words * 2]:
+        trel_u32 = np.ascontiguousarray(trel, dtype="<i2").view("<u4").reshape(k // 16, n // 16, words)
+        tiles = np.ascontiguousarray(trel_u32.transpose(1, 0, 2))
+    elif tr_dt in ("U32", "I32") and tr_sh == [k // 16, n // 16, words]:
+        trel_u32 = np.ascontiguousarray(trel).view("<u4").reshape(k // 16, n // 16, words)
+        tiles = np.ascontiguousarray(trel_u32.transpose(1, 0, 2))
+    else:
+        raise ValueError(f"{prefix}: unexpected trellis shape={tr_sh} dtype={tr_dt} for code_id={cid}")
+
+    suh_bits = pack_sign_bits(suh < 0.0)
+    svh_bits = pack_sign_bits(svh < 0.0)
+    zero_mask = (svh == 0.0)
+    svh_zero_bits = pack_sign_bits(zero_mask) if np.any(zero_mask) else None
+    blob = build_ftq2_slab(cid, n, k, 128, 128, srow, tiles, suh_bits, svh_bits, svh_zero_bits, flags=flags)
+    return blob, cid, n, k
+
+
+def _plan_ftqg_size(blob_sizes: list[int], n: int, k: int) -> tuple[int, int, list[int]]:
+    count = len(blob_sizes)
+    offsets = [PAGE_ALIGN]
+    for sz in blob_sizes:
+        offsets.append(offsets[-1] + align_up(sz, PAGE_ALIGN))
+    total_raw = offsets[-1]
+    for ggml_ty, b256, blk_k in ENVELOPES:
+        if k % blk_k != 0:
+            continue
+        env_bytes = (n * k * count * b256) // 256
+        if env_bytes >= total_raw:
+            return ggml_ty, env_bytes, offsets
+    raise ValueError(f"No GGML envelope fits FTQG group ({count}x{n}x{k}, {total_raw} B)")
+
+
+def _build_ftqg_producer(pool: ShardPool, stems: dict[int, str], count: int, n: int, k: int, env_bytes: int, offsets: list[int]) -> Callable[[], bytes]:
+    def produce() -> bytes:
+        packed = bytearray(env_bytes)
+        struct.pack_into("<4sII", packed, 0, b"FTQG", 1, count)
+        struct.pack_into(f"<{count + 1}I", packed, 12, *offsets)
+        for eid in range(count):
+            if eid not in stems:
+                continue
+            blob, _cid, bn, bk = _pack_exl3_fitq_blob(pool, stems[eid], flags=0)
+            if bn != n or bk != k:
+                raise ValueError(f"Expert {eid} shape mismatch: ({bn},{bk}) != ({n},{k})")
+            off = offsets[eid]
+            if off + len(blob) > offsets[eid + 1]:
+                raise ValueError(f"Expert {eid} blob grew beyond planned slot")
+            packed[off:off + len(blob)] = blob
+        return bytes(packed)
+    return produce
+
+
+def _build_nemo_plain_plan(pool: ShardPool, key: str, cfg: dict[str, Any]) -> StreamingTensorPlan:
+    name = _nemo_dense_key(key)
+    dt, sh = pool.meta(key)
+    if name == "token_embd.weight":
+        if dt != "BF16" or len(sh) != 2 or sh[1] % 32 != 0:
+            raise ValueError(f"{key}: expected BF16 [V, D] with D%32==0, got {dt} {sh}")
+        nbytes = (sh[0] * sh[1] // 32) * 34
+        def produce_emb() -> bytes:
+            raw = pool.array(key)
+            out = bytearray()
+            for r0 in range(0, sh[0], 1024):
+                chunk = (raw[r0:r0 + 1024].astype(np.uint32) << 16).view(np.float32)
+                out.extend(quantize_q8_0(chunk))
+            return bytes(out)
+        return StreamingTensorPlan(name, sh, GGML_TYPE_Q8_0, nbytes, produce_emb)
+
+    # Compute exact output shape after any tiny transform
+    out_sh = list(sh)
+    if key.endswith(".retention_logit"):
+        if len(sh) != 1:
+            raise ValueError(f"{key}: expected 1D retention_logit, got {sh}")
+        out_sh = [sh[0], sh[0]]
+    elif key.endswith(".conv1d.weight"):
+        out_sh = [math.prod(sh) // 4, 4]
+    use_q8 = (len(out_sh) == 2 and out_sh[1] >= 128 and out_sh[1] % 32 == 0)
+    ggml_ty = GGML_TYPE_Q8_0 if use_q8 else GGML_TYPE_F32
+    nbytes = (out_sh[0] * out_sh[1] // 32) * 34 if use_q8 else math.prod(out_sh) * 4
+
+    def produce() -> bytes:
+        a = np.asarray(pool.array_f32(key), dtype=np.float32)
+        if key.endswith(".read_logit"):
+            a = 1.0 / (1.0 + np.exp(-a))
+        elif key.endswith(".write_logit"):
+            a = 2.0 / (1.0 + np.exp(-a))
+        elif key.endswith(".retention_logit"):
+            forget = float(cfg["wide_residual_max_forget"])
+            a = np.diag(1.0 - forget / (1.0 + np.exp(a)))
+        elif key.endswith(".A_log"):
+            a = -np.exp(a)
+        elif key.endswith(".beta_proj.weight"):
+            a = _reorder_updates(a)
+        elif key.endswith(".conv1d.weight"):
+            a = a.reshape(-1, 4)
+            q, k, v = np.split(a, (3072, 12288))
+            a = np.concatenate((q, _reorder_updates(k), _reorder_updates(v)))
+        if not np.isfinite(a).all():
+            raise ValueError(f"{key}: non-finite values after transform")
+        if use_q8:
+            return quantize_q8_0(a)
+        return np.ascontiguousarray(a, dtype="<f4").tobytes()
+
+    return StreamingTensorPlan(name, out_sh, ggml_ty, nbytes, produce)
+
+
+def _build_nemo_tokenizer_kvs(ckpt_dir: pathlib.Path, tcfg: dict[str, Any]) -> list[bytes]:
+    tok_json = json.loads((ckpt_dir / "tokenizer.json").read_text(encoding="utf-8"))
+    vocab_size = int(tcfg["vocab_size"])
+    vocab: dict[str, int] = tok_json["model"]["vocab"]
+    added = {int(t["id"]): t for t in tok_json.get("added_tokens", [])}
+    tokens = [""] * vocab_size
+    token_types = [1] * vocab_size
+    scores = [0] * vocab_size
+    for s, idx in vocab.items():
+        if 0 <= idx < vocab_size:
+            tokens[idx] = s
+    for idx, info in added.items():
+        if 0 <= idx < vocab_size:
+            tokens[idx] = info["content"]
+            token_types[idx] = 3 if info.get("special", False) else 4
+    merges = [" ".join(m) if isinstance(m, list) else str(m) for m in tok_json["model"].get("merges", [])]
+    kvs = [
+        kv_bytes("tokenizer.ggml.model", GGUF_STRING, "gpt2"),
+        kv_bytes("tokenizer.ggml.pre", GGUF_STRING, "tekken-num3"),
+        kv_array("tokenizer.ggml.merges", GGUF_STRING, merges),
+        kv_bytes("tokenizer.ggml.bos_token_id", GGUF_UINT32, int(tcfg.get("bos_token_id", 1))),
+        kv_bytes("tokenizer.ggml.eos_token_id", GGUF_UINT32, int(tcfg.get("eos_token_id", 2))),
+        kv_bytes("tokenizer.ggml.unknown_token_id", GGUF_UINT32, 0),
+        kv_bytes("tokenizer.ggml.padding_token_id", GGUF_UINT32, int(tcfg.get("pad_token_id", 11))),
+        kv_array("tokenizer.ggml.tokens", GGUF_STRING, tokens),
+        kv_array("tokenizer.ggml.scores", GGUF_INT32, scores),
+        kv_array("tokenizer.ggml.token_type", GGUF_INT32, token_types),
+        kv_bytes("tokenizer.ggml.add_bos_token", GGUF_BOOL, True),
+        kv_bytes("tokenizer.ggml.add_eos_token", GGUF_BOOL, False),
+    ]
+    tmpl = ckpt_dir / "chat_template.jinja"
+    if tmpl.is_file():
+        kvs.append(kv_bytes("tokenizer.chat_template", GGUF_STRING, tmpl.read_text(encoding="utf-8")))
+    return kvs
+
+
+def _build_nemo_arch_kvs(tcfg: dict[str, Any], *, include_mtp: bool) -> list[bytes]:
+    n_layer = int(tcfg["num_hidden_layers"])
+    pat = tcfg["hybrid_layer_pattern"]
+    d_ff = int(tcfg["intermediate_size"])
+    n_kv = int(tcfg["num_key_value_heads"])
+    d_exp = int(tcfg["moe_expert_hidden_dim"])
+    ff_arr: list[int] = []
+    kv_arr: list[int] = []
+    exp_arr: list[int] = []
+    # Hybrid pattern uses pairs per layer: 'M-' (DeltaNet+Dense), '*E' (Attn+MoE), 'EM' etc.
+    if len(pat) != 2 * n_layer:
+        raise ValueError(f"Unexpected hybrid_layer_pattern len={len(pat)} for n_layer={n_layer}")
+    for l in range(n_layer):
+        attn_c, ffn_c = pat[2 * l], pat[2 * l + 1]
+        kv_arr.append(n_kv if attn_c == "*" else 0)
+        ff_arr.append(d_ff if ffn_c == "-" else 0)
+        exp_arr.append(d_exp if ffn_c == "E" else 0)
+    if include_mtp:
+        kv_arr.append(n_kv)
+        ff_arr.append(0)
+        exp_arr.append(d_exp)
+    kvs = [
+        kv_bytes("general.architecture", GGUF_STRING, "nemochonk"),
+        kv_bytes("nemochonk.block_count", GGUF_UINT32, n_layer + (1 if include_mtp else 0)),
+        kv_bytes("nemochonk.context_length", GGUF_UINT32, int(tcfg.get("max_position_embeddings", 1048576))),
+        kv_bytes("nemochonk.embedding_length", GGUF_UINT32, int(tcfg["hidden_size"])),
+        kv_array("nemochonk.feed_forward_length", GGUF_INT32, ff_arr),
+        kv_bytes("nemochonk.attention.head_count", GGUF_UINT32, int(tcfg["num_attention_heads"])),
+        kv_array("nemochonk.attention.head_count_kv", GGUF_INT32, kv_arr),
+        kv_bytes("nemochonk.rope.freq_base", GGUF_FLOAT32, 10000.0),
+        kv_bytes("nemochonk.attention.layer_norm_rms_epsilon", GGUF_FLOAT32, float(tcfg["rms_norm_eps"])),
+        kv_bytes("nemochonk.attention.key_length", GGUF_UINT32, int(tcfg["head_dim"])),
+        kv_bytes("nemochonk.attention.value_length", GGUF_UINT32, int(tcfg["head_dim"])),
+        kv_bytes("nemochonk.expert_count", GGUF_UINT32, int(tcfg["moe_num_experts"])),
+        kv_bytes("nemochonk.expert_used_count", GGUF_UINT32, int(tcfg["moe_num_experts_per_tok"])),
+        kv_bytes("nemochonk.expert_shared_count", GGUF_UINT32, int(tcfg["moe_num_shared_experts"])),
+        kv_array("nemochonk.expert_feed_forward_length", GGUF_INT32, exp_arr),
+        kv_bytes("nemochonk.expert_weights_scale", GGUF_FLOAT32, float(tcfg["moe_routed_scale"])),
+        kv_bytes("nemochonk.expert_weights_norm", GGUF_BOOL, True),
+        kv_bytes("nemochonk.expert_gating_func", GGUF_UINT32, 2),
+        kv_bytes("nemochonk.moe_latent_size", GGUF_UINT32, int(tcfg["moe_expert_latent_dim"])),
+        kv_bytes("nemochonk.attention.indexer.head_count", GGUF_UINT32, int(tcfg["dsa_n_heads"])),
+        kv_bytes("nemochonk.attention.indexer.key_length", GGUF_UINT32, int(tcfg["dsa_head_dim"])),
+        kv_bytes("nemochonk.attention.indexer.top_k", GGUF_UINT32, int(tcfg["dsa_topk"])),
+        kv_bytes("nemochonk.attention.layer_norm_epsilon", GGUF_FLOAT32, float(tcfg["dsa_norm_eps"])),
+        kv_bytes("nemochonk.ssm.conv_kernel", GGUF_UINT32, int(tcfg["gdp_conv_kernel_size"])),
+        kv_bytes("nemochonk.ssm.group_count", GGUF_UINT32, int(tcfg["gdp_n_qk_heads"])),
+        kv_bytes("nemochonk.ssm.state_size", GGUF_UINT32, int(tcfg["gdp_qk_head_dim"])),
+        kv_bytes("nemochonk.ssm.time_step_rank", GGUF_UINT32, int(tcfg["gdp_n_v_heads"])),
+        kv_bytes("nemochonk.ssm.inner_size", GGUF_UINT32, int(tcfg["gdp_n_v_heads"]) * int(tcfg["gdp_v_head_dim"])),
+        kv_bytes("nemochonk.router_bias_space", GGUF_STRING, str(tcfg.get("moe_router_bias_space", "score"))),
+        kv_bytes("nemochonk.hyper_connection.count", GGUF_UINT32, int(tcfg["wide_residual_num_streams"])),
+        kv_bytes("nemochonk.vocab_size", GGUF_UINT32, int(tcfg["vocab_size"])),
+    ]
+    if include_mtp:
+        kvs.append(kv_bytes("nemochonk.nextn_predict_layers", GGUF_UINT32, 1))
+    return kvs
+
+
+def import_exl3_fitq(
+    ckpt_dir: pathlib.Path,
+    out_gguf: pathlib.Path,
+    receipt_path: pathlib.Path,
+    *,
+    template_gguf: pathlib.Path | None = None,
+    include_mtp: bool = True,
+    mtp_overlay: pathlib.Path | None = None,
+    skip_overlay_sha256: bool = False,
+    allow_sparse_experts: bool = False,
+) -> dict[str, Any]:
+    t0 = time.time()
+    qcfg_path = ckpt_dir / "quantization_config.json"
+    if not qcfg_path.is_file():
+        raise FileNotFoundError(f"Missing quantization_config.json in {ckpt_dir}")
+    cfg_raw = json.loads((ckpt_dir / "config.json").read_text(encoding="utf-8"))
+    tcfg = cfg_raw.get("text_config", cfg_raw)
+    if tcfg.get("model_type") not in ("nemochonk_text", "nemochonk"):
+        raise ValueError(f"exl3_fitq currently supports nemochonk, got model_type={tcfg.get('model_type')!r}")
+
+    pool = ShardPool(ckpt_dir)
+    overlay_sf: SafetensorsShard | None = None
+    overlay_sha256: str | None = None
+    try:
+        wm = pool.weight_map
+        text_keys = {k for k in wm if k.startswith(("model.language_model.", "model.layers.", "lm_head."))}
+        prefixes = sorted(k[:-5] for k in text_keys if k.endswith(".fitq"))
+        if not prefixes:
+            raise ValueError(f"No FITQ tensors (*.fitq) found under text scope in {ckpt_dir}")
+
+        fitq_keys = {f"{p}.{s}" for p in prefixes for s in ("fitq", "trellis", "suh", "svh", "fitq_srow")}
+        groups: dict[tuple[int, str], dict[int, str]] = {}
+        dense_prefixes: list[str] = []
+        hist: dict[str, int] = {}
+        plans: list[StreamingTensorPlan] = []
+
+        # Pass 1: validate every FITQ tensor metadata & compute exact sizes
+        expert_meta: dict[tuple[int, str], tuple[int, int, list[int]]] = {}
+        for p in prefixes:
+            cid, n, k, words, has_zero = _inspect_exl3_fitq_meta(pool, p)
+            hist[str(cid)] = hist.get(str(cid), 0) + 1
+            resolved = _native_expert_key(p)
+            if resolved is not None:
+                layer, role, eid = resolved
+                groups.setdefault((layer, role), {})[eid] = p
+                sz = ftq2_slab_size(n, k, words, True, True, has_zero)
+                prev = expert_meta.get((layer, role))
+                if prev is None:
+                    expert_meta[(layer, role)] = (n, k, [])
+                elif (prev[0], prev[1]) != (n, k):
+                    raise ValueError(f"Layer {layer} {role}: inconsistent expert dims {(n,k)} != {(prev[0],prev[1])}")
+            else:
+                dense_prefixes.append(p)
+                sz = ftq2_slab_size(n, k, words, True, True, has_zero)
+                ggml_ty, env_len = pick_envelope(n, k, sz)
+                flags = FITQ2_FLAG_REORDER_DELTANET_24X3 if (
+                    p.endswith(("mixer.k_proj", "mixer.v_proj")) and n in (9216, 4608)
+                ) else 0
+                dst_name = _nemo_dense_key(p + ".weight")
+
+                def make_dense_prod(pfx: str = p, fl: int = flags, el: int = env_len) -> Callable[[], bytes]:
+                    def prod() -> bytes:
+                        blob, _c, _n, _k = _pack_exl3_fitq_blob(pool, pfx, flags=fl)
+                        return blob + b"\x00" * (el - len(blob))
+                    return prod
+
+                plans.append(StreamingTensorPlan(dst_name, [n, k], ggml_ty, env_len, make_dense_prod()))
+
+        if not allow_sparse_experts and (len(groups) != 56 or len({l for l, _ in groups}) != 28):
+            raise ValueError(f"Expected 28 MoE layers x 2 projections = 56 groups, got {len(groups)}")
+
+        for (layer, role), stems in sorted(groups.items()):
+            n, k, _ = expert_meta[(layer, role)]
+            count = max(stems) + 1
+            if not allow_sparse_experts and set(stems) != set(range(512)):
+                raise ValueError(f"Layer {layer} {role}: incomplete experts ({len(stems)}/512)")
+            blob_sizes: list[int] = []
+            for eid in range(count):
+                if eid in stems:
+                    _cid, en, ek, words, has_zero = _inspect_exl3_fitq_meta(pool, stems[eid])
+                    if (en, ek) != (n, k):
+                        raise ValueError(f"Expert {layer}/{role}/{eid}: dim mismatch")
+                    blob_sizes.append(ftq2_slab_size(en, ek, words, True, True, has_zero))
+                else:
+                    blob_sizes.append(PAGE_ALIGN)
+            ggml_ty, env_bytes, offsets = _plan_ftqg_size(blob_sizes, n, k)
+            plans.append(
+                StreamingTensorPlan(
+                    f"blk.{layer}.ffn_{role}_exps.weight",
+                    [count, n, k],
+                    ggml_ty,
+                    env_bytes,
+                    _build_ftqg_producer(pool, stems, count, n, k, env_bytes, offsets),
+                )
+            )
+
+        # Plain (non-FITQ) text tensors
+        for k in sorted(text_keys - fitq_keys):
+            plans.append(_build_nemo_plain_plan(pool, k, tcfg))
+
+        # Optional native blk.40 MTP head with SHA-256-verified s125 BF16 overlay
+        has_mtp_in_ckpt = "mtp.fc.weight" in wm or mtp_overlay is not None
+        do_mtp = bool(include_mtp and has_mtp_in_ckpt)
+        overlay_map: dict[str, str] = {}
+        if do_mtp:
+            ov_path = mtp_overlay
+            if ov_path is None:
+                cand = ckpt_dir / "mtp-s125-bf16-overlay.safetensors"
+                if cand.is_file():
+                    ov_path = cand
+            if ov_path is not None:
+                if not ov_path.is_file():
+                    raise FileNotFoundError(f"Missing MTP overlay: {ov_path}")
+                overlay_sha256 = sha256_file(ov_path)
+                if not skip_overlay_sha256 and overlay_sha256 != DEFAULT_S125_SHA256:
+                    raise ValueError(f"MTP overlay SHA-256 mismatch: {overlay_sha256} != {DEFAULT_S125_SHA256}")
+                overlay_sf = SafetensorsShard(ov_path)
+                ov_keys = set(overlay_sf.keys())
+                for s125_k, hf_k in S125_TO_HF_OVERLAY.items():
+                    pick = hf_k if hf_k in ov_keys else s125_k
+                    if pick not in ov_keys:
+                        raise KeyError(f"Overlay missing {hf_k} / {s125_k}")
+                    overlay_map[hf_k] = pick
+
+            for role, proj in (("up", "w1"), ("down", "w2")):
+                pat = re.compile(rf"^mtp\.layers\.0\.ffn\.experts\.(\d+)\.{proj}\.fitq$")
+                stems: dict[int, str] = {}
+                dims_seen: set[tuple[int, int]] = set()
+                for k in wm:
+                    m = pat.match(k)
+                    if m:
+                        eid = int(m.group(1))
+                        pfx = k[:-5]
+                        cid, en, ek, _w, _z = _inspect_exl3_fitq_meta(pool, pfx)
+                        hist[str(cid)] = hist.get(str(cid), 0) + 1
+                        stems[eid] = pfx
+                        dims_seen.add((en, ek))
+                if not allow_sparse_experts and set(stems) != set(range(512)):
+                    raise ValueError(f"MTP blk.40 {role}: incomplete experts ({len(stems)}/512)")
+                if len(dims_seen) != 1:
+                    raise ValueError(f"MTP blk.40 {role}: inconsistent dims {dims_seen}")
+                n, k = next(iter(dims_seen))
+                count = max(stems) + 1
+                blob_sizes = []
+                for eid in range(count):
+                    if eid in stems:
+                        _cid, en, ek, words, has_zero = _inspect_exl3_fitq_meta(pool, stems[eid])
+                        blob_sizes.append(ftq2_slab_size(en, ek, words, True, True, has_zero))
+                    else:
+                        blob_sizes.append(PAGE_ALIGN)
+                ggml_ty, env_bytes, offsets = _plan_ftqg_size(blob_sizes, n, k)
+                plans.append(
+                    StreamingTensorPlan(
+                        f"blk.40.ffn_{role}_exps.weight",
+                        [count, n, k],
+                        ggml_ty,
+                        env_bytes,
+                        _build_ftqg_producer(pool, stems, count, n, k, env_bytes, offsets),
+                    )
+                )
+
+            for hf_k, (dst_name, codec) in sorted(MTP_DENSE_SPECS.items()):
+                if overlay_sf is not None and hf_k in overlay_map:
+                    ov_k = overlay_map[hf_k]
+                    _dt, sh, _, _ = overlay_sf.meta(ov_k)
+                    def make_ov(src_k: str = ov_k, cd: str = codec) -> Callable[[], bytes]:
+                        def prod() -> bytes:
+                            a = overlay_sf.array_f32(src_k)
+                            if not np.isfinite(a).all():
+                                raise ValueError(f"Overlay {src_k}: non-finite values")
+                            return quantize_q8_0(a) if cd == "Q8_0" else np.ascontiguousarray(a, dtype="<f4").tobytes()
+                        return prod
+                    ggml_ty = GGML_TYPE_Q8_0 if codec == "Q8_0" else GGML_TYPE_F32
+                    nbytes = (sh[0] * sh[1] // 32) * 34 if codec == "Q8_0" else math.prod(sh) * 4
+                    plans.append(StreamingTensorPlan(dst_name, sh, ggml_ty, nbytes, make_ov()))
+                else:
+                    if not pool.has(hf_k):
+                        raise KeyError(f"Missing MTP tensor {hf_k!r}")
+                    _dt, sh = pool.meta(hf_k)
+                    def make_m(src_k: str = hf_k, cd: str = codec) -> Callable[[], bytes]:
+                        def prod() -> bytes:
+                            a = pool.array_f32(src_k)
+                            if not np.isfinite(a).all():
+                                raise ValueError(f"MTP {src_k}: non-finite values")
+                            return quantize_q8_0(a) if cd == "Q8_0" else np.ascontiguousarray(a, dtype="<f4").tobytes()
+                        return prod
+                    ggml_ty = GGML_TYPE_Q8_0 if codec == "Q8_0" else GGML_TYPE_F32
+                    nbytes = (sh[0] * sh[1] // 32) * 34 if codec == "Q8_0" else math.prod(sh) * 4
+                    plans.append(StreamingTensorPlan(dst_name, sh, ggml_ty, nbytes, make_m()))
+
+        # Build GGUF metadata
+        kv_entries = [
+            kv_bytes("general.alignment", GGUF_UINT32, PAGE_ALIGN),
+            kv_bytes("general.name", GGUF_STRING, out_gguf.name),
+            kv_bytes("snap.fitq2.version", GGUF_UINT32, 2),
+            kv_bytes("snap.fitq2.swizzle", GGUF_STRING, "oryon_nt_kt_v1"),
+            kv_bytes("snap.fitq2.group_offsets", GGUF_UINT32, 1),
+            kv_bytes("snap.fitq2.dense_native", GGUF_UINT32, 1),
+            kv_bytes("snap.fitq2.mtp_s125", GGUF_UINT32, 1 if do_mtp else 0),
+            kv_bytes("snap.fitq2.code_histogram", GGUF_STRING, json.dumps(hist, separators=(",", ":"))),
+        ]
+        if template_gguf is not None:
+            tmpl_kvs, tmpl_layout = read_template_meta(template_gguf, include_mtp=do_mtp)
+            kv_entries.extend(tmpl_kvs)
+            if do_mtp:
+                kv_entries.append(kv_bytes("nemochonk.nextn_predict_layers", GGUF_UINT32, 1))
+            got = {p.name: p.shape_c for p in plans}
+            bad = [n for n, s in got.items() if n in tmpl_layout and tmpl_layout[n] != s]
+            extra = [n for n in got if n not in tmpl_layout and not n.startswith("blk.40.")]
+            missing = set(tmpl_layout) - set(got)
+            if bad or extra or (missing and not allow_sparse_experts):
+                raise ValueError(f"Template geometry mismatch: bad={bad[:5]} extra={extra[:5]} missing={sorted(missing)[:5]}")
+        else:
+            kv_entries.extend(_build_nemo_arch_kvs(tcfg, include_mtp=do_mtp))
+            kv_entries.extend(_build_nemo_tokenizer_kvs(ckpt_dir, tcfg))
+
+        # Pass 2: stream write atomically
+        out_bytes, out_sha256 = write_gguf_streaming(out_gguf, kv_entries, plans, alignment=PAGE_ALIGN)
+        receipt = {
+            "format": "misfit-fitq2-import/1",
+            "source_format": "exl3_fitq",
+            "arch": "nemochonk",
+            "native_dense": True,
+            "include_mtp": do_mtp,
+            "mtp_overlay_sha256": overlay_sha256,
+            "out_gguf": str(out_gguf.name),
+            "out_gguf_bytes": out_bytes,
+            "out_gguf_sha256": out_sha256,
+            "n_tensors": len(plans),
+            "fitq_tensors": len(prefixes) + (1024 if do_mtp else 0),
+            "code_histogram": hist,
+            "elapsed_s": round(time.time() - t0, 2),
+        }
+        receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        return receipt
+    finally:
+        if overlay_sf is not None:
+            overlay_sf.close()
+        pool.close()
+
+
+# ── Format 2: canonical fitq_manifest.json v2.0 (dense qwen35 etc.) ───────────
+
+def import_manifest_v2(
+    pack_dir: pathlib.Path,
+    out_gguf: pathlib.Path,
+    receipt_path: pathlib.Path,
+) -> dict[str, Any]:
+    """Import a canonical FITQ 2.0 ``fitq_manifest.json`` v2.0 (``input_major``) pack."""
+    t0 = time.time()
+    manifest_path = pack_dir / "fitq_manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Missing fitq_manifest.json in {pack_dir}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    ver = str(manifest.get("version") or manifest.get("fitq_format") or "")
+    fmt = str(manifest.get("format") or "")
+    if ver != "2.0" and not fmt.startswith("fitq"):
+        raise ValueError(f"Unsupported manifest format={fmt!r} version={ver!r}")
+    if manifest.get("tile_order", "input_major") != "input_major":
+        raise ValueError(f"Unsupported tile_order={manifest.get('tile_order')!r}")
+
+    raw_recs = manifest.get("records")
+    records: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_recs, list):
+        for r in raw_recs:
+            name = r["name"]
+            if name in records:
+                raise ValueError(f"Duplicate manifest record: {name}")
+            records[name] = r
+    elif isinstance(raw_recs, dict):
+        records = raw_recs
+    else:
+        raise ValueError("Manifest missing 'records'")
+
+    cfg = json.loads((pack_dir / "config.json").read_text(encoding="utf-8"))
+    tcfg = cfg.get("text_config", cfg)
+    n_layers = int(tcfg["num_hidden_layers"])
+    d_model = int(tcfg["hidden_size"])
+    d_ff = int(tcfg["intermediate_size"])
+    n_head = int(tcfg["num_attention_heads"])
+    n_head_kv = int(tcfg["num_key_value_heads"])
+    head_dim = int(tcfg["head_dim"])
+    vocab_size = int(tcfg["vocab_size"])
+    rms_eps = float(tcfg["rms_norm_eps"])
+    full_attn_interval = int(tcfg.get("full_attention_interval", 4))
+    nk = int(tcfg["linear_num_key_heads"])
+    nv = int(tcfg["linear_num_value_heads"])
+    dk = int(tcfg["linear_key_head_dim"])
+    dv = int(tcfg["linear_value_head_dim"])
+    d_conv = int(tcfg["linear_conv_kernel_dim"])
+    d_inner = nv * dv
+    rope_cfg = tcfg.get("rope_parameters", {})
+    rope_theta = float(rope_cfg.get("rope_theta", tcfg.get("rope_theta", 10000000.0)))
+    n_rot = int(round(head_dim * float(rope_cfg.get("partial_rotary_factor", 0.25))))
+    mrope_sec = list(rope_cfg.get("mrope_section", [11, 11, 10]))
+    while len(mrope_sec) < 4:
+        mrope_sec.append(0)
+    layer_types = tcfg.get("layer_types") or [
+        "full_attention" if (l + 1) % full_attn_interval == 0 else "linear_attention"
+        for l in range(n_layers)
+    ]
+    if nv // nk != 1:
+        raise NotImplementedError(f"nv_per_k={nv // nk} != 1 requires tile-level V-head permutation")
+
+    pool = ShardPool(pack_dir)
+    try:
+        plans: list[StreamingTensorPlan] = []
+        used: set[str] = set()
+        hist: dict[str, int] = {}
+
+        def add_fitq(src: str, dst: str) -> None:
+            if src not in records:
+                raise KeyError(f"Missing manifest FITQ2 record {src!r}")
+            if src in used:
+                raise ValueError(f"Duplicate mapping for {src!r}")
+            used.add(src)
+            rec = records[src]
+            kind = rec["kind"]
+            n, k = int(rec["shape"][0]), int(rec["shape"][1])
+            rot_in = int(rec.get("rot_in", 1))
+            rot_out = int(rec.get("rot_out", 1))
+            if kind == "packed":
+                cname = rec["code"] if isinstance(rec["code"], str) else rec["code"]["code"]
+                if cname not in CODE_BY_NAME:
+                    raise ValueError(f"{src}: unknown FITQ2 code {cname!r}")
+                cid, _kx4, words, _c, _u = CODE_BY_NAME[cname]
+            elif kind == "plain8":
+                cid, _kx4, words, _c, _u = CODE_BY_NAME["plain8"]
+            else:
+                raise ValueError(f"{src}: unsupported kind={kind!r}")
+            sign_in_key = rec.get("signs_in") or rec.get("in_signs") or rec.get("sign_in")
+            has_suh = bool(rot_in > 1 and sign_in_key)
+            has_svh = pool.has(f"{src}.out_signs")
+            sz = ftq2_slab_size(n, k, words, has_suh, has_svh, False)
+            ggml_ty, env_len = pick_envelope(n, k, sz)
+            hist[str(cid)] = hist.get(str(cid), 0) + 1
+
+            def prod(s: str = src, c_id: int = cid, kd: str = kind, rn: int = n, ck: int = k,
+                     ri: int = rot_in, ro: int = rot_out, sik: str | None = sign_in_key,
+                     h_svh: bool = has_svh, el: int = env_len) -> bytes:
+                suh_b = None
+                if ri > 1 and sik:
+                    sk = f"{sik}.signs" if pool.has(f"{sik}.signs") else sik
+                    suh_b = np.ascontiguousarray(pool.array(sk), dtype="<u4").tobytes()
+                svh_b = np.ascontiguousarray(pool.array(f"{s}.out_signs"), dtype="<u4").tobytes() if h_svh else None
+                srow = pool.array_f32(f"{s}.s_row")
+                if kd == "packed":
+                    streams = np.ascontiguousarray(pool.array(f"{s}.streams"), dtype="<u4")
+                    tiles = np.ascontiguousarray(streams.transpose(1, 0, 2))
+                else:
+                    q_u8 = np.ascontiguousarray(pool.array(f"{s}.q"), dtype=np.uint8)
+                    tiles = np.ascontiguousarray(
+                        q_u8.reshape(rn // 16, 16, ck // 16, 16).transpose(0, 2, 1, 3)
+                    ).view("<u4").reshape(rn // 16, ck // 16, 64)
+                slab = build_ftq2_slab(c_id, rn, ck, ri, ro, srow, tiles, suh_b, svh_b, None, flags=0)
+                return slab + b"\x00" * (el - len(slab))
+
+            plans.append(StreamingTensorPlan(dst, [n, k], ggml_ty, env_len, prod))
+
+        def add_f32(src: str, dst: str, transform: str = "identity") -> None:
+            if src not in records:
+                raise KeyError(f"Missing manifest record {src!r}")
+            if src in used:
+                raise ValueError(f"Duplicate mapping for {src!r}")
+            used.add(src)
+            _dt, sh = pool.meta(src)
+            out_sh = [sh[0], sh[2]] if (transform == "squeeze_conv1d" and len(sh) == 3 and sh[1] == 1) else list(sh)
+            nbytes = math.prod(out_sh) * 4
+
+            def prod(s: str = src, tr: str = transform) -> bytes:
+                a = pool.array_f32(s)
+                if tr == "plus_one":
+                    a = a + np.float32(1.0)
+                elif tr == "neg_exp":
+                    a = -np.exp(a)
+                elif tr == "squeeze_conv1d" and a.ndim == 3 and a.shape[1] == 1:
+                    a = a[:, 0, :]
+                if not np.isfinite(a).all():
+                    raise ValueError(f"{s}: non-finite values")
+                return np.ascontiguousarray(a, dtype="<f4").tobytes()
+
+            plans.append(StreamingTensorPlan(dst, out_sh, GGML_TYPE_F32, nbytes, prod))
+
+        emb_src = "model.language_model.embed_tokens.weight"
+        if emb_src not in records:
+            raise KeyError(f"Missing embedding record {emb_src!r}")
+        used.add(emb_src)
+        if records[emb_src]["kind"] == "int8row":
+            def prod_emb() -> bytes:
+                return int8row_to_q8_0(
+                    np.ascontiguousarray(pool.array(f"{emb_src}.q"), dtype=np.uint8),
+                    np.ascontiguousarray(pool.array(f"{emb_src}.scales"), dtype="<f2"),
+                )
+            plans.append(StreamingTensorPlan("token_embd.weight", [vocab_size, d_model], GGML_TYPE_Q8_0, (vocab_size * d_model // 32) * 34, prod_emb))
+        else:
+            used.remove(emb_src)
+            add_f32(emb_src, "token_embd.weight")
+
+        add_f32("model.language_model.norm.weight", "output_norm.weight", transform="plus_one")
+        if "lm_head.weight" in records:
+            add_fitq("lm_head.weight", "output.weight")
+
+        for l in range(n_layers):
+            p = f"model.language_model.layers.{l}"
+            add_f32(f"{p}.input_layernorm.weight", f"blk.{l}.attn_norm.weight", transform="plus_one")
+            add_f32(f"{p}.post_attention_layernorm.weight", f"blk.{l}.post_attention_norm.weight", transform="plus_one")
+            if layer_types[l] == "linear_attention":
+                add_fitq(f"{p}.linear_attn.in_proj_qkv.weight", f"blk.{l}.attn_qkv.weight")
+                add_fitq(f"{p}.linear_attn.in_proj_z.weight", f"blk.{l}.attn_gate.weight")
+                add_fitq(f"{p}.linear_attn.out_proj.weight", f"blk.{l}.ssm_out.weight")
+                add_f32(f"{p}.linear_attn.in_proj_b.weight", f"blk.{l}.ssm_beta.weight")
+                add_f32(f"{p}.linear_attn.in_proj_a.weight", f"blk.{l}.ssm_alpha.weight")
+                add_f32(f"{p}.linear_attn.conv1d.weight", f"blk.{l}.ssm_conv1d.weight", transform="squeeze_conv1d")
+                add_f32(f"{p}.linear_attn.dt_bias", f"blk.{l}.ssm_dt.bias")
+                add_f32(f"{p}.linear_attn.A_log", f"blk.{l}.ssm_a", transform="neg_exp")
+                add_f32(f"{p}.linear_attn.norm.weight", f"blk.{l}.ssm_norm.weight")
+            elif layer_types[l] == "full_attention":
+                add_fitq(f"{p}.self_attn.q_proj.weight", f"blk.{l}.attn_q.weight")
+                add_fitq(f"{p}.self_attn.k_proj.weight", f"blk.{l}.attn_k.weight")
+                add_fitq(f"{p}.self_attn.v_proj.weight", f"blk.{l}.attn_v.weight")
+                add_fitq(f"{p}.self_attn.o_proj.weight", f"blk.{l}.attn_output.weight")
+                add_f32(f"{p}.self_attn.q_norm.weight", f"blk.{l}.attn_q_norm.weight", transform="plus_one")
+                add_f32(f"{p}.self_attn.k_norm.weight", f"blk.{l}.attn_k_norm.weight", transform="plus_one")
+            else:
+                raise ValueError(f"Unknown layer_type={layer_types[l]!r}")
+            add_fitq(f"{p}.mlp.gate_proj.weight", f"blk.{l}.ffn_gate.weight")
+            add_fitq(f"{p}.mlp.up_proj.weight", f"blk.{l}.ffn_up.weight")
+            add_fitq(f"{p}.mlp.down_proj.weight", f"blk.{l}.ffn_down.weight")
+
+        tok_json = json.loads((pack_dir / "tokenizer.json").read_text(encoding="utf-8"))
+        tok_cfg = json.loads((pack_dir / "tokenizer_config.json").read_text(encoding="utf-8"))
+        added = {int(t["id"]): t for t in tok_json.get("added_tokens", [])}
+        tokens = [""] * vocab_size
+        token_types = [1] * vocab_size
+        for s, idx in tok_json["model"]["vocab"].items():
+            if 0 <= idx < vocab_size:
+                tokens[idx] = s
+        for idx, info in added.items():
+            if 0 <= idx < vocab_size:
+                tokens[idx] = info["content"]
+                token_types[idx] = 3 if info.get("special", False) else 4
+        merges = [" ".join(m) if isinstance(m, list) else str(m) for m in tok_json["model"].get("merges", [])]
+
+        def _added_id(tok_val: Any, default: int) -> int:
+            if isinstance(tok_val, dict):
+                tok_val = tok_val.get("content")
+            for idx, info in added.items():
+                if info.get("content") == tok_val:
+                    return idx
+            return default
+
+        eos_id = _added_id(tok_cfg.get("eos_token"), 248044)
+        pad_id = _added_id(tok_cfg.get("pad_token"), eos_id)
+
+        kv_entries = [
+            kv_bytes("general.architecture", GGUF_STRING, "qwen35"),
+            kv_bytes("general.name", GGUF_STRING, out_gguf.stem),
+            kv_bytes("general.alignment", GGUF_UINT32, 32),
+            kv_bytes("qwen35.block_count", GGUF_UINT32, n_layers),
+            kv_bytes("qwen35.context_length", GGUF_UINT32, int(tcfg.get("max_position_embeddings", 262144))),
+            kv_bytes("qwen35.embedding_length", GGUF_UINT32, d_model),
+            kv_bytes("qwen35.feed_forward_length", GGUF_UINT32, d_ff),
+            kv_bytes("qwen35.attention.head_count", GGUF_UINT32, n_head),
+            kv_bytes("qwen35.attention.head_count_kv", GGUF_UINT32, n_head_kv),
+            kv_bytes("qwen35.attention.key_length", GGUF_UINT32, head_dim),
+            kv_bytes("qwen35.attention.value_length", GGUF_UINT32, head_dim),
+            kv_bytes("qwen35.attention.layer_norm_rms_epsilon", GGUF_FLOAT32, rms_eps),
+            kv_bytes("qwen35.rope.dimension_count", GGUF_UINT32, n_rot),
+            kv_bytes("qwen35.rope.freq_base", GGUF_FLOAT32, rope_theta),
+            kv_array("qwen35.rope.dimension_sections", GGUF_INT32, mrope_sec),
+            kv_bytes("qwen35.full_attention_interval", GGUF_UINT32, full_attn_interval),
+            kv_bytes("qwen35.ssm.conv_kernel", GGUF_UINT32, d_conv),
+            kv_bytes("qwen35.ssm.state_size", GGUF_UINT32, dk),
+            kv_bytes("qwen35.ssm.group_count", GGUF_UINT32, nk),
+            kv_bytes("qwen35.ssm.time_step_rank", GGUF_UINT32, nv),
+            kv_bytes("qwen35.ssm.inner_size", GGUF_UINT32, d_inner),
+            kv_bytes("snap.fitq2.version", GGUF_UINT32, 2),
+            kv_bytes("snap.fitq2.swizzle", GGUF_STRING, "oryon_nt_kt_v1"),
+            kv_bytes("snap.fitq2.dense_native", GGUF_UINT32, 1),
+            kv_bytes("snap.fitq2.code_histogram", GGUF_STRING, json.dumps(hist, separators=(",", ":"))),
+            kv_bytes("tokenizer.ggml.model", GGUF_STRING, "gpt2"),
+            kv_bytes("tokenizer.ggml.pre", GGUF_STRING, "qwen35"),
+            kv_array("tokenizer.ggml.tokens", GGUF_STRING, tokens),
+            kv_array("tokenizer.ggml.token_type", GGUF_INT32, token_types),
+            kv_array("tokenizer.ggml.merges", GGUF_STRING, merges),
+            kv_bytes("tokenizer.ggml.eos_token_id", GGUF_UINT32, eos_id),
+            kv_bytes("tokenizer.ggml.padding_token_id", GGUF_UINT32, pad_id),
+            kv_bytes("tokenizer.ggml.add_bos_token", GGUF_BOOL, False),
+        ]
+        tmpl = pack_dir / "chat_template.jinja"
+        if tmpl.is_file():
+            kv_entries.append(kv_bytes("tokenizer.chat_template", GGUF_STRING, tmpl.read_text(encoding="utf-8")))
+
+        out_bytes, out_sha256 = write_gguf_streaming(out_gguf, kv_entries, plans, alignment=32)
+        receipt = {
+            "format": "misfit-fitq2-import/1",
+            "source_format": "manifest_v2",
+            "arch": "qwen35",
+            "weights_sha256": manifest.get("weights_sha256"),
+            "out_gguf": str(out_gguf.name),
+            "out_gguf_bytes": out_bytes,
+            "out_gguf_sha256": out_sha256,
+            "n_tensors": len(plans),
+            "code_histogram": hist,
+            "elapsed_s": round(time.time() - t0, 2),
+        }
+        receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        return receipt
+    finally:
+        pool.close()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Unified streaming FITQ 2.0 importer for MISFIT")
+    ap.add_argument("pack_dir", type=pathlib.Path, help="Input safetensors checkpoint directory")
+    ap.add_argument("--format", choices=("auto", "exl3_fitq", "manifest_v2"), default="auto")
+    ap.add_argument("--out-gguf", type=pathlib.Path, required=True, help="Output GGUF path")
+    ap.add_argument("--out-torc", type=pathlib.Path, default=None, help="Optional output .torc path (runs misfit convert-gguf + check)")
+    ap.add_argument("--misfit-bin", type=pathlib.Path, default=None, help="Path to misfit CLI binary")
+    ap.add_argument("--receipt", type=pathlib.Path, required=True, help="Output JSON provenance receipt")
+    ap.add_argument("--template-gguf", type=pathlib.Path, default=None, help="Optional GGUF template for verbatim metadata/tokenizer")
+    ap.add_argument("--mtp-overlay", type=pathlib.Path, default=None, help="Optional BF16 s125 MTP overlay safetensors")
+    ap.add_argument("--no-mtp", action="store_true", help="Exclude native blk.40 MTP tensors")
+    ap.add_argument("--skip-overlay-sha256", action="store_true")
+    ap.add_argument("--allow-sparse-experts", action="store_true", help="Allow incomplete experts (tests only)")
+    args = ap.parse_args()
+
+    fmt = args.format
+    if fmt == "auto":
+        if (args.pack_dir / "fitq_manifest.json").is_file():
+            fmt = "manifest_v2"
+        elif (args.pack_dir / "quantization_config.json").is_file():
+            fmt = "exl3_fitq"
+        else:
+            raise SystemExit(f"Cannot auto-detect format in {args.pack_dir} (expected fitq_manifest.json or quantization_config.json)")
+
+    if fmt == "exl3_fitq":
+        receipt = import_exl3_fitq(
+            args.pack_dir,
+            args.out_gguf,
+            args.receipt,
+            template_gguf=args.template_gguf,
+            include_mtp=not args.no_mtp,
+            mtp_overlay=args.mtp_overlay,
+            skip_overlay_sha256=args.skip_overlay_sha256,
+            allow_sparse_experts=args.allow_sparse_experts,
+        )
+    else:
+        receipt = import_manifest_v2(args.pack_dir, args.out_gguf, args.receipt)
+
+    print(
+        f"Imported ({fmt}): {args.out_gguf.name} "
+        f"({receipt['out_gguf_bytes'] / (1 << 20):.1f} MiB, {receipt['n_tensors']} tensors) in {receipt['elapsed_s']}s",
+        flush=True,
+    )
+
+    if args.out_torc is not None:
+        if args.misfit_bin is None:
+            raise SystemExit("--misfit-bin is required when --out-torc is set")
+        mb, gg, tc = str(args.misfit_bin), str(args.out_gguf), str(args.out_torc)
+        for cmd in (
+            [mb, "plan", gg],
+            [mb, "convert-gguf", gg, tc, "--hash-source"],
+            [mb, "check", tc],
+            [mb, "check", tc, "--against", gg],
+            [mb, "info", tc],
+        ):
+            print("+", " ".join(cmd), flush=True)
+            subprocess.run(cmd, check=True)
+        receipt["out_torc"] = args.out_torc.name
+        receipt["out_torc_bytes"] = args.out_torc.stat().st_size
+        receipt["out_torc_sha256"] = sha256_file(args.out_torc)
+        args.receipt.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
