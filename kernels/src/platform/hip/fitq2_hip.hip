@@ -3133,6 +3133,8 @@ int misfit_fitq2_hip_init(
     return 0;
 }
 
+void misfit_fitq2_hip_free_slab(void* handle);
+
 int misfit_fitq2_hip_upload_slab(
     const uint32_t* tiles,
     size_t tiles_bytes,
