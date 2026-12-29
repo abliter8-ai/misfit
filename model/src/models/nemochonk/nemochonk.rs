@@ -6468,7 +6468,7 @@ impl Nemo {
                                     mo.rows,
                                     &mut dummy_out,
                                 )
-                                .map_err(|e| crate::error::Error::Msg(e))
+                                .map_err(Error::Msg)
                             })();
                             restored = load_ok.is_ok();
                         }

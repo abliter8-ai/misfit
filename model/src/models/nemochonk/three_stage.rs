@@ -138,6 +138,12 @@ impl Nemo {
                         #[cfg(feature = "hip")]
                         hip_state: None,
                         #[cfg(feature = "hip")]
+                        hip_verify_base: None,
+                        #[cfg(feature = "hip")]
+                        hip_verify_active: false,
+                        #[cfg(feature = "hip")]
+                        hip_verify_x: Vec::new(),
+                        #[cfg(feature = "hip")]
                         gpu_ahead: false,
                         #[cfg(feature = "hip")]
                         gpu_stale: false,
