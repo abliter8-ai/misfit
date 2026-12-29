@@ -100,6 +100,18 @@
   - **Stock `ToRc v0.1.19` (`006fb69`):** 3/3 cycles timed out NPU warmup (`weights warmed in 30.01 s`, `not used: no answer in 30 s`) and exited `rc=101`/`rc=1` because stock lacks the Linux `GGML_HEXAGON_MBUF=256,256` default and uses `_exit(0)` in `stop.rs`.
   - **MISFIT Patched (`9c1a885`+`eaa6e38`):** 3/3 cycles `npu=on`, clean `SIGTERM` stop in `0.09 s`, `rc=0`, `CmaFree` delta `+0 kB`, `fuser=False`, `libcdsprpc: exit: signal-wait threads joined 1, not joined 0`.
 
+### 2.6 Model File Size vs Purported `bpw × params` Audit
+
+Verified directly against `.torc` headers, tensor dimensions, and on-disk byte counts:
+
+| Model (`.torc`) | File Size | Unique Params | Purported `bpw` | Actual File `bpw` | Body `bpw` (excl. embed/head) | Experts / FFN `bpw` | Notes |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **Inkling-2-Mini FITQ2 3.5** | `10.67 GB` (`9.93 GiB`) | `26.07B` | `3.50` | `3.27` | `3.08` | `2.96` | Tighter than claimed (source GGUF `11.43 GB` = `3.51 bpw`); embed + head `Q8_0` (`984 MB`). |
+| **Qwen3.5-2B FITQ2 4.5** | `1.72 GB` (`1.60 GiB`) | `2.39B` (`1.88B` tied) | `4.50` | `5.74` (`7.30` on `1.88B`) | `4.62` | `4.27` | Body matches; total file inflated by untied `Q8_0` `token_embd` (`540 MB`) + `6.0 bpw` FITQ2 `output.weight` (`382 MB`) = `923 MB` (54% of file). |
+| **Qwen3.5-2B pure `Q4_0`** | `1.11 GB` (`1.03 GiB`) | `1.94B` (incl. MTP) | `4.50` | `4.55` | `4.57` | `4.46` | Exact match (`Q4_0` = `4.50 bpw`); tied embeddings (`286 MB`). |
+| **Qwen3.5-2B `Q8_0`** | `2.02 GB` (`1.88 GiB`) | `1.88B` | `8.50` | `8.57` | `8.59` | `8.53` | Exact match (`Q8_0` = `8.50 bpw`); tied embeddings (`540 MB`). |
+| **NemoChonk-Nano 95B 1.9** | `32.78 GB` (`30.53 GiB`) | `98.49B` (incl. MTP) | `1.90` | `2.66` | `2.59` | `2.51` | Source GGUF `26.69 GB` (`2.17 bpw` overall); `.torc` adds `+6.08 GB` (`+22.8%`) from layout-3 per-expert 4 KiB alignment padding across `14,848` experts. |
+
 ---
 
 ## 3. Failed / Reverted Experiments (Retained Measurements)
