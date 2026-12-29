@@ -63,7 +63,7 @@ Existing `.torc` files, saved profiles, `torc*` commands, `TORC_*` settings and 
 
 - [Build, test and contribute](./CONTRIBUTING.md) · [Runtime switches](./SWITCHES.md) · [File format](./FORMAT.md)
 - [Two machines](./TWO-BOX.md) · [Expert cache](./EXPERT-CACHE.md) · [Vision](./VISION.md)
-- [Original ToRc README](https://github.com/Rendeverance/ToRc/blob/2fd4641a9eebc7d220362d248dda99dd83abcc96/README.md) · [Historical results](./RESULTS.md) · [History](./CHANGELOG.md)
+- [Original ToRc README](https://github.com/Rendeverance/ToRc/blob/2fd4641a9eebc7d220362d248dda99dd83abcc96/README.md) · [Historical results](./RESULTS.md) · [Completion reports](./docs/c-completion_reports/README.md) · [History](./CHANGELOG.md)
 
 ```sh
 cargo test --locked --release --workspace
