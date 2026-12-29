@@ -12425,7 +12425,7 @@ impl Nemo {
         // On prefill (`n >= 32`) when `x_shared` is already ready (non-full-TP), overlap NPU `ffn_up_shexp` with CPU routed experts!
         let d_ff_exp_full = self.h.ff_exp_len[lu as usize];
         let mut sh_h: Vec<f32> = Vec::new();
-        let npu_sh_started = if n >= nemo_npu_min_n() {
+        let npu_sh_started = if n >= nemo_npu_min_n() && crate::npu::usable() {
             sh_h.resize(n * d_ff_exp_full, 0.0);
             if let Some(ref om) = self.dense_cache[lu as usize].ffn_up_shexp {
                 // SAFETY: `sh_h` lives until `npu::finish()` below.

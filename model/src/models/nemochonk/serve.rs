@@ -15,6 +15,15 @@ use serde_json::Value;
 const MARKS: usize = 4;
 const _: () = assert!(MARKS <= crate::pipe::MARK_SLOTS);
 
+fn parse_block_long() -> Option<(usize, usize)> {
+    crate::switches::get("TORC_BLOCK_LONG").and_then(|v| {
+        let mut it = v.split(',').map(|x| x.trim().parse::<usize>().ok());
+        let b = it.next()??;
+        let n = it.next().flatten().unwrap_or(2048);
+        (b > 0).then_some((b.min(BLOCK_MAX), n))
+    })
+}
+
 fn prefix_key(ident: u64, tokens: &[u32]) -> u64 {
     let mut h = blake3::Hasher::new();
     h.update(&ident.to_le_bytes());
@@ -91,6 +100,7 @@ struct Engine {
     stops: Vec<u32>,
     name: String,
     block: usize,
+    block_long: Option<(usize, usize)>,
     kept: usize,
     timed: (usize, f64, f64, usize, f64),
     replies: u64,
@@ -353,7 +363,11 @@ impl Serve for Engine {
             p0 = pp_end;
         }
         while p0 < ids.len() && !recovered {
-            let mut p1 = (p0 + self.block).min(ids.len());
+            let step = match self.block_long {
+                Some((bl, thr)) if ids.len() - p0 >= thr => bl,
+                _ => self.block,
+            };
+            let mut p1 = (p0 + step).min(ids.len());
             if hybrid && p0 == pp_end && ids.len() > 2048 {
                 // Reach the normal penultimate checkpoint, then compute the first logits on TP2.
                 p1 = p0 + 1;
@@ -896,6 +910,8 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
     } else {
         Vec::new()
     };
+    let block = crate::tune::block().min(BLOCK_MAX);
+    let block_long = parse_block_long();
     let mut e = Engine {
         m,
         tok,
@@ -906,7 +922,8 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         pipe: None,
         stops,
         name,
-        block: crate::tune::block().min(BLOCK_MAX),
+        block,
+        block_long,
         kept: 0,
         timed: (0, 0.0, 0.0, 0, 0.0),
         replies: 0,
@@ -998,6 +1015,7 @@ struct NemoBatchHub {
     nv: usize,
     slot_ctx: usize,
     block: usize,
+    block_long: Option<(usize, usize)>,
     disk_marks_on: bool,
     disk_ident: u64,
 }
@@ -1119,7 +1137,11 @@ impl NemoBatchHub {
             let mut last = Vec::new();
             let mut p0 = keep;
             while p0 < ids.len() {
-                let mut p1 = (p0 + self.block).min(ids.len());
+                let step = match self.block_long {
+                    Some((bl, thr)) if ids.len() - p0 >= thr => bl,
+                    _ => self.block,
+                };
+                let mut p1 = (p0 + step).min(ids.len());
                 let mut hit_sys = false;
                 if self.disk_marks_on
                     && crate::markfile::profile_keep() > 0
@@ -1468,6 +1490,7 @@ pub fn open_slots(path: &str, ctx: usize, name: Option<String>, n_slots: usize) 
         nv,
         slot_ctx,
         block: crate::tune::block().min(BLOCK_MAX),
+        block_long: parse_block_long(),
         disk_marks_on,
         disk_ident,
     });
