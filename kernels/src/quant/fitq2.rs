@@ -1352,6 +1352,18 @@ pub fn try_fitq2_matmul_range(
     };
     // Optional load-time / first-use lossless FITQ2 -> plain8 CPU expansion (budgeted by MISFIT_FITQ2_EXPAND_MB).
     // Keeps FITQ2 compact on disk while executing the faster plain8 SIMD kernel with 0-bit identical output.
+    #[cfg(fitq2_hip)]
+    let backend = if backend == Fitq2Backend::Hip {
+        let min_m = crate::switches::num::<usize>("TORC_HIP_MIN_M").unwrap_or(0);
+        if min_m > 0 && a8.m < min_m {
+            crate::hip::record_fallback("fitq2_hip_min_m_cpu");
+            best_cpu_backend()
+        } else {
+            backend
+        }
+    } else {
+        backend
+    };
     let expanded_view;
     let view = if backend != Fitq2Backend::Metal && backend != Fitq2Backend::Hip {
         if let Some(buf) = maybe_get_expanded_plain8(view) {
@@ -1415,14 +1427,7 @@ pub fn try_fitq2_matmul_range(
             Ok(())
         }
         #[cfg(fitq2_hip)]
-        Fitq2Backend::Hip => {
-            let min_m = crate::switches::num::<usize>("TORC_HIP_MIN_M").unwrap_or(0);
-            if min_m > 0 && a8.m < min_m {
-                crate::hip::record_fallback("fitq2_hip_min_m_cpu");
-                return try_fitq2_matmul_range_backend(best_cpu_backend(), view, a8, dst, y_stride, nt_begin, nt_end);
-            }
-            crate::hip::fitq2_hip_matmul_range(view, a8, dst, y_stride, nt_begin, nt_end)
-        }
+        Fitq2Backend::Hip => crate::hip::fitq2_hip_matmul_range(view, a8, dst, y_stride, nt_begin, nt_end),
         #[cfg(fitq2_metal)]
         Fitq2Backend::Metal => {
             crate::metal::matmul_range(view, a8, dst, y_stride, nt_begin, nt_end)?;
