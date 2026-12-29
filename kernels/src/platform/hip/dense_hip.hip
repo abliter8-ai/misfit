@@ -1110,6 +1110,15 @@ __global__ void __launch_bounds__(128) q6_k_gemv_batch_m_contig_kernel(
     }
 }
 
+struct DenseQ8BatchM1 {
+    const int8_t* qs[6];
+    const uint16_t* sc16[6];
+    int32_t row_off[7];
+    int32_t y_off[6];
+    int32_t n_jobs;
+    int32_t cols_k;
+};
+
 // Multi-row (M=2..8) batched multi-job Q8_0 GEMV.
 template <int MAX_M>
 __global__ void __launch_bounds__(128) q8_0_gemv_batch_m_kernel(
@@ -1241,15 +1250,6 @@ __global__ void __launch_bounds__(256) dense_add_two_kernel(
     const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     if (i < total) out[i] = a[i] + b[i];
 }
-
-struct DenseQ8BatchM1 {
-    const int8_t* qs[6];
-    const uint16_t* sc16[6];
-    int32_t row_off[7];
-    int32_t y_off[6];
-    int32_t n_jobs;
-    int32_t cols_k;
-};
 
 struct DenseQ6BatchM1 {
     const uint32_t* ql32[6];
