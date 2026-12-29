@@ -6436,8 +6436,8 @@ impl Nemo {
                             && let Some(wg) = self.hip_gdp_weights[l].as_ref()
                         {
                             let dc = &self.dense_cache[l];
-                            let (tq_r, tk_r, tv_r, tg_r, to_r);
                             let load_ok = (|| -> Result<()> {
+                                let (tq_r, tk_r, tv_r, tg_r, to_r);
                                 let mq = if let Some(ref om) = dc.attn_q { om.as_mat() } else { tq_r = self.w.layer(lu, "attn_q.weight")?; Mat::of(&tq_r) };
                                 let mk = if let Some(ref om) = dc.attn_k { om.as_mat() } else { tk_r = self.w.layer(lu, "attn_k.weight")?; Mat::of(&tk_r) };
                                 let mv = if let Some(ref om) = dc.attn_v { om.as_mat() } else { tv_r = self.w.layer(lu, "attn_v.weight")?; Mat::of(&tv_r) };
