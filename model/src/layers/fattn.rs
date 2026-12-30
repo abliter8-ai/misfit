@@ -187,7 +187,7 @@ unsafe fn inkling_i8_kvh<const NS: usize>(
     use core::arch::aarch64::*;
     use core::arch::asm;
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "dotprod")]
     unsafe fn sdot(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
         unsafe {
@@ -202,7 +202,7 @@ unsafe fn inkling_i8_kvh<const NS: usize>(
         acc
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "i8mm")]
     unsafe fn usdot(mut acc: int32x4_t, u: uint8x16_t, s: int8x16_t) -> int32x4_t {
         unsafe {

@@ -2849,20 +2849,20 @@ impl HipQwenGraph {
         layers: &[HipQwenLayerDesc],
         pinned_slabs: Vec<PinnedHipSlab>,
     ) -> Result<Self, String> {
-        let _ = init_device()?;
+        let _ = device_info()?;
         let mut raw: *mut c_void = std::ptr::null_mut();
-        let mut err = [0u8; 256];
+        let mut err = [0 as c_char; 256];
         let rc = unsafe {
             misfit_qwen_hip_create(
                 cfg,
                 layers.as_ptr(),
                 &mut raw,
-                err.as_mut_ptr().cast::<c_char>(),
+                err.as_mut_ptr(),
                 err.len() as i32,
             )
         };
         if rc != 0 || raw.is_null() {
-            return Err(read_err(&err));
+            return Err(err_str(&err));
         }
         Ok(Self { raw, _pinned_slabs: pinned_slabs })
     }
@@ -2937,7 +2937,7 @@ impl HipQwenGraph {
             Some(buf) => (buf.as_mut_ptr(), 1),
             None => (std::ptr::null_mut(), 0),
         };
-        let mut err = [0u8; 256];
+        let mut err = [0 as c_char; 256];
         let rc = unsafe {
             misfit_qwen_hip_step(
                 self.raw,
@@ -2949,12 +2949,12 @@ impl HipQwenGraph {
                 if sn_swa.is_empty() { std::ptr::null() } else { sn_swa.as_ptr() },
                 logits_ptr,
                 want,
-                err.as_mut_ptr().cast::<c_char>(),
+                err.as_mut_ptr(),
                 err.len() as i32,
             )
         };
         if rc != 0 {
-            return Err(read_err(&err));
+            return Err(err_str(&err));
         }
         Ok(())
     }
