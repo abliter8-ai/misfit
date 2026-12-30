@@ -979,13 +979,25 @@ impl Model {
                     self.sync_cpu_to_metal(pos as usize);
                 }
                 let t0 = std::time::Instant::now();
-                if let Some(g) = self.metal_graph.as_mut() {
-                    g.step(&x, pos, &cs, &sn, &cs_swa, &sn_swa, Some(logits)).map_err(format::Error)?;
-                }
+                let out_tok = match logits {
+                    Some(lg) => {
+                        if let Some(g) = self.metal_graph.as_mut() {
+                            g.step(&x, pos, &cs, &sn, &cs_swa, &sn_swa, Some(lg)).map_err(format::Error)?;
+                        }
+                        0
+                    }
+                    None => {
+                        let mut lg = vec![0.0f32; self.n_vocab()?];
+                        if let Some(g) = self.metal_graph.as_mut() {
+                            g.step(&x, pos, &cs, &sn, &cs_swa, &sn_swa, Some(&mut lg)).map_err(format::Error)?;
+                        }
+                        crate::ops::argmax(&lg) as u32
+                    }
+                };
                 self.prof.moe += t0.elapsed().as_secs_f64();
                 self.metal_dirty_from_gpu = true;
                 self.metal_gpu_pos_hi = self.metal_gpu_pos_hi.max(pos as usize + 1);
-                return Ok(());
+                return Ok(out_tok);
             }
         }
         #[cfg(feature = "hip")]
@@ -1003,13 +1015,25 @@ impl Model {
                     self.sync_cpu_to_hip(pos as usize);
                 }
                 let t0 = std::time::Instant::now();
-                if let Some(g) = self.hip_graph.as_mut() {
-                    g.step(&x, pos, &cs, &sn, &cs_swa, &sn_swa, Some(logits)).map_err(format::Error)?;
-                }
+                let out_tok = match logits {
+                    Some(lg) => {
+                        if let Some(g) = self.hip_graph.as_mut() {
+                            g.step(&x, pos, &cs, &sn, &cs_swa, &sn_swa, Some(lg)).map_err(format::Error)?;
+                        }
+                        0
+                    }
+                    None => {
+                        let mut lg = vec![0.0f32; self.n_vocab()?];
+                        if let Some(g) = self.hip_graph.as_mut() {
+                            g.step(&x, pos, &cs, &sn, &cs_swa, &sn_swa, Some(&mut lg)).map_err(format::Error)?;
+                        }
+                        crate::ops::argmax(&lg) as u32
+                    }
+                };
                 self.prof.moe += t0.elapsed().as_secs_f64();
                 self.hip_dirty_from_gpu = true;
                 self.hip_gpu_pos_hi = self.hip_gpu_pos_hi.max(pos as usize + 1);
-                return Ok(());
+                return Ok(out_tok);
             }
         }
         let mut xn = vec![0.0f32; dm];

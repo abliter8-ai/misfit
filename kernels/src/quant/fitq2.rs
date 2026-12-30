@@ -1375,7 +1375,7 @@ fn expanded_need_bytes(view: &Fitq2View<'_>) -> usize {
 fn expand_budget_bytes() -> usize {
     static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let mb = crate::switches::num::<usize>(concat!("TORC_", "FITQ2_EXPAND_MB")).unwrap_or(0);
+        let mb = crate::switches::num::<usize>("TORC_FITQ2_EXPAND_MB").unwrap_or(0);
         mb.saturating_mul(1024 * 1024)
     })
 }
