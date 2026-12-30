@@ -640,6 +640,10 @@ pub struct AttnLayer {
     pub ix: Option<Indexer>,
     /// deepseek2: multi-head latent attention (mla.rs) in place of the q, k and v products
     pub mla: Option<crate::mla::Mla>,
+    /// lfm3: true for sliding_attention layers (uses rope_theta_swa, n_rot_swa, and sliding window)
+    pub sliding: bool,
+    /// lfm3: per-head sigmoid output gate weights `[n_head, d_model]` (`blk.{l}.attn_head_gate.weight`)
+    pub head_gate_w: Vec<f32>,
 }
 
 impl AttnLayer {
@@ -647,6 +651,19 @@ impl AttnLayer {
         // gated when the q projection makes twice the attention output's width (its input: attn_output's rows)
         let q_rows = w.layer(l, "attn_q.weight")?.shape().1;
         let att_width = w.layer(l, "attn_output.weight")?.shape().0;
+        let head_gate_w = match w.tensor(&format!("blk.{l}.attn_head_gate.weight")) {
+            Some(t) => match t.t.ty {
+                0 => t.f32s()?,
+                1 => t.data.chunks_exact(2).map(|b| kernels::f16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect(),
+                30 => t
+                    .data
+                    .chunks_exact(2)
+                    .map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16))
+                    .collect(),
+                ty => return err(format!("blk.{l}.attn_head_gate.weight: unsupported type {ty}")),
+            },
+            None => Vec::new(),
+        };
         Ok(AttnLayer {
             l,
             // ernie4_5-moe has no q and k norms (empty: none applied)
@@ -655,6 +672,8 @@ impl AttnLayer {
             gated: q_rows == 2 * att_width,
             ix: None,
             mla: None,
+            sliding: false,
+            head_gate_w,
         })
     }
 
@@ -667,6 +686,8 @@ impl AttnLayer {
             gated: false,
             ix: None,
             mla: Some(crate::mla::Mla::load(w, h, l)?),
+            sliding: false,
+            head_gate_w: Vec::new(),
         })
     }
 
@@ -736,6 +757,56 @@ fn spare_at_zero(h: &Hparams) -> bool {
     *LLAMA && h.rope_interleaved && !crate::ops::interleaves(&h.rope_sections, h.n_rot)
 }
 
+pub(crate) fn layer_n_rot(h: &Hparams, ly: &AttnLayer) -> usize {
+    if ly.sliding && h.n_rot_swa > 0 {
+        h.n_rot_swa as usize
+    } else if h.rope_zero_tail {
+        h.head_dim as usize
+    } else {
+        h.n_rot as usize
+    }
+}
+
+pub(crate) fn rope_table_layer(
+    h: &Hparams,
+    ly: &AttnLayer,
+    cs: &mut [f32],
+    sn: &mut [f32],
+    pos: u32,
+    plane: Option<[u32; 4]>,
+) {
+    if ly.sliding && h.rope_theta_swa > 0.0 {
+        crate::ops::rope_row(cs, sn, pos, h.n_rot_swa, h.rope_theta_swa);
+    } else if h.rope_zero_tail {
+        crate::ops::rope_row(cs, sn, pos, h.head_dim, h.rope_base);
+        let rot_angles = (h.n_rot / 2) as usize;
+        for i in rot_angles..cs.len() {
+            cs[i] = 1.0;
+            sn[i] = 0.0;
+        }
+    } else {
+        rope_table(h, cs, sn, pos, plane);
+    }
+}
+
+fn apply_head_gate(ly: &AttnLayer, h: &Hparams, xn: &[f32], att: &mut [f32], n: usize) {
+    if ly.head_gate_w.is_empty() {
+        return;
+    }
+    let (dm, nh, hd) = (h.d_model as usize, h.n_head as usize, h.head_dim as usize);
+    let qd = nh * hd;
+    for t in 0..n {
+        let xr = &xn[t * dm..(t + 1) * dm];
+        let ar = &mut att[t * qd..(t + 1) * qd];
+        for hh in 0..nh {
+            let g = sigmoid(kops::dot_f32(&ly.head_gate_w[hh * dm..(hh + 1) * dm], xr));
+            for v in &mut ar[hh * hd..(hh + 1) * hd] {
+                *v *= g;
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn attn_token(
     w: &Weights,
@@ -746,6 +817,7 @@ pub fn attn_token(
     pos: u32,
     cs: &[f32],
     sn: &[f32],
+    xn: &[f32],
     xq: Q8s,
     x: &mut [f32],
 ) -> Result<()> {
@@ -775,6 +847,7 @@ pub fn attn_token(
     let t = std::time::Instant::now();
     eng.f.run_block(kv, &q, qd, 1, pos, &mut att, select_of(kv, 0).as_ref());
     ATTN_NS[CORE1].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    apply_head_gate(ly, h, xn, &mut att, 1);
     // one sweep: the output gate a Q8 block of 256 at a time, with each block quantised by the item that gated it
     // (blocks are quantised independently, so the bits are the same as the whole row at once), then attn_output's row
     // chunks once every block is done
@@ -870,6 +943,7 @@ pub fn attn_block(
     ATTN_NS[PROJ_IN].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     let mut att = crate::scratch::buf::<f32>("attn.att", n * qd);
     attn_block_core(h, ly, eng, kv, pos0, pos4, &big, &mut kk, &vv, &mut att, n);
+    apply_head_gate(ly, h, xn, &mut att, n);
     let nbq = qd / QK;
     let mut out = crate::scratch::buf::<f32>("attn.out", n * dm);
     let two = w.layer(ly.l, "attn_output.weight")?;
@@ -923,7 +997,7 @@ pub fn attn_fill_kv(
     }
     ATTN_NS[PROJ_IN].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     let tp = std::time::Instant::now();
-    let half = (h.n_rot / 2) as usize;
+    let half = layer_n_rot(h, ly) / 2;
     kv.gpu_lo = kv.gpu_lo.min(pos0 as usize);
     kv.q8.hi = kv.q8.hi.min(pos0 as usize);
     let (cap, fmt) = (kv.cap, kv.fmt());
@@ -936,7 +1010,7 @@ pub fn attn_fill_kv(
         let (mut cs, mut sn) = (vec![0.0f32; half], vec![0.0f32; half]);
         for t in c * 8..(c * 8 + 8).min(n) {
             let pos = pos0 + t as u32;
-            rope_table(h, &mut cs, &mut sn, pos, pos4.map(|p| p[t]));
+            rope_table_layer(h, ly, &mut cs, &mut sn, pos, pos4.map(|p| p[t]));
             // SAFETY: token t's row of kk and its cache rows (position pos, every KV head) belong to this task alone
             unsafe {
                 let row = KvRow {
@@ -1044,7 +1118,6 @@ fn prep_rows(
 ) {
     let (hd, nh, nkv) = (h.head_dim as usize, h.n_head as usize, h.n_head_kv as usize);
     let (qd, kvd) = (nh * hd, nkv * hd);
-    let half = (h.n_rot / 2) as usize;
     // each token's norms, rope, gate split and cache row run on the pool, 8 tokens a task. A token's steps are its own,
     // and its cache row (position pos0 + t) is written by no other token, so the bits are those of the sequential loop
     kv.gpu_lo = kv.gpu_lo.min(pos0 as usize);
@@ -1055,11 +1128,12 @@ fn prep_rows(
     let (k32p, v32p) = (SyncPtr::new(&mut kv.k32[..]), SyncPtr::new(&mut kv.v32[..]));
     let (ksp, vsp) = (SyncPtr::new(&mut kv.k_scale[..]), SyncPtr::new(&mut kv.v_scale[..]));
     let (qp, gp, kkp) = (SyncPtr::new(&mut q[..]), SyncPtr::new(&mut gate[..]), SyncPtr::new(&mut kk[..]));
+    let half = layer_n_rot(h, ly) / 2;
     crate::pool::par_for(n.div_ceil(8), &|c| {
         let (mut cs, mut sn) = (vec![0.0f32; half], vec![0.0f32; half]);
         for t in c * 8..(c * 8 + 8).min(n) {
             let pos = pos0 + t as u32;
-            rope_table(h, &mut cs, &mut sn, pos, pos4.map(|p| p[t]));
+            rope_table_layer(h, ly, &mut cs, &mut sn, pos, pos4.map(|p| p[t]));
             // SAFETY: token t's rows of q, gate and kk, and its cache rows (position pos, every KV head), are touched
             // by this task alone
             unsafe {
@@ -1240,7 +1314,7 @@ unsafe fn attn_prep_row(
     gate: &mut [f32],
 ) {
     let (hd, nh, nkv) = (h.head_dim as usize, h.n_head as usize, h.n_head_kv as usize);
-    let n_rot = h.n_rot as usize;
+    let n_rot = layer_n_rot(h, ly);
     let qs = ly.q_stride(hd);
     for hh in 0..nh {
         let src = &big[hh * qs..(hh + 1) * qs];
@@ -1262,7 +1336,7 @@ unsafe fn attn_prep_row(
 /// As for attn_prep_row.
 unsafe fn kv_prep_row(h: &Hparams, ly: &AttnLayer, kv: &KvRow, cs: &[f32], sn: &[f32], kk: &mut [f32], vv: &[f32]) {
     let (hd, nkv) = (h.head_dim as usize, h.n_head_kv as usize);
-    let n_rot = h.n_rot as usize;
+    let n_rot = layer_n_rot(h, ly);
     for hh in 0..nkv {
         let k = &mut kk[hh * hd..(hh + 1) * hd];
         norm_rope(h, k, &ly.k_norm, n_rot, cs, sn);
@@ -1304,7 +1378,7 @@ fn attn_prep(
     gate: &mut [f32],
 ) {
     let (hd, nh, nkv) = (h.head_dim as usize, h.n_head as usize, h.n_head_kv as usize);
-    let n_rot = h.n_rot as usize;
+    let n_rot = layer_n_rot(h, ly);
     let qs = ly.q_stride(hd);
     for hh in 0..nh {
         let src = &big[hh * qs..(hh + 1) * qs];

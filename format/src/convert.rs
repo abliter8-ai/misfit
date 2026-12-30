@@ -366,6 +366,7 @@ fn dense_as_expert(arch: &str) -> bool {
         || arch == "ernie4_5-moe"
         || arch == "deepseek2"
         || arch == "lfm2moe"
+        || arch == "lfm3"
         || arch == "bailingmoe3"
         || arch == "dflash"
 }

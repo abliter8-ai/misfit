@@ -1023,6 +1023,7 @@ struct AttnStepParams {
     int32_t n_rot;
     int32_t gated;
     int32_t pos;
+    int32_t start_pos;
     int32_t cap;
     float   eps;
 };
@@ -1124,7 +1125,7 @@ kernel void qwen_attn_gqa_f32(
     threadgroup float sh_sg[8];
 
     const size_t kv_base = size_t(kvh * p.cap) * size_t(hd);
-    for (int pos = 0; pos <= p.pos; ++pos) {
+    for (int pos = p.start_pos; pos <= p.pos; ++pos) {
         const size_t at = kv_base + size_t(pos) * size_t(hd);
         float prod = (int(tid) < hd) ? (qi * float(kv_k[at + size_t(tid)])) : 0.0f;
         float sg_sum = simd_sum(prod);
@@ -1159,6 +1160,7 @@ struct AttnSplitParams {
     int32_t nkv;
     int32_t gated;
     int32_t pos;
+    int32_t start_pos;
     int32_t cap;
     int32_t n_splits;
 };
@@ -1180,10 +1182,10 @@ kernel void qwen_attn_gqa_split_f32(
     const int h = int(tgid.x);
     const int sp = int(tgid.y);
     const int hd = p.hd;
-    const int total = p.pos + 1;
+    const int total = p.pos + 1 - p.start_pos;
     const int chunk = (total + p.n_splits - 1) / p.n_splits;
-    const int p0 = sp * chunk;
-    const int p1 = min(total, p0 + chunk);
+    const int p0 = p.start_pos + sp * chunk;
+    const int p1 = min(p.pos + 1, p0 + chunk);
     const int slot = h * p.n_splits + sp;
 
     if (p0 >= p1) {
@@ -1288,5 +1290,100 @@ kernel void qwen_swiglu_f32(
     if (int(gid) < p.n) {
         const float g = gate[gid];
         out[gid] = (g / (1.0f + exp(-g))) * up[gid];
+    }
+}
+
+// Sandwich norm + residual add: x[i] += rmsnorm(delta, w, eps)[i]
+// grid = (1, 1, 1), threadgroup = (256, 1, 1)
+kernel void qwen_rmsnorm_add_f32(
+    device const float*     delta [[buffer(0)]],
+    device const float*     w     [[buffer(1)]],
+    device float*           x     [[buffer(2)]],
+    constant RmsNormParams& p     [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup float sh[256];
+    float ss = 0.0f;
+    for (int i = int(tid); i < p.n; i += 256) {
+        const float v = delta[i];
+        ss = fma(v, v, ss);
+    }
+    sh[tid] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float sc = rsqrt(sh[0] / float(p.n) + p.eps);
+    for (int i = int(tid); i < p.n; i += 256) {
+        x[i] += delta[i] * sc * w[i];
+    }
+}
+
+struct ShortConvParams {
+    int32_t dm;
+    int32_t dc;
+};
+
+// LFM3 gated causal short convolution (M=1): grid = ((dm + 255) / 256, 1, 1), tg = (256, 1, 1)
+kernel void lfm3_shortconv_f32(
+    device const float*       bcx        [[buffer(0)]],
+    device const float*       conv_taps  [[buffer(1)]],
+    device float*             conv_state [[buffer(2)]],
+    device float*             att_out    [[buffer(3)]],
+    constant ShortConvParams& p          [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    const int ch = int(gid);
+    if (ch >= p.dm) return;
+    const int dm = p.dm;
+    const int dc = p.dc;
+    const int keep = dc - 1;
+    const float bx = bcx[ch] * bcx[2 * dm + ch];
+    float acc = 0.0f;
+    for (int k = 0; k < keep; ++k) {
+        acc = fma(conv_taps[k * dm + ch], conv_state[k * dm + ch], acc);
+    }
+    acc = fma(conv_taps[keep * dm + ch], bx, acc);
+    for (int k = 0; k + 1 < keep; ++k) {
+        conv_state[k * dm + ch] = conv_state[(k + 1) * dm + ch];
+    }
+    if (keep > 0) {
+        conv_state[(keep - 1) * dm + ch] = bx;
+    }
+    att_out[ch] = bcx[dm + ch] * acc;
+}
+
+struct HeadGateParams {
+    int32_t dm;
+    int32_t nh;
+    int32_t hd;
+};
+
+// LFM3 per-head sigmoid attention output gate: grid = (nh, 1, 1), tg = (256, 1, 1)
+kernel void lfm3_attn_head_gate_f32(
+    device const float*      xn     [[buffer(0)]],
+    device const float*      gate_w [[buffer(1)]],
+    device float*            att    [[buffer(2)]],
+    constant HeadGateParams& p      [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]
+) {
+    const int h = int(tgid);
+    threadgroup float sh[256];
+    device const float* gw = gate_w + size_t(h) * size_t(p.dm);
+    float acc = 0.0f;
+    for (int i = int(tid); i < p.dm; i += 256) {
+        acc = fma(gw[i], xn[i], acc);
+    }
+    sh[tid] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float g = 1.0f / (1.0f + exp(-sh[0]));
+    if (int(tid) < p.hd) {
+        att[h * p.hd + int(tid)] *= g;
     }
 }
