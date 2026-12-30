@@ -464,6 +464,110 @@ class Fitq2ImportTests(unittest.TestCase):
                 with self.assertRaises(ValueError, msg=f"case {idx} should fail: {bad_manifest}"):
                     imp.import_manifest_v2(pdir, root / f"out_{idx}.gguf", root / f"rec_{idx}.json")
 
+    def test_manifest_v2_lfm3_streaming_roundtrip(self) -> None:
+        rng = np.random.default_rng(77)
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            pack = root / "lfm3_pack"
+            pack.mkdir()
+            d = 128
+            d_ff = 128
+            vocab = 128
+            head_dim = 64
+            (pack / "config.json").write_text(json.dumps({
+                "model_type": "lfm3",
+                "hidden_size": d,
+                "intermediate_size": d_ff,
+                "num_hidden_layers": 3,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "head_dim": head_dim,
+                "vocab_size": vocab,
+                "rms_norm_eps": 1e-5,
+                "conv_L_cache": 3,
+                "sliding_window": 512,
+                "layer_types": ["conv", "sliding_attention", "full_attention"],
+            }), encoding="utf-8")
+            (pack / "tokenizer.json").write_text(json.dumps({
+                "model": {"vocab": {f"t{i}": i for i in range(vocab - 1)}, "merges": []},
+                "added_tokens": [{"id": vocab - 1, "content": "<|endoftext|>", "special": True}],
+            }), encoding="utf-8")
+            (pack / "tokenizer_config.json").write_text(json.dumps({
+                "eos_token": "<|endoftext|>",
+                "pad_token": "<|endoftext|>",
+            }), encoding="utf-8")
+
+            tensors: dict[str, np.ndarray] = {}
+            recs: list[dict[str, object]] = []
+            tensors["signs.s0"] = np.full((d // 32,), 0x55AA55AA, dtype="<u4")
+            recs.append({"name": "signs.s0", "kind": "signs"})
+
+            def add_pack_mat(name: str, n: int, k: int, kind: str = "packed", code: str = "fq4") -> None:
+                recs.append({
+                    "name": name, "kind": kind, "shape": [n, k],
+                    "rot_in": 128, "rot_out": 1, "signs_in": "s0",
+                    **({"code": code} if kind == "packed" else {}),
+                })
+                tensors[f"{name}.s_row"] = np.ones((n,), dtype=np.float32) * 0.5
+                if kind == "packed":
+                    w = imp.CODE_BY_NAME[code][2]
+                    tensors[f"{name}.streams"] = rng.integers(0, 1 << 30, size=(k // 16, n // 16, w), dtype="<u4")
+                else:
+                    tensors[f"{name}.q"] = rng.integers(0, 256, size=(n, k), dtype=np.uint8)
+
+            def add_ex(name: str, arr: np.ndarray) -> None:
+                recs.append({"name": name, "kind": "exact", "shape": list(arr.shape)})
+                tensors[name] = arr.astype(np.float32)
+
+            recs.append({"name": "model.embed_tokens.weight", "kind": "int8row", "shape": [vocab, d]})
+            tensors["model.embed_tokens.weight.q"] = rng.integers(1, 255, size=(vocab, d), dtype=np.uint8)
+            tensors["model.embed_tokens.weight.scales"] = np.ones((vocab,), dtype=np.float16) * np.float16(0.1)
+            add_ex("model.embedding_norm.weight", np.ones((d,), dtype=np.float32))
+            add_pack_mat("lm_head.weight", vocab, d, kind="plain8")
+
+            for l, lt in enumerate(["conv", "sliding_attention", "full_attention"]):
+                p = f"model.layers.{l}"
+                add_ex(f"{p}.operator_norm.weight", np.ones((d,), dtype=np.float32))
+                add_ex(f"{p}.post_operator_norm.weight", np.ones((d,), dtype=np.float32))
+                add_ex(f"{p}.ffn_norm.weight", np.ones((d,), dtype=np.float32))
+                add_ex(f"{p}.post_ffn_norm.weight", np.ones((d,), dtype=np.float32))
+                if lt == "conv":
+                    add_pack_mat(f"{p}.conv.in_proj.weight", 3 * d, d, code="fq4p5")
+                    add_pack_mat(f"{p}.conv.out_proj.weight", d, d, code="fq5")
+                    add_ex(f"{p}.conv.conv.weight", np.ones((d, 1, 3), dtype=np.float32))
+                else:
+                    for role in ("q", "k", "v", "o"):
+                        add_pack_mat(f"{p}.self_attn.{role}_proj.weight", d, d, code="fq4")
+                    add_ex(f"{p}.self_attn.q_norm.weight", np.ones((head_dim,), dtype=np.float32))
+                    add_ex(f"{p}.self_attn.k_norm.weight", np.ones((head_dim,), dtype=np.float32))
+                    add_ex(f"{p}.self_attn.gate_proj.weight", np.ones((2, d), dtype=np.float32))
+                for role in ("w1", "w3", "w2"):
+                    add_pack_mat(f"{p}.feed_forward.{role}.weight", d_ff, d, code="fq4")
+
+            write_safetensors(pack / "model.safetensors", tensors)
+            (pack / "fitq_manifest.json").write_text(json.dumps({
+                "format": "fitq2", "version": "2.0", "tile_order": "input_major", "tensors": recs,
+            }), encoding="utf-8")
+
+            out_gguf = root / "lfm3_synth.gguf"
+            receipt_p = root / "lfm3_receipt.json"
+            rec = imp.import_lfm3(pack, out_gguf, receipt_p)
+            self.assertEqual(rec["arch"], "lfm3")
+            self.assertEqual(rec["source_format"], "manifest_v2")
+            self.assertEqual(len(rec["tensors"]), rec["n_tensors"])
+            conv_t = [t for t in rec["tensors"] if t["dst"] == "blk.0.shortconv.conv.weight"]
+            self.assertEqual(len(conv_t), 1)
+            self.assertEqual(conv_t[0]["shape"], [d, 3])
+            self.assertTrue(out_gguf.is_file())
+
+            # Unaccounted record must fail
+            recs.append({"name": "model.stray.weight", "kind": "exact"})
+            (pack / "fitq_manifest.json").write_text(json.dumps({
+                "format": "fitq2", "version": "2.0", "tile_order": "input_major", "tensors": recs,
+            }), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                imp.import_lfm3(pack, root / "lfm3_fail.gguf", root / "lfm3_fail.json")
+
 
 if __name__ == "__main__":
     unittest.main()

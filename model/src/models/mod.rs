@@ -11,7 +11,7 @@
 
 /// The architectures (GGUF general.architecture) the qwen engine runs. `dflash` is a drafter: it converts and loads
 /// (under `Model::dflash`) but is never run on its own - it has no token_embd or output of its own.
-pub const QWEN_ENGINE: [&str; 11] = [
+pub const QWEN_ENGINE: [&str; 12] = [
     "qwen35moe",
     "qwen3next",
     "qwen35",
@@ -21,6 +21,7 @@ pub const QWEN_ENGINE: [&str; 11] = [
     "ernie4_5-moe",
     "deepseek2",
     "lfm2moe",
+    "lfm3",
     "bailingmoe3",
     "dflash",
 ];
@@ -29,7 +30,7 @@ pub const QWEN_ENGINE: [&str; 11] = [
 /// (`torc-server --archs` prints them). `dflash` is deliberately not here: it is a drafter, so the app must not offer
 /// one of its files as a model - a drafter loads with `dflash=<file>`. `QWEN_ENGINE` carries it, since the file still
 /// converts and loads.
-pub const ARCHS: [&str; 14] = [
+pub const ARCHS: [&str; 15] = [
     "qwen35moe",
     "qwen3next",
     "qwen35",
@@ -39,6 +40,7 @@ pub const ARCHS: [&str; 14] = [
     "ernie4_5-moe",
     "deepseek2",
     "lfm2moe",
+    "lfm3",
     "bailingmoe3",
     "gemma4",
     "gpt-oss",
