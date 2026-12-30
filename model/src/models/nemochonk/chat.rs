@@ -239,6 +239,7 @@ mod tests {
             temperature: 0.0,
             top_p: 1.0,
             top_k: None,
+            min_p: 0.0,
             seed: None,
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
