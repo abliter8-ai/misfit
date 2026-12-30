@@ -414,6 +414,8 @@ pub struct Ink {
     slot_ctx: u32,
     /// Optional exact 2-stage vocabulary head (`TORC_LM_HEAD_2S=<rank>`) for single-box greedy argmax.
     head_2s: Option<crate::models::nemochonk::nemochonk::LmHead2S>,
+    /// Optional opt-in Subspace-Deflated Split-RaBitQ head (`MISFIT_LM_HEAD_RABITQ=1`).
+    rabitq_head: Option<crate::rabitq_head::RabitqHead>,
 }
 
 /// What a token block's passes carry from one layer pass to the next (forward_range): the stream, the earlier
@@ -495,7 +497,13 @@ impl Carry {
 /// Runs f(i) for i in 0..n: on this thread for a single item, else over the pool (each item writes only its own
 /// rows, so the bits are the same either way).
 fn each(n: usize, f: &(dyn Fn(usize) + Sync)) {
-    if n < 2 { (0..n).for_each(f) } else { crate::pool::par_for(n, f) }
+    if n < 2 {
+        (0..n).for_each(f);
+    } else if n <= 16 {
+        crate::pool::par_for_token(n, f);
+    } else {
+        crate::pool::par_for(n, f);
+    }
 }
 
 /// The rows of x (n x d) quantised for the matrix products.
@@ -868,7 +876,7 @@ fn control(
     dm: usize,
     rank: usize,
 ) {
-    let mut g = vec![0.0f32; n * 2 * dm];
+    let mut g = crate::scratch::buf::<f32>("ink.ctrl_g", n * 2 * dm);
     {
         let gp = SyncPtr::new(&mut g);
         each(n, &|t| {
@@ -879,7 +887,7 @@ fn control(
             rms(&mut gt[dm..], mt, 1e-6);
         });
     }
-    let mut low = vec![0.0f32; n * rank];
+    let mut low = crate::scratch::buf::<f32>("ink.ctrl_low", n * rank);
     if n > 1 {
         sgemm_nt_f32(&g, 2 * dm, &c.down, 2 * dm, &mut low, rank, n, rank, 2 * dm);
         const MT: usize = 16;
@@ -1159,6 +1167,7 @@ fn eval_ink_head(
     w: &Weights,
     tp: Option<&mut InkTpState>,
     head_2s: Option<&mut crate::models::nemochonk::nemochonk::LmHead2S>,
+    rabitq_head: Option<&mut crate::rabitq_head::RabitqHead>,
     xo_head: &[f32],
     m: usize,
     mode: HeadMode<'_>,
@@ -1195,6 +1204,12 @@ fn eval_ink_head(
                 for (id, _) in reduced {
                     out_ids.push(id);
                 }
+            } else if m == 1 && let Some(rq) = rabitq_head {
+                let head = w.need("output.weight")?;
+                let hm = Mat::of(&head);
+                let xq = quant(xo_head, 1, dm);
+                let (id, _) = rq.eval_argmax(&xo_head[..dm], Some(xq.view()), hm, h.n_vocab);
+                out_ids.push(id);
             } else if m == 1 && let Some(h2s) = head_2s {
                 let head = w.need("output.weight")?;
                 let hm = Mat::of(&head);
@@ -1782,7 +1797,12 @@ impl Ink {
                 );
             }
         }
-        let head_2s = if tp.is_none() {
+        let rabitq_head = if tp.is_none() {
+            w.need("output.weight").ok().and_then(|t| crate::rabitq_head::RabitqHead::from_env_mat(Mat::of(&t)))
+        } else {
+            None
+        };
+        let head_2s = if tp.is_none() && rabitq_head.is_none() {
             w.need("output.weight")
                 .ok()
                 .and_then(|t| crate::models::nemochonk::nemochonk::LmHead2S::from_env_mat(Mat::of(&t)))
@@ -1810,6 +1830,7 @@ impl Ink {
             slot_pass: Vec::new(),
             slot_ctx: n_ctx,
             head_2s,
+            rabitq_head,
         })
     }
 
@@ -1819,7 +1840,10 @@ impl Ink {
     }
 
     pub fn lm_head_2s_summary_and_reset(&mut self) -> Option<String> {
-        self.head_2s.as_mut().and_then(crate::models::nemochonk::nemochonk::LmHead2S::summary_and_reset)
+        self.rabitq_head
+            .as_mut()
+            .and_then(crate::rabitq_head::RabitqHead::summary_and_reset)
+            .or_else(|| self.head_2s.as_mut().and_then(crate::models::nemochonk::nemochonk::LmHead2S::summary_and_reset))
     }
 
     #[inline]
@@ -2052,7 +2076,7 @@ impl Ink {
         for t in 0..b {
             rms_norm(&mut xo[t * dm..(t + 1) * dm], &mixed[t * dm..(t + 1) * dm], &self.out_norm, h.eps);
         }
-        eval_ink_head(&h, &self.w, self.tp.as_mut(), self.head_2s.as_mut(), &xo, b, head_mode)
+        eval_ink_head(&h, &self.w, self.tp.as_mut(), self.head_2s.as_mut(), self.rabitq_head.as_mut(), &xo, b, head_mode)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3039,7 +3063,7 @@ impl Ink {
         }
         let xo_head = if want_all { &xo[..] } else { &xo[(m_all - 1) * dm..] };
         let m = if want_all { n } else { 1 };
-        eval_ink_head(&h, &self.w, self.tp.as_mut(), self.head_2s.as_mut(), xo_head, m, head_mode)?;
+        eval_ink_head(&h, &self.w, self.tp.as_mut(), self.head_2s.as_mut(), self.rabitq_head.as_mut(), xo_head, m, head_mode)?;
         lap.lap(0);
         Ok(None)
     }

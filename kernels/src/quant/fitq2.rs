@@ -1424,6 +1424,17 @@ fn maybe_get_expanded(view: &Fitq2View<'_>) -> Option<ExpandedTiles> {
     if view.code_id == CODE_PLAIN8 {
         return None;
     }
+    static MIN_CODE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let min_code = *MIN_CODE.get_or_init(|| {
+        std::env::var("MISFIT_FITQ2_EXPAND_MIN_CODE")
+            .or_else(|_| std::env::var(concat!("TORC_", "FITQ2_EXPAND_MIN_CODE")))
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    });
+    if view.code_idx < min_code {
+        return None;
+    }
     let budget = expand_budget_bytes();
     if budget == 0 {
         return None;
@@ -1508,6 +1519,18 @@ pub fn try_fitq2_matmul_range(
                 // SAFETY: resolve_backend verified FEAT_I8MM + FEAT_DotProd.
                 unsafe {
                     crate::neon_fitq2::fitq2_i8mm_plain6_m1_range(view, buf, a8, dst, y_stride, nt_begin, nt_end);
+                }
+                return Ok(());
+            }
+            #[cfg(target_arch = "aarch64")]
+            Some(ExpandedTiles::Plain6(buf))
+                if backend == Fitq2Backend::NeonI8mm
+                    && a8.m >= 2
+                    && a8.q8_mm2x8.len() >= a8.m_pairs * a8.k * 2 =>
+            {
+                // SAFETY: resolve_backend verified FEAT_I8MM + FEAT_DotProd.
+                unsafe {
+                    crate::neon_fitq2::fitq2_i8mm_plain6_mm_range(view, buf, a8, dst, y_stride, nt_begin, nt_end);
                 }
                 return Ok(());
             }
@@ -2464,16 +2487,24 @@ mod tests {
             }
             #[cfg(target_arch = "aarch64")]
             if std::arch::is_aarch64_feature_detected!("i8mm") {
-                let x: Vec<f32> = (0..k).map(|i| (((i * 71 + ci * 29) % 1009) as f32 / 504.0) - 1.0).collect();
-                let mut a8 = Fitq2A8::default();
-                a8.prepare_from_f32(&x, k, 1, k, view.rot_in, view.suh_bits, false);
-                let mut y_ref = vec![0.0f32; n];
-                let mut y_p6 = vec![0.0f32; n];
-                fitq2_matmul_range_scalar(&view, &a8, &mut y_ref, n, 0, n / 16);
-                unsafe {
-                    crate::neon_fitq2::fitq2_i8mm_plain6_m1_range(&view, &p6, &a8, &mut y_p6, n, 0, n / 16);
+                for m_cnt in [1usize, 2, 3, 4, 6] {
+                    let x: Vec<f32> = (0..m_cnt * k)
+                        .map(|i| (((i * 71 + ci * 29 + m_cnt * 13) % 1009) as f32 / 504.0) - 1.0)
+                        .collect();
+                    let mut a8 = Fitq2A8::default();
+                    a8.prepare_from_f32(&x, k, m_cnt, k, view.rot_in, view.suh_bits, m_cnt >= 2);
+                    let mut y_ref = vec![0.0f32; m_cnt * n];
+                    let mut y_p6 = vec![0.0f32; m_cnt * n];
+                    fitq2_matmul_range_scalar(&view, &a8, &mut y_ref, n, 0, n / 16);
+                    unsafe {
+                        if m_cnt == 1 {
+                            crate::neon_fitq2::fitq2_i8mm_plain6_m1_range(&view, &p6, &a8, &mut y_p6, n, 0, n / 16);
+                        } else {
+                            crate::neon_fitq2::fitq2_i8mm_plain6_mm_range(&view, &p6, &a8, &mut y_p6, n, 0, n / 16);
+                        }
+                    }
+                    assert_eq!(y_ref, y_p6, "{}: plain6 i8mm M={m_cnt} mismatch vs scalar", meta.name);
                 }
-                assert_eq!(y_ref, y_p6, "{}: plain6 i8mm M=1 mismatch vs scalar", meta.name);
             }
         }
     }

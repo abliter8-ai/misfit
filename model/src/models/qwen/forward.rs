@@ -165,6 +165,8 @@ pub struct Model {
     dcap: Option<(Vec<u32>, Vec<Vec<f32>>, usize)>,
     /// optional exact 2-stage vocabulary head (`TORC_LM_HEAD_2S=<rank>`)
     head_2s: Option<crate::models::nemochonk::nemochonk::LmHead2S>,
+    /// optional opt-in Subspace-Deflated Split-RaBitQ head (`MISFIT_LM_HEAD_RABITQ=1`)
+    rabitq_head: Option<crate::rabitq_head::RabitqHead>,
 }
 
 /// A sequence's state at one point, to resume from there (try_save_mark / try_load_mark): the split, this machine's
@@ -369,7 +371,12 @@ impl Model {
             (if h.mla.is_some() { None } else { crate::mtp::MtpBlock::load(&w, &h, n_ctx as usize)? }, None)
         };
         say("mtp");
-        let head_2s = w.head().ok().and_then(|t| crate::models::nemochonk::nemochonk::LmHead2S::from_env_mat(Mat::of(&t)));
+        let rabitq_head = w.head().ok().and_then(|t| crate::rabitq_head::RabitqHead::from_env_mat(Mat::of(&t)));
+        let head_2s = if rabitq_head.is_none() {
+            w.head().ok().and_then(|t| crate::models::nemochonk::nemochonk::LmHead2S::from_env_mat(Mat::of(&t)))
+        } else {
+            None
+        };
         Ok(Model {
             prof: Prof::default(),
             h,
@@ -409,16 +416,20 @@ impl Model {
             wmark: Default::default(),
             dcap: None,
             head_2s,
+            rabitq_head,
             hcm,
         })
     }
 
     pub fn has_head_2s(&self) -> bool {
-        self.head_2s.is_some()
+        self.rabitq_head.is_some() || self.head_2s.is_some()
     }
 
     pub fn lm_head_2s_summary_and_reset(&mut self) -> Option<String> {
-        self.head_2s.as_mut().and_then(crate::models::nemochonk::nemochonk::LmHead2S::summary_and_reset)
+        self.rabitq_head
+            .as_mut()
+            .and_then(crate::rabitq_head::RabitqHead::summary_and_reset)
+            .or_else(|| self.head_2s.as_mut().and_then(crate::models::nemochonk::nemochonk::LmHead2S::summary_and_reset))
     }
 
     /// A revertible block (MTP verification): a prefill of `tokens` at pos0 (with all their logits when `logits` is not
@@ -815,7 +826,7 @@ impl Model {
 
     /// Single-token greedy decode using exact 2-stage `LmHead2S` when enabled (avoids scanning the full output head).
     pub fn decode_argmax(&mut self, token: u32, pos: u32) -> Result<u32> {
-        if self.head_2s.is_none() || self.piped() || self.hcm.is_some() {
+        if !self.has_head_2s() || self.piped() || self.hcm.is_some() {
             let nv = self.n_vocab()?;
             let mut lg = vec![0.0f32; nv];
             self.decode(token, pos, &mut lg)?;
@@ -928,6 +939,9 @@ impl Model {
                 None => m.apply(xq.view(), logits),
             }
             0u32
+        } else if let Some(rq) = self.rabitq_head.as_mut() {
+            let (id, _) = rq.eval_argmax(&xn, Some(xq.view()), m, m.rows);
+            id
         } else {
             let (id, _) = self.head_2s.as_mut().unwrap().eval_mat_argmax(&xn, Some(xq.view()), m, m.rows);
             id

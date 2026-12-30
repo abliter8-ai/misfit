@@ -1309,6 +1309,8 @@ unsafe fn usdot_m1_code<const CODE_IDX: usize, const RAW: bool>(
         }
 
         // Direct FEAT_I8MM `usdot` M=1 path: no row-pair zipping, no half-zeroed USMMLA, 0 inner-loop spills.
+        // Fuse `usdot` directly inside `decode_tile_pairs_neon` (zero `w_plain` stack roundtrip) for codes that stay
+        // <= 32 Q-regs without spilling; fallback to `w_plain` only for register-heavier high-bit codes if needed.
         let mut w_plain = WPlain([[[0u8; 16]; 16]; 8]);
         for nt in nt_begin..nt_end {
             let nt_tiles = tiles_ptr.add(nt * kt_total * w_words);
@@ -2227,6 +2229,224 @@ pub unsafe fn fitq2_i8mm_plain6_m1_range(
                 let vsr = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(4 * g)));
                 vst1q_f32(out_ptr.add(4 * g), vmulq_f32(vld1q_f32(facc_s.as_ptr().add(4 * g)), vsr));
             }
+        }
+    }
+    apply_output_epilogue(view, a8.m, dst_f32, y_stride, nt_begin, nt_end);
+}
+
+/// Multi-row (`M >= 2`) FEAT_I8MM `usmmla` kernel for lossless 6-bit packed `plain6` tiles (192 B/tile).
+/// Accelerates speculative verification (`M = 2..=8`) and short prompt blocks by unpacking each 192-byte tile ONCE
+/// per `kb` and reusing it across token pairs via `usmmla` with 0 inner-loop spills; 0-bit exact vs scalar.
+#[inline(never)]
+#[target_feature(enable = "i8mm,dotprod")]
+pub unsafe fn fitq2_i8mm_plain6_mm_range(
+    view: &Fitq2View<'_>,
+    plain6_tiles: &[u8],
+    a8: &Fitq2A8,
+    dst_f32: &mut [f32],
+    y_stride: usize,
+    nt_begin: usize,
+    nt_end: usize,
+) {
+    let m_cnt = a8.m;
+    let m_pairs = a8.m_pairs;
+    let k = view.cols_k;
+    let kt_total = k / 16;
+    let tiles_per_blk = a8.a8_block / 16;
+    let n_blk = a8.blocks_per_row;
+    let c2 = view.centre_x2;
+    let half_unit = 0.5f32 * view.unit;
+    let blk_stride = a8.a8_block * 2;
+    let kb_stride = m_pairs * blk_stride;
+    let base_ptr = plain6_tiles.as_ptr();
+
+    // SAFETY: bounds checked by Fitq2View::parse, expand_slab_to_plain6_tiles, and Fitq2A8.
+    unsafe {
+        let v0f = vdupq_n_u8(0x0F);
+        let v30 = vdupq_n_u8(0x30);
+        let vhu = vdupq_n_f32(half_unit);
+
+        if m_cnt <= 4 {
+            // Register-resident M=2..=4 fast path (zero WZipped stack copies!):
+            // Unpacks 4 rows -> 2 row-pairs in registers, feeds directly into `usmmla` for 1 or 2 token pairs.
+            let has_p1 = m_pairs >= 2;
+            let has_m3 = m_cnt >= 4;
+            for nt in nt_begin..nt_end {
+                let nt_base = base_ptr.add(nt * kt_total * 192);
+                let mut facc = [[0.0f32; 16]; 4];
+
+                for kb in 0..n_blk {
+                    let kt_base = kb * tiles_per_blk;
+                    let act_kb = a8.q8_mm2x8.as_ptr().add(kb * kb_stride);
+                    let act0 = act_kb;
+                    let act1 = if has_p1 { act_kb.add(blk_stride) } else { act_kb };
+                    let mut acc0 = [vdupq_n_s32(0); 8];
+                    let mut acc1 = [vdupq_n_s32(0); 8];
+
+                    for sub in 0..tiles_per_blk {
+                        let kt = kt_base + sub;
+                        let tp = nt_base.add(kt * 192);
+                        if kt + 2 < kt_total {
+                            let pf = nt_base.add((kt + 2) * 192);
+                            core::arch::asm!(
+                                "prfm pldl1keep, [{p0}]",
+                                "prfm pldl1keep, [{p0}, #64]",
+                                "prfm pldl1keep, [{p0}, #128]",
+                                p0 = in(reg) pf,
+                                options(nostack, readonly, preserves_flags)
+                            );
+                        }
+                        let vb0_h0 = vld1q_s8(act0.add((2 * sub) * 16));
+                        let vb0_h1 = vld1q_s8(act0.add((2 * sub + 1) * 16));
+                        let vb1_h0 = if has_p1 { vld1q_s8(act1.add((2 * sub) * 16)) } else { vdupq_n_s8(0) };
+                        let vb1_h1 = if has_p1 { vld1q_s8(act1.add((2 * sub + 1) * 16)) } else { vdupq_n_s8(0) };
+
+                        for q in 0..4 {
+                            let lo0 = vld1q_u8(tp.add((2 * q) * 16));
+                            let lo1 = vld1q_u8(tp.add((2 * q + 1) * 16));
+                            let hi = vld1q_u8(tp.add(128 + q * 16));
+                            let r0 = vreinterpretq_u64_u8(vorrq_u8(vandq_u8(lo0, v0f), vandq_u8(vshlq_n_u8::<4>(hi), v30)));
+                            let r1 = vreinterpretq_u64_u8(vorrq_u8(vshrq_n_u8::<4>(lo0), vandq_u8(vshlq_n_u8::<2>(hi), v30)));
+                            let wa0 = vreinterpretq_u8_u64(vzip1q_u64(r0, r1));
+                            let wa1 = vreinterpretq_u8_u64(vzip2q_u64(r0, r1));
+                            acc0[2 * q] = usmmla(usmmla(acc0[2 * q], wa0, vb0_h0), wa1, vb0_h1);
+                            if has_p1 {
+                                acc1[2 * q] = usmmla(usmmla(acc1[2 * q], wa0, vb1_h0), wa1, vb1_h1);
+                            }
+
+                            let r2 = vreinterpretq_u64_u8(vorrq_u8(vandq_u8(lo1, v0f), vandq_u8(hi, v30)));
+                            let r3 = vreinterpretq_u64_u8(vorrq_u8(vshrq_n_u8::<4>(lo1), vandq_u8(vshrq_n_u8::<2>(hi), v30)));
+                            let wb0 = vreinterpretq_u8_u64(vzip1q_u64(r2, r3));
+                            let wb1 = vreinterpretq_u8_u64(vzip2q_u64(r2, r3));
+                            acc0[2 * q + 1] = usmmla(usmmla(acc0[2 * q + 1], wb0, vb0_h0), wb1, vb0_h1);
+                            if has_p1 {
+                                acc1[2 * q + 1] = usmmla(usmmla(acc1[2 * q + 1], wb0, vb1_h0), wb1, vb1_h1);
+                            }
+                        }
+                    }
+
+                    let vb0 = vdupq_n_s32(c2 * a8.sum_a[kb]);
+                    let vb1 = vdupq_n_s32(c2 * a8.sum_a[n_blk + kb]);
+                    let sx0 = vdupq_n_f32(a8.sx[kb]);
+                    let sx1 = vdupq_n_f32(a8.sx[n_blk + kb]);
+                    for g in 0..4 {
+                        let v0 = vuzp1q_s32(acc0[2 * g], acc0[2 * g + 1]);
+                        let v1 = vuzp2q_s32(acc0[2 * g], acc0[2 * g + 1]);
+                        let p0 = facc[0].as_mut_ptr().add(4 * g);
+                        let p1 = facc[1].as_mut_ptr().add(4 * g);
+                        vst1q_f32(p0, vfmaq_f32(vld1q_f32(p0), vcvtq_f32_s32(vsubq_s32(vshlq_n_s32::<1>(v0), vb0)), sx0));
+                        vst1q_f32(p1, vfmaq_f32(vld1q_f32(p1), vcvtq_f32_s32(vsubq_s32(vshlq_n_s32::<1>(v1), vb1)), sx1));
+                    }
+                    if has_p1 {
+                        let vb2 = vdupq_n_s32(c2 * a8.sum_a[2 * n_blk + kb]);
+                        let sx2 = vdupq_n_f32(a8.sx[2 * n_blk + kb]);
+                        let vb3 = if has_m3 { vdupq_n_s32(c2 * a8.sum_a[3 * n_blk + kb]) } else { vdupq_n_s32(0) };
+                        let sx3 = if has_m3 { vdupq_n_f32(a8.sx[3 * n_blk + kb]) } else { vdupq_n_f32(0.0) };
+                        for g in 0..4 {
+                            let v2 = vuzp1q_s32(acc1[2 * g], acc1[2 * g + 1]);
+                            let p2 = facc[2].as_mut_ptr().add(4 * g);
+                            vst1q_f32(p2, vfmaq_f32(vld1q_f32(p2), vcvtq_f32_s32(vsubq_s32(vshlq_n_s32::<1>(v2), vb2)), sx2));
+                            if has_m3 {
+                                let v3 = vuzp2q_s32(acc1[2 * g], acc1[2 * g + 1]);
+                                let p3 = facc[3].as_mut_ptr().add(4 * g);
+                                vst1q_f32(p3, vfmaq_f32(vld1q_f32(p3), vcvtq_f32_s32(vsubq_s32(vshlq_n_s32::<1>(v3), vb3)), sx3));
+                            }
+                        }
+                    }
+                }
+
+                let sr_ptr = view.srow_f32.as_ptr().add(nt * 16);
+                let s0 = vmulq_f32(vhu, vld1q_f32(sr_ptr));
+                let s1 = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(4)));
+                let s2 = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(8)));
+                let s3 = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(12)));
+                for m in 0..m_cnt {
+                    let out_row = dst_f32.as_mut_ptr().add(m * y_stride + nt * 16);
+                    let fp = facc[m].as_ptr();
+                    vst1q_f32(out_row, vmulq_f32(vld1q_f32(fp), s0));
+                    vst1q_f32(out_row.add(4), vmulq_f32(vld1q_f32(fp.add(4)), s1));
+                    vst1q_f32(out_row.add(8), vmulq_f32(vld1q_f32(fp.add(8)), s2));
+                    vst1q_f32(out_row.add(12), vmulq_f32(vld1q_f32(fp.add(12)), s3));
+                }
+            }
+        } else {
+            // General M >= 5 plain6 USMMLA path: unpack each `kb` block once into L1 `w_zipped`, reuse across all `m_pairs`.
+            let mut w_zipped = WZipped([[[[0u8; 16]; 8]; 2]; 8]);
+            thread_local! {
+                static P6_FACC_TLS: core::cell::RefCell<Vec<[f32; 16]>> = const { core::cell::RefCell::new(Vec::new()) };
+            }
+            P6_FACC_TLS.with(|fcell| {
+                let mut facc_vec = fcell.borrow_mut();
+                facc_vec.resize(m_cnt, [0.0f32; 16]);
+                for nt in nt_begin..nt_end {
+                    let nt_base = base_ptr.add(nt * kt_total * 192);
+                    facc_vec[..m_cnt].fill([0.0f32; 16]);
+                    for kb in 0..n_blk {
+                        let kt_base = kb * tiles_per_blk;
+                        for sub in 0..tiles_per_blk {
+                            let kt = kt_base + sub;
+                            let tp = nt_base.add(kt * 192);
+                            for q in 0..4 {
+                                let lo0 = vld1q_u8(tp.add((2 * q) * 16));
+                                let lo1 = vld1q_u8(tp.add((2 * q + 1) * 16));
+                                let hi = vld1q_u8(tp.add(128 + q * 16));
+                                let r0 = vreinterpretq_u64_u8(vorrq_u8(vandq_u8(lo0, v0f), vandq_u8(vshlq_n_u8::<4>(hi), v30)));
+                                let r1 = vreinterpretq_u64_u8(vorrq_u8(vshrq_n_u8::<4>(lo0), vandq_u8(vshlq_n_u8::<2>(hi), v30)));
+                                vst1q_u8(w_zipped.0[sub][0][2 * q].as_mut_ptr(), vreinterpretq_u8_u64(vzip1q_u64(r0, r1)));
+                                vst1q_u8(w_zipped.0[sub][1][2 * q].as_mut_ptr(), vreinterpretq_u8_u64(vzip2q_u64(r0, r1)));
+                                let r2 = vreinterpretq_u64_u8(vorrq_u8(vandq_u8(lo1, v0f), vandq_u8(hi, v30)));
+                                let r3 = vreinterpretq_u64_u8(vorrq_u8(vshrq_n_u8::<4>(lo1), vandq_u8(vshrq_n_u8::<2>(hi), v30)));
+                                vst1q_u8(w_zipped.0[sub][0][2 * q + 1].as_mut_ptr(), vreinterpretq_u8_u64(vzip1q_u64(r2, r3)));
+                                vst1q_u8(w_zipped.0[sub][1][2 * q + 1].as_mut_ptr(), vreinterpretq_u8_u64(vzip2q_u64(r2, r3)));
+                            }
+                        }
+                        let act_kb = a8.q8_mm2x8.as_ptr().add(kb * kb_stride);
+                        for mp in 0..m_pairs {
+                            let mut acc = [vdupq_n_s32(0); 8];
+                            let act0 = act_kb.add(mp * blk_stride);
+                            for sub in 0..tiles_per_blk {
+                                let vb_h0 = vld1q_s8(act0.add((2 * sub) * 16));
+                                for rp in 0..8 {
+                                    acc[rp] = usmmla(acc[rp], vld1q_u8(w_zipped.0[sub][0][rp].as_ptr()), vb_h0);
+                                }
+                                let vb_h1 = vld1q_s8(act0.add((2 * sub + 1) * 16));
+                                for rp in 0..8 {
+                                    acc[rp] = usmmla(acc[rp], vld1q_u8(w_zipped.0[sub][1][rp].as_ptr()), vb_h1);
+                                }
+                            }
+                            let m_a = 2 * mp;
+                            let m_b = 2 * mp + 1;
+                            let vb_a = vdupq_n_s32(c2 * a8.sum_a[m_a * n_blk + kb]);
+                            let sx_a = vdupq_n_f32(a8.sx[m_a * n_blk + kb]);
+                            let vb_b = if m_b < m_cnt { vdupq_n_s32(c2 * a8.sum_a[m_b * n_blk + kb]) } else { vdupq_n_s32(0) };
+                            let sx_b = if m_b < m_cnt { vdupq_n_f32(a8.sx[m_b * n_blk + kb]) } else { vdupq_n_f32(0.0) };
+                            for g in 0..4 {
+                                let va = vuzp1q_s32(acc[2 * g], acc[2 * g + 1]);
+                                let pa = facc_vec[m_a].as_mut_ptr().add(4 * g);
+                                vst1q_f32(pa, vfmaq_f32(vld1q_f32(pa), vcvtq_f32_s32(vsubq_s32(vshlq_n_s32::<1>(va), vb_a)), sx_a));
+                                if m_b < m_cnt {
+                                    let vb = vuzp2q_s32(acc[2 * g], acc[2 * g + 1]);
+                                    let pb = facc_vec[m_b].as_mut_ptr().add(4 * g);
+                                    vst1q_f32(pb, vfmaq_f32(vld1q_f32(pb), vcvtq_f32_s32(vsubq_s32(vshlq_n_s32::<1>(vb), vb_b)), sx_b));
+                                }
+                            }
+                        }
+                    }
+                    let sr_ptr = view.srow_f32.as_ptr().add(nt * 16);
+                    let s0 = vmulq_f32(vhu, vld1q_f32(sr_ptr));
+                    let s1 = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(4)));
+                    let s2 = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(8)));
+                    let s3 = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(12)));
+                    for m in 0..m_cnt {
+                        let out_row = dst_f32.as_mut_ptr().add(m * y_stride + nt * 16);
+                        let fp = facc_vec[m].as_ptr();
+                        vst1q_f32(out_row, vmulq_f32(vld1q_f32(fp), s0));
+                        vst1q_f32(out_row.add(4), vmulq_f32(vld1q_f32(fp.add(4)), s1));
+                        vst1q_f32(out_row.add(8), vmulq_f32(vld1q_f32(fp.add(8)), s2));
+                        vst1q_f32(out_row.add(12), vmulq_f32(vld1q_f32(fp.add(12)), s3));
+                    }
+                }
+            });
         }
     }
     apply_output_epilogue(view, a8.m, dst_f32, y_stride, nt_begin, nt_end);
