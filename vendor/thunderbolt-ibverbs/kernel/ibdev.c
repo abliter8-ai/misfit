@@ -94,7 +94,12 @@ const char *tbv_ibdev_roce_netdev_name(void)
 static uint zcopy_min_bytes;
 module_param(zcopy_min_bytes, uint, 0644);
 MODULE_PARM_DESC(zcopy_min_bytes,
-		 "Minimum native bytes before raw zero-copy streaming is requested; retryable native RC WRITE falls back to framed copies");
+		 "Minimum native bytes before raw zero-copy streaming is requested; retryable native RC WRITE falls back to framed copies unless zcopy_allow_rc=1");
+
+static bool zcopy_allow_rc;
+module_param(zcopy_allow_rc, bool, 0644);
+MODULE_PARM_DESC(zcopy_allow_rc,
+		 "Allow initial-attempt raw zero-copy streaming for native RC WRITE on lossless E2E links (retries always fall back to framed copies)");
 
 static uint qp_timeout_ms = TBV_QP_TIMEOUT_DEFAULT_MS;
 module_param(qp_timeout_ms, uint, 0644);
@@ -469,6 +474,9 @@ struct tbv_mr {
 	struct ib_mr base;
 	struct tbv_state *owner;
 	struct ib_umem *umem;
+	struct page **pages;
+	size_t num_pages;
+	size_t umem_offset;
 	refcount_t refs;
 	struct work_struct free_work;
 	u64 start;
@@ -628,6 +636,8 @@ static void tbv_read_tx_done(void *ctx, int status);
 static void tbv_read_resp_ctx_get(struct tbv_read_resp_ctx *ctx);
 static void tbv_read_resp_ctx_put(struct tbv_read_resp_ctx *ctx);
 static int tbv_send_read_response_ctx(struct tbv_read_resp_ctx *ctx);
+static int tbv_umem_copy_from(struct tbv_mr *mr, u64 addr, void *dst,
+			      size_t len);
 static int tbv_umem_page_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
 				   struct page **page_out,
 				   u32 *page_off_out, u32 *len_out);
@@ -834,6 +844,9 @@ out:
 
 static void tbv_mr_free(struct tbv_mr *mr)
 {
+	kvfree(mr->pages);
+	mr->pages = NULL;
+	mr->num_pages = 0;
 	if (mr->umem)
 		ib_umem_release(mr->umem);
 	if (mr->owner)
@@ -4060,9 +4073,8 @@ static int tbv_copy_send_range(const struct tbv_send_segment *segs, int nsegs,
 			seg_off = offset - skipped;
 
 		chunk = min_t(u32, seg->length - seg_off, length - copied);
-		ret = ib_umem_copy_from((u8 *)dst + copied, seg->mr->umem,
-					seg->addr + seg_off - seg->mr->start,
-					chunk);
+		ret = tbv_umem_copy_from(seg->mr, seg->addr + seg_off,
+					 (u8 *)dst + copied, chunk);
 		if (ret)
 			return ret;
 		copied += chunk;
@@ -4336,11 +4348,17 @@ static bool tbv_send_ctx_allows_raw_zcopy(const struct tbv_send_ctx *ctx)
 {
 	/*
 	 * Raw page streams remove the per-frame native header. That is not safe
-	 * for retryable RC operations: a retransmit can reach a receiver path
+	 * for retransmitted RC operations: a retransmit can reach a receiver path
 	 * that is still consuming raw bytes from the earlier attempt, and
 	 * arbitrary user payload cannot be distinguished from a new frame header.
+	 * When zcopy_allow_rc=1 on lossless E2E links, allow raw streaming on the
+	 * initial attempt only; any retry falls back to framed copies.
 	 */
-	return ctx && !ctx->retryable;
+	if (!ctx)
+		return false;
+	if (!ctx->retryable)
+		return true;
+	return READ_ONCE(zcopy_allow_rc) && !ctx->retries && !ctx->retrying;
 }
 
 static bool tbv_page_zcopy_safe(struct page *page)
@@ -6569,6 +6587,50 @@ static void tbv_qp_flush_apple_sq(struct tbv_qp *tqp)
 	}
 }
 
+static int tbv_umem_copy_from(struct tbv_mr *mr, u64 addr, void *dst,
+			      size_t len)
+{
+	u64 mr_end;
+	u64 end;
+	size_t offset;
+
+	if (!len)
+		return 0;
+	if (mr->dma_mr)
+		return -EOPNOTSUPP;
+	if (check_add_overflow(addr, (u64)len, &end))
+		return -EINVAL;
+	if (check_add_overflow(mr->start, mr->length, &mr_end))
+		return -EINVAL;
+	if (addr < mr->start || end > mr_end)
+		return -EFAULT;
+
+	if (likely(mr->pages)) {
+		u8 *out = dst;
+		size_t rem = len;
+
+		offset = mr->umem_offset + (addr - mr->start);
+		while (rem) {
+			size_t page_idx = offset >> PAGE_SHIFT;
+			size_t page_off = offset & (PAGE_SIZE - 1);
+			size_t chunk = min_t(size_t, PAGE_SIZE - page_off, rem);
+			void *vaddr;
+
+			if (unlikely(page_idx >= mr->num_pages))
+				return -EFAULT;
+			vaddr = kmap_local_page(mr->pages[page_idx]);
+			memcpy(out, (const u8 *)vaddr + page_off, chunk);
+			kunmap_local(vaddr);
+			out += chunk;
+			offset += chunk;
+			rem -= chunk;
+		}
+		return 0;
+	}
+
+	return ib_umem_copy_from(dst, mr->umem, addr - mr->start, len);
+}
+
 static int tbv_umem_copy_to(struct tbv_mr *mr, u64 addr, const void *src,
 			    size_t len)
 {
@@ -6588,6 +6650,29 @@ static int tbv_umem_copy_to(struct tbv_mr *mr, u64 addr, const void *src,
 		return -EINVAL;
 	if (addr < mr->start || end > mr_end)
 		return -EFAULT;
+
+	if (likely(mr->pages)) {
+		const u8 *in = src;
+		size_t rem = len;
+
+		offset = mr->umem_offset + (addr - mr->start);
+		while (rem) {
+			size_t page_idx = offset >> PAGE_SHIFT;
+			size_t page_off = offset & (PAGE_SIZE - 1);
+			size_t chunk = min_t(size_t, PAGE_SIZE - page_off, rem);
+			void *vaddr;
+
+			if (unlikely(page_idx >= mr->num_pages))
+				return -EFAULT;
+			vaddr = kmap_local_page(mr->pages[page_idx]);
+			memcpy((u8 *)vaddr + page_off, in, chunk);
+			kunmap_local(vaddr);
+			in += chunk;
+			offset += chunk;
+			rem -= chunk;
+		}
+		return 0;
+	}
 
 	offset = ib_umem_offset(mr->umem) + addr - mr->start;
 	copied = sg_pcopy_from_buffer(sgt->sgl, sgt->orig_nents, src, len,
@@ -6652,7 +6737,7 @@ static int tbv_umem_copy_from_iova(struct tbv_mr *mr, u64 iova,
 	if (ret)
 		return ret;
 
-	return ib_umem_copy_from(dst, mr->umem, addr - mr->start, len);
+	return tbv_umem_copy_from(mr, addr, dst, len);
 }
 
 static int tbv_umem_page_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
@@ -6676,6 +6761,26 @@ static int tbv_umem_page_from_addr(struct tbv_mr *mr, u64 addr, u32 max_len,
 		return -EINVAL;
 	if (addr < mr->start || end > mr_end)
 		return -EFAULT;
+
+	if (likely(mr->pages)) {
+		size_t page_idx;
+		size_t page_off;
+		size_t chunk;
+
+		offset = mr->umem_offset + (addr - mr->start);
+		page_idx = offset >> PAGE_SHIFT;
+		if (unlikely(page_idx >= mr->num_pages))
+			return -EFAULT;
+		page_off = offset & (PAGE_SIZE - 1);
+		chunk = min_t(size_t, PAGE_SIZE - page_off, max_len);
+		chunk = min_t(size_t, chunk, TBV_NATIVE_DATA_FRAME_SIZE);
+		if (!chunk)
+			return -EFAULT;
+		*page_out = mr->pages[page_idx];
+		*page_off_out = page_off;
+		*len_out = chunk;
+		return 0;
+	}
 
 	offset = ib_umem_offset(mr->umem) + addr - mr->start;
 	for_each_sgtable_sg(sgt, sg, i) {
@@ -9163,6 +9268,41 @@ static struct ib_mr *tbv_get_dma_mr(struct ib_pd *pd, int access)
 	return &mr->base;
 }
 
+static void tbv_mr_build_page_table(struct tbv_mr *mr)
+{
+	struct sg_table *sgt = &mr->umem->sgt_append.sgt;
+	struct scatterlist *sg;
+	size_t total_pages = 0;
+	struct page **pages;
+	size_t idx = 0;
+	unsigned int i;
+
+	for_each_sgtable_sg(sgt, sg, i) {
+		if (sg->offset || (sg->length & (PAGE_SIZE - 1)))
+			return;
+		total_pages += sg->length >> PAGE_SHIFT;
+	}
+	if (!total_pages)
+		return;
+
+	pages = kvcalloc(total_pages, sizeof(*pages), GFP_KERNEL);
+	if (!pages)
+		return;
+
+	for_each_sgtable_sg(sgt, sg, i) {
+		unsigned long pfn = page_to_pfn(sg_page(sg));
+		size_t n = sg->length >> PAGE_SHIFT;
+		size_t k;
+
+		for (k = 0; k < n; k++)
+			pages[idx++] = pfn_to_page(pfn + k);
+	}
+
+	mr->pages = pages;
+	mr->num_pages = total_pages;
+	mr->umem_offset = ib_umem_offset(mr->umem);
+}
+
 static struct ib_mr *tbv_reg_user_mr(struct ib_pd *pd, u64 start, u64 length,
 				     u64 virt_addr, int access,
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
@@ -9199,8 +9339,10 @@ static struct ib_mr *tbv_reg_user_mr(struct ib_pd *pd, u64 start, u64 length,
 	mr->length = length;
 	mr->virt_addr = virt_addr;
 	mr->access = access;
+	tbv_mr_build_page_table(mr);
 	ret = tbv_mr_publish(mr, pd);
 	if (ret) {
+		kvfree(mr->pages);
 		ib_umem_release(mr->umem);
 		kfree(mr);
 		return ERR_PTR(ret);
