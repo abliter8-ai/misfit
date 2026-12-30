@@ -217,8 +217,8 @@ mod ffi {
         pub psn: u32,
         pub lid: u16,
         pub mtu: u16,
-        pub rkey: u32,
-        pub rx_addr: u64,
+        pub rkey: [u32; 2],
+        pub rx_addr: [u64; 2],
         pub gid: [u8; 16],
     }
 
