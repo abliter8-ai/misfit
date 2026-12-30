@@ -4420,6 +4420,8 @@ struct TpLayerWeights {
     attn_output: Option<OwnedMat>,
     ffn_up: Option<OwnedMat>,
     ffn_down: Option<OwnedMat>,
+    ffn_up_shexp: Option<OwnedMat>,
+    ffn_down_shexp: Option<OwnedMat>,
     ssm_beta: Option<OwnedMat>,
     ssm_alpha: Option<OwnedMat>,
 }
@@ -5241,9 +5243,24 @@ impl Nemo {
                         tl.ffn_up = Some(slice_fitq2_owned(&tu, fr0, fr1, None)?);
                         tl.ffn_down = Some(slice_fitq2_cols_owned(&td, fr0, fr1)?);
                     }
+                    if tp_shard_shexp()
+                        && !pipe_tp
+                        && matches!(layers[l].ffn, FfnWeights::Moe { .. })
+                        && h.ff_exp_len[l] >= 2
+                        && h.ff_exp_len[l].is_multiple_of(2)
+                    {
+                        let half_sh = h.ff_exp_len[l] / 2;
+                        let sr0 = rank * half_sh;
+                        let sr1 = sr0 + half_sh;
+                        let tu = w.layer(lu, "ffn_up_shexp.weight")?;
+                        let td = w.layer(lu, "ffn_down_shexp.weight")?;
+                        tl.ffn_up_shexp = Some(slice_fitq2_owned(&tu, sr0, sr1, None)?);
+                        tl.ffn_down_shexp = Some(slice_fitq2_cols_owned(&td, sr0, sr1)?);
+                    }
                     for opt in [
                         &tl.attn_q, &tl.attn_k, &tl.attn_v, &tl.attn_gate, &tl.attn_output,
-                        &tl.ffn_up, &tl.ffn_down, &tl.ssm_beta, &tl.ssm_alpha,
+                        &tl.ffn_up, &tl.ffn_down, &tl.ffn_up_shexp, &tl.ffn_down_shexp,
+                        &tl.ssm_beta, &tl.ssm_alpha,
                     ] {
                         if let Some(om) = opt {
                             total_dense_bytes += om.data.len();
@@ -5330,6 +5347,8 @@ impl Nemo {
                     conv(&mut tl.attn_gate, tty, &mut dc_bytes);
                     conv(&mut tl.ffn_up, tty, &mut dc_bytes);
                     conv(&mut tl.ffn_down, tty, &mut dc_bytes);
+                    conv(&mut tl.ffn_up_shexp, hq_ty, &mut dc_bytes);
+                    conv(&mut tl.ffn_down_shexp, hq_ty, &mut dc_bytes);
                 }
                 conv(&mut head_half, hq_ty, &mut dc_bytes);
                 let conv_w = |name: &str, target: u32, bytes: &mut usize| -> Option<OwnedMat> {
@@ -5458,6 +5477,8 @@ impl Nemo {
                         push_om(&mut all_klay, &mut all_q4, &tl.attn_output);
                         push_om(&mut all_klay, &mut all_q4, &tl.ffn_up);
                         push_om(&mut all_klay, &mut all_q4, &tl.ffn_down);
+                        push_om(&mut all_klay, &mut all_q4, &tl.ffn_up_shexp);
+                        push_om(&mut all_klay, &mut all_q4, &tl.ffn_down_shexp);
                     }
                     push_om(&mut all_klay, &mut all_q4, &head_half);
                     for dc in &dense_cache {
@@ -5791,6 +5812,8 @@ impl Nemo {
                     drop_if_klay(&tl.attn_output);
                     drop_if_klay(&tl.ffn_up);
                     drop_if_klay(&tl.ffn_down);
+                    drop_if_klay(&tl.ffn_up_shexp);
+                    drop_if_klay(&tl.ffn_down_shexp);
                 }
                 for dc in &dense_cache {
                     drop_if_klay(&dc.attn_q);
@@ -9649,6 +9672,63 @@ impl Nemo {
             };
             #[cfg(not(feature = "hip"))]
             let sh_hip_fused = false;
+
+            let sharded_shexp = !sh_up_ok
+                && !sh_hip_fused
+                && !is_pp
+                && n < nemo_npu_min_n()
+                && self
+                    .tp
+                    .as_ref()
+                    .is_some_and(|t| l < t.layers.len() && t.layers[l].ffn_up_shexp.is_some() && t.layers[l].ffn_down_shexp.is_some());
+
+            if sharded_shexp {
+                let half_sh = d_ff_exp_full / 2;
+                let sh_sub = &mut sh_h[..n * half_sh];
+                {
+                    let tl = &self.tp.as_ref().unwrap().layers[l];
+                    let su = tl.ffn_up_shexp.as_ref().unwrap().as_mat();
+                    let sd = tl.ffn_down_shexp.as_ref().unwrap().as_mat();
+                    mm_group_cpu(&mut [(su, sh_sub)], cur, dm, n);
+                    clamped_relu2_inplace(sh_sub, self.h.relu_clamp);
+                    mm_group_cpu(&mut [(sd, upd)], sh_sub, half_sh, n);
+                }
+                if let Some(p) = pending_lat {
+                    self.tp.as_mut().unwrap().comm.all_reduce_finish(p, &mut latent_out)?;
+                }
+                // Overlap sharded shared-expert all-reduce behind rms_norm + ffn_latent_up!
+                let pending_sh = self.tp.as_mut().unwrap().comm.all_reduce_start(upd)?;
+                let eps = self.h.rms_eps;
+                if n >= 8 {
+                    let lp = SyncPtr::new(&mut latent_out);
+                    each(n, &|t| {
+                        // SAFETY: disjoint `[t * lat .. (t + 1) * lat]`.
+                        rms_norm_inplace(unsafe { lp.slice(t * lat, lat) }, &r_norm, eps);
+                    });
+                } else {
+                    for t in 0..n {
+                        rms_norm_inplace(&mut latent_out[t * lat..(t + 1) * lat], &r_norm, eps);
+                    }
+                }
+                if let Some(ref om) = self.dense_cache[l].ffn_latent_up {
+                    mm_group_cpu(&mut [(om.as_mat(), routed_up)], &latent_out, lat, n);
+                } else {
+                    let t_lup = self.w.layer(lu, "ffn_latent_up.weight")?;
+                    mm_group_cpu(&mut [(Mat::of(&t_lup), routed_up)], &latent_out, lat, n);
+                }
+                self.tp.as_mut().unwrap().comm.all_reduce_finish(pending_sh, upd)?;
+                let op = SyncPtr::new(upd);
+                let rp = &*routed_up;
+                each(n, &|t| {
+                    // SAFETY: disjoint `[t * dm .. (t + 1) * dm]`.
+                    let dst = unsafe { op.slice(t * dm, dm) };
+                    let src = &rp[t * dm..(t + 1) * dm];
+                    for i in 0..dm {
+                        dst[i] += src[i];
+                    }
+                });
+                return Ok(());
+            }
 
             let dn_npu = if sh_hip_fused {
                 false
@@ -14105,8 +14185,15 @@ fn nemo_hc_fuse() -> bool {
 #[inline]
 fn nemo_npu_min_n() -> usize {
     static MIN_N: std::sync::LazyLock<usize> =
-        std::sync::LazyLock::new(|| crate::switches::num::<usize>("TORC_NPU_MIN_N").unwrap_or(64).max(32));
+        std::sync::LazyLock::new(|| crate::switches::num::<usize>("TORC_NPU_MIN_N").unwrap_or(64).max(1));
     *MIN_N
+}
+
+#[inline]
+fn tp_shard_shexp() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| crate::switches::is("TORC_TP_SHARD_SHEXP", "1"));
+    *ON
 }
 
 #[inline]

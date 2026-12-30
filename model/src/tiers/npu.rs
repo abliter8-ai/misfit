@@ -736,7 +736,9 @@ mod imp {
         for h in &mut hot {
             h.retain(|(_, i)| i.iter().all(|&id| id < 0 || npu.ok(id)));
         }
-        let min_tokens = npu.min_tokens();
+        let min_tokens = crate::switches::num::<usize>("TORC_NPU_MIN_N")
+            .unwrap_or_else(|| npu.min_tokens())
+            .max(1);
         let n_hot: usize = hot.iter().map(|h| h.len()).sum();
         eprintln!(
             "npu: {} dense products and {n_hot} hot experts on the NPU ({:.0} MiB in {:.2} s), blocks of {min_tokens}+ tokens",
@@ -905,7 +907,9 @@ mod imp {
             drop(conv);
             pending.retain(|&(_, id, ..)| npu.ok(id));
             let ids: HashMap<usize, i32> = pending.iter().map(|&(a, id, ..)| (a, id)).collect();
-            let min_tokens = npu.min_tokens();
+            let min_tokens = crate::switches::num::<usize>("TORC_NPU_MIN_N")
+                .unwrap_or_else(|| npu.min_tokens())
+                .max(1);
             eprintln!(
                 "npu: {} sharded dense products + {} hot expert mats on the NPU ({:.0} MiB in {:.2} s, relu2_fuse={relu2_ok}), blocks of {min_tokens}+ tokens",
                 ids.len().min(dense_pending),
