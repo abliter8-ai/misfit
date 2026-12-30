@@ -37,8 +37,8 @@
     },
     {
       "system": "2–3 × Snapdragon X, 32 GB each, Ubuntu ARM64",
-      "status": "3× PP=3 Nano 95B FITQ2 1.90 bpw historical: 617.3–621.4 prompt tokens/s at 46K, 599.5 at 124K, 38/40 at 16K, 23.2–29.5 greedy decode. 2× TP=2 Nano 95B historical: 279.8 prompt at 46K (49/49 exact). 2× TP=2 Inkling 2 Mini 3.5 bpw post-rename: 173.0–183.6 (1K–4K) / 168.3–175.3 (16K) / 157.2–158.8 (27K) prompt, 25.96–27.35 drafted decode at 16K, four 32K slots with 0 swap.",
-      "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/CR-643-misfit-snapdragon-inkling2-fitq2-tp2-and-slots.md"
+      "status": "2× PP=2 Qwen4-35B-A3B GSQ-RCO IQ3_XXS post-rename (CR-649): native dual-rail 8×4 MiB USB4 RDMA pipeline, dual Hexagon v73 NPUs, Q6_K Act-PCA Split-RaBitQ (3,344/3,344 audit, 0 misses). 550.8 (1K) / 775.9 (4K) / 851.7 (8K) / 831.5 (16K) / 698.9 (32K) prompt tok/s; 53.4 (1K) / 45.3–48.0 (4K–16K) / 34.2 (32K) pipespec decode; 60.9 tok/s combined 2-slot. 3× PP=3 Nano 95B FITQ2 1.90 bpw historical: 617.3–621.4 prompt at 46K, 599.5 at 124K, 38/40 at 16K. 2× TP=2 Inkling 2 Mini 3.5 bpw post-rename: 173.0–183.6 (1K–4K) / 168.3–175.3 (16K) prompt, 25.96–27.35 drafted at 16K, four 32K slots (0 swap).",
+      "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/CR-649-misfit-snapdragon-qwen4-35b-gsq-rdma-rabitq.md"
     }
   ],
   "checks": [

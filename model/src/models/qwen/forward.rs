@@ -612,6 +612,78 @@ impl Model {
         r
     }
 
+    /// Receives greedy top-1 token IDs from `verify_send` without allocating or scanning `n * n_vocab` floats.
+    /// Caller must ensure `self.half_topk == 1`.
+    pub fn verify_recv_argmax(&mut self, n: usize) -> Result<Vec<u32>> {
+        let cl = self.pipe().ok_or_else(|| format::Error("verify_recv_argmax: no pipeline worker".into()))?;
+        let mut kv = vec![0.0f32; n * 2];
+        let r = {
+            let mut st = cl.lock().unwrap_or_else(|p| p.into_inner());
+            if self.mtp_hc.is_some() {
+                self.hidden.resize(n * self.hc_width(), 0.0);
+                crate::pipe::recv_with_hidden(&mut st, &mut kv, &mut self.hidden)
+            } else {
+                crate::pipe::recv(&mut st, &mut kv)
+            }
+        };
+        if r.is_err() {
+            self.commit(0);
+        }
+        r?;
+        let mut picks = Vec::with_capacity(n);
+        for pair in kv.chunks_exact(2) {
+            picks.push(pair[1].to_bits());
+        }
+        Ok(picks)
+    }
+
+    /// Whether greedy `verify_argmax` is supported for this model (HC + pipeline or local Split-RaBitQ).
+    pub fn can_verify_argmax(&self) -> bool {
+        self.hcm.is_some() && (self.pipe().is_some() || self.rabitq_head.is_some())
+    }
+
+    /// Greedy revertible verify returning only each row's argmax token ID (no `n * n_vocab` logit allocation).
+    pub fn verify_argmax(&mut self, tokens: &[u32], pos0: u32) -> Result<Vec<u32>> {
+        let _w = crate::pool::Width::decode();
+        let n = tokens.len();
+        if n == 0 || n > crate::rec::LOG_MAX {
+            return err("verify_argmax: block empty or longer than the rollback log");
+        }
+        if pos0 as usize + n > self.n_ctx as usize {
+            return err("position past the context");
+        }
+        if self.pipe().is_some() {
+            self.verify_send(tokens, pos0)?;
+            return self.verify_recv_argmax(n);
+        }
+        let nl = self.layers.len();
+        for ly in &mut self.layers[..nl] {
+            if let Mixer::Rec(_, st) = &mut ly.mixer {
+                st.begin();
+            }
+        }
+        let r = (|| {
+            self.hc_embed(tokens, pos0)?;
+            self.blind_pass(false);
+            self.hc_layers(tokens, pos0, 0, nl)?;
+            if self.mtp_hc.is_some() {
+                let d = self.hc_width();
+                self.hidden.clear();
+                self.hidden.extend_from_slice(&self.hcm.as_ref().unwrap().res[..n * d]);
+            }
+            let kv = self.hc_head_argmax_all(n)?;
+            let mut picks = Vec::with_capacity(n);
+            for pair in kv.chunks_exact(2) {
+                picks.push(pair[1].to_bits());
+            }
+            Ok(picks)
+        })();
+        if r.is_err() {
+            self.commit(0);
+        }
+        r
+    }
+
     /// Keeps the first `kept` tokens of the last verify block, leaving the recurrent state as if only they had been
     /// read (bit for bit: the rolled-back layers replay them from the log).
     pub fn commit(&mut self, kept: usize) {
@@ -740,6 +812,30 @@ impl Model {
         r
     }
 
+    /// Whether a pipeline reply splits the output head between both machines (`TORC_PIPE_HEAD_SPLIT`).
+    pub fn half_head_split(&self) -> bool {
+        self.half_rows > 0
+    }
+
+    /// Receives a single greedy top-1 token from `half_send` without allocating or scanning the full vocabulary.
+    /// Caller must ensure `self.half_topk == 1` and `!self.half_head_split()`.
+    pub fn half_recv_argmax(&mut self) -> Result<u32> {
+        let cl = self.pipe().ok_or_else(|| format::Error("half_recv_argmax: no pipeline worker".into()))?;
+        let mut st = cl.lock().unwrap_or_else(|p| p.into_inner());
+        let mut kv = [0.0f32; 2];
+        let r = if self.mtp_hc.is_some() {
+            self.hidden.resize(self.hc_width(), 0.0);
+            crate::pipe::recv_with_hidden(&mut st, &mut kv, &mut self.hidden)
+        } else {
+            crate::pipe::recv(&mut st, &mut kv)
+        };
+        if let Some(t0) = self.half_t0.take() {
+            crate::pipe::trip_add(t0.elapsed().as_micros() as u64);
+        }
+        r?;
+        Ok(kv[1].to_bits())
+    }
+
     /// A revertible step on this machine's layers only (layers 0..split; the worker never sees a draft).
     pub fn spec_begin(&mut self) {
         let s = self.split();
@@ -806,6 +902,13 @@ impl Model {
     /// Whether the MTP block is the other architectures' kind (mtp.rs) rather than qwen4exp's.
     pub fn mtp_std(&self) -> bool {
         self.mtp.is_some()
+    }
+
+    /// Forgets MTP indexer entries for `[from, to)` when tail-only hidden logging skipped early prompt blocks.
+    pub fn mtp_forget(&mut self, from: usize, to: usize) {
+        if let Some(b) = self.mtp_hc.as_mut() {
+            b.forget_range(from, to);
+        }
     }
 
     /// Runs only the MTP block's keys and values for the rows tokens[j] / hid[j] at pos0 + j (mtp::MtpBlock::fill).
@@ -906,8 +1009,12 @@ impl Model {
         Ok(())
     }
 
-    /// Single-token greedy decode using exact 2-stage `LmHead2S` when enabled (avoids scanning the full output head).
+    /// Single-token greedy decode using exact 2-stage `LmHead2S` / Split-RaBitQ when enabled (avoids scanning the full output head).
     pub fn decode_argmax(&mut self, token: u32, pos: u32) -> Result<u32> {
+        if self.hcm.is_some() && !self.piped() && self.rabitq_head.is_some() {
+            let _w = crate::pool::Width::decode();
+            return self.forward_hc_argmax(token, pos);
+        }
         if !self.has_head_2s() || self.piped() || self.hcm.is_some() {
             let nv = self.n_vocab()?;
             let mut lg = vec![0.0f32; nv];
@@ -1694,15 +1801,23 @@ impl Model {
         let d = self.stream_width();
         // log_hidden: the worker's rows come back too (a server's prompt, for the MTP block's rows over it) - with
         // qwen4exp's MTP block, every row's streams before the head's mixer, else the out-normed rows (the MTP block
-        // drafts here once the worker's layers are pulled back, TORC_PIPE_PULL)
+        // drafts here once the worker's layers are pulled back, TORC_PIPE_PULL). When TORC_MTP_TAIL is set on
+        // qwen4exp, skip requesting WANT_HIDDEN on early blocks whose rows tail_skip would discard.
         let hlog = self.hidden_log.is_some() && (self.hcm.is_none() || self.mtp_hc.is_some());
+        let hlog_from = if hlog {
+            self.mtp_hc.as_ref().map_or(pos0 as usize, |m| m.tail_keep_from(pos0, tokens.len()))
+        } else {
+            usize::MAX
+        };
         if let Some((start, log)) = self.hidden_log.as_mut()
-            && (log.is_empty() || *start as usize + log.len() / d != pos0 as usize)
+            && !log.is_empty()
+            && (*start as usize + log.len() / d != pos0 as usize || hlog_from > pos0 as usize)
         {
             *start = pos0;
             log.clear();
         }
-        let want = if rows { 2 } else { 0 } | if hlog { crate::pipe::WANT_HIDDEN } else { 0 };
+        let want_base = if rows { 2 } else { 0 };
+        let mut want_h: Vec<bool> = Vec::with_capacity(chunks.len());
         // the prompt's last stretch before a pull (stream_pull): its last block asks for the worker's layer states,
         // which come back while the worker computes, in place of pull_states' copy afterwards
         let stream = std::mem::take(&mut self.stream_pull)
@@ -1732,7 +1847,7 @@ impl Model {
         let mut sent = 0usize;
         let mut read = || -> Result<()> {
             // dropped by an error below, it shuts the connection rather than wait for a write that may never end
-            let out = crate::pipe::Writer::new(&rs).map_err(io)?;
+            let out = crate::pipe::Writer::from_conn(&rs).map_err(io)?;
             let mut lg = Vec::new();
             let mut ours = 0.0f64;
             for (b, ch) in chunks.iter().enumerate() {
@@ -1756,7 +1871,12 @@ impl Model {
                     &self.px
                 };
                 ours += t.elapsed().as_secs_f64();
-                let w = if stream && b == last_b { want | crate::pipe::WANT_STATES } else { want };
+                let need_h = hlog && (pos as usize + ch.len() > hlog_from);
+                want_h.push(need_h);
+                let mut w = want_base | if need_h { crate::pipe::WANT_HIDDEN } else { 0 };
+                if stream && b == last_b {
+                    w |= crate::pipe::WANT_STATES;
+                }
                 let planes = self.worker_planes(s, pos, ch.len())?;
                 let rq = crate::pipe::request_at(s, pos, ch, w, planes.as_deref(), &st[..ch.len() * d]);
                 if !out.send(rs.seal(rq)) {
@@ -1775,10 +1895,14 @@ impl Model {
                 }
                 if b > 0 {
                     lg.resize(if rows { chunks[b - 1].len() * nv } else { 0 }, 0.0);
-                    if hlog {
+                    if want_h[b - 1] {
                         hrow.resize(chunks[b - 1].len() * d, 0.0);
                         crate::pipe::recv_with_hidden(&mut rs, &mut lg, &mut hrow)?;
-                        self.hidden_log.as_mut().unwrap().1.extend_from_slice(&hrow);
+                        let (hs, hbuf) = self.hidden_log.as_mut().unwrap();
+                        if hbuf.is_empty() {
+                            *hs = pos0 + ((b - 1) * block) as u32;
+                        }
+                        hbuf.extend_from_slice(&hrow);
                     } else {
                         crate::pipe::recv(&mut rs, &mut lg)?;
                     }
@@ -1804,16 +1928,20 @@ impl Model {
                             ));
                         }
                         // read as it arrives, so a length the link changed is not allocated ahead of the bytes
-                        let part = crate::pipe::read_grown(&mut rs, k).map_err(io)?;
+                        let part = crate::pipe::read_grown(&mut *rs, k).map_err(io)?;
                         rs.read_check("a layer's state", &[&lb, &part])?;
                         sb.extend_from_slice(&part);
                     }
                 }
                 lg.resize(if rows { last.len() * nv } else { 0 }, 0.0);
-                if hlog {
+                if want_h[sent - 1] {
                     hrow.resize(last.len() * d, 0.0);
                     crate::pipe::recv_with_hidden(&mut rs, &mut lg, &mut hrow)?;
-                    self.hidden_log.as_mut().unwrap().1.extend_from_slice(&hrow);
+                    let (hs, hbuf) = self.hidden_log.as_mut().unwrap();
+                    if hbuf.is_empty() {
+                        *hs = pos0 + ((sent - 1) * block) as u32;
+                    }
+                    hbuf.extend_from_slice(&hrow);
                 } else {
                     crate::pipe::recv(&mut rs, &mut lg)?;
                 }
@@ -1871,31 +1999,50 @@ impl Model {
             } else {
                 1
             };
+            let nv = self.n_vocab()?;
+            let rows = if want == 2 { n } else if want == 1 { 1 } else { 0 };
+            let k = if rows > 0 && self.half_topk > 0 && logits.len() >= rows * nv {
+                self.half_topk.min(0xffff).min(nv)
+            } else {
+                0
+            };
             // with an MTP block here, the streams before the head's mixer come back with the logits
             let hid = want != 0 && self.mtp_hc.is_some();
             let rq = crate::pipe::request(
                 s,
                 pos0,
                 tokens,
-                want | if hid { crate::pipe::WANT_HIDDEN } else { 0 },
+                want
+                    | if hid { crate::pipe::WANT_HIDDEN } else { 0 }
+                    | (k as u32) << crate::pipe::TOPK_SHIFT,
                 &self.hcm.as_ref().unwrap().res[..n * self.hc_width()],
             );
             let mut st = cl.lock().unwrap_or_else(|p| p.into_inner());
             let t0 = std::time::Instant::now();
             st.send(rq).map_err(|e| format::Error(format!("two boxes (pipeline): {e}")))?;
-            let k = if want == 2 {
+            let mut kv = vec![0.0f32; rows * 2 * k];
+            let full_len = if want == 2 {
                 logits.len()
             } else if want == 1 {
-                logits.len().min(self.n_vocab()?)
+                logits.len().min(nv)
             } else {
                 0
             };
+            let out: &mut [f32] = if k > 0 { &mut kv } else { &mut logits[..full_len] };
             let r = if hid {
                 self.hidden.resize(n * self.hc_width(), 0.0);
-                crate::pipe::recv_with_hidden(&mut st, &mut logits[..k], &mut self.hidden)
+                crate::pipe::recv_with_hidden(&mut st, out, &mut self.hidden)
             } else {
-                crate::pipe::recv(&mut st, &mut logits[..k])
+                crate::pipe::recv(&mut st, out)
             };
+            if k > 0 && r.is_ok() {
+                logits[..rows * nv].fill(f32::NEG_INFINITY);
+                for (row, top) in logits[..rows * nv].chunks_exact_mut(nv).zip(kv.chunks_exact(2 * k)) {
+                    for i in 0..k {
+                        row[top[k + i].to_bits() as usize] = top[i];
+                    }
+                }
+            }
             crate::pipe::trip_add(t0.elapsed().as_micros() as u64);
             return r;
         }
@@ -2787,9 +2934,14 @@ impl Model {
             }
             return Ok(lg);
         }
-        if mode == 1 && k > 0 {
+        if mode == 1 && k == 1 && self.rabitq_head.is_some() {
+            let (best_id, best_val) = self.hc_head_argmax_last(n)?;
+            lg = vec![best_val, f32::from_bits(best_id)];
+        } else if mode == 1 && k > 0 {
             self.hc_head(n, &mut lg, false)?;
             lg = crate::pipe::topk(&lg, k);
+        } else if mode == 2 && k == 1 && self.rabitq_head.is_some() {
+            lg = self.hc_head_argmax_all(n)?;
         } else if mode == 2 && k > 0 {
             // a draft check: each row's top K (values, then ids), row after row
             self.hc_head(n, &mut lg, true)?;
@@ -3701,6 +3853,102 @@ impl Model {
         Ok(xq)
     }
 
+    /// Single-token greedy forward for single-box `qwen4exp` using Split-RaBitQ (`TORC_LM_HEAD_RABITQ=1`).
+    fn forward_hc_argmax(&mut self, token: u32, pos: u32) -> Result<u32> {
+        if pos >= self.n_ctx {
+            return err("position past the context");
+        }
+        let nl = self.layers.len();
+        self.hc_embed(&[token], pos)?;
+        self.blind_pass(false);
+        self.hc_layers(&[token], pos, 0, nl)?;
+        if self.mtp_hc.is_some() {
+            let d = self.hc_width();
+            self.hidden.clear();
+            self.hidden.extend_from_slice(&self.hcm.as_ref().unwrap().res[..d]);
+        }
+        let (best_id, _) = self.hc_head_argmax_last(1)?;
+        Ok(best_id)
+    }
+
+    /// Split-RaBitQ argmax of the last row's `hc_head` (matches `hc_head` quantization & tie-breaking).
+    fn hc_head_argmax_last(&mut self, n: usize) -> Result<(u32, f32)> {
+        let h = self.h.clone();
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        if self.metal_dirty_from_gpu {
+            self.sync_metal_to_cpu();
+        }
+        #[cfg(feature = "hip")]
+        if self.hip_dirty_from_gpu {
+            self.sync_hip_to_cpu();
+        }
+        let dm = h.d_model as usize;
+        let nb = dm / QK;
+        let Model { w, hcm, prof, rabitq_head, .. } = self;
+        let hm = hcm.as_mut().unwrap();
+        let rq = rabitq_head.as_mut().expect("rabitq_head active");
+        let mut xn = vec![0.0f32; n * dm];
+        let mut xq = Q8::new(n * nb);
+        let tm = std::time::Instant::now();
+        let first = n - 1;
+        if n == 1 && crate::hc::sweep_on() {
+            #[cfg(target_arch = "aarch64")]
+            {
+                let res = &mut hm.res[..h.hc as usize * dm];
+                crate::hc::mix_token(w, &h, &hm.head, res, None, &mut xn, xq.view_mut(), &mut hm.bufs);
+            }
+        } else {
+            crate::hc::hc_mix(w, &h, &hm.head, &hm.res, first, n, &mut xn, &mut hm.bufs);
+            kops::q8k_quantize_gg(&xn[first * dm..n * dm], xq.sub_mut(first * nb..n * nb));
+        }
+        let out = w.head()?;
+        let nv = out.shape().1;
+        let best = rq.eval_argmax(
+            &xn[first * dm..n * dm],
+            Some(xq.sub(first * nb..n * nb)),
+            Mat::of(&out),
+            nv,
+        );
+        prof.out += tm.elapsed().as_secs_f64();
+        Ok(best)
+    }
+
+    /// Split-RaBitQ top-1 `(value, id)` per row for `mode == 2, k == 1` greedy draft verification on a pipeline worker.
+    fn hc_head_argmax_all(&mut self, n: usize) -> Result<Vec<f32>> {
+        let h = self.h.clone();
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        if self.metal_dirty_from_gpu {
+            self.sync_metal_to_cpu();
+        }
+        #[cfg(feature = "hip")]
+        if self.hip_dirty_from_gpu {
+            self.sync_hip_to_cpu();
+        }
+        let dm = h.d_model as usize;
+        let nb = dm / QK;
+        let Model { w, hcm, prof, rabitq_head, .. } = self;
+        let hm = hcm.as_mut().unwrap();
+        let rq = rabitq_head.as_mut().expect("rabitq_head active");
+        let mut xn = vec![0.0f32; n * dm];
+        let mut xq = Q8::new(n * nb);
+        let tm = std::time::Instant::now();
+        crate::hc::hc_mix(w, &h, &hm.head, &hm.res, 0, n, &mut xn, &mut hm.bufs);
+        for j in 0..n {
+            kops::q8k_quantize_gg(&xn[j * dm..(j + 1) * dm], xq.sub_mut(j * nb..(j + 1) * nb));
+        }
+        let out = w.head()?;
+        let nv = out.shape().1;
+        let head = Mat::of(&out);
+        let mut res = Vec::with_capacity(n * 2);
+        for j in 0..n {
+            let (id, val) = rq.eval_argmax(&xn[j * dm..(j + 1) * dm], Some(xq.sub(j * nb..(j + 1) * nb)), head, nv);
+            res.push(val);
+            res.push(f32::from_bits(id));
+        }
+        prof.out += tm.elapsed().as_secs_f64();
+        Ok(res)
+    }
+
     /// The head of n tokens' streams: the last row's logits (all = false) or every row's, or none (if logits is empty).
     fn hc_head(&mut self, n: usize, logits: &mut [f32], all: bool) -> Result<()> {
         if logits.is_empty() {
@@ -4397,6 +4645,9 @@ impl crate::pipe::Worker for Model {
             Some(c) => c.usage_flush(),
             None => crate::npu::usage_flush(&self.w, self.h.n_layer, self.h.n_expert),
         }
+    }
+    fn head_summary(&mut self) -> Option<String> {
+        self.lm_head_2s_summary_and_reset()
     }
 }
 

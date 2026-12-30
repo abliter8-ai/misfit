@@ -289,6 +289,31 @@ impl MtpHc {
     /// the tail keeps fewer drafts after a long prompt, for very little of the read. TORC_MTP_TAIL=n fills the last n
     /// tokens only (never less than the budget and a pool), from a pool's first position so every pool in the tail is
     /// whole; 0 also for a prompt not much longer than n.
+    /// Preview of the first position kept when `TORC_MTP_TAIL` is active (no cache mutation).
+    pub fn tail_keep_from(&self, pos0: u32, n: usize) -> usize {
+        let Some((kp, top)) = self.attn.ix_geometry() else { return pos0 as usize };
+        let floor = (top + 1) * kp;
+        let want = match crate::switches::num::<usize>("TORC_MTP_TAIL") {
+            None | Some(0) => return pos0 as usize,
+            Some(t) => t.max(floor),
+        };
+        let p0 = pos0 as usize;
+        if n <= want + kp {
+            return p0;
+        }
+        let lo = (p0 + n - want) / kp * kp;
+        if lo <= p0 { p0 } else { lo }
+    }
+
+    /// Forgets indexer entries for `[from, to)` when early prompt blocks skipped hidden-row transfer.
+    pub fn forget_range(&mut self, from: usize, to: usize) {
+        if let Some((kp, _)) = self.attn.ix_geometry()
+            && to > from
+        {
+            self.kv.ix_forget(from, to, kp);
+        }
+    }
+
     pub fn tail_skip(&mut self, pos0: u32, n: usize) -> usize {
         let Some((kp, top)) = self.attn.ix_geometry() else { return 0 };
         let floor = (top + 1) * kp;

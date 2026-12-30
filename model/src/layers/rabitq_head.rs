@@ -273,15 +273,16 @@ fn dequant_row_q8_0(src: &[u8], dst: &mut [f32]) {
     }
 }
 
-/// Fast `Q8_0 × Q8_0` dot product (`n % 32 == 0`): NEON `sdot` on aarch64, scalar elsewhere.
+/// Fast `Q8_0 × Q8_0` dot product with pre-decoded query block scales `b_scales[nb]`:
+/// NEON `sdot` + hardware `fcvt` on aarch64, scalar elsewhere.
 #[inline]
-fn dot_q8_0_q8_0(a: &[u8], b: &[u8], nb: usize) -> f32 {
+fn dot_q8_0_q8_0(a: &[u8], b: &[u8], b_scales: &[f32], nb: usize) -> f32 {
     #[cfg(target_arch = "aarch64")]
     {
         static HAS_DP: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| std::arch::is_aarch64_feature_detected!("dotprod"));
         if *HAS_DP {
-            return unsafe { dot_q8_0_q8_0_neon(a, b, nb) };
+            return unsafe { dot_q8_0_q8_0_neon(a, b, b_scales, nb) };
         }
     }
     let mut sum = 0.0f32;
@@ -289,7 +290,7 @@ fn dot_q8_0_q8_0(a: &[u8], b: &[u8], nb: usize) -> f32 {
         let pa = &a[blk * 34..(blk + 1) * 34];
         let pb = &b[blk * 34..(blk + 1) * 34];
         let da = f16_bits_to_f32(u16::from_le_bytes([pa[0], pa[1]]));
-        let db = f16_bits_to_f32(u16::from_le_bytes([pb[0], pb[1]]));
+        let db = b_scales[blk];
         let mut s = 0i32;
         for i in 0..32 {
             s += (pa[2 + i] as i8 as i32) * (pb[2 + i] as i8 as i32);
@@ -302,19 +303,29 @@ fn dot_q8_0_q8_0(a: &[u8], b: &[u8], nb: usize) -> f32 {
 #[cfg(target_arch = "aarch64")]
 #[inline]
 #[target_feature(enable = "dotprod")]
-unsafe fn dot_q8_0_q8_0_neon(a: &[u8], b: &[u8], nb: usize) -> f32 {
+unsafe fn dot_q8_0_q8_0_neon(a: &[u8], b: &[u8], b_scales: &[f32], nb: usize) -> f32 {
     use core::arch::aarch64::*;
     use core::arch::asm;
     let mut sum = 0.0f32;
-    // SAFETY: `a` and `b` have `nb * 34` bytes; dotprod verified.
+    // SAFETY: `a` and `b` have `nb * 34` bytes, `b_scales` has `nb` elements; dotprod verified.
     unsafe {
         let ap = a.as_ptr();
         let bp = b.as_ptr();
+        let sp = b_scales.as_ptr();
         for blk in 0..nb {
             let qa = ap.add(blk * 34);
             let qb = bp.add(blk * 34);
-            let da = f16_bits_to_f32(u16::from_le_bytes([*qa, *qa.add(1)]));
-            let db = f16_bits_to_f32(u16::from_le_bytes([*qb, *qb.add(1)]));
+            let bits = core::ptr::read_unaligned(qa as *const u16) as u32;
+            let da: f32;
+            asm!(
+                "fmov {h:s}, {b:w}",
+                "fcvt {o:s}, {h:h}",
+                b = in(reg) bits,
+                h = out(vreg) _,
+                o = out(vreg) da,
+                options(pure, nomem, nostack),
+            );
+            let db = *sp.add(blk);
             let mut acc = vdupq_n_s32(0);
             let a0 = vld1q_s8(qa.add(2) as *const i8);
             let b0 = vld1q_s8(qb.add(2) as *const i8);
@@ -493,7 +504,24 @@ unsafe fn dot_b1_bitplanes_neon(code1: &[u8], popcnt1: u16, qp: &QueryBitPlanes,
         let mut a1 = vdupq_n_u16(0);
         let mut a2 = vdupq_n_u16(0);
         let mut a3 = vdupq_n_u16(0);
+        let mut b0 = vdupq_n_u16(0);
+        let mut b1 = vdupq_n_u16(0);
+        let mut b2 = vdupq_n_u16(0);
+        let mut b3 = vdupq_n_u16(0);
         let mut i = 0usize;
+        while i + 32 <= nb {
+            let w0 = vld1q_u8(cp.add(i));
+            let w1 = vld1q_u8(cp.add(i + 16));
+            a0 = vpadalq_u8(a0, vcntq_u8(vandq_u8(w0, vld1q_u8(p0.add(i)))));
+            b0 = vpadalq_u8(b0, vcntq_u8(vandq_u8(w1, vld1q_u8(p0.add(i + 16)))));
+            a1 = vpadalq_u8(a1, vcntq_u8(vandq_u8(w0, vld1q_u8(p1.add(i)))));
+            b1 = vpadalq_u8(b1, vcntq_u8(vandq_u8(w1, vld1q_u8(p1.add(i + 16)))));
+            a2 = vpadalq_u8(a2, vcntq_u8(vandq_u8(w0, vld1q_u8(p2.add(i)))));
+            b2 = vpadalq_u8(b2, vcntq_u8(vandq_u8(w1, vld1q_u8(p2.add(i + 16)))));
+            a3 = vpadalq_u8(a3, vcntq_u8(vandq_u8(w0, vld1q_u8(p3.add(i)))));
+            b3 = vpadalq_u8(b3, vcntq_u8(vandq_u8(w1, vld1q_u8(p3.add(i + 16)))));
+            i += 32;
+        }
         while i < nb {
             let w = vld1q_u8(cp.add(i));
             a0 = vpadalq_u8(a0, vcntq_u8(vandq_u8(w, vld1q_u8(p0.add(i)))));
@@ -502,10 +530,10 @@ unsafe fn dot_b1_bitplanes_neon(code1: &[u8], popcnt1: u16, qp: &QueryBitPlanes,
             a3 = vpadalq_u8(a3, vcntq_u8(vandq_u8(w, vld1q_u8(p3.add(i)))));
             i += 16;
         }
-        let c0 = vaddlvq_u16(a0);
-        let c1 = vaddlvq_u16(a1);
-        let c2 = vaddlvq_u16(a2);
-        let c3 = vaddlvq_u16(a3);
+        let c0 = vaddlvq_u16(vaddq_u16(a0, b0));
+        let c1 = vaddlvq_u16(vaddq_u16(a1, b1));
+        let c2 = vaddlvq_u16(vaddq_u16(a2, b2));
+        let c3 = vaddlvq_u16(vaddq_u16(a3, b3));
         let dot_u = (c0 + (c1 << 1) + (c2 << 2) + (c3 << 3)) as f32;
         qp.y_step * (2.0 * dot_u - qp.sum_yq) + qp.y_min * (2.0 * popcnt1 as f32 - dm as f32)
     }
@@ -741,6 +769,10 @@ impl RabitqHead {
                     quantize_row_q8_0(xpar_ro, &mut xpar_q8);
                     let xpar_q8_ro: &[u8] = &xpar_q8;
                     let p_nb = rank / 32;
+                    let xpar_scales: Vec<f32> = (0..p_nb)
+                        .map(|blk| f16_bits_to_f32(u16::from_le_bytes([xpar_q8[blk * 34], xpar_q8[blk * 34 + 1]])))
+                        .collect();
+                    let xpar_scales_ro: &[f32] = &xpar_scales;
                     let yrot_ro: &[f32] = &y_rot;
                     let qp_ref = &qp;
 
@@ -772,7 +804,7 @@ impl RabitqHead {
                                     );
                                 }
                             }
-                            let sp = dot_q8_0_q8_0(&idx.p_q8[i * p_rb..(i + 1) * p_rb], xpar_q8_ro, p_nb);
+                            let sp = dot_q8_0_q8_0(&idx.p_q8[i * p_rb..(i + 1) * p_rb], xpar_q8_ro, xpar_scales_ro, p_nb);
                             let c1_sl = &idx.code1[i * nb..(i + 1) * nb];
                             let d1 = if use_neon {
                                 dot_b1_bitplanes(c1_sl, idx.popcnt1[i], qp_ref, dm)
@@ -908,12 +940,42 @@ impl RabitqHead {
                             };
                             let mut bi = usize::MAX;
                             let mut bv = f32::NEG_INFINITY;
-                            for &r in cand {
-                                let mut one = [0.0f32; 1];
-                                crate::moe::dot_rows(head.ty, &head.data[r * rb..(r + 1) * rb], rb, xqv, &mut one);
-                                if one[0] > bv || (one[0] == bv && r < bi) {
-                                    bv = one[0];
-                                    bi = r;
+                            if cand.len() >= 32 && !crate::pool::in_job() {
+                                let nt = crate::pool::get().threads.max(1).min(cand.len() / 8).max(1);
+                                let ch = cand.len().div_ceil(nt);
+                                let mut bests = vec![(usize::MAX, f32::NEG_INFINITY); nt];
+                                let bp = SyncPtr::new(&mut bests);
+                                let hdata = head.data;
+                                let hty = head.ty;
+                                crate::pool::par_for_token(nt, &|ti| {
+                                    let a = ti * ch;
+                                    let b = (a + ch).min(cand.len());
+                                    let mut lbi = usize::MAX;
+                                    let mut lbv = f32::NEG_INFINITY;
+                                    for &r in &cand[a..b] {
+                                        let mut one = [0.0f32; 1];
+                                        crate::moe::dot_rows(hty, &hdata[r * rb..(r + 1) * rb], rb, xqv, &mut one);
+                                        if one[0] > lbv || (one[0] == lbv && r < lbi) {
+                                            lbv = one[0];
+                                            lbi = r;
+                                        }
+                                    }
+                                    unsafe { *bp.at(ti) = (lbi, lbv); }
+                                });
+                                for (r, v) in bests {
+                                    if v > bv || (v == bv && r < bi) {
+                                        bv = v;
+                                        bi = r;
+                                    }
+                                }
+                            } else {
+                                for &r in cand {
+                                    let mut one = [0.0f32; 1];
+                                    crate::moe::dot_rows(head.ty, &head.data[r * rb..(r + 1) * rb], rb, xqv, &mut one);
+                                    if one[0] > bv || (one[0] == bv && r < bi) {
+                                        bv = one[0];
+                                        bi = r;
+                                    }
                                 }
                             }
                             (bi, bv)
@@ -923,12 +985,26 @@ impl RabitqHead {
                     // Evaluate exact shortlist to obtain exact lower bound `L`.
                     let (mut best_idx, mut best_val) = eval_rows(&top_ids);
 
-                    // Collect Stage 1 survivors (`ub1[i] > best_val`).
-                    let mut s1_surv: Vec<usize> = Vec::new();
-                    for i in 0..nv {
-                        if ub1[i] > best_val && top_ids.binary_search(&i).is_err() {
-                            s1_surv.push(i);
+                    // Collect Stage 1 survivors (`ub1[i] > best_val`) in parallel across threads.
+                    let ub1_ro: &[f32] = &ub1[..nv];
+                    let top_ro: &[usize] = &top_ids;
+                    let mut part_surv: Vec<Vec<usize>> = (0..n_parts).map(|_| Vec::new()).collect();
+                    let psp = SyncPtr::new(&mut part_surv);
+                    crate::pool::par_for_token(n_parts, &|pi| {
+                        let a = pi * part_len;
+                        let b = (a + part_len).min(nv);
+                        let mut loc = Vec::new();
+                        for i in a..b {
+                            if ub1_ro[i] > best_val && top_ro.binary_search(&i).is_err() {
+                                loc.push(i);
+                            }
                         }
+                        unsafe { *psp.at(pi) = loc; }
+                    });
+                    let s1_tot: usize = part_surv.iter().map(|v| v.len()).sum();
+                    let mut s1_surv: Vec<usize> = Vec::with_capacity(s1_tot);
+                    for mut v in part_surv {
+                        s1_surv.append(&mut v);
                     }
 
                     // Stage 2 (Split-RaBitQ 2-bit refinement on Stage 1 survivors only).

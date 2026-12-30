@@ -205,7 +205,7 @@ pub struct PendingReduce {
 }
 
 #[cfg(torc_rdma)]
-mod ffi {
+pub(crate) mod ffi {
     use core::ffi::{c_char, c_int};
 
     pub const MAX_RAILS: usize = 4;
@@ -254,8 +254,20 @@ mod ffi {
         pub fn torc_rdma_max_inline(ctx: *const RdmaCtx) -> u32;
         pub fn torc_rdma_post_write_imm_rail0(ctx: *mut RdmaCtx, slot: u32, bytes: u32, imm_data: u32) -> c_int;
         pub fn torc_rdma_post_write_imm(ctx: *mut RdmaCtx, slot: u32, bytes: u32, imm_data: u32) -> c_int;
+        pub fn torc_rdma_post_write_imm_at(
+            ctx: *mut RdmaCtx,
+            slot: u32,
+            offset: u32,
+            bytes: u32,
+            imm_data: u32,
+            rail_sel: u32,
+        ) -> c_int;
         pub fn torc_rdma_wait_imm_tcp(ctx: *mut RdmaCtx, rail_mask: c_int, expected_imm: u32, tcp_fd: c_int) -> c_int;
         pub fn torc_rdma_drain_tx(ctx: *mut RdmaCtx, all_rails: c_int) -> c_int;
+        pub fn torc_rdma_expected_mask(ctx: *const RdmaCtx, slot: u32, bytes: u32) -> c_int;
+        pub fn torc_rdma_post_ack_imm(ctx: *mut RdmaCtx, imm_data: u32) -> c_int;
+        pub fn torc_rdma_poll_rcq_any(ctx: *mut RdmaCtx, out_rail: *mut c_int, out_imm: *mut u32) -> c_int;
+        pub fn torc_rdma_tcp_dead(tcp_fd: c_int) -> c_int;
         pub fn torc_rdma_quiesce(ctx: *mut RdmaCtx);
         pub fn torc_rdma_close(ctx: *mut RdmaCtx);
     }

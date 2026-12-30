@@ -610,15 +610,16 @@ int torc_rdma_post_write_imm_rail0(TorcRdmaCtx *c, uint32_t slot, uint32_t bytes
  * - `8 KiB ..= chunk` with `decode_dual`: stripes synchronously across all rails directly on caller thread (zero mutex/condvar wake).
  * - `> chunk`: dispatches asynchronously across dedicated per-rail TX threads to overlap multi-WR prefill posting with compute.
  */
-int torc_rdma_post_write_imm(TorcRdmaCtx *c, uint32_t slot, uint32_t bytes, uint32_t imm_data) {
-    if (!c || bytes > TORC_RDMA_SLOT_SIZE) return -1;
+int torc_rdma_post_write_imm_at(TorcRdmaCtx *c, uint32_t slot, uint32_t offset, uint32_t bytes,
+                                uint32_t imm_data, uint32_t rail_sel) {
+    if (!c || offset > TORC_RDMA_SLOT_SIZE || bytes > TORC_RDMA_SLOT_SIZE - offset) return -1;
     uint32_t chunk = c->max_chunk;
     int nr = c->n_rails;
 
     if (bytes <= chunk) {
         if (c->decode_dual && nr > 1) {
             if (bytes < 8192u) {
-                int ri = (int)(slot % (uint32_t)nr);
+                int ri = (int)(rail_sel % (uint32_t)nr);
                 TorcRdmaRail *r = &c->rails[ri];
                 if (r->tx_was_async) {
                     int pe = wait_rail_tx_idle(r);
@@ -626,7 +627,7 @@ int torc_rdma_post_write_imm(TorcRdmaCtx *c, uint32_t slot, uint32_t bytes, uint
                 }
                 r->parent = c;
                 r->rail_idx = ri;
-                int rc = post_rail_range(c, r, slot, 0, bytes, imm_data);
+                int rc = post_rail_range(c, r, slot, offset, offset + bytes, imm_data);
                 return rc < 0 ? rc : (1 << ri);
             }
             uint32_t per_rail = (bytes + (uint32_t)nr - 1u) / (uint32_t)nr;
@@ -644,7 +645,7 @@ int torc_rdma_post_write_imm(TorcRdmaCtx *c, uint32_t slot, uint32_t bytes, uint
                 }
                 r->parent = c;
                 r->rail_idx = ri;
-                int rc = post_rail_range(c, r, slot, r_start, r_end, imm_data);
+                int rc = post_rail_range(c, r, slot, offset + r_start, offset + r_end, imm_data);
                 if (rc < 0) return rc;
                 mask |= (1 << ri);
             }
@@ -657,7 +658,7 @@ int torc_rdma_post_write_imm(TorcRdmaCtx *c, uint32_t slot, uint32_t bytes, uint
         }
         r->parent = c;
         r->rail_idx = 0;
-        int rc = post_rail_range(c, r, slot, 0, bytes, imm_data);
+        int rc = post_rail_range(c, r, slot, offset, offset + bytes, imm_data);
         return rc < 0 ? rc : 1;
     }
 
@@ -686,8 +687,8 @@ int torc_rdma_post_write_imm(TorcRdmaCtx *c, uint32_t slot, uint32_t bytes, uint
                 return prev_err;
             }
             r->tx_slot = slot;
-            r->tx_start = r_start;
-            r->tx_end = r_end;
+            r->tx_start = offset + r_start;
+            r->tx_end = offset + r_end;
             r->tx_imm = imm_data;
             r->tx_busy = 1;
             r->tx_was_async = 1;
@@ -696,12 +697,16 @@ int torc_rdma_post_write_imm(TorcRdmaCtx *c, uint32_t slot, uint32_t bytes, uint
         } else {
             r->parent = c;
             r->rail_idx = ri;
-            int rc = post_rail_range(c, r, slot, r_start, r_end, imm_data);
+            int rc = post_rail_range(c, r, slot, offset + r_start, offset + r_end, imm_data);
             if (rc < 0) return rc;
         }
         mask |= (1 << ri);
     }
     return mask;
+}
+
+int torc_rdma_post_write_imm(TorcRdmaCtx *c, uint32_t slot, uint32_t bytes, uint32_t imm_data) {
+    return torc_rdma_post_write_imm_at(c, slot, 0, bytes, imm_data, slot);
 }
 
 /* Tight-spin until peer's RDMA_WRITE_WITH_IMM arrives on all rails in `rail_mask`,
@@ -799,6 +804,90 @@ int torc_rdma_drain_tx(TorcRdmaCtx *c, int all_rails) {
         if (r->tx_pending > 0) {
             int dr = drain_scq(r, 0);
             if (dr < 0) return dr;
+        }
+    }
+    return 0;
+}
+
+int torc_rdma_expected_mask(const TorcRdmaCtx *c, uint32_t slot, uint32_t bytes) {
+    if (!c || c->n_rails <= 0 || bytes > TORC_RDMA_SLOT_SIZE) return -1;
+    int nr = c->n_rails;
+    uint32_t chunk = c->max_chunk;
+    if (bytes <= chunk) {
+        if (c->decode_dual && nr > 1) {
+            if (bytes < 8192u) {
+                int ri = (int)(slot % (uint32_t)nr);
+                return 1 << ri;
+            }
+            uint32_t per_rail = (bytes + (uint32_t)nr - 1u) / (uint32_t)nr;
+            per_rail = (per_rail + 63u) & ~63u;
+            int mask = 0;
+            for (int ri = 0; ri < nr; ri++) {
+                if ((uint32_t)ri * per_rail >= bytes) break;
+                mask |= (1 << ri);
+            }
+            return mask;
+        }
+        return 1;
+    }
+    uint32_t per_rail = (bytes + (uint32_t)nr - 1u) / (uint32_t)nr;
+    per_rail = (per_rail + 63u) & ~63u;
+    int mask = 0;
+    for (int ri = 0; ri < nr; ri++) {
+        if ((uint32_t)ri * per_rail >= bytes) break;
+        mask |= (1 << ri);
+    }
+    return mask;
+}
+
+/* Dedicated 4-byte RDMA_WRITE_WITH_IMM to the reserved tail of slot 0 (offset SLOT_SIZE - 64)
+ * for full-duplex stream credit ACKs without touching DATA bytes [0 .. SLOT_SIZE - 64). */
+int torc_rdma_post_ack_imm(TorcRdmaCtx *c, uint32_t imm_data) {
+    if (!c || c->n_rails <= 0) return -1;
+    TorcRdmaRail *r = &c->rails[0];
+    if (r->tx_was_async) {
+        int pe = wait_rail_tx_idle(r);
+        if (pe < 0) return pe;
+    }
+    r->parent = c;
+    r->rail_idx = 0;
+    uint32_t off = TORC_RDMA_SLOT_SIZE - 64u;
+    return post_rail_range(c, r, 0, off, off + 4u, imm_data);
+}
+
+/* Non-blocking single-sweep poll across all rails' RCQs (touches ONLY rcq + post_dummy_recv).
+ * Returns 1 if a completion was popped (writing *out_rail and *out_imm), 0 if none ready, < 0 on error. */
+int torc_rdma_poll_rcq_any(TorcRdmaCtx *c, int *out_rail, uint32_t *out_imm) {
+    if (!c || c->n_rails <= 0) return -1;
+    for (int ri = 0; ri < c->n_rails; ri++) {
+        TorcRdmaRail *r = &c->rails[ri];
+        struct ibv_wc rwc;
+        int rn = ibv_poll_cq(r->rcq, 1, &rwc);
+        if (rn < 0) return -41;
+        if (rn == 1) {
+            if (rwc.status != IBV_WC_SUCCESS) return -(int)rwc.status - 300;
+            if (post_dummy_recv(r) != 0) return -42;
+            *out_rail = ri;
+            *out_imm = ntohl(rwc.imm_data);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Returns 1 if the companion TCP control fd has closed/errored, 0 if still open. */
+int torc_rdma_tcp_dead(int tcp_fd) {
+    if (tcp_fd < 0) return 0;
+    struct pollfd pfd;
+    pfd.fd = tcp_fd;
+    pfd.events = POLLIN | POLLERR | POLLHUP;
+    pfd.revents = 0;
+    if (poll(&pfd, 1, 0) > 0) {
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return 1;
+        if (pfd.revents & POLLIN) {
+            char b;
+            ssize_t r = recv(tcp_fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+            if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) return 1;
         }
     }
     return 0;
