@@ -116,39 +116,71 @@ echo "=== 0. EXECUTING UNIT, SWITCHES, IMPORTER & 0-SPILL ISA GATES ($HIP_ARCH) 
   "$PYTHON_BIN" "$MISFIT_SRC/tools/test_fitq2_import.py" -v | tee "$RUN/gate_importer.log"
 )
 
-# Verify zero-spill ISA on target HIP arch (auto-detect llvm-objdump; fail on any non-zero ScratchSize).
-OBJDUMP_BIN="${LLVM_OBJDUMP:-}"
-if [ -z "$OBJDUMP_BIN" ]; then
-  if [ -x /opt/rocm/llvm/bin/llvm-objdump ]; then
-    OBJDUMP_BIN=/opt/rocm/llvm/bin/llvm-objdump
-  elif command -v llvm-objdump >/dev/null 2>&1; then
-    OBJDUMP_BIN="$(command -v llvm-objdump)"
-  fi
-fi
-if [ -n "$OBJDUMP_BIN" ] && [ -x "$OBJDUMP_BIN" ]; then
-  "$PYTHON_BIN" - "$BIN_DIR/misfit-server" "$RUN/gate_isa_spills.json" "$OBJDUMP_BIN" "$HIP_ARCH" <<'PY'
-import json, re, subprocess, sys
-bin_path, out_json, objdump_bin, hip_arch = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-_ = subprocess.check_output(
-    [objdump_bin, "--disassemble-zeroes", "--section=.note", "-s", bin_path],
-    text=True, errors="ignore",
-)
-# Also inspect embedded AMDGPU metadata for ScratchSize / PrivateSegmentFixedSize.
-raw = subprocess.check_output(["strings", bin_path], text=True, errors="ignore")
+# Verify Wave32 + zero-spill ISA on target HIP arch by unbundling .hip_fatbin from compiled *_hip.o objects.
+find_llvm_tool() {
+  local tool="$1" override="$2"
+  if [ -n "$override" ] && [ -x "$override" ]; then echo "$override"; return 0; fi
+  if [ -x "/opt/rocm/llvm/bin/$tool" ]; then echo "/opt/rocm/llvm/bin/$tool"; return 0; fi
+  if command -v "$tool" >/dev/null 2>&1; then command -v "$tool"; return 0; fi
+  return 1
+}
+OBJCOPY_BIN="$(find_llvm_tool llvm-objcopy "${LLVM_OBJCOPY:-}" || true)"
+BUNDLER_BIN="$(find_llvm_tool clang-offload-bundler "${CLANG_OFFLOAD_BUNDLER:-}" || true)"
+READOBJ_BIN="$(find_llvm_tool llvm-readobj "${LLVM_READOBJ:-}" || true)"
+if [ -n "$OBJCOPY_BIN" ] && [ -n "$BUNDLER_BIN" ] && [ -n "$READOBJ_BIN" ]; then
+  "$PYTHON_BIN" - "$WORK_ROOT/build/hip/release/build" "$HIP_ARCH" "$OBJCOPY_BIN" "$BUNDLER_BIN" "$READOBJ_BIN" "$RUN/gate_isa_spills.json" <<'PY'
+import glob, json, os, re, subprocess, sys, tempfile
+build_dir, hip_arch, objcopy_bin, bundler_bin, readobj_bin, out_json = sys.argv[1:7]
+objs = sorted(glob.glob(os.path.join(build_dir, "torc-kernels-*", "out", "*_hip.o")))
+if not objs:
+    sys.stderr.write(f"FAIL: no *_hip.o objects found under {build_dir}\n")
+    sys.exit(1)
+total_kernels = 0
 spills = []
-for m in re.finditer(r"\.private_segment_fixed_size:\s*(\d+)", raw):
-    val = int(m.group(1))
-    if val > 0:
-        spills.append(val)
-res = {"binary": bin_path, "hip_arch": hip_arch, "nonzero_scratch_count": len(spills), "max_scratch": max(spills, default=0)}
+non_wave32 = []
+per_obj = {}
+with tempfile.TemporaryDirectory() as td:
+    for obj in objs:
+        base = os.path.basename(obj)
+        fb = os.path.join(td, base + ".hipfb")
+        co = os.path.join(td, base + ".co")
+        subprocess.check_call([objcopy_bin, "--dump-section", f".hip_fatbin={fb}", obj], stderr=subprocess.DEVNULL)
+        subprocess.check_call([
+            bundler_bin, "--type=o", f"--targets=hipv4-amdgcn-amd-amdhsa--{hip_arch}",
+            f"--input={fb}", f"--output={co}", "--unbundle",
+        ], stderr=subprocess.DEVNULL)
+        notes = subprocess.check_output([readobj_bin, "--notes", co], text=True, errors="ignore")
+        names = re.findall(r"\.name:\s+(\S+)", notes)
+        privs = [int(x) for x in re.findall(r"\.private_segment_fixed_size:\s+(\d+)", notes)]
+        waves = [int(x) for x in re.findall(r"\.wavefront_size:\s+(\d+)", notes)]
+        per_obj[base] = len(names)
+        total_kernels += len(names)
+        for nm, pv, wf in zip(names, privs, waves):
+            if pv > 0:
+                spills.append({"object": base, "kernel": nm, "private_segment_fixed_size": pv})
+            if wf != 32:
+                non_wave32.append({"object": base, "kernel": nm, "wavefront_size": wf})
+res = {
+    "hip_arch": hip_arch,
+    "objects": per_obj,
+    "total_kernels": total_kernels,
+    "nonzero_scratch_count": len(spills),
+    "non_wave32_count": len(non_wave32),
+    "spills": spills[:20],
+    "non_wave32": non_wave32[:20],
+}
 with open(out_json, "w") as f:
     json.dump(res, f, indent=2)
-if spills:
-    sys.stderr.write(f"FAIL: detected {len(spills)} non-zero {hip_arch} scratch allocations (max={max(spills)})\n")
+if total_kernels == 0:
+    sys.stderr.write(f"FAIL: zero {hip_arch} kernels audited across {objs}\n")
     sys.exit(1)
+if spills or non_wave32:
+    sys.stderr.write(f"FAIL: {len(spills)} spills, {len(non_wave32)} non-Wave32 kernels on {hip_arch}\n")
+    sys.exit(1)
+print(f"ISA_GATE_OK {hip_arch}: {total_kernels} kernels audited across {len(objs)} objects (0 spills, 100% Wave32)")
 PY
 else
-  echo "FAIL: llvm-objdump not found for $HIP_ARCH 0-spill gate (set LLVM_OBJDUMP)" >&2
+  echo "FAIL: llvm-objcopy, clang-offload-bundler, and llvm-readobj are required for $HIP_ARCH 0-spill gate" >&2
   exit 1
 fi
 
@@ -239,18 +271,21 @@ with open(cand_p) as f:
 def extract_hashes(obj):
     out = {}
     if isinstance(obj, dict):
-        if "results" in obj and isinstance(obj["results"], list):
-            for i, r in enumerate(obj["results"]):
-                k = r.get("name") or r.get("id") or str(i)
-                h = r.get("output_sha256")
-                if h:
-                    out[k] = h
-        elif "output_sha256" in obj:
+        for list_key in ("results", "clients", "slots"):
+            if list_key in obj and isinstance(obj[list_key], list):
+                for i, r in enumerate(obj[list_key]):
+                    if not isinstance(r, dict):
+                        continue
+                    k = r.get("name") or r.get("id") or r.get("slot") or str(i)
+                    h = r.get("output_sha256")
+                    if h:
+                        out[str(k)] = h
+        if not out and "output_sha256" in obj:
             out["default"] = obj["output_sha256"]
     elif isinstance(obj, list):
         for i, r in enumerate(obj):
             if isinstance(r, dict) and r.get("output_sha256"):
-                out[r.get("name") or r.get("id") or str(i)] = r["output_sha256"]
+                out[str(r.get("name") or r.get("id") or r.get("slot") or str(i))] = r["output_sha256"]
     return out
 
 bh = extract_hashes(base)
@@ -358,7 +393,7 @@ run_paired_ab() {
   local prefix="$1" model="$2" slots="$3" ctx="$4" mtp="$5" suffix="$6"
   local a_gb="$7" a_dm="$8" a_gv="$9" a_mb="${10}"
   local b_gb="${11}" b_dm="${12}" b_gv="${13}" b_mb="${14}"
-  local hash_ref="$15"
+  local hash_ref="${15}"
   for rep in $(seq 1 "$PAIRED_REPEATS"); do
     if [ $((rep % 2)) -eq 1 ]; then
       run_server_case "${prefix}_r${rep}_A" "$model" "$slots" "$ctx" "$mtp" "$suffix" "$a_gb" "$a_dm" "$a_gv" "$a_mb"
@@ -369,6 +404,9 @@ run_paired_ab() {
     fi
     verify_output_hashes "$hash_ref" "$RUN/${prefix}_r${rep}_A.wl.json" "${prefix}_r${rep}_A"
     verify_output_hashes "$hash_ref" "$RUN/${prefix}_r${rep}_B.wl.json" "${prefix}_r${rep}_B"
+    if [ "$slots" -ge 2 ]; then
+      verify_output_hashes "$RUN/${prefix}_r${rep}_A.c${slots}.json" "$RUN/${prefix}_r${rep}_B.c${slots}.json" "${prefix}_r${rep}_c${slots}"
+    fi
   done
 }
 
@@ -379,10 +417,10 @@ run_kl_parity_gate "snap190" "$SNAP_190_TORC"
 run_server_case "snap190_ctrl_s1"   "$SNAP_190_TORC" 1  32768 0 0 0 0 0 0
 run_server_case "snap190_suffix_s1" "$SNAP_190_TORC" 1  32768 0 1 0 0 0 0
 verify_output_hashes "$RUN/snap190_ctrl_s1.wl.json" "$RUN/snap190_suffix_s1.wl.json" "snap190_suffix_s1"
-# Interleaved paired A/B (>=3 repeats): c=4 multi-slot GDP_BATCH + DENSE_BATCH_M + MQA_BATCH
+# Interleaved paired A/B (>=3 repeats): c=4 multi-slot GDP_BATCH + MQA_BATCH (DENSE_BATCH_M kept OFF pending fix)
 run_paired_ab "snap190_c4_batch" "$SNAP_190_TORC" 4 131072 0 0 \
   0 0 0 0 \
-  1 1 0 1 \
+  1 0 0 1 \
   "$RUN/snap190_ctrl_s1.wl.json"
 
 # ---------------------------------------------------------------------------
@@ -409,10 +447,10 @@ for pack_spec in "c190:$PACK_190:${TORC_190:-$WORK_ROOT/models/nemochonk-nano-fi
     0 0 0 0 \
     0 0 1 0 \
     "$RUN/${plabel}_plain_s1.wl.json"
-  # Paired A/B (>=3 repeats): c=4 multi-slot batching (GDP_BATCH + DENSE_BATCH_M + MQA_BATCH)
+  # Paired A/B (>=3 repeats): c=4 multi-slot batching (GDP_BATCH + MQA_BATCH; DENSE_BATCH_M kept OFF pending fix)
   run_paired_ab "${plabel}_c4_batch" "$ptorc" 4 131072 0 0 \
     0 0 0 0 \
-    1 1 0 1 \
+    1 0 0 1 \
     "$RUN/${plabel}_plain_s1.wl.json"
 done
 

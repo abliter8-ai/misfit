@@ -728,10 +728,35 @@ pub fn active_backend() -> Fitq2Backend {
     }
 }
 
+/// Returns the effective FITQ 2.0 backend for a call with batch size `m` rows.
+/// When `MISFIT_FITQ2_BACKEND=hip` and `MISFIT_HIP_MIN_M` is set, calls with `m < min_m`
+/// resolve to the best CPU backend so callers partition row tiles across CPU threads instead
+/// of serialising whole-matrix CPU execution.
+#[inline]
+pub fn effective_backend_for_m(m: usize) -> Fitq2Backend {
+    let backend = active_backend();
+    #[cfg(fitq2_hip)]
+    if backend == Fitq2Backend::Hip {
+        let min_m = crate::switches::num::<usize>("TORC_HIP_MIN_M").unwrap_or(0);
+        if min_m > 0 && m < min_m {
+            return best_cpu_backend();
+        }
+    }
+    let _ = m;
+    backend
+}
+
+/// Returns `true` when callers should dispatch full matrices in one call for batch size `m`
+/// rather than splitting row tiles across CPU threads.
+#[inline]
+pub fn prefers_whole_matrix_dispatch_for_m(m: usize) -> bool {
+    matches!(effective_backend_for_m(m), Fitq2Backend::Hip | Fitq2Backend::Metal)
+}
+
 /// Returns `true` when callers should dispatch full matrices in one call rather than splitting row tiles across CPU threads.
 #[inline]
 pub fn prefers_whole_matrix_dispatch() -> bool {
-    matches!(cached_backend(), Ok(info) if matches!(info.selected, Fitq2Backend::Hip | Fitq2Backend::Metal))
+    prefers_whole_matrix_dispatch_for_m(usize::MAX)
 }
 
 #[inline]
@@ -1354,13 +1379,11 @@ pub fn try_fitq2_matmul_range(
     // Keeps FITQ2 compact on disk while executing the faster plain8 SIMD kernel with 0-bit identical output.
     #[cfg(fitq2_hip)]
     let backend = if backend == Fitq2Backend::Hip {
-        let min_m = crate::switches::num::<usize>("TORC_HIP_MIN_M").unwrap_or(0);
-        if min_m > 0 && a8.m < min_m {
+        let eff = effective_backend_for_m(a8.m);
+        if eff != Fitq2Backend::Hip {
             crate::hip::record_fallback("fitq2_hip_min_m_cpu");
-            best_cpu_backend()
-        } else {
-            backend
         }
+        eff
     } else {
         backend
     };

@@ -43,7 +43,7 @@ impl<'a> Mat<'a> {
             let mut a8 = kernels::fitq2::Fitq2A8::default();
             a8.prepare_from_q8g(x.g, 1, x.len(), view.cols_k, view.rot_in, view.suh_bits, false);
             let y = &mut y[..self.rows];
-            if self.data.len() < PAR_MIN_BYTES || kernels::fitq2::prefers_whole_matrix_dispatch() {
+            if self.data.len() < PAR_MIN_BYTES || kernels::fitq2::prefers_whole_matrix_dispatch_for_m(1) {
                 kernels::fitq2::fitq2_matmul_range(&view, &a8, y, self.rows, 0, view.rows_n / 16);
                 return;
             }
@@ -93,7 +93,7 @@ impl<'a> Mat<'a> {
 
     fn chunk_rows(&self) -> usize {
         if self.ty == kernels::TY_FITQ2 {
-            if kernels::fitq2::prefers_whole_matrix_dispatch() {
+            if kernels::fitq2::prefers_whole_matrix_dispatch_for_m(1) {
                 return self.rows;
             }
             // Align chunk rows to 128-row Hadamard blocks so apply_chunk partitions FITQ2 matrices across all cores.
@@ -119,7 +119,7 @@ impl<'a> Mat<'a> {
                 return;
             }
             let rot_out = view.rot_out.max(16);
-            if kernels::fitq2::prefers_whole_matrix_dispatch()
+            if kernels::fitq2::prefers_whole_matrix_dispatch_for_m(1)
                 || (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) != 0
                 || !r0.is_multiple_of(rot_out)
                 || !n.is_multiple_of(rot_out)
@@ -456,7 +456,7 @@ pub fn apply_group_and(jobs: &mut [(Mat, &mut [f32])], x: Q8s, extra: usize, f: 
                 }
             };
             ftq_idx.push(Some(idx));
-            let gr = if kernels::fitq2::prefers_whole_matrix_dispatch() {
+            let gr = if kernels::fitq2::prefers_whole_matrix_dispatch_for_m(1) {
                 view.rows_n
             } else {
                 view.rot_out.max(16)
@@ -478,7 +478,7 @@ pub fn apply_group_and(jobs: &mut [(Mat, &mut [f32])], x: Q8s, extra: usize, f: 
             r0 += n;
         }
     }
-    if kernels::fitq2::prefers_whole_matrix_dispatch()
+    if kernels::fitq2::prefers_whole_matrix_dispatch_for_m(1)
         && !jobs.is_empty()
         && jobs.iter().all(|(m, _)| m.ty == kernels::TY_FITQ2)
     {
@@ -1466,7 +1466,7 @@ pub fn apply_group_multi_and(
                 }
             };
             ftq_idx.push(Some(idx));
-            let gr = if kernels::fitq2::prefers_whole_matrix_dispatch() {
+            let gr = if kernels::fitq2::prefers_whole_matrix_dispatch_for_m(nv) {
                 view.rows_n
             } else {
                 view.rot_out.max(16)
@@ -1488,7 +1488,7 @@ pub fn apply_group_multi_and(
             r0 += n;
         }
     }
-    if kernels::fitq2::prefers_whole_matrix_dispatch()
+    if kernels::fitq2::prefers_whole_matrix_dispatch_for_m(nv)
         && !jobs.is_empty()
         && jobs.iter().all(|(m, _)| m.ty == kernels::TY_FITQ2)
     {
@@ -2705,7 +2705,7 @@ pub(crate) fn run_ejobs_fitq2_f32<A: Fn(&[f32], &[f32], &mut [f32]) + Sync>(
         }
         for which in 0..2 {
             let v = kernels::fitq2::Fitq2View::parse(j.mats[which].data).expect("valid FTQ2");
-            let gr = if kernels::fitq2::prefers_whole_matrix_dispatch() {
+            let gr = if kernels::fitq2::prefers_whole_matrix_dispatch_for_m(j.toks.len()) {
                 v.rows_n
             } else {
                 v.rot_out.max(16)
@@ -2728,7 +2728,7 @@ pub(crate) fn run_ejobs_fitq2_f32<A: Fn(&[f32], &[f32], &mut [f32]) + Sync>(
             } else {
                 gu_a8[ji][0].as_ref().unwrap()
             };
-            let rn = if kernels::fitq2::prefers_whole_matrix_dispatch() {
+            let rn = if kernels::fitq2::prefers_whole_matrix_dispatch_for_m(j.toks.len()) {
                 v.rows_n
             } else {
                 v.rot_out.max(16).min(v.rows_n - r0)
@@ -2784,7 +2784,7 @@ pub(crate) fn run_ejobs_fitq2_f32<A: Fn(&[f32], &[f32], &mut [f32]) + Sync>(
             continue;
         }
         let dv = kernels::fitq2::Fitq2View::parse(j.mats[2].data).expect("valid FTQ2 down");
-        let gr = if kernels::fitq2::prefers_whole_matrix_dispatch() {
+        let gr = if kernels::fitq2::prefers_whole_matrix_dispatch_for_m(j.toks.len()) {
             dv.rows_n
         } else {
             dv.rot_out.max(16)
@@ -2800,7 +2800,7 @@ pub(crate) fn run_ejobs_fitq2_f32<A: Fn(&[f32], &[f32], &mut [f32]) + Sync>(
         let nv = j.toks.len();
         let dv = kernels::fitq2::Fitq2View::parse(j.mats[2].data).expect("valid FTQ2 down");
         let a8 = down_a8[ji].as_ref().unwrap();
-        let rn = if kernels::fitq2::prefers_whole_matrix_dispatch() {
+        let rn = if kernels::fitq2::prefers_whole_matrix_dispatch_for_m(nv) {
             dv.rows_n
         } else {
             dv.rot_out.max(16).min(dv.rows_n - r0)
@@ -3819,7 +3819,7 @@ fn jobs_by_rows(
                     });
                     gu_meta[ji][which] = key;
                 }
-                if kernels::fitq2::prefers_whole_matrix_dispatch()
+                if kernels::fitq2::prefers_whole_matrix_dispatch_for_m(nv)
                     || (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) != 0
                 {
                     tasks.push((ji, which, 0));
@@ -3886,7 +3886,7 @@ fn jobs_by_rows(
                 if nv > 0 {
                     let view = kernels::fitq2::Fitq2View::parse(m.data).expect("valid FTQ2 slab");
                     let a8 = gu_ftq[ji][which].as_ref().unwrap_or_else(|| gu_ftq[ji][0].as_ref().unwrap());
-                    let rn = if kernels::fitq2::prefers_whole_matrix_dispatch()
+                    let rn = if kernels::fitq2::prefers_whole_matrix_dispatch_for_m(nv)
                         || (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) != 0
                     {
                         view.rows_n
@@ -3993,7 +3993,7 @@ fn jobs_by_rows(
                 let hnb = hv.len() / nv;
                 prepare_fitq2_a8_from_q8(hv, nv, hnb, &view, nv >= 2)
             });
-            if kernels::fitq2::prefers_whole_matrix_dispatch()
+            if kernels::fitq2::prefers_whole_matrix_dispatch_for_m(nv)
                 || (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) != 0
             {
                 dtasks.push((ji, 0));
@@ -4054,7 +4054,7 @@ fn jobs_by_rows(
                 if nv > 0 {
                     let view = kernels::fitq2::Fitq2View::parse(m.data).expect("valid FTQ2 slab");
                     let a8 = down_ftq[ji].as_ref().unwrap();
-                    let rn = if kernels::fitq2::prefers_whole_matrix_dispatch()
+                    let rn = if kernels::fitq2::prefers_whole_matrix_dispatch_for_m(nv)
                         || (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) != 0
                     {
                         view.rows_n
@@ -4501,7 +4501,7 @@ pub fn moe_token_with(
         if m.ty == kernels::TY_FITQ2 {
             let view = kernels::fitq2::Fitq2View::parse(m.data).expect("valid FTQ2 slab");
             let gr = view.rot_out.max(16);
-            let parallel_ok = !kernels::fitq2::prefers_whole_matrix_dispatch()
+            let parallel_ok = !kernels::fitq2::prefers_whole_matrix_dispatch_for_m(1)
                 && drc.is_multiple_of(gr)
                 && (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) == 0;
             if parallel_ok || r0 == 0 {
@@ -4540,7 +4540,7 @@ pub fn moe_token_with(
     // the jobs of a wave: their gate/up chunks (and, when flowing, their down chunks) in one sweep of the pool
     let dpj = dm / drc;
     let sweep = |jl: &[usize]| {
-        if kernels::fitq2::prefers_whole_matrix_dispatch()
+        if kernels::fitq2::prefers_whole_matrix_dispatch_for_m(1)
             && any_fitq2
             && !jl.is_empty()
             && jl.iter().all(|&j| {
@@ -4619,7 +4619,7 @@ pub fn moe_token_with(
             if m.ty == kernels::TY_FITQ2 {
                 let view = kernels::fitq2::Fitq2View::parse(m.data).expect("valid FTQ2 slab");
                 let gr = view.rot_out.max(16);
-                let parallel_ok = !kernels::fitq2::prefers_whole_matrix_dispatch()
+                let parallel_ok = !kernels::fitq2::prefers_whole_matrix_dispatch_for_m(1)
                     && grc.is_multiple_of(gr)
                     && (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) == 0;
                 if r0 < view.rows_n && (parallel_ok || r0 == 0) {

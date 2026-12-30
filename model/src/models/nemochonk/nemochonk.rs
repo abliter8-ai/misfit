@@ -1212,7 +1212,7 @@ fn mm_group_cpu(jobs: &mut [(Mat<'_>, &mut [f32])], x: &[f32], cols: usize, n: u
         }
         if same_rot {
             let a8 = prepare_fitq2_a8_from_f32(x, cols, n, &v0, mm2x8);
-            if jobs.len() == 1 || crate::pool::in_job() || kernels::fitq2::prefers_whole_matrix_dispatch() {
+            if jobs.len() == 1 || crate::pool::in_job() || kernels::fitq2::prefers_whole_matrix_dispatch_for_m(n) {
                 for (m, y) in jobs.iter_mut() {
                     let view = kernels::fitq2::Fitq2View::parse(m.data).expect("FTQ2 view");
                     fitq2_mm_par(&view, &a8, y, m.rows, n);
@@ -1398,7 +1398,7 @@ fn fitq2_mm_par(view: &kernels::fitq2::Fitq2View<'_>, a8: &kernels::fitq2::Fitq2
     let ng = n_tiles / gt;
     if ng < 2
         || crate::pool::in_job()
-        || kernels::fitq2::prefers_whole_matrix_dispatch()
+        || kernels::fitq2::prefers_whole_matrix_dispatch_for_m(n)
         || (n == 1 && view.rows_n * view.cols_k < 512 * 1024)
     {
         kernels::fitq2::fitq2_matmul_range(view, a8, y, rows, 0, n_tiles);
@@ -12189,7 +12189,7 @@ impl Nemo {
                 let uv = kernels::fitq2::Fitq2View::parse(&u.data).expect("FTQ2 up");
                 let dv = kernels::fitq2::Fitq2View::parse(&d.data).expect("FTQ2 dn");
                 let a8_in = &a8_in_ref[if same_up_suh { 0 } else { ai }];
-                if kernels::fitq2::prefers_whole_matrix_dispatch() {
+                if kernels::fitq2::prefers_whole_matrix_dispatch_for_m(1) {
                     if ci != 0 {
                         return;
                     }
@@ -12259,7 +12259,7 @@ impl Nemo {
                     a8_h.q8_linear.copy_from_slice(&hq_ref[ai * d_ff_exp..(ai + 1) * d_ff_exp]);
                     a8_h.sx.copy_from_slice(&hs_ref[ai * n_blk_h..(ai + 1) * n_blk_h]);
                     a8_h.sum_a.copy_from_slice(&hm_ref[ai * n_blk_h..(ai + 1) * n_blk_h]);
-                    let whole = kernels::fitq2::prefers_whole_matrix_dispatch();
+                    let whole = kernels::fitq2::prefers_whole_matrix_dispatch_for_m(1);
                     if whole && ci != 0 {
                         return;
                     }
@@ -12426,7 +12426,7 @@ impl Nemo {
                                     if hb.len() < d_ff_exp {
                                         hb.resize(d_ff_exp, 0.0);
                                     }
-                                    if kernels::fitq2::prefers_whole_matrix_dispatch() {
+                                    if kernels::fitq2::prefers_whole_matrix_dispatch_for_m(1) {
                                         if ci != 0 {
                                             return;
                                         }
@@ -12511,7 +12511,7 @@ impl Nemo {
                                     a8_h.q8_linear.copy_from_slice(&hq_ref[ai * d_ff_exp..(ai + 1) * d_ff_exp]);
                                     a8_h.sx.copy_from_slice(&hs_ref[ai * n_blk_h128..(ai + 1) * n_blk_h128]);
                                     a8_h.sum_a.copy_from_slice(&hm_ref[ai * n_blk_h128..(ai + 1) * n_blk_h128]);
-                                    let whole = kernels::fitq2::prefers_whole_matrix_dispatch();
+                                    let whole = kernels::fitq2::prefers_whole_matrix_dispatch_for_m(1);
                                     if whole && ci != 0 {
                                         return;
                                     }
@@ -12537,7 +12537,7 @@ impl Nemo {
             }
             // Fast non-TP CPU tile-split path for FITQ2 experts (shared a8_in + TL_MOE_SCRATCH, zero per-expert allocs).
             if tp_exps.is_none()
-                && !kernels::fitq2::prefers_whole_matrix_dispatch()
+                && !kernels::fitq2::prefers_whole_matrix_dispatch_for_m(1)
                 && n_act > 0
                 && d_ff_exp.is_multiple_of(512)
                 && lat.is_multiple_of(128)
@@ -14281,7 +14281,7 @@ fn run_routed_small_batch_zero_ulp(
                         }
                         for m in 0..cnt {
                             let pidx = g.pairs[m] as usize;
-                            if kernels::fitq2::prefers_whole_matrix_dispatch() {
+                            if kernels::fitq2::prefers_whole_matrix_dispatch_for_m(1) {
                                 if ci != 0 {
                                     return;
                                 }
@@ -14412,7 +14412,7 @@ fn run_routed_small_batch_zero_ulp(
                     SBDN_A8_TL.with(|cell| {
                         let mut a8_h = cell.borrow_mut();
                         a8_h.prepare_space(1, d_ff_exp, 128, false);
-                        let whole = kernels::fitq2::prefers_whole_matrix_dispatch();
+                        let whole = kernels::fitq2::prefers_whole_matrix_dispatch_for_m(1);
                         if whole && ci != 0 {
                             return;
                         }
