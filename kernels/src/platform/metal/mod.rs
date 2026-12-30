@@ -792,3 +792,222 @@ impl MetalQwenGraph {
         Ok(())
     }
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MetalMoeMatRef {
+    tiles: *const u32,
+    tiles_bytes: usize,
+    srow: *const f32,
+    suh: *const u32,
+    suh_words: usize,
+    svh: *const u32,
+    svh_words: usize,
+    svh_zero: *const u32,
+    svh_zero_words: usize,
+    code_idx: i32,
+    rows_n: i32,
+    cols_k: i32,
+    words_per_tile: i32,
+    centre_x2: i32,
+    unit: f32,
+    rot_in: i32,
+    rot_out: i32,
+}
+
+impl MetalMoeMatRef {
+    fn empty() -> Self {
+        Self {
+            tiles: std::ptr::null(),
+            tiles_bytes: 0,
+            srow: std::ptr::null(),
+            suh: std::ptr::null(),
+            suh_words: 0,
+            svh: std::ptr::null(),
+            svh_words: 0,
+            svh_zero: std::ptr::null(),
+            svh_zero_words: 0,
+            code_idx: 0,
+            rows_n: 0,
+            cols_k: 0,
+            words_per_tile: 0,
+            centre_x2: 0,
+            unit: 0.0,
+            rot_in: 1,
+            rot_out: 1,
+        }
+    }
+
+    fn from_view(v: &Fitq2View<'_>) -> Self {
+        let (suh, suh_words) = v.suh_bits.map_or((std::ptr::null(), 0), |s| (s.as_ptr(), s.len()));
+        let (svh, svh_words) = v.svh_bits.map_or((std::ptr::null(), 0), |s| (s.as_ptr(), s.len()));
+        let (svh_zero, svh_zero_words) = v.svh_zero.map_or((std::ptr::null(), 0), |s| (s.as_ptr(), s.len()));
+        Self {
+            tiles: v.tiles_bytes.as_ptr() as *const u32,
+            tiles_bytes: v.tiles_bytes.len(),
+            srow: v.srow_f32.as_ptr(),
+            suh,
+            suh_words,
+            svh,
+            svh_words,
+            svh_zero,
+            svh_zero_words,
+            code_idx: v.code_idx as i32,
+            rows_n: v.rows_n as i32,
+            cols_k: v.cols_k as i32,
+            words_per_tile: v.words_per_tile as i32,
+            centre_x2: v.centre_x2,
+            unit: v.unit,
+            rot_in: v.rot_in as i32,
+            rot_out: v.rot_out as i32,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MetalMoeExpertDesc {
+    gate: MetalMoeMatRef,
+    up: MetalMoeMatRef,
+    down: MetalMoeMatRef,
+    weight: f32,
+}
+
+unsafe extern "C" {
+    fn misfit_fitq2_metal_register_region(ptr: *const c_void, len: usize, err_buf: *mut c_char, err_cap: i32) -> i32;
+    fn misfit_fitq2_metal_unregister_region(ptr: *const c_void);
+    fn misfit_fitq2_metal_moe_m1(
+        x_in: *const f32,
+        dm: i32,
+        d_ff: i32,
+        act_kind: i32,
+        param0: f32,
+        param1: f32,
+        experts: *const MetalMoeExpertDesc,
+        n_act: i32,
+        out_f32: *mut f32,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
+}
+
+pub fn register_mmap_region(ptr: *const u8, len: usize) -> Result<(), String> {
+    if ptr.is_null() || len == 0 {
+        return Ok(());
+    }
+    let mut err_buf = [0 as c_char; 512];
+    let rc = unsafe {
+        misfit_fitq2_metal_register_region(ptr as *const c_void, len, err_buf.as_mut_ptr(), err_buf.len() as i32)
+    };
+    if rc != 0 {
+        return Err(err_str(&err_buf));
+    }
+    Ok(())
+}
+
+pub fn unregister_mmap_region(ptr: *const u8) {
+    if !ptr.is_null() {
+        unsafe { misfit_fitq2_metal_unregister_region(ptr as *const c_void) };
+    }
+}
+
+/// Runs a single-CB concurrent GPU MoE layer (M=1). Returns Ok(true) if handled on GPU, Ok(false) if
+/// weights are outside registered zero-copy regions (caller should fall back).
+pub fn moe_m1(
+    x_in: &[f32],
+    dm: usize,
+    d_ff: usize,
+    act_kind: i32,
+    param0: f32,
+    param1: f32,
+    experts: &[(Option<&Fitq2View<'_>>, &Fitq2View<'_>, &Fitq2View<'_>, f32)],
+    out_f32: &mut [f32],
+) -> Result<bool, String> {
+    let mut descs: Vec<MetalMoeExpertDesc> = Vec::with_capacity(experts.len());
+    for &(g, u, d, w) in experts {
+        descs.push(MetalMoeExpertDesc {
+            gate: g.map_or_else(MetalMoeMatRef::empty, MetalMoeMatRef::from_view),
+            up: MetalMoeMatRef::from_view(u),
+            down: MetalMoeMatRef::from_view(d),
+            weight: w,
+        });
+    }
+    let mut err_buf = [0 as c_char; 512];
+    let rc = unsafe {
+        misfit_fitq2_metal_moe_m1(
+            x_in.as_ptr(),
+            dm as i32,
+            d_ff as i32,
+            act_kind,
+            param0,
+            param1,
+            descs.as_ptr(),
+            descs.len() as i32,
+            out_f32.as_mut_ptr(),
+            err_buf.as_mut_ptr(),
+            err_buf.len() as i32,
+        )
+    };
+    if rc == -2 {
+        return Ok(false);
+    }
+    if rc != 0 {
+        return Err(err_str(&err_buf));
+    }
+    Ok(true)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MetalQ6kJob {
+    w: *const u8,
+    w_bytes: usize,
+    rows_n: i32,
+    cols_k: i32,
+    dst: *mut f32,
+}
+
+unsafe extern "C" {
+    fn misfit_metal_q6k_gemv_batch(
+        x_in: *const f32,
+        cols_k: i32,
+        jobs: *const MetalQ6kJob,
+        n_jobs: i32,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
+}
+
+pub fn q6k_gemv_batch(x_in: &[f32], cols_k: usize, jobs: &mut [(&[u8], usize, &mut [f32])]) -> Result<bool, String> {
+    if jobs.is_empty() {
+        return Ok(true);
+    }
+    let mut c_jobs: Vec<MetalQ6kJob> = Vec::with_capacity(jobs.len());
+    for (w, rows, dst) in jobs.iter_mut() {
+        c_jobs.push(MetalQ6kJob {
+            w: w.as_ptr(),
+            w_bytes: w.len(),
+            rows_n: *rows as i32,
+            cols_k: cols_k as i32,
+            dst: dst.as_mut_ptr(),
+        });
+    }
+    let mut err_buf = [0 as c_char; 512];
+    let rc = unsafe {
+        misfit_metal_q6k_gemv_batch(
+            x_in.as_ptr(),
+            cols_k as i32,
+            c_jobs.as_ptr(),
+            c_jobs.len() as i32,
+            err_buf.as_mut_ptr(),
+            err_buf.len() as i32,
+        )
+    };
+    if rc == -2 {
+        return Ok(false);
+    }
+    if rc != 0 {
+        return Err(err_str(&err_buf));
+    }
+    Ok(true)
+}

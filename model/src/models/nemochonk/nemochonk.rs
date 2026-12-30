@@ -1261,6 +1261,21 @@ fn mm_group_cpu(jobs: &mut [(Mat<'_>, &mut [f32])], x: &[f32], cols: usize, n: u
         }
         return;
     }
+    if n == 1
+        && !jobs.is_empty()
+        && cols.is_multiple_of(256)
+        && kernels::fitq2::prefers_whole_matrix_dispatch()
+        && jobs.iter().all(|(m, _)| m.ty == 14)
+        && jobs.iter().map(|(m, _)| m.data.len()).sum::<usize>() >= 40_000_000
+    {
+        let mut q6_jobs: Vec<(&[u8], usize, &mut [f32])> = jobs
+            .iter_mut()
+            .map(|(m, y)| (m.data, m.rows, &mut y[..m.rows]))
+            .collect();
+        if kernels::fitq2::q6k_gemv_batch_metal(&x[..cols], cols, &mut q6_jobs) {
+            return;
+        }
+    }
     let mut xq = Q8::new(n * (cols / QK));
     let need_g = jobs.iter().any(|(m, _)| matches!(m.ty, 2 | 3 | 6 | 7 | 8 | 20 | 39));
     let need_k = jobs.iter().any(|(m, _)| matches!(m.ty, 10..=14 | 16..=18 | 21..=23 | 29));
@@ -10759,6 +10774,84 @@ impl Nemo {
                 });
                 list
             };
+            if kernels::fitq2::prefers_whole_matrix_dispatch() {
+                let mut u_views: Vec<kernels::fitq2::Fitq2View<'_>> = Vec::with_capacity(n_act);
+                let mut d_views: Vec<kernels::fitq2::Fitq2View<'_>> = Vec::with_capacity(n_act);
+                for ai in 0..n_act {
+                    let (e, _) = active[ai];
+                    let ExpWeights::Fitq2(ref u, ref d) = exps[e as usize].w else { unreachable!() };
+                    u_views.push(kernels::fitq2::Fitq2View::parse(&u.data).expect("FTQ2 up"));
+                    d_views.push(kernels::fitq2::Fitq2View::parse(&d.data).expect("FTQ2 dn"));
+                }
+                let exp_refs: Vec<(
+                    Option<&kernels::fitq2::Fitq2View<'_>>,
+                    &kernels::fitq2::Fitq2View<'_>,
+                    &kernels::fitq2::Fitq2View<'_>,
+                    f32,
+                )> = (0..n_act)
+                    .map(|ai| (None, &u_views[ai], &d_views[ai], active[ai].1[0].1))
+                    .collect();
+                let mut moe_out = vec![0.0f32; lat];
+                if kernels::fitq2::fitq2_moe_m1_metal(
+                    &latent_in,
+                    lat,
+                    d_ff_exp,
+                    1,
+                    clamp,
+                    0.0,
+                    &exp_refs,
+                    &mut moe_out,
+                ) {
+                    for i in 0..lat {
+                        latent_out[i] += moe_out[i];
+                    }
+                } else {
+                    let mut h_all = vec![0.0f32; n_act * d_ff_exp];
+                    {
+                        let h_ptr = h_all.as_mut_ptr();
+                        let mut u_batch: Vec<(&kernels::fitq2::Fitq2View<'_>, &kernels::fitq2::Fitq2A8, &mut [f32], usize)> =
+                            Vec::with_capacity(n_act);
+                        for (ai, uv) in u_views.iter().enumerate() {
+                            let a8_in = &a8_in_list[if same_up_suh { 0 } else { ai }];
+                            let ys = unsafe { std::slice::from_raw_parts_mut(h_ptr.add(ai * d_ff_exp), d_ff_exp) };
+                            u_batch.push((uv, a8_in, ys, d_ff_exp));
+                        }
+                        kernels::fitq2::fitq2_matmul_batch(&mut u_batch);
+                    }
+                    let mut dn_a8s: Vec<kernels::fitq2::Fitq2A8> =
+                        (0..n_act).map(|_| kernels::fitq2::Fitq2A8::default()).collect();
+                    for a8 in &mut dn_a8s {
+                        a8.prepare_space(1, d_ff_exp, 128, false);
+                    }
+                    let hp = SyncPtr::new(&mut h_all);
+                    let dp_a8 = SyncPtr::new(&mut dn_a8s);
+                    let dv_ref = &d_views;
+                    crate::pool::par_for_token(n_act, &|ai| {
+                        let sub = unsafe { hp.slice(ai * d_ff_exp, d_ff_exp) };
+                        clamped_relu2_inplace(sub, clamp);
+                        let a8 = unsafe { &mut *dp_a8.at(ai) };
+                        a8.prepare_from_f32(sub, d_ff_exp, 1, d_ff_exp, dv_ref[ai].rot_in, dv_ref[ai].suh_bits, false);
+                    });
+                    let mut partials = vec![0.0f32; n_act * lat];
+                    {
+                        let p_ptr = partials.as_mut_ptr();
+                        let mut d_batch: Vec<(&kernels::fitq2::Fitq2View<'_>, &kernels::fitq2::Fitq2A8, &mut [f32], usize)> =
+                            Vec::with_capacity(n_act);
+                        for (ai, dv) in d_views.iter().enumerate() {
+                            let ys = unsafe { std::slice::from_raw_parts_mut(p_ptr.add(ai * lat), lat) };
+                            d_batch.push((dv, &dn_a8s[ai], ys, lat));
+                        }
+                        kernels::fitq2::fitq2_matmul_batch(&mut d_batch);
+                    }
+                    for ai in 0..n_act {
+                        let wt = active[ai].1[0].1;
+                        let src = &partials[ai * lat..(ai + 1) * lat];
+                        for i in 0..lat {
+                            latent_out[i] += src[i] * wt;
+                        }
+                    }
+                }
+            } else {
             let up_chunks = d_ff_exp / 512;
             let n_blk_h = d_ff_exp / 128;
             let mut h_q8 = vec![0i8; n_act * d_ff_exp];
@@ -10776,32 +10869,6 @@ impl Nemo {
                 let uv = kernels::fitq2::Fitq2View::parse(&u.data).expect("FTQ2 up");
                 let dv = kernels::fitq2::Fitq2View::parse(&d.data).expect("FTQ2 dn");
                 let a8_in = &a8_in_ref[if same_up_suh { 0 } else { ai }];
-                if kernels::fitq2::prefers_whole_matrix_dispatch() {
-                    if ci != 0 {
-                        return;
-                    }
-                    thread_local! {
-                        static H_SCRATCH_W: core::cell::RefCell<Vec<f32>> = const { core::cell::RefCell::new(Vec::new()) };
-                    }
-                    H_SCRATCH_W.with(|cell| {
-                        let mut hb = cell.borrow_mut();
-                        if hb.len() < d_ff_exp {
-                            hb.resize(d_ff_exp, 0.0);
-                        }
-                        kernels::fitq2::fitq2_matmul_range(&uv, a8_in, &mut hb[..d_ff_exp], d_ff_exp, 0, uv.rows_n / 16);
-                        for c in 0..up_chunks {
-                            let cr0 = c * 512;
-                            let sub = &mut hb[cr0..cr0 + 512];
-                            clamped_relu2_inplace(sub, clamp);
-                            let q_dst = unsafe { hqp.slice(ai * d_ff_exp + cr0, 512) };
-                            let sx_dst = unsafe { hsp.slice(ai * n_blk_h + c * 4, 4) };
-                            let sum_dst = unsafe { hmp.slice(ai * n_blk_h + c * 4, 4) };
-                            let suh_c = dv.suh_bits.map(|sb| &sb[cr0 / 32..(cr0 + 512) / 32]);
-                            kernels::fitq2::Fitq2A8::finish_row_slice(sub, q_dst, sx_dst, sum_dst, 128, 128, suh_c);
-                        }
-                    });
-                    return;
-                }
                 let r0 = ci * 512;
                 let nt0 = r0 / 16;
                 let nt1 = (r0 + 512) / 16;
@@ -10846,16 +10913,11 @@ impl Nemo {
                     a8_h.q8_linear.copy_from_slice(&hq_ref[ai * d_ff_exp..(ai + 1) * d_ff_exp]);
                     a8_h.sx.copy_from_slice(&hs_ref[ai * n_blk_h..(ai + 1) * n_blk_h]);
                     a8_h.sum_a.copy_from_slice(&hm_ref[ai * n_blk_h..(ai + 1) * n_blk_h]);
-                    let whole = kernels::fitq2::prefers_whole_matrix_dispatch();
-                    if whole && ci != 0 {
-                        return;
-                    }
                     let r0 = ci * 128;
-                    let (nt0, nt1) = if whole { (0, dv.rows_n / 16) } else { (r0 / 16, (r0 + 128) / 16) };
+                    let (nt0, nt1) = (r0 / 16, (r0 + 128) / 16);
                     let dst_full = unsafe { pp.slice(ai * lat, lat) };
                     kernels::fitq2::fitq2_matmul_range(&dv, &a8_h, dst_full, lat, nt0, nt1);
-                    let range = if whole { 0..lat } else { r0..r0 + 128 };
-                    for v in &mut dst_full[range] {
+                    for v in &mut dst_full[r0..r0 + 128] {
                         *v *= wt;
                     }
                 });
@@ -10865,6 +10927,7 @@ impl Nemo {
                 for i in 0..lat {
                     latent_out[i] += src[i];
                 }
+            }
             }
         } else {
             // Unified 8-core mixed tile-split path (Q4KLay + Q4X4 + FITQ2 in the same 40-up + 60-down wave -> ZERO straggler tail, zero alloc!)
@@ -11124,34 +11187,83 @@ impl Nemo {
             }
             // Fallback non-TP / non-aarch64
             let mut partials = vec![0.0f32; n_act * lat];
-            let pp = SyncPtr::new(&mut partials);
-            let w_ref = &self.w;
-            let li_ref = &latent_in;
-            let run_one = |ai: usize| {
-                let (e, ref items) = active[ai];
-                let wt = items[0].1;
-                let dst = unsafe { pp.slice(ai * lat, lat) };
-                if let Some(exps) = tp_exps {
-                    if let ExpWeights::Fitq2(ref up_o, ref dn_o) = exps[e as usize].w {
-                        let mut h = vec![0.0f32; d_ff_exp];
-                        run_expert_2mat(&up_o.as_mat(), &dn_o.as_mat(), li_ref, lat, d_ff_exp, 1, clamp, &mut h, dst);
+            let mut metal_done = false;
+            if tp_exps.is_none() && kernels::fitq2::prefers_whole_matrix_dispatch() {
+                let mut parsed: Vec<(kernels::fitq2::Fitq2View<'_>, kernels::fitq2::Fitq2View<'_>, f32)> =
+                    Vec::with_capacity(n_act);
+                let mut all_ok = true;
+                for ai in 0..n_act {
+                    let (e, ref items) = active[ai];
+                    let wt = items[0].1;
+                    if let Ok((pack, shape)) = self.w.expert(group, e)
+                        && shape.up.ty == kernels::TY_FITQ2
+                        && shape.down.ty == kernels::TY_FITQ2
+                        && let (Some(uv), Some(dv)) = (
+                            kernels::fitq2::Fitq2View::parse(shape.up.of(pack)),
+                            kernels::fitq2::Fitq2View::parse(shape.down.of(pack)),
+                        )
+                    {
+                        parsed.push((uv, dv, wt));
+                    } else {
+                        all_ok = false;
+                        break;
                     }
-                } else {
-                    let mut h = vec![0.0f32; d_ff_exp];
-                    let (pack, shape) = w_ref.expert(group, e).expect("expert pack");
-                    let up_m = Mat { ty: shape.up.ty, rows: shape.up.rows as usize, cols: shape.up.cols as usize, data: shape.up.of(pack) };
-                    let dn_m = Mat { ty: shape.down.ty, rows: shape.down.rows as usize, cols: shape.down.cols as usize, data: shape.down.of(pack) };
-                    run_expert_2mat(&up_m, &dn_m, li_ref, lat, d_ff_exp, 1, clamp, &mut h, dst);
                 }
-                for v in dst.iter_mut() {
-                    *v *= wt;
+                if all_ok {
+                    let exp_refs: Vec<(
+                        Option<&kernels::fitq2::Fitq2View<'_>>,
+                        &kernels::fitq2::Fitq2View<'_>,
+                        &kernels::fitq2::Fitq2View<'_>,
+                        f32,
+                    )> = parsed.iter().map(|(u, d, w)| (None, u, d, *w)).collect();
+                    let mut moe_out = vec![0.0f32; lat];
+                    if kernels::fitq2::fitq2_moe_m1_metal(
+                        &latent_in,
+                        lat,
+                        d_ff_exp,
+                        1,
+                        clamp,
+                        0.0,
+                        &exp_refs,
+                        &mut moe_out,
+                    ) {
+                        for i in 0..lat {
+                            latent_out[i] += moe_out[i];
+                        }
+                        metal_done = true;
+                    }
                 }
-            };
-            crate::pool::par_for_token(n_act, &run_one);
-            for ai in 0..n_act {
-                let src = &partials[ai * lat..(ai + 1) * lat];
-                for i in 0..lat {
-                    latent_out[i] += src[i];
+            }
+            if !metal_done {
+                let pp = SyncPtr::new(&mut partials);
+                let w_ref = &self.w;
+                let li_ref = &latent_in;
+                let run_one = |ai: usize| {
+                    let (e, ref items) = active[ai];
+                    let wt = items[0].1;
+                    let dst = unsafe { pp.slice(ai * lat, lat) };
+                    if let Some(exps) = tp_exps {
+                        if let ExpWeights::Fitq2(ref up_o, ref dn_o) = exps[e as usize].w {
+                            let mut h = vec![0.0f32; d_ff_exp];
+                            run_expert_2mat(&up_o.as_mat(), &dn_o.as_mat(), li_ref, lat, d_ff_exp, 1, clamp, &mut h, dst);
+                        }
+                    } else {
+                        let mut h = vec![0.0f32; d_ff_exp];
+                        let (pack, shape) = w_ref.expert(group, e).expect("expert pack");
+                        let up_m = Mat { ty: shape.up.ty, rows: shape.up.rows as usize, cols: shape.up.cols as usize, data: shape.up.of(pack) };
+                        let dn_m = Mat { ty: shape.down.ty, rows: shape.down.rows as usize, cols: shape.down.cols as usize, data: shape.down.of(pack) };
+                        run_expert_2mat(&up_m, &dn_m, li_ref, lat, d_ff_exp, 1, clamp, &mut h, dst);
+                    }
+                    for v in dst.iter_mut() {
+                        *v *= wt;
+                    }
+                };
+                crate::pool::par_for_token(n_act, &run_one);
+                for ai in 0..n_act {
+                    let src = &partials[ai * lat..(ai + 1) * lat];
+                    for i in 0..lat {
+                        latent_out[i] += src[i];
+                    }
                 }
             }
         }

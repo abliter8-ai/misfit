@@ -2255,38 +2255,74 @@ impl Ink {
                         g0 += k;
                     }
                 }
-                let mut dall = vec![0.0f32; g0 * dm];
-                let situ = |g: &[f32], u: &[f32], hout: &mut [f32]| {
-                    crate::act::situ_row(beta, lb, g, u, hout);
-                };
-                if jobs.iter().all(|j| j.mats.iter().all(|m| m.ty == kernels::TY_FITQ2)) {
-                    crate::moe::run_ejobs_fitq2_f32(situ, &jobs, &xn, dm, &mut dall);
-                } else {
-                    let xq = quant(&xn, n, dm);
-                    crate::moe::run_ejobs_with(false, situ, &jobs, xq.view(), dm / QK, dm, &mut dall);
+                let all_fitq2 = jobs.iter().all(|j| j.mats.iter().all(|m| m.ty == kernels::TY_FITQ2));
+                let mut metal_done = false;
+                if n == 1 && all_fitq2 && kernels::fitq2::prefers_whole_matrix_dispatch() {
+                    let mut parsed: Vec<(
+                        kernels::fitq2::Fitq2View<'_>,
+                        kernels::fitq2::Fitq2View<'_>,
+                        kernels::fitq2::Fitq2View<'_>,
+                        f32,
+                    )> = Vec::with_capacity(jobs.len());
+                    for (j, &e) in jobs.iter().zip(&ids) {
+                        let e = e as usize;
+                        let wgt = choice[0].iter().find(|c| c.0 == e).map_or(0.0, |c| c.1);
+                        let gv = kernels::fitq2::Fitq2View::parse(j.mats[0].data).expect("FTQ2 gate");
+                        let uv = kernels::fitq2::Fitq2View::parse(j.mats[1].data).expect("FTQ2 up");
+                        let dv = kernels::fitq2::Fitq2View::parse(j.mats[2].data).expect("FTQ2 down");
+                        parsed.push((gv, uv, dv, wgt));
+                    }
+                    let exp_refs: Vec<(
+                        Option<&kernels::fitq2::Fitq2View<'_>>,
+                        &kernels::fitq2::Fitq2View<'_>,
+                        &kernels::fitq2::Fitq2View<'_>,
+                        f32,
+                    )> = parsed.iter().map(|(g, u, d, w)| (Some(g), u, d, *w)).collect();
+                    metal_done = kernels::fitq2::fitq2_moe_m1_metal(
+                        &xn[..dm],
+                        dm,
+                        ff,
+                        0,
+                        beta,
+                        lb,
+                        &exp_refs,
+                        &mut moe[..dm],
+                    );
                 }
-                let mut picks = vec![(0u32, 0.0f32); n * h.n_used];
-                for (j, &e) in jobs.iter().zip(&ids) {
-                    let e = e as usize;
-                    for (i, &t) in j.toks.iter().enumerate() {
-                        if let Some((rank, &(_, wgt))) = choice[t].iter().enumerate().find(|(_, c)| c.0 == e) {
-                            picks[t * h.n_used + rank] = ((j.g0 + i) as u32, wgt);
+                if !metal_done {
+                    let mut dall = vec![0.0f32; g0 * dm];
+                    let situ = |g: &[f32], u: &[f32], hout: &mut [f32]| {
+                        crate::act::situ_row(beta, lb, g, u, hout);
+                    };
+                    if all_fitq2 {
+                        crate::moe::run_ejobs_fitq2_f32(situ, &jobs, &xn, dm, &mut dall);
+                    } else {
+                        let xq = quant(&xn, n, dm);
+                        crate::moe::run_ejobs_with(false, situ, &jobs, xq.view(), dm / QK, dm, &mut dall);
+                    }
+                    let mut picks = vec![(0u32, 0.0f32); n * h.n_used];
+                    for (j, &e) in jobs.iter().zip(&ids) {
+                        let e = e as usize;
+                        for (i, &t) in j.toks.iter().enumerate() {
+                            if let Some((rank, &(_, wgt))) = choice[t].iter().enumerate().find(|(_, c)| c.0 == e) {
+                                picks[t * h.n_used + rank] = ((j.g0 + i) as u32, wgt);
+                            }
                         }
                     }
-                }
-                let nu = h.n_used;
-                let mp = SyncPtr::new(&mut moe);
-                each(n, &|t| {
-                    // SAFETY: item t owns token t's row of moe.
-                    let dst = unsafe { mp.slice(t * dm, dm) };
-                    for rank in 0..nu {
-                        let (row, wgt) = picks[t * nu + rank];
-                        let ri = row as usize;
-                        if wgt != 0.0 {
-                            kops::axpy_f32(dst, wgt, &dall[ri * dm..(ri + 1) * dm]);
+                    let nu = h.n_used;
+                    let mp = SyncPtr::new(&mut moe);
+                    each(n, &|t| {
+                        // SAFETY: item t owns token t's row of moe.
+                        let dst = unsafe { mp.slice(t * dm, dm) };
+                        for rank in 0..nu {
+                            let (row, wgt) = picks[t * nu + rank];
+                            let ri = row as usize;
+                            if wgt != 0.0 {
+                                kops::axpy_f32(dst, wgt, &dall[ri * dm..(ri + 1) * dm]);
+                            }
                         }
-                    }
-                });
+                    });
+                }
             }
         }
         if let Some(tp_st) = self.tp.as_mut() {
@@ -3416,22 +3452,56 @@ impl Ink {
                             && pack.up.ty == kernels::TY_FITQ2
                             && pack.down.ty == kernels::TY_FITQ2
                     }) {
-                        let mut jobs = Vec::with_capacity(k);
-                        for (i, &(pk, pack)) in packs.iter().enumerate() {
-                            jobs.push(crate::moe::EJob {
-                                mats: crate::moe::mats_of(pk, pack),
-                                toks: vec![0],
-                                g0: i,
-                            });
-                        }
-                        let mut y = vec![0.0f32; k * dm];
                         let (beta, lb) = (h.situ_beta, h.situ_lb);
-                        let situ = |gate: &[f32], up: &[f32], h_out: &mut [f32]| {
-                            crate::act::situ_row(beta, lb, gate, up, h_out);
-                        };
-                        crate::moe::run_ejobs_fitq2_f32(situ, &jobs, &xn, dm, &mut y);
-                        for (i, &(_, wgt)) in local_choice.iter().enumerate() {
-                            kops::axpy_f32(&mut moe, wgt, &y[i * dm..(i + 1) * dm]);
+                        let mut metal_done = false;
+                        if kernels::fitq2::prefers_whole_matrix_dispatch() {
+                            let mut parsed: Vec<(
+                                kernels::fitq2::Fitq2View<'_>,
+                                kernels::fitq2::Fitq2View<'_>,
+                                kernels::fitq2::Fitq2View<'_>,
+                                f32,
+                            )> = Vec::with_capacity(k);
+                            for (i, &(pk, pack)) in packs.iter().enumerate() {
+                                let mats = crate::moe::mats_of(pk, pack);
+                                let gv = kernels::fitq2::Fitq2View::parse(mats[0].data).expect("FTQ2 gate");
+                                let uv = kernels::fitq2::Fitq2View::parse(mats[1].data).expect("FTQ2 up");
+                                let dv = kernels::fitq2::Fitq2View::parse(mats[2].data).expect("FTQ2 down");
+                                parsed.push((gv, uv, dv, local_choice[i].1));
+                            }
+                            let exp_refs: Vec<(
+                                Option<&kernels::fitq2::Fitq2View<'_>>,
+                                &kernels::fitq2::Fitq2View<'_>,
+                                &kernels::fitq2::Fitq2View<'_>,
+                                f32,
+                            )> = parsed.iter().map(|(g, u, d, w)| (Some(g), u, d, *w)).collect();
+                            metal_done = kernels::fitq2::fitq2_moe_m1_metal(
+                                &xn[..dm],
+                                dm,
+                                ff,
+                                0,
+                                beta,
+                                lb,
+                                &exp_refs,
+                                &mut moe[..dm],
+                            );
+                        }
+                        if !metal_done {
+                            let mut jobs = Vec::with_capacity(k);
+                            for (i, &(pk, pack)) in packs.iter().enumerate() {
+                                jobs.push(crate::moe::EJob {
+                                    mats: crate::moe::mats_of(pk, pack),
+                                    toks: vec![0],
+                                    g0: i,
+                                });
+                            }
+                            let mut y = vec![0.0f32; k * dm];
+                            let situ = |gate: &[f32], up: &[f32], h_out: &mut [f32]| {
+                                crate::act::situ_row(beta, lb, gate, up, h_out);
+                            };
+                            crate::moe::run_ejobs_fitq2_f32(situ, &jobs, &xn, dm, &mut y);
+                            for (i, &(_, wgt)) in local_choice.iter().enumerate() {
+                                kops::axpy_f32(&mut moe, wgt, &y[i * dm..(i + 1) * dm]);
+                            }
                         }
                     } else {
                         fn piece<'a>(pk: &'a [u8], p: &format::Piece) -> Mat<'a> {
