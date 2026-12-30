@@ -4462,6 +4462,8 @@ struct TpState {
     head_half: Option<OwnedMat>,
     /// Optional 2-stage exact-certificate output head (`TORC_LM_HEAD_2S`).
     head_2s: Option<LmHead2S>,
+    /// Optional Subspace-Deflated Split-RaBitQ output head (`MISFIT_LM_HEAD_RABITQ=1`).
+    rabitq_head: Option<crate::rabitq_head::RabitqHead>,
 }
 
 /// Optional load-time remote TCP byte-range reader (`TORC_EXPERT_ADDR=host:port`) so a low-disk tail node
@@ -5522,14 +5524,15 @@ impl Nemo {
                 );
             }
 
+            let rabitq_head = head_half.as_ref().and_then(|hh| crate::rabitq_head::RabitqHead::from_env_mat(hh.as_mat()));
             let head_2s_rank = crate::switches::num::<usize>("TORC_LM_HEAD_2S").map(|v| if v == 1 { 256 } else { v }).unwrap_or(0);
             let head_2s_basis = crate::switches::get("TORC_LM_HEAD_2S_BASIS").filter(|s| !s.is_empty());
-            let head_2s = if head_2s_rank > 0 {
+            let head_2s = if rabitq_head.is_none() && head_2s_rank > 0 {
                 head_half.as_ref().and_then(|hh| LmHead2S::build(hh, head_2s_rank, head_2s_basis.as_deref()))
             } else {
                 None
             };
-            let tp_state = TpState { comm, stage_l0, stage_l1, experts, layers: tp_layers, head_half, head_2s };
+            let tp_state = TpState { comm, stage_l0, stage_l1, experts, layers: tp_layers, head_half, head_2s, rabitq_head };
             // Upload this rank's dense matrices (sharded + replicated from dense_cache/file, or unsharded stage in HybridPpTp) onto Hexagon NPU!
             {
                 let mut npu_mats: Vec<Mat<'_>> = Vec::new();
@@ -5833,7 +5836,7 @@ impl Nemo {
                     drop_if_klay(&dc.mtp_q);
                     drop_if_klay(&dc.mtp_output);
                 }
-                if tp_state.head_2s.is_none() {
+                if tp_state.head_2s.is_none() && tp_state.rabitq_head.is_none() {
                     drop_if_klay(&tp_state.head_half);
                 }
                 if let Some(ref mtp_l) = mtp
@@ -6725,7 +6728,12 @@ impl Nemo {
 
     /// Returns and resets 2-stage output head statistics (`TORC_LM_HEAD_2S`) if active.
     pub fn lm_head_2s_summary_and_reset(&mut self) -> Option<String> {
-        self.tp.as_mut().and_then(|t| t.head_2s.as_mut()).and_then(LmHead2S::summary_and_reset)
+        self.tp.as_mut().and_then(|t| {
+            t.rabitq_head
+                .as_mut()
+                .and_then(crate::rabitq_head::RabitqHead::summary_and_reset)
+                .or_else(|| t.head_2s.as_mut().and_then(LmHead2S::summary_and_reset))
+        })
     }
 
     /// Snapshot of all GDP conv+SSM states (for prompt marks / rollback).
@@ -7835,7 +7843,18 @@ impl Nemo {
                 }
             } else {
                 maybe_dump_head_x(&cur, n, dm, tp.comm.cfg.rank);
-                if let Some(ref mut h2s) = tp.head_2s {
+                if let Some(ref mut rq) = tp.rabitq_head {
+                    let half = hh.rows;
+                    let row_base = (tp.comm.cfg.rank * half) as u32;
+                    let hh_mat = hh.as_mat();
+                    let mut local_best = Vec::with_capacity(n);
+                    for r in 0..n {
+                        let (bi, bv) = rq.eval_argmax(&cur[r * dm..(r + 1) * dm], None, hh_mat, half);
+                        local_best.push((row_base + bi, bv));
+                    }
+                    let merged = tp.comm.reduce_argmax_rows(&local_best)?;
+                    merged.into_iter().map(|(id, _)| id).collect()
+                } else if let Some(ref mut h2s) = tp.head_2s {
                     h2s.eval_tp_argmax(&cur, n, hh, &mut tp.comm)?
                 } else {
                     let half = hh.rows;
@@ -8753,7 +8772,18 @@ impl Nemo {
             && let Some(hh) = &tp.head_half
         {
             maybe_dump_head_x(x_head, n_rows, dm, tp.comm.cfg.rank);
-            if let Some(ref mut h2s) = tp.head_2s {
+            if let Some(ref mut rq) = tp.rabitq_head {
+                let half = hh.rows;
+                let row_base = (tp.comm.cfg.rank * half) as u32;
+                let hh_mat = hh.as_mat();
+                let mut local_best = Vec::with_capacity(n_rows);
+                for r in 0..n_rows {
+                    let (bi, bv) = rq.eval_argmax(&x_head[r * dm..(r + 1) * dm], None, hh_mat, half);
+                    local_best.push((row_base + bi, bv));
+                }
+                let merged = tp.comm.reduce_argmax_rows(&local_best)?;
+                merged.into_iter().map(|(id, _)| id).collect()
+            } else if let Some(ref mut h2s) = tp.head_2s {
                 h2s.eval_tp_argmax(x_head, n_rows, hh, &mut tp.comm)?
             } else {
                 let half = hh.rows;
