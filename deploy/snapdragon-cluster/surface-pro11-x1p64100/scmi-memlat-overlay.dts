@@ -1,0 +1,16 @@
+/dts-v1/;
+/plugin/;
+
+/*
+ * Enable Qualcomm SCMI MemLat protocol (0x80) on Microsoft Surface Pro 11 (LCD)
+ * (x1p64100-microsoft-denali.dtb) so Linux scales LPDDR5X-8448 up to 4,224 MHz
+ * (8,448 MT/s) and LLCC up to 1,066 MHz via /sys/class/devfreq/{ddr,llcc,ddr-qos}.
+ */
+&{/firmware/scmi} {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	scmi_memlat: protocol@80 {
+		reg = <0x80>;
+	};
+};
