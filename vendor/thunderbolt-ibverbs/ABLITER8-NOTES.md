@@ -2,7 +2,7 @@
 
 - **Upstream repository:** [hellas-ai/thunderbolt-ibverbs](https://github.com/hellas-ai/thunderbolt-ibverbs)
 - **Vendored base:** [f1e5f48](https://github.com/hellas-ai/thunderbolt-ibverbs/commit/f1e5f48fe589cc65fb1b9fb9973b34b17e088a9e) with local Purwa changes. The package still reports 0.3.4. The upstream release tag points to `f6ea14b`.
-- **Driver fork:** [abliter8-ai/thunderbolt-ibverbs](https://github.com/abliter8-ai/thunderbolt-ibverbs/blob/24f740d3c43d64ceb1e10bebd12ba4a3a7a1ac62/docs/PURWA.md) carries the same `kernel/path.c` on top of upstream `96e0725`. It also includes upstream [#89](https://github.com/hellas-ai/thunderbolt-ibverbs/pull/89), which skips redundant send cancellation scans. This vendored build retains the original `ibdev.c` after the paired throughput check showed no consistent advantage.
+- **Driver fork:** [abliter8-ai/thunderbolt-ibverbs](https://github.com/abliter8-ai/thunderbolt-ibverbs/blob/70efe1a/docs/PURWA.md) carries the same `kernel/path.c` and `kernel/ibdev.c` O(1) MR page table + `zcopy_allow_rc` updates on top of upstream `96e0725` (including upstream [#89](https://github.com/hellas-ai/thunderbolt-ibverbs/pull/89)).
 - **Licence:** GNU General Public License v2.0 (`LICENSE` preserved verbatim in this directory). This vendored kernel module and `rdma-core` userspace provider retain their upstream GPL-2.0 licence; `ToRc` itself remains MIT / Apache-2.0 and links dynamically against standard `libibverbs` at runtime.
 
 ## Why this is vendored here
@@ -64,6 +64,22 @@ With two rails, 32 in-flight TX descriptors per path and 256 KiB chunks,
 peers at 19.2 MHz and zero on the installed fix. Both runs compared every
 payload byte. The baseline also had zero retransmissions, so check both
 kernel journals for `RX overflow for ring` as well as the verbs counters.
+
+#### O(1) MR page table and opt-in RC zero-copy (`kernel/ibdev.c`)
+
+`tbv_reg_user_mr()` builds a flat `struct page **` table once per user MR
+when scatterlist entries are page-aligned, removing the per-4 KiB linear
+scatterlist walk in `tbv_umem_copy_from()`, `tbv_umem_copy_to()`, and
+`tbv_umem_page_from_addr()`. Combined with MISFIT's per-slot THP MRs and
+WR chaining, measured 2-rail Purwa throughput improved as follows:
+
+- Dual-rail bidirectional `ib_write_bw` (256 KiB): `842 MiB/s` → **`1,083 MiB/s`**
+  (`+29%`), or **`1,204–1,225 MiB/s`** (`+45%`) with opt-in `zcopy_allow_rc=1`
+  and `zcopy_min_bytes=16384`.
+- Stop-and-wait `misfit-tpbench` `TP=2` all-reduce: `176.6 MiB/s` → **`826.4 MiB/s`**
+  bidirectional (`4.68×`, `28.4 ms` → `5.90 ms` mean), with O(1) framed mode
+  (`zcopy_allow_rc=0`, default) outperforming `zcopy_allow_rc=1` for stop-and-wait
+  collectives while keeping full RC retry safety.
 
 ### 3. Userspace `libibverbs` provider (`libusb4_rdma`)
 Build `rdma-core` with `userspace/usb4_rdma` and the patches in `packaging/rdma-core-patches/` (see `packaging/test-rdma-patches.sh` for the exact sequence), install the resulting `libusb4_rdma-rdmav*.so` into `/usr/lib/aarch64-linux-gnu/libibverbs/` and `/etc/libibverbs.d/usb4_rdma.driver`, then run `sudo ldconfig`.
