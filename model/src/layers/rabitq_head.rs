@@ -754,6 +754,24 @@ impl RabitqHead {
                         let mut min_v = f32::NEG_INFINITY;
                         let mut min_pos = 0usize;
                         for i in a..b {
+                            #[cfg(target_arch = "aarch64")]
+                            if i + 2 < b {
+                                unsafe {
+                                    let pf_c1 = idx.code1.as_ptr().add((i + 2) * nb);
+                                    let pf_pq = idx.p_q8.as_ptr().add((i + 2) * p_rb);
+                                    core::arch::asm!(
+                                        "prfm pldl1keep, [{p0}]",
+                                        "prfm pldl1keep, [{p0}, #64]",
+                                        "prfm pldl1keep, [{p0}, #128]",
+                                        "prfm pldl1keep, [{p0}, #192]",
+                                        "prfm pldl1keep, [{p1}]",
+                                        "prfm pldl1keep, [{p1}, #64]",
+                                        p0 = in(reg) pf_c1,
+                                        p1 = in(reg) pf_pq,
+                                        options(nostack, readonly, preserves_flags)
+                                    );
+                                }
+                            }
                             let sp = dot_q8_0_q8_0(&idx.p_q8[i * p_rb..(i + 1) * p_rb], xpar_q8_ro, p_nb);
                             let c1_sl = &idx.code1[i * nb..(i + 1) * nb];
                             let d1 = if use_neon {
