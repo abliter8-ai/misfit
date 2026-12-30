@@ -100,6 +100,24 @@
       "statistic": "mean",
       "image": "docs/abliter8/qwen35_fidelity.png",
       "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/CR-647-misfit-apple-silicon-metal-graph-lfm3-and-catalogue.md"
+    },
+    "nano95b_ladder": {
+      "type": "bars",
+      "title": "Nano 95B across four platforms",
+      "caption": "NemoChonk Nano 95B A7B · FITQ2 1.90 bpw (30.8 GiB) · Single-stream plain decode",
+      "unit": "tok/s",
+      "better": "higher",
+      "image": "docs/abliter8/nano95b_ladder.png",
+      "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/CR-644-misfit-strix-halo-fitq2-optimisation-and-validation.md"
+    },
+    "models_overview": {
+      "type": "bars",
+      "title": "Verified decode across model families",
+      "caption": "Best single-stream plain greedy decode per FITQ2 model line on MISFIT",
+      "unit": "tok/s",
+      "better": "higher",
+      "image": "docs/abliter8/models_overview.png",
+      "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/README.md"
     }
   },
   "revision_url": "https://github.com/abliter8-ai/misfit",

@@ -32,7 +32,7 @@ flowchart LR
 
 - **FITQ2 compression (1.9–4.5 bits per weight):** Non-uniform codebook quantisation with 128-element Hadamard rotations keeps token probabilities much closer to BF16 than ordinary 4-bit formats, letting a 95B Mixture-of-Experts model fit in ~31 GiB.
 - **Lossless load-time expansion (`plain6` / `plain8`):** On machines with spare RAM, MISFIT can unpack FITQ2 tiles once at startup into 6-bit (`plain6`) or 8-bit (`plain8`) SIMD-friendly layouts. The arithmetic is **0-bit identical** to packed FITQ2, trading a little RAM for up to 50–80% faster CPU and Metal decode.
-- **Split-RaBitQ vocabulary screening (opt-in):** Large vocabularies (200K–262K tokens) can take 20–30% of every generated token on CPU. MISFIT's clean-room Subspace-Deflated Split-RaBitQ head (`MISFIT_LM_HEAD_RABITQ=1`) skips 99.99% of vocabulary rows, rescores survivors against the exact weights, and falls back automatically if needed (1,408/1,408 audited tokens, 0 misses).
+- **Split-RaBitQ vocabulary screening (opt-in):** Large vocabularies (200K–262K tokens) can take 20–30% of every generated token on CPU. Inspired by Cheblan's Subspace-Deflated Split-RaBitQ work in `fastasfuck` (FAF) and implemented independently from the RaBitQ, Extended RaBitQ, and Split-RaBitQ papers under MIT/Apache-2.0, MISFIT's `MISFIT_LM_HEAD_RABITQ=1` head skips 99.99% of vocabulary rows, rescores survivors against the exact weights, and falls back automatically if needed (1,408/1,408 audited tokens, 0 misses).
 - **Hybrid & multi-box execution:** On Strix Point (`MISFIT_HIP_MIN_M`), large prompts run on the Radeon iGPU while single-token decode runs on AVX-512 CPU. On Snapdragon X Linux, Hexagon NPU offloads prompt work and two or three boxes can link over native dual-rail USB4 RDMA via [thunderbolt-ibverbs](https://github.com/abliter8-ai/thunderbolt-ibverbs).
 
 ---
@@ -53,6 +53,19 @@ The Nano 95B and Qwen4 35B Snapdragon rows come from the [pre-rename engine](htt
 
 ## Benchmark highlights
 
+### Verified decode across model families
+
+![Best verified single-stream plain decode per model: LFM3-1.7B 69.3 tokens/s on M1 Max Metal, Qwen3.5-2B 68.2 on Snapdragon X, NemoChonk Nano 95B 35.7 on Strix Halo, Qwen4 35B 23.6 on Snapdragon X, and Inkling 2 Mini 26B 22.8 at 17K on Snapdragon X.](./docs/abliter8/models_overview.png)
+
+| Model (FITQ2) | `.torc` size | Strongest tested host | Prompt tok/s | Plain decode | Drafted / speculative |
+| --- | ---: | --- | ---: | ---: | ---: |
+| **LFM3-1.7B** (4.5 bpw) | 1.22 GiB | M1 Max 64 GB Metal (`plain8`) | 220.8 | **69.3 tok/s** | — |
+| **Qwen3.5-2B** (4.5 bpw) | 1.60 GiB | Snapdragon X 32 GB (`plain6` + Split-RaBitQ) | 500–527 *(Strix Point)* | **68.2 tok/s** *(56.3 exact)* | — |
+| **NemoChonk Nano 95B** (1.90 bpw) | 30.80 GiB | Strix Halo 128 GB (`gfx1151` HIP) | **768.9** *(21K)* | **35.7 tok/s** *(55.5 agg `c=8`)* | 14.2 *(Strix Point suffix)* |
+| **Qwen4 35B A3B** (4.0 bpw) | — | Snapdragon X 32 GB *(pre-rename)* | 292.8 | **23.6 tok/s** | — |
+| **Inkling 2 Mini 26B** (3.5 bpw) | 9.93 GiB | Snapdragon X 32 GB *(1–2 boxes)* | **183.6** *(2× `TP=2`, 4K)* | **22.8 tok/s** *(1-box, 17K)* | **28.9** *(1K)* / **27.4** *(2×, 16K)* |
+| **Qwen3.8 27B Heretic** (2.5 bpw) | 9.61 GiB | Strix Point 64 GB (`gfx1150` / AVX-512) | 34.2 *(HIP)* | **2.1 tok/s** *(AVX-512 `plain8`)* | — |
+
 ### Same FITQ2 model across four platforms
 
 ![Qwen3.5-2B 4.5 bpw reached 68.2 tokens/s on Snapdragon X with Split-RaBitQ, 61.2 on M1 Max Metal, 56.3 on Snapdragon X lossless plain6, 42.4 on M4 mini Metal, 27.2 on Strix Point AVX-512 plain8, and 21.9 on Strix Point HIP hybrid.](./docs/abliter8/qwen35_ladder.png)
@@ -72,6 +85,10 @@ Controlled five-format study on identical Qwen3.5-2B base weights, prompts, and 
 | **FITQ2 3.5 bpw** | **1.44 GiB** | **`0.0301`** | **58.3 tok/s** (`plain8`) |
 | `Q4_0` | 1.03 GiB | `0.0723` | 43.9 tok/s (CPU) |
 | FITQ2 2.5 bpw | 1.28 GiB | `0.1181` | 59.1 tok/s (`plain8`) |
+
+### NemoChonk Nano 95B across four platforms
+
+![NemoChonk Nano 95B 1.90 bpw reaches 35.7 tokens/s on Strix Halo HIP, 29.5 on 3x Snapdragon X PP=3 (pre-rename), 12.4 on Strix Point HIP, and 11.3 on M1 Max.](./docs/abliter8/nano95b_ladder.png)
 
 ### Nano 95B quality and multi-user scaling on Strix Halo
 
@@ -134,4 +151,4 @@ cargo test --locked --release --manifest-path desktop/Cargo.toml
 
 ## Credits and licences
 
-Thanks to Rendeverance and the ToRc contributors. See [MIT](./LICENSE-MIT), [Apache 2.0](./LICENSE-APACHE), [NOTICE](./NOTICE), [third-party notices](./THIRD-PARTY-NOTICES.md) and the [USB4 component notes](./vendor/thunderbolt-ibverbs/ABLITER8-NOTES.md). Model weights and bundled components retain their own terms.
+Thanks to Rendeverance and the ToRc contributors, and to Cheblan (`fastasfuck` / FAF) whose Subspace-Deflated Split-RaBitQ concept inspired MISFIT's independent MIT/Apache-2.0 implementation built from the RaBitQ (arXiv:2405.12497), Extended RaBitQ (arXiv:2409.09913), and Split-RaBitQ (arXiv:2610.02652) papers (with zero AGPL code reused). See [MIT](./LICENSE-MIT), [Apache 2.0](./LICENSE-APACHE), [NOTICE](./NOTICE), [third-party notices](./THIRD-PARTY-NOTICES.md) and the [USB4 component notes](./vendor/thunderbolt-ibverbs/ABLITER8-NOTES.md). Model weights and bundled components retain their own terms.
