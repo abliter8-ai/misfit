@@ -1484,6 +1484,65 @@ pub fn try_fitq2_matmul_range(
     }
 }
 
+/// Registers a contiguous mmap'd `.torc` file region with the Metal backend for zero-copy weight access.
+/// No-op on non-Metal builds or when Metal is not selected.
+pub fn register_metal_mmap(ptr: *const u8, len: usize) {
+    #[cfg(fitq2_metal)]
+    if matches!(cached_backend(), Ok(info) if info.selected == Fitq2Backend::Metal) {
+        if let Err(err) = crate::metal::register_mmap_region(ptr, len) {
+            eprintln!("fitq2-metal: register_mmap_region warning: {err}");
+        }
+    }
+    #[cfg(not(fitq2_metal))]
+    let _ = (ptr, len);
+}
+
+/// Unregisters a previously registered `.torc` mmap region when the model is dropped.
+pub fn unregister_metal_mmap(ptr: *const u8) {
+    #[cfg(fitq2_metal)]
+    crate::metal::unregister_mmap_region(ptr);
+    #[cfg(not(fitq2_metal))]
+    let _ = ptr;
+}
+
+/// Runs a single-CB concurrent GPU MoE layer (M=1) on Metal (`act_kind`: 0 = Inkling SITU, 1 = Nano ClampedSqReLU).
+/// Returns `true` if handled on GPU, `false` if Metal is inactive or weights are not in a registered region.
+pub fn fitq2_moe_m1_metal(
+    x_in: &[f32],
+    dm: usize,
+    d_ff: usize,
+    act_kind: i32,
+    param0: f32,
+    param1: f32,
+    experts: &[(Option<&Fitq2View<'_>>, &Fitq2View<'_>, &Fitq2View<'_>, f32)],
+    out_f32: &mut [f32],
+) -> bool {
+    #[cfg(fitq2_metal)]
+    if matches!(cached_backend(), Ok(info) if info.selected == Fitq2Backend::Metal) {
+        match crate::metal::moe_m1(x_in, dm, d_ff, act_kind, param0, param1, experts, out_f32) {
+            Ok(done) => return done,
+            Err(err) => panic!("FITQ2 Metal MoE failed: {err}"),
+        }
+    }
+    #[cfg(not(fitq2_metal))]
+    let _ = (x_in, dm, d_ff, act_kind, param0, param1, experts, out_f32);
+    false
+}
+
+/// Runs a concurrent M=1 Q6_K GEMV batch on Metal when Metal is active. Returns `true` if handled.
+pub fn q6k_gemv_batch_metal(x_in: &[f32], cols_k: usize, jobs: &mut [(&[u8], usize, &mut [f32])]) -> bool {
+    #[cfg(fitq2_metal)]
+    if matches!(cached_backend(), Ok(info) if info.selected == Fitq2Backend::Metal) {
+        match crate::metal::q6k_gemv_batch(x_in, cols_k, jobs) {
+            Ok(done) => return done,
+            Err(err) => panic!("Metal Q6_K GEMV failed: {err}"),
+        }
+    }
+    #[cfg(not(fitq2_metal))]
+    let _ = (x_in, cols_k, jobs);
+    false
+}
+
 /// Executes a batch of whole-matrix FITQ 2.0 matmuls. On Metal, submits all matrices in a single command buffer.
 pub fn fitq2_matmul_batch(jobs: &mut [(&Fitq2View<'_>, &Fitq2A8, &mut [f32], usize)]) {
     if jobs.is_empty() {

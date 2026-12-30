@@ -85,6 +85,9 @@ impl Drop for Weights {
                 let _ = t.join();
             }
         }
+        if let Some(ref map) = self.map {
+            kernels::fitq2::unregister_metal_mmap(map.as_ptr());
+        }
     }
 }
 
@@ -543,6 +546,7 @@ impl Weights {
         if map.len() as u64 != file.header.file_bytes {
             return err("file size changed since it was opened");
         }
+        kernels::fitq2::register_metal_mmap(map.as_ptr(), map.len());
         // TORC_WARM=0 turns the warm-up off, 1 forces it on, and wait does it before returning (a benchmark's steady
         // state: a server stays loaded, so its warm-up is long done) "fits" means within 80% of the installed memory
         // and within what is free now (fit_room: the file cache counts as free there, so a model that was in memory a
@@ -1021,6 +1025,9 @@ impl Weights {
             if let Some(t) = w.thread.take() {
                 let _ = t.join();
             }
+        }
+        if let Some(ref map) = self.map {
+            kernels::fitq2::unregister_metal_mmap(map.as_ptr());
         }
     }
 
