@@ -4372,11 +4372,13 @@ pub fn moe_token_with(
         drc = 128;
     }
     let ffmax = mats.iter().map(|m| m[0].rows.div_ceil(QK) * QK).max().unwrap_or(QK);
-    // the wave's gate/up outputs, activations and down outputs, fresh and zeroed for each layer
-    let mut gu_v = vec![0.0f32; job_count * 2 * ffmax];
-    let mut hf_v = vec![0.0f32; if any_fitq2 { job_count * ffmax } else { 0 }];
+    // the wave's gate/up outputs, activations and down outputs, reused via persistent scratch (zero per-layer allocs)
+    let mut gu_v = crate::scratch::buf::<f32>("moe.gu", job_count * 2 * ffmax);
+    let mut hf_v = crate::scratch::buf::<f32>("moe.hf", if any_fitq2 { job_count * ffmax } else { 0 });
     let mut hq_v = Q8::new(job_count * ffmax / QK);
-    let mut df_v = vec![0.0f32; job_count * dm];
+    let mut df_v = crate::scratch::buf::<f32>("moe.df", job_count * dm);
+    gu_v.fill(0.0);
+    df_v.fill(0.0);
     let (gu, h_q8, dflat): (&mut [f32], Q8m, &mut [f32]) = (&mut gu_v, hq_v.view_mut(), &mut df_v);
     let gp = SyncPtr::new(gu);
     let hfp = SyncPtr::new(&mut hf_v);

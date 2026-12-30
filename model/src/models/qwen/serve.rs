@@ -1223,6 +1223,15 @@ impl Engine {
                         }
                         Err(e) => Err(e),
                     },
+                    (None, None) if sp.temp <= 0.0 && !sp.penalised() && self.m.has_head_2s() => {
+                        match self.m.decode_argmax(t, self.seen.len() as u32) {
+                            Ok(nt) => {
+                                self.seen.push(t);
+                                Ok(nt)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
                     (None, None) => match self.m.decode(t, self.seen.len() as u32, &mut one) {
                         Ok(()) => {
                             self.seen.push(t);

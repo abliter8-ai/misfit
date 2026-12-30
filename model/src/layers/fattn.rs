@@ -2050,7 +2050,7 @@ impl Fattn {
         }
         let mut s0 = 0;
         while s0 < slot_count {
-            let step = batch(slot_count - s0);
+            let step = if !sm && slot_count - s0 == 3 { 3 } else { batch(slot_count - s0) };
             #[cfg(target_arch = "aarch64")]
             let mut scored = false;
             #[cfg(not(target_arch = "aarch64"))]
@@ -2116,6 +2116,17 @@ impl Fattn {
                             std::array::from_fn(|k| qrow(s0 + k)),
                             &mut sc,
                         ),
+                        3 => scores_c::<3>(
+                            f32c,
+                            &kf,
+                            kv,
+                            base,
+                            len,
+                            hd,
+                            self.scale,
+                            std::array::from_fn(|k| qrow(s0 + k)),
+                            &mut sc,
+                        ),
                         2 => scores_c::<2>(
                             f32c,
                             &kf,
@@ -2150,6 +2161,19 @@ impl Fattn {
                     }),
                 ),
                 4 => values_c::<4>(
+                    f32c,
+                    &vf,
+                    kv,
+                    base,
+                    len,
+                    hd,
+                    &sc,
+                    std::array::from_fn(|k| {
+                        let (j, g) = slot(s0 + k);
+                        acc(j, g)
+                    }),
+                ),
+                3 => values_c::<3>(
                     f32c,
                     &vf,
                     kv,

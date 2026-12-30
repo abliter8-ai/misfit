@@ -412,6 +412,8 @@ pub struct Ink {
     /// Independent per-slot KV+conv states for continuous multi-slot batching (`ensure_slots` / `forward_batch_slots`).
     slot_pass: Vec<Vec<Pass>>,
     slot_ctx: u32,
+    /// Optional exact 2-stage vocabulary head (`TORC_LM_HEAD_2S=<rank>`) for single-box greedy argmax.
+    head_2s: Option<crate::models::nemochonk::nemochonk::LmHead2S>,
 }
 
 /// What a token block's passes carry from one layer pass to the next (forward_range): the stream, the earlier
@@ -1156,6 +1158,7 @@ fn eval_ink_head(
     h: &InkHp,
     w: &Weights,
     tp: Option<&mut InkTpState>,
+    head_2s: Option<&mut crate::models::nemochonk::nemochonk::LmHead2S>,
     xo_head: &[f32],
     m: usize,
     mode: HeadMode<'_>,
@@ -1190,6 +1193,20 @@ fn eval_ink_head(
                 }
                 let reduced = tp_st.comm.reduce_argmax_rows(&local_best)?;
                 for (id, _) in reduced {
+                    out_ids.push(id);
+                }
+            } else if m == 1 && let Some(h2s) = head_2s {
+                let head = w.need("output.weight")?;
+                let hm = Mat::of(&head);
+                for t in 0..m {
+                    let (id, _) = h2s.eval_mat_argmax(&xo_head[t * dm..(t + 1) * dm], hm, h.n_vocab);
+                    out_ids.push(id);
+                }
+            } else if m == 1 && let Some(h2s) = head_2s {
+                let head = w.need("output.weight")?;
+                let hm = Mat::of(&head);
+                for t in 0..m {
+                    let (id, _) = h2s.eval_mat_argmax(&xo_head[t * dm..(t + 1) * dm], hm, h.n_vocab);
                     out_ids.push(id);
                 }
             } else {
@@ -1773,6 +1790,13 @@ impl Ink {
                 );
             }
         }
+        let head_2s = if tp.is_none() {
+            w.need("output.weight")
+                .ok()
+                .and_then(|t| crate::models::nemochonk::nemochonk::LmHead2S::from_env_mat(Mat::of(&t)))
+        } else {
+            None
+        };
         Ok(Ink {
             h,
             w,
@@ -1793,6 +1817,7 @@ impl Ink {
             card_enabled: card,
             slot_pass: Vec::new(),
             slot_ctx: n_ctx,
+            head_2s,
         })
     }
 
@@ -2031,7 +2056,7 @@ impl Ink {
         for t in 0..b {
             rms_norm(&mut xo[t * dm..(t + 1) * dm], &mixed[t * dm..(t + 1) * dm], &self.out_norm, h.eps);
         }
-        eval_ink_head(&h, &self.w, self.tp.as_mut(), &xo, b, head_mode)
+        eval_ink_head(&h, &self.w, self.tp.as_mut(), self.head_2s.as_mut(), &xo, b, head_mode)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3018,7 +3043,7 @@ impl Ink {
         }
         let xo_head = if want_all { &xo[..] } else { &xo[(m_all - 1) * dm..] };
         let m = if want_all { n } else { 1 };
-        eval_ink_head(&h, &self.w, self.tp.as_mut(), xo_head, m, head_mode)?;
+        eval_ink_head(&h, &self.w, self.tp.as_mut(), self.head_2s.as_mut(), xo_head, m, head_mode)?;
         lap.lap(0);
         Ok(None)
     }

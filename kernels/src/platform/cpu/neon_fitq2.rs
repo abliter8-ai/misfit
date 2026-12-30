@@ -1324,7 +1324,17 @@ unsafe fn usdot_m1_code<const CODE_IDX: usize, const RAW: bool>(
                     for sub in 0..tiles_per_blk {
                         let kt = kt_base + sub;
                         let tw = nt_tiles.add(kt * w_words);
-                        prefetch_tile(tw, kt, kt_total, w_words);
+                        if kt + 2 < kt_total {
+                            let pf = nt_tiles.add((kt + 2) * w_words) as *const u8;
+                            core::arch::asm!(
+                                "prfm pldl1keep, [{p0}]",
+                                "prfm pldl1keep, [{p0}, #64]",
+                                "prfm pldl1keep, [{p0}, #128]",
+                                "prfm pldl1keep, [{p0}, #192]",
+                                p0 = in(reg) pf,
+                                options(nostack, readonly, preserves_flags)
+                            );
+                        }
                         let tw_u8 = tw as *const u8;
                         let vx = vld1q_s8(a_ptr.add(kt * 16));
                         for r in 0..16 {
@@ -2133,6 +2143,93 @@ macro_rules! dispatch_code {
             _ => {}
         }
     };
+}
+
+/// Direct zero-stack FEAT_I8MM `usdot` M=1 kernel for lossless 6-bit packed `plain6` tiles (192 B/tile:
+/// 128 B low nibbles + 64 B high 2-bit pairs). Unpacks 4 rows at a time directly into `usdot` with 0 stack copies
+/// and 0 inner-loop spills; 0-bit identical to native packed FITQ2 for all codes `fq0p5..=fq4p5` (max <= 57).
+#[inline(never)]
+#[target_feature(enable = "i8mm,dotprod")]
+pub unsafe fn fitq2_i8mm_plain6_m1_range(
+    view: &Fitq2View<'_>,
+    plain6_tiles: &[u8],
+    a8: &Fitq2A8,
+    dst_f32: &mut [f32],
+    y_stride: usize,
+    nt_begin: usize,
+    nt_end: usize,
+) {
+    let k = view.cols_k;
+    let kt_total = k / 16;
+    let tiles_per_blk = a8.a8_block / 16;
+    let n_blk = a8.blocks_per_row;
+    let c2 = view.centre_x2;
+    let half_unit = 0.5f32 * view.unit;
+    let base_ptr = plain6_tiles.as_ptr();
+    let a_ptr = a8.q8_linear.as_ptr();
+
+    // SAFETY: bounds checked by Fitq2View::parse, expand_slab_to_plain6_tiles, and Fitq2A8.
+    unsafe {
+        let v0f = vdupq_n_u8(0x0F);
+        let v30 = vdupq_n_u8(0x30);
+        let vhu = vdupq_n_f32(half_unit);
+
+        for nt in nt_begin..nt_end {
+            let nt_base = base_ptr.add(nt * kt_total * 192);
+            let mut facc_s = [0.0f32; 16];
+
+            for kb in 0..n_blk {
+                let kt_base = kb * tiles_per_blk;
+                let mut acc = [vdupq_n_s32(0); 16];
+                for sub in 0..tiles_per_blk {
+                    let kt = kt_base + sub;
+                    let tp = nt_base.add(kt * 192);
+                    if kt + 2 < kt_total {
+                        let pf = nt_base.add((kt + 2) * 192);
+                        core::arch::asm!(
+                            "prfm pldl1keep, [{p0}]",
+                            "prfm pldl1keep, [{p0}, #64]",
+                            "prfm pldl1keep, [{p0}, #128]",
+                            p0 = in(reg) pf,
+                            options(nostack, readonly, preserves_flags)
+                        );
+                    }
+                    let vx = vld1q_s8(a_ptr.add(kt * 16));
+                    for q in 0..4 {
+                        let lo0 = vld1q_u8(tp.add((2 * q) * 16));
+                        let lo1 = vld1q_u8(tp.add((2 * q + 1) * 16));
+                        let hi = vld1q_u8(tp.add(128 + q * 16));
+                        let r0 = vorrq_u8(vandq_u8(lo0, v0f), vandq_u8(vshlq_n_u8::<4>(hi), v30));
+                        let r1 = vorrq_u8(vshrq_n_u8::<4>(lo0), vandq_u8(vshlq_n_u8::<2>(hi), v30));
+                        let r2 = vorrq_u8(vandq_u8(lo1, v0f), vandq_u8(hi, v30));
+                        let r3 = vorrq_u8(vshrq_n_u8::<4>(lo1), vandq_u8(vshrq_n_u8::<2>(hi), v30));
+                        acc[4 * q] = usdot(acc[4 * q], r0, vx);
+                        acc[4 * q + 1] = usdot(acc[4 * q + 1], r1, vx);
+                        acc[4 * q + 2] = usdot(acc[4 * q + 2], r2, vx);
+                        acc[4 * q + 3] = usdot(acc[4 * q + 3], r3, vx);
+                    }
+                }
+                let vbias = vdupq_n_s32(c2 * a8.sum_a[kb]);
+                let vsx = vdupq_n_f32(a8.sx[kb]);
+                for g in 0..4 {
+                    let p01 = vpaddq_s32(acc[4 * g], acc[4 * g + 1]);
+                    let p23 = vpaddq_s32(acc[4 * g + 2], acc[4 * g + 3]);
+                    let sum_v = vpaddq_s32(p01, p23);
+                    let diff = vsubq_s32(vshlq_n_s32::<1>(sum_v), vbias);
+                    let fp = facc_s.as_mut_ptr().add(4 * g);
+                    vst1q_f32(fp, vfmaq_f32(vld1q_f32(fp), vcvtq_f32_s32(diff), vsx));
+                }
+            }
+
+            let out_ptr = dst_f32.as_mut_ptr().add(nt * 16);
+            let sr_ptr = view.srow_f32.as_ptr().add(nt * 16);
+            for g in 0..4 {
+                let vsr = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(4 * g)));
+                vst1q_f32(out_ptr.add(4 * g), vmulq_f32(vld1q_f32(facc_s.as_ptr().add(4 * g)), vsr));
+            }
+        }
+    }
+    apply_output_epilogue(view, a8.m, dst_f32, y_stride, nt_begin, nt_end);
 }
 
 /// # Safety

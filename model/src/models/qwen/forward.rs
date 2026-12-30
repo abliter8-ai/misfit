@@ -163,6 +163,8 @@ pub struct Model {
     /// dflash: capture each pass's layer-input rows at these layers (ascending), one n x d_model block per layer per
     /// pass, for the drafter's cache (dflash.rs); at most `cap` rows per layer are kept (0 = all)
     dcap: Option<(Vec<u32>, Vec<Vec<f32>>, usize)>,
+    /// optional exact 2-stage vocabulary head (`TORC_LM_HEAD_2S=<rank>`)
+    head_2s: Option<crate::models::nemochonk::nemochonk::LmHead2S>,
 }
 
 /// A sequence's state at one point, to resume from there (try_save_mark / try_load_mark): the split, this machine's
@@ -367,6 +369,7 @@ impl Model {
             (if h.mla.is_some() { None } else { crate::mtp::MtpBlock::load(&w, &h, n_ctx as usize)? }, None)
         };
         say("mtp");
+        let head_2s = w.head().ok().and_then(|t| crate::models::nemochonk::nemochonk::LmHead2S::from_env_mat(Mat::of(&t)));
         Ok(Model {
             prof: Prof::default(),
             h,
@@ -405,8 +408,13 @@ impl Model {
             half_rows: 0,
             wmark: Default::default(),
             dcap: None,
+            head_2s,
             hcm,
         })
+    }
+
+    pub fn has_head_2s(&self) -> bool {
+        self.head_2s.is_some()
     }
 
     /// A revertible block (MTP verification): a prefill of `tokens` at pos0 (with all their logits when `logits` is not
@@ -797,17 +805,37 @@ impl Model {
 
     /// The logits of `token` at position `pos` (positions must go in order from 0).
     pub fn decode(&mut self, token: u32, pos: u32, logits: &mut [f32]) -> Result<()> {
+        self.decode_inner(token, pos, Some(logits))?;
+        Ok(())
+    }
+
+    /// Single-token greedy decode using exact 2-stage `LmHead2S` when enabled (avoids scanning the full output head).
+    pub fn decode_argmax(&mut self, token: u32, pos: u32) -> Result<u32> {
+        if self.head_2s.is_none() || self.piped() || self.hcm.is_some() {
+            let nv = self.n_vocab()?;
+            let mut lg = vec![0.0f32; nv];
+            self.decode(token, pos, &mut lg)?;
+            return Ok(crate::ops::argmax(&lg) as u32);
+        }
+        self.decode_inner(token, pos, None)
+    }
+
+    fn decode_inner(&mut self, token: u32, pos: u32, logits: Option<&mut [f32]>) -> Result<u32> {
         let _w = crate::pool::Width::decode();
         if pos >= self.n_ctx {
             return err("position past the context");
         }
         if self.hcm.is_some() {
-            return self.forward_hc(&[token], pos, logits, false);
+            let logits = logits.expect("hcm decode requires logits buffer");
+            self.forward_hc(&[token], pos, logits, false)?;
+            return Ok(0);
         }
         // a pipeline worker holds the later layers, so the token goes as a block of one (the same bits as the token
         // path)
         if self.pipe().is_some() {
-            return self.prefill(&[token], pos, logits);
+            let logits = logits.expect("piped decode requires logits buffer");
+            self.prefill(&[token], pos, logits)?;
+            return Ok(0);
         }
         let h = self.h.clone();
         let dm = h.d_model as usize;
@@ -879,24 +907,30 @@ impl Model {
             }
         }
         rms_norm(&mut xn, &x, &self.out_norm, h.eps);
-        kops::q8k_quantize(&xn, xq.view_mut());
         let out = self.w.head()?;
         let m = Mat::of(&out);
-        // the worker's layers were pulled back (it sits idle while this machine decodes): with TORC_HEAD_SPLIT, the
-        // head's last rows run on the worker and the rest here at the same time (pipe::head_split); each row is the
-        // same dot product
-        match head_split_at(m.rows).filter(|_| self.pipe_off && crate::pipe::client().is_some()) {
-            Some(r0) => {
-                let rb = m.data.len() / m.rows;
-                let (lo, hi) = logits[..m.rows].split_at_mut(r0);
-                let mine = Mat { ty: m.ty, rows: r0, cols: m.cols, data: &m.data[..r0 * rb] };
-                crate::pipe::head_split(xq.view(), r0, m.rows, hi, &mut || mine.apply(xq.view(), lo))?;
+        let best_tok = if let Some(logits) = logits {
+            kops::q8k_quantize(&xn, xq.view_mut());
+            // the worker's layers were pulled back (it sits idle while this machine decodes): with TORC_HEAD_SPLIT, the
+            // head's last rows run on the worker and the rest here at the same time (pipe::head_split); each row is the
+            // same dot product
+            match head_split_at(m.rows).filter(|_| self.pipe_off && crate::pipe::client().is_some()) {
+                Some(r0) => {
+                    let rb = m.data.len() / m.rows;
+                    let (lo, hi) = logits[..m.rows].split_at_mut(r0);
+                    let mine = Mat { ty: m.ty, rows: r0, cols: m.cols, data: &m.data[..r0 * rb] };
+                    crate::pipe::head_split(xq.view(), r0, m.rows, hi, &mut || mine.apply(xq.view(), lo))?;
+                }
+                None => m.apply(xq.view(), logits),
             }
-            None => m.apply(xq.view(), logits),
-        }
+            0u32
+        } else {
+            let (id, _) = self.head_2s.as_mut().unwrap().eval_mat_argmax(&xn, m, m.rows);
+            id
+        };
         lap(&mut p.out, &mut t);
         self.prof = p;
-        Ok(())
+        Ok(best_tok)
     }
 
     /// The output head's rows r0..r1 over one quantised vector (a pipeline worker's answer to a head request).
