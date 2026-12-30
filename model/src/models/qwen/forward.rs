@@ -417,6 +417,10 @@ impl Model {
         self.head_2s.is_some()
     }
 
+    pub fn lm_head_2s_summary_and_reset(&mut self) -> Option<String> {
+        self.head_2s.as_mut().and_then(crate::models::nemochonk::nemochonk::LmHead2S::summary_and_reset)
+    }
+
     /// A revertible block (MTP verification): a prefill of `tokens` at pos0 (with all their logits when `logits` is not
     /// empty), with the recurrent layers logging it so that `commit` can keep just a prefix. The KV rows past what is
     /// kept are simply rewritten by the next pass, since attention never reads a row before it is rewritten.
@@ -907,10 +911,10 @@ impl Model {
             }
         }
         rms_norm(&mut xn, &x, &self.out_norm, h.eps);
+        kops::q8k_quantize(&xn, xq.view_mut());
         let out = self.w.head()?;
         let m = Mat::of(&out);
         let best_tok = if let Some(logits) = logits {
-            kops::q8k_quantize(&xn, xq.view_mut());
             // the worker's layers were pulled back (it sits idle while this machine decodes): with TORC_HEAD_SPLIT, the
             // head's last rows run on the worker and the rest here at the same time (pipe::head_split); each row is the
             // same dot product
@@ -925,7 +929,7 @@ impl Model {
             }
             0u32
         } else {
-            let (id, _) = self.head_2s.as_mut().unwrap().eval_mat_argmax(&xn, m, m.rows);
+            let (id, _) = self.head_2s.as_mut().unwrap().eval_mat_argmax(&xn, Some(xq.view()), m, m.rows);
             id
         };
         lap(&mut p.out, &mut t);

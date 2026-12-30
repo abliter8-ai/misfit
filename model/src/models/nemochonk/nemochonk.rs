@@ -2952,6 +2952,8 @@ pub(crate) struct LmHead2S {
     e_perp: Vec<f32>,
     /// Exact per-row preview quantization error norm `||p_i - dequant(p_q4k[i])||_2`.
     e_q: Vec<f32>,
+    /// Exact per-row weight norm `||w_i||_2` (bounds activation quantization error in exact certificate).
+    w_norm: Vec<f32>,
     k0: usize,
     max_check: usize,
     mode_faf: bool,
@@ -3123,9 +3125,11 @@ impl LmHead2S {
         let mut p_q4k = vec![0u8; rows * p_rb];
         let mut e_perp = vec![0.0f32; rows];
         let mut e_q = vec![0.0f32; rows];
+        let mut w_norm = vec![0.0f32; rows];
         let pp = SyncPtr::new(&mut p_q4k);
         let epp = SyncPtr::new(&mut e_perp);
         let eqp = SyncPtr::new(&mut e_q);
+        let wnp = SyncPtr::new(&mut w_norm);
         let u_ro: &[f32] = &u;
         if let Some(ref view) = ftq_view {
             let ng = rows / 128;
@@ -3158,6 +3162,7 @@ impl LmHead2S {
                     unsafe {
                         *epp.at(r) = ep;
                         *eqp.at(r) = dq2.sqrt() as f32;
+                        *wnp.at(r) = nw2.sqrt() as f32;
                     }
                 }
             });
@@ -3193,6 +3198,7 @@ impl LmHead2S {
                     unsafe {
                         *epp.at(r) = ep;
                         *eqp.at(r) = dq2.sqrt() as f32;
+                        *wnp.at(r) = nw2.sqrt() as f32;
                     }
                 }
             });
@@ -3209,7 +3215,7 @@ impl LmHead2S {
         let m0 = crate::switches::get("TORC_LM_HEAD_2S_M0").and_then(|v| v.parse().ok()).unwrap_or(0.5f32);
         let kappa = crate::switches::get("TORC_LM_HEAD_2S_KAPPA").and_then(|v| v.parse().ok()).unwrap_or(0.12f32);
         eprintln!(
-            "lm_head_2s: built R={rank} ty={} ({}, {:.1} MiB Q4_K+KLAY, mode={}, k0={k0}, max_check={max_check}) in {:.2} s",
+            "lm_head_2s: built R={rank} ty={} ({}, {:.1} MiB Q4_K+KLAY, mode={}, k0={k0}, max_check={max_check}, audit={audit}) in {:.2} s",
             head.ty,
             if loaded_basis { "basis-file" } else { "w-svd" },
             p_q4k.len() as f64 / 1048576.0,
@@ -3224,6 +3230,7 @@ impl LmHead2S {
             p_q4k,
             e_perp,
             e_q,
+            w_norm,
             k0,
             max_check,
             mode_faf,
@@ -3242,22 +3249,46 @@ impl LmHead2S {
     }
 
     /// Evaluates exact argmax for a single row `x[dm]` against any `Mat` (GGML or `TY_FITQ2`), clamped to `n_vocab`.
-    pub(crate) fn eval_mat_argmax(&mut self, x: &[f32], head: Mat<'_>, n_vocab: usize) -> (u32, f32) {
+    /// When `xq_opt` is `Some(xq)`, activation preparation matches the caller's ordinary full head (`Mat::apply(xq)`).
+    pub(crate) fn eval_mat_argmax(
+        &mut self,
+        x: &[f32],
+        xq_opt: Option<kernels::Q8s<'_>>,
+        head: Mat<'_>,
+        n_vocab: usize,
+    ) -> (u32, f32) {
         let dm = self.dm;
         let rank = self.rank;
         let rows = self.rows;
         let nv = n_vocab.min(rows);
         let mut x_par = vec![0.0f32; rank];
         let nx2 = kops::dot_f32(x, x) as f64;
-        let mut nxp2 = 0.0f64;
-        for k in 0..rank {
-            let v = kops::dot_f32(x, &self.u[k * dm..(k + 1) * dm]);
-            x_par[k] = v;
-            nxp2 += (v as f64) * (v as f64);
+        if rank >= 64 && !crate::pool::in_job() {
+            let xpp = SyncPtr::new(&mut x_par);
+            let u_ro: &[f32] = &self.u;
+            let n_parts = crate::pool::get().threads.max(1).min(rank);
+            let chunk = rank.div_ceil(n_parts);
+            crate::pool::par_for_token(n_parts, &|pi| {
+                let k0 = pi * chunk;
+                let k1 = (k0 + chunk).min(rank);
+                for k in k0..k1 {
+                    let v = kops::dot_f32(x, &u_ro[k * dm..(k + 1) * dm]);
+                    unsafe { *xpp.at(k) = v; }
+                }
+            });
+        } else {
+            for k in 0..rank {
+                x_par[k] = kops::dot_f32(x, &self.u[k * dm..(k + 1) * dm]);
+            }
         }
+        let nxp2 = kops::dot_f32(&x_par, &x_par) as f64;
         let nx_par = nxp2.sqrt() as f32;
         let nx_perp = (nx2 - nxp2).max(0.0).sqrt() as f32;
         self.sum_perp_ratio += if nx2 > 0.0 { (nx_perp as f64) / nx2.sqrt() } else { 0.0 };
+
+        // Conservative activation quantization error slack for `Q8_0`/`Q8_K`/`Fitq2A8` (<= 0.5/127 per dim).
+        // `||x - x_q||_2 <= 0.006 * ||x||_2` and `||x_par - x_par_q8k||_2 <= 0.006 * ||x_par||_2`.
+        let err_act = 0.006 * (nx2.sqrt() as f32) + 0.006 * nx_par;
 
         thread_local! {
             static H2S_SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -3329,11 +3360,26 @@ impl LmHead2S {
             top_ids.sort_unstable();
 
             let is_fitq2 = head.ty == kernels::TY_FITQ2;
+            let eval_full = || -> (usize, f32, Vec<f32>) {
+                let mut full_lg = vec![0.0f32; rows];
+                if let Some(xq) = xq_opt {
+                    head.apply(xq, &mut full_lg);
+                } else {
+                    mm_group_cpu(&mut [(head, &mut full_lg)], x, dm, 1);
+                }
+                let bi = crate::ops::argmax(&full_lg[..nv]) as usize;
+                let bv = full_lg[bi];
+                (bi, bv, full_lg)
+            };
             let eval_rows = |cand: &[usize]| -> (usize, f32) {
                 if is_fitq2 {
                     let view = kernels::fitq2::Fitq2View::parse(head.data).expect("valid FTQ2 head");
                     let mut a8 = kernels::fitq2::Fitq2A8::default();
-                    a8.prepare_from_f32(x, dm, 1, view.cols_k, view.rot_in, view.suh_bits, false);
+                    if let Some(xq) = xq_opt {
+                        a8.prepare_from_q8g(xq.g, 1, xq.len(), view.cols_k, view.rot_in, view.suh_bits, false);
+                    } else {
+                        a8.prepare_from_f32(x, dm, 1, view.cols_k, view.rot_in, view.suh_bits, false);
+                    }
                     let gr = view.rot_out.max(16);
                     let mut groups: Vec<usize> = cand.iter().map(|&r| r / gr).collect();
                     groups.sort_unstable();
@@ -3378,11 +3424,16 @@ impl LmHead2S {
                 } else {
                     let (bs, qk) = kernels::dequant::block_geometry(head.ty).unwrap();
                     let rb = (dm / qk) * bs;
-                    let mut xq = Q8::new(dm / QK);
-                    let need_g = matches!(head.ty, 2 | 3 | 6 | 7 | 8 | 20 | 39);
-                    let need_k = matches!(head.ty, 10..=14 | 16..=18 | 21..=23 | 29);
-                    quant_f32_to_q8_mode(x, dm, 1, &mut xq, need_k, need_g);
-                    let xqv = xq.view();
+                    let mut xq_owned;
+                    let xqv = if let Some(xq) = xq_opt {
+                        xq
+                    } else {
+                        xq_owned = Q8::new(dm / QK);
+                        let need_g = matches!(head.ty, 2 | 3 | 6 | 7 | 8 | 20 | 39);
+                        let need_k = matches!(head.ty, 10..=14 | 16..=18 | 21..=23 | 29);
+                        quant_f32_to_q8_mode(x, dm, 1, &mut xq_owned, need_k, need_g);
+                        xq_owned.view()
+                    };
                     let mut bi = 0usize;
                     let mut bv = f32::NEG_INFINITY;
                     for &r in cand {
@@ -3400,49 +3451,75 @@ impl LmHead2S {
             let (mut best_idx, mut best_val) = eval_rows(&top_ids);
             self.calls += 1;
 
-            if self.mode_faf {
+            let (chosen_idx, chosen_val, surv_cnt, did_fallback) = if self.mode_faf {
                 let ok = (best_val - thr) > (self.m0 + self.kappa * nx_perp);
                 if ok {
                     self.fast += 1;
                     self.checked_rows += k0 as u64;
-                    return (best_idx as u32, best_val);
+                    (best_idx, best_val, 0usize, false)
+                } else {
+                    self.fallback += 1;
+                    self.checked_rows += nv as u64;
+                    let (bi, bv, _) = eval_full();
+                    (bi, bv, nv, true)
                 }
-                self.fallback += 1;
-                self.checked_rows += nv as u64;
-                let mut full_lg = vec![0.0f32; rows];
-                mm_group_cpu(&mut [(head, &mut full_lg)], x, dm, 1);
-                let bi = crate::ops::argmax(&full_lg[..nv]) as usize;
-                return (bi as u32, full_lg[bi]);
-            }
+            } else {
+                let mut survivors: Vec<usize> = Vec::new();
+                for i in 0..nv {
+                    let ub = scores_sl[i]
+                        + self.e_perp[i] * nx_perp
+                        + self.e_q[i] * nx_par
+                        + self.w_norm[i] * err_act
+                        + 1e-3;
+                    if ub > best_val && top_ids.binary_search(&i).is_err() {
+                        survivors.push(i);
+                    }
+                }
+                if survivors.is_empty() {
+                    self.fast += 1;
+                    self.checked_rows += k0 as u64;
+                    (best_idx, best_val, 0usize, false)
+                } else if survivors.len() <= self.max_check {
+                    self.partial += 1;
+                    self.checked_rows += (k0 + survivors.len()) as u64;
+                    let (si, sv) = eval_rows(&survivors);
+                    if sv > best_val || (sv == best_val && si < best_idx) {
+                        best_idx = si;
+                        best_val = sv;
+                    }
+                    (best_idx, best_val, survivors.len(), false)
+                } else {
+                    self.fallback += 1;
+                    self.checked_rows += nv as u64;
+                    let (bi, bv, _) = eval_full();
+                    (bi, bv, survivors.len(), true)
+                }
+            };
 
-            let mut survivors: Vec<usize> = Vec::new();
-            for i in 0..nv {
-                let ub = scores_sl[i] + self.e_perp[i] * nx_perp + self.e_q[i] * nx_par + 1e-3;
-                if ub > best_val && top_ids.binary_search(&i).is_err() {
-                    survivors.push(i);
+            if self.audit && !did_fallback {
+                let (fi, fv, full_lg) = eval_full();
+                if fi == chosen_idx || full_lg[chosen_idx] >= fv {
+                    self.audit_ok += 1;
+                } else {
+                    self.audit_mismatch += 1;
+                    let ub_fi = scores_sl[fi]
+                        + self.e_perp[fi] * nx_perp
+                        + self.e_q[fi] * nx_par
+                        + self.w_norm[fi] * err_act
+                        + 1e-3;
+                    eprintln!(
+                        "lm_head_2s AUDIT MISMATCH call={} mode={} chosen=({chosen_idx},{chosen_val:.5},full={:.5}) full=({fi},{fv:.5}) diff={:.5} k0={k0} surv={surv_cnt} nx_perp={nx_perp:.4} score_fi={:.5} ub_fi={ub_fi:.5}",
+                        self.calls,
+                        if self.mode_faf { "faf" } else { "exact" },
+                        full_lg[chosen_idx],
+                        fv - full_lg[chosen_idx],
+                        scores_sl[fi],
+                    );
                 }
+            } else if self.audit && did_fallback {
+                self.audit_ok += 1;
             }
-            if survivors.is_empty() {
-                self.fast += 1;
-                self.checked_rows += k0 as u64;
-                return (best_idx as u32, best_val);
-            }
-            if survivors.len() <= self.max_check {
-                self.partial += 1;
-                self.checked_rows += (k0 + survivors.len()) as u64;
-                let (si, sv) = eval_rows(&survivors);
-                if sv > best_val || (sv == best_val && si < best_idx) {
-                    best_idx = si;
-                    best_val = sv;
-                }
-                return (best_idx as u32, best_val);
-            }
-            self.fallback += 1;
-            self.checked_rows += nv as u64;
-            let mut full_lg = vec![0.0f32; rows];
-            mm_group_cpu(&mut [(head, &mut full_lg)], x, dm, 1);
-            let bi = crate::ops::argmax(&full_lg[..nv]) as usize;
-            (bi as u32, full_lg[bi])
+            (chosen_idx as u32, chosen_val)
         })
     }
 
@@ -3542,9 +3619,11 @@ impl LmHead2S {
         let mut p_q4k = vec![0u8; rows * p_rb];
         let mut e_perp = vec![0.0f32; rows];
         let mut e_q = vec![0.0f32; rows];
+        let mut w_norm = vec![0.0f32; rows];
         let pp = SyncPtr::new(&mut p_q4k);
         let epp = SyncPtr::new(&mut e_perp);
         let eqp = SyncPtr::new(&mut e_q);
+        let wnp = SyncPtr::new(&mut w_norm);
         let hdata = &head.data;
         let hty = head.ty;
         let u_ro: &[f32] = &u;
@@ -3578,6 +3657,7 @@ impl LmHead2S {
                 unsafe {
                     *epp.at(r) = ep;
                     *eqp.at(r) = dq2.sqrt() as f32;
+                    *wnp.at(r) = nw2.sqrt() as f32;
                 }
             }
         });
@@ -3607,6 +3687,7 @@ impl LmHead2S {
             p_q4k,
             e_perp,
             e_q,
+            w_norm,
             k0,
             max_check,
             mode_faf,
@@ -15475,6 +15556,26 @@ mod tests {
         }
         let s = h2s.summary_and_reset().unwrap();
         assert!(s.contains("calls=12"), "unexpected summary: {s}");
+
+        // Also test `eval_mat_argmax` with caller-provided `Q8s` and live `audit = true`.
+        let mut h2s_mat = LmHead2S::build_from_mat(head.as_mat(), rank, None).expect("build_from_mat");
+        h2s_mat.audit = true;
+        let mut xq = Q8::new(dm / QK);
+        for q in 0..12usize {
+            let mut x = vec![0.0f32; dm];
+            for c in 0..dm {
+                x[c] = ((q as f32 * 0.71 + (c % 32) as f32 * 0.13).sin()) * 1.1
+                    + (((q * 19 + c * 7) % 53) as f32 / 53.0 - 0.5) * 0.25;
+            }
+            kops::q8k_quantize(&x, xq.view_mut());
+            let mut full_lg = vec![0.0f32; rows];
+            head.as_mat().apply(xq.view(), &mut full_lg);
+            let want = crate::ops::argmax(&full_lg) as u32;
+            let (got, got_v) = h2s_mat.eval_mat_argmax(&x, Some(xq.view()), head.as_mat(), rows);
+            assert_eq!(got, want, "eval_mat_argmax q={q}: got={got} ({got_v}) vs want={want} ({})", full_lg[want as usize]);
+        }
+        assert_eq!(h2s_mat.audit_mismatch, 0, "eval_mat_argmax audit mismatch!");
+        assert_eq!(h2s_mat.audit_ok, 12);
     }
 
     #[test]

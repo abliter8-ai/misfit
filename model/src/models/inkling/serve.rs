@@ -556,6 +556,9 @@ impl Serve for Engine {
                 df_tm[3] * inv
             );
         }
+        if let Some(h2s) = self.m.lm_head_2s_summary_and_reset() {
+            eprintln!("torc-server: reply {}: {h2s}", self.replies);
+        }
         crate::npu::usage_flush(&self.m.w, self.m.h.n_layer as u32, self.m.h.n_expert as u32);
         reader.finish(emit);
         let calls: Vec<Call> = reader

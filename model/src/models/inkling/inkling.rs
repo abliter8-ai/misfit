@@ -1198,17 +1198,9 @@ fn eval_ink_head(
             } else if m == 1 && let Some(h2s) = head_2s {
                 let head = w.need("output.weight")?;
                 let hm = Mat::of(&head);
-                for t in 0..m {
-                    let (id, _) = h2s.eval_mat_argmax(&xo_head[t * dm..(t + 1) * dm], hm, h.n_vocab);
-                    out_ids.push(id);
-                }
-            } else if m == 1 && let Some(h2s) = head_2s {
-                let head = w.need("output.weight")?;
-                let hm = Mat::of(&head);
-                for t in 0..m {
-                    let (id, _) = h2s.eval_mat_argmax(&xo_head[t * dm..(t + 1) * dm], hm, h.n_vocab);
-                    out_ids.push(id);
-                }
+                let xq = quant(xo_head, 1, dm);
+                let (id, _) = h2s.eval_mat_argmax(&xo_head[..dm], Some(xq.view()), hm, h.n_vocab);
+                out_ids.push(id);
             } else {
                 let head = w.need("output.weight")?;
                 let nv = head.shape().1;
@@ -1824,6 +1816,10 @@ impl Ink {
     /// Returns `true` when 2-rank Tensor Parallelism (`TORC_TP_WORLD=2`) is active.
     pub fn is_tp(&self) -> bool {
         self.tp.is_some()
+    }
+
+    pub fn lm_head_2s_summary_and_reset(&mut self) -> Option<String> {
+        self.head_2s.as_mut().and_then(crate::models::nemochonk::nemochonk::LmHead2S::summary_and_reset)
     }
 
     #[inline]
