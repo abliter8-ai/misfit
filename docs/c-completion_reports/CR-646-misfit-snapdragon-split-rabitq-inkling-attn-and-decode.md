@@ -46,7 +46,7 @@ Pure Cauchy-Schwarz (`exact` mode) with a generic weight-SVD basis has `perp_rat
 
 ## 3. Clean-Room Subspace-Deflated Split-RaBitQ (`d68c11b`, `c2fa5d1`)
 
-Implemented from scratch in `model/src/layers/rabitq_head.rs` (MIT/Apache-2.0, zero AGPL code) based on RaBitQ (arXiv:2405.12497), Extended RaBitQ (arXiv:2409.09913), and Split-RaBitQ (arXiv:2610.02652).
+Implemented from scratch in `model/src/layers/rabitq_head.rs` (MIT/Apache-2.0, zero AGPL code) on top of the RaBitQ (arXiv:2405.12497) and Extended RaBitQ (arXiv:2409.09913) papers, following the Subspace-Deflated Split-RaBitQ architecture originated and named by Cheblan in `fastasfuck` (`docs/SPLIT_RABITQ.md`).
 
 ### Architecture & Backend Contract
 - **`RabitqHeadIndex`** exposes hardware-agnostic packed tables (`u`, `p_q8`, `rot_s1`, `rot_s2`, `rot_perm`, `code1`, `code2_mag`, `popcnt1`, `scale1`, `sigma1`, `scale2`, `sigma2`, `norm_perp`, `w_norm`) so Agents B (HIP) and C (Metal) can implement GPU screening backends without duplicating calibration.

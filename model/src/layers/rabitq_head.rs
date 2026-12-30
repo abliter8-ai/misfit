@@ -1,13 +1,14 @@
 //! rabitq_head.rs - Independent, licence-compatible (MIT/Apache-2.0) Subspace-Deflated Split-RaBitQ
 //! vocabulary screening for large LLM output heads (`output.weight`, supporting both GGML `Q8_0` and `TY_FITQ2`).
 //!
-//! Independently derived from:
+//! Independently implemented under MIT/Apache-2.0 (zero AGPL code reused) on top of:
 //! - RaBitQ: Gao & Long (SIGMOD 2024, arXiv:2405.12497) — 1-bit randomized orthogonal quantization with exact
 //!   per-vector cosine correction and sub-Gaussian inner product error bounds (`O(1 / sqrt(D))`).
 //! - Extended RaBitQ: Gao et al. (arXiv:2409.09913) — multi-bit (`B >= 2`) asymptotically optimal scalar extension
 //!   and fast query bit-plane popcount inner product estimation.
-//! - Split-RaBitQ (arXiv:2610.02652) — separated 1-bit coarse + 2-bit refinement storage layout for progressive
-//!   two-stage screening so Stage 1 streams only 1 bit/dim and Stage 2 touches refinement bits only on survivors.
+//! - Subspace-Deflated Split-RaBitQ: architecture and name originated by Cheblan in `fastasfuck` (FAF,
+//!   `docs/SPLIT_RABITQ.md`) — activation-subspace deflation paired with a separated 1-bit coarse + 2-bit
+//!   refinement layout so Stage 1 streams only 1 bit/dim and Stage 2 touches refinement bits only on survivors.
 //!
 //! Backend contract:
 //! `RabitqHeadIndex` holds all hardware-agnostic packed tables (`u`, `p_q8`, `rot_signs`, `rot_perm`, `code1`,
