@@ -3249,6 +3249,58 @@ void misfit_fitq2_hip_free_slab(void* handle) {
     delete slab;
 }
 
+extern "C" void misfit_fitq2_hip_slab_ptrs(
+    void* slab_handle,
+    const uint32_t** out_tiles,
+    const float** out_srow,
+    const uint32_t** out_svh,
+    const uint32_t** out_svh_zero,
+    const uint32_t** out_suh,
+    size_t* out_alloc_bytes) {
+    if (!slab_handle) return;
+    const auto* s = static_cast<const HipSlab*>(slab_handle);
+    if (out_tiles) *out_tiles = s->d_tiles;
+    if (out_srow) *out_srow = s->d_srow;
+    if (out_svh) *out_svh = s->d_svh_bits;
+    if (out_svh_zero) *out_svh_zero = s->d_svh_zero;
+    if (out_suh) *out_suh = s->d_suh_bits;
+    if (out_alloc_bytes) *out_alloc_bytes = s->alloc_bytes;
+}
+
+extern "C" int misfit_fitq2_hip_launch_gemv_m1_on_stream(
+    void* stream_ptr,
+    void* slab_handle,
+    int32_t code_idx,
+    int32_t rows_n,
+    int32_t cols_k,
+    int32_t words_per_tile,
+    int32_t centre_x2,
+    float unit,
+    int32_t a8_block,
+    const int8_t* d_a8,
+    const float* d_sx,
+    const int32_t* d_sum_a,
+    float* d_y) {
+    if (!slab_handle || rows_n <= 0 || cols_k <= 0) return -1;
+    const auto* s = static_cast<const HipSlab*>(slab_handle);
+    hipStream_t stream = static_cast<hipStream_t>(stream_ptr);
+    const int n_tiles = rows_n / 16;
+    switch (code_idx) {
+#define CASE_GEMV1(C) \
+    case C: \
+        fitq2_gemv_a8_kernel<C, 1><<<dim3(n_tiles, 1, 1), dim3(128, 1, 1), 0, stream>>>( \
+            s->d_tiles, s->d_srow, d_a8, d_sx, d_sum_a, d_y, 1, cols_k, words_per_tile, centre_x2, unit, a8_block, 0, rows_n); \
+        return 0;
+        CASE_GEMV1(0)  CASE_GEMV1(1)  CASE_GEMV1(2)  CASE_GEMV1(3)
+        CASE_GEMV1(4)  CASE_GEMV1(5)  CASE_GEMV1(6)  CASE_GEMV1(7)
+        CASE_GEMV1(8)  CASE_GEMV1(9)  CASE_GEMV1(10) CASE_GEMV1(11)
+        CASE_GEMV1(12) CASE_GEMV1(13) CASE_GEMV1(14) CASE_GEMV1(15)
+#undef CASE_GEMV1
+    default:
+        return -2;
+    }
+}
+
 int misfit_fitq2_hip_matmul_range(
     void* slab_handle,
     int32_t code_idx,

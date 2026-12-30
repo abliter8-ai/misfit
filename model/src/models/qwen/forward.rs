@@ -176,6 +176,16 @@ pub struct Model {
     metal_dirty_from_gpu: bool,
     #[cfg(all(target_os = "macos", feature = "metal"))]
     metal_gpu_pos_hi: usize,
+    #[cfg(feature = "hip")]
+    hip_graph: Option<kernels::hip::HipQwenGraph>,
+    #[cfg(feature = "hip")]
+    hip_graph_tried: bool,
+    #[cfg(feature = "hip")]
+    hip_dirty_from_cpu: bool,
+    #[cfg(feature = "hip")]
+    hip_dirty_from_gpu: bool,
+    #[cfg(feature = "hip")]
+    hip_gpu_pos_hi: usize,
 }
 
 /// A sequence's state at one point, to resume from there (try_save_mark / try_load_mark): the split, this machine's
@@ -449,6 +459,16 @@ impl Model {
             metal_dirty_from_gpu: false,
             #[cfg(all(target_os = "macos", feature = "metal"))]
             metal_gpu_pos_hi: 0,
+            #[cfg(feature = "hip")]
+            hip_graph: None,
+            #[cfg(feature = "hip")]
+            hip_graph_tried: false,
+            #[cfg(feature = "hip")]
+            hip_dirty_from_cpu: true,
+            #[cfg(feature = "hip")]
+            hip_dirty_from_gpu: false,
+            #[cfg(feature = "hip")]
+            hip_gpu_pos_hi: 0,
         };
         #[cfg(all(target_os = "macos", feature = "metal"))]
         if kernels::fitq2::backend_info().selected == kernels::fitq2::Fitq2Backend::Metal
@@ -593,6 +613,11 @@ impl Model {
         {
             self.metal_dirty_from_cpu = true;
             self.metal_dirty_from_gpu = false;
+        }
+        #[cfg(feature = "hip")]
+        {
+            self.hip_dirty_from_cpu = true;
+            self.hip_dirty_from_gpu = false;
         }
     }
 
@@ -920,6 +945,30 @@ impl Model {
                 return Ok(());
             }
         }
+        #[cfg(feature = "hip")]
+        if kernels::fitq2::active_backend() == kernels::fitq2::Fitq2Backend::Hip
+            && kernels::hip::hip_graph_enabled()
+            && crate::switches::get("TORC_TRACE").is_none_or(|v| v == "0")
+            && !(self.pipe_off && crate::pipe::client().is_some())
+        {
+            if !self.hip_graph_tried {
+                self.hip_graph_tried = true;
+                self.hip_graph = self.try_build_hip_graph();
+            }
+            if self.hip_graph.is_some() {
+                if self.hip_dirty_from_cpu {
+                    self.sync_cpu_to_hip(pos as usize);
+                }
+                let t0 = std::time::Instant::now();
+                if let Some(g) = self.hip_graph.as_mut() {
+                    g.step(&x, pos, &cs, &sn, &cs_swa, &sn_swa, Some(logits)).map_err(format::Error)?;
+                }
+                self.prof.moe += t0.elapsed().as_secs_f64();
+                self.hip_dirty_from_gpu = true;
+                self.hip_gpu_pos_hi = self.hip_gpu_pos_hi.max(pos as usize + 1);
+                return Ok(());
+            }
+        }
         let mut xn = vec![0.0f32; dm];
         let mut xq = Q8::new(dm / QK);
         let trace = crate::switches::get("TORC_TRACE").is_some_and(|v| v != "0");
@@ -1120,6 +1169,10 @@ impl Model {
         if self.metal_dirty_from_gpu {
             self.sync_metal_to_cpu();
         }
+        #[cfg(feature = "hip")]
+        if self.hip_dirty_from_gpu {
+            self.sync_hip_to_cpu();
+        }
         let dm = h.d_model as usize;
         let mut xq = Q8::new(n * (dm / QK));
         self.hidden.resize(n * dm, 0.0);
@@ -1248,6 +1301,10 @@ impl Model {
         #[cfg(all(target_os = "macos", feature = "metal"))]
         if self.metal_dirty_from_gpu {
             self.sync_metal_to_cpu();
+        }
+        #[cfg(feature = "hip")]
+        if self.hip_dirty_from_gpu {
+            self.sync_hip_to_cpu();
         }
         let dm = h.d_model as usize;
         let nb = dm / QK;
@@ -1387,6 +1444,10 @@ impl Model {
         {
             self.metal_dirty_from_cpu = true;
         }
+        #[cfg(feature = "hip")]
+        {
+            self.hip_dirty_from_cpu = true;
+        }
         r
     }
 
@@ -1400,6 +1461,10 @@ impl Model {
         #[cfg(all(target_os = "macos", feature = "metal"))]
         if self.metal_dirty_from_gpu {
             self.sync_metal_to_cpu();
+        }
+        #[cfg(feature = "hip")]
+        if self.hip_dirty_from_gpu {
+            self.sync_hip_to_cpu();
         }
         let dm = h.d_model as usize;
         let nb = dm / QK;
@@ -1982,6 +2047,15 @@ impl Model {
             self.metal_dirty_from_gpu = false;
             self.metal_gpu_pos_hi = 0;
         }
+        #[cfg(feature = "hip")]
+        {
+            if let Some(g) = self.hip_graph.as_mut() {
+                g.clear_state();
+            }
+            self.hip_dirty_from_cpu = false;
+            self.hip_dirty_from_gpu = false;
+            self.hip_gpu_pos_hi = 0;
+        }
         // a pipeline worker's layers too (a server's new conversation on the same connection)
         if self.pipe().is_some() {
             let s = self.split();
@@ -2042,6 +2116,37 @@ impl Model {
                 }
             }
         }
+        #[cfg(feature = "hip")]
+        if self.hip_dirty_from_gpu
+            && let Some(g) = self.hip_graph.as_ref()
+        {
+            let hd = self.h.head_dim as usize;
+            let nkv = self.h.n_head_kv as usize;
+            let npos = self.hip_gpu_pos_hi;
+            let mut kf = vec![0u16; npos.max(1) * hd];
+            let mut vf = vec![0u16; npos.max(1) * hd];
+            let mut kf32 = vec![0.0f32; hd];
+            let mut vf32 = vec![0.0f32; hd];
+            for l in 0..self.layers.len() {
+                if let Some(st) = rec[l].as_mut() {
+                    g.sync_rec_to_cpu(l, &mut st.conv, &mut st.ssm);
+                } else if let Some(kvc) = kv[l].as_mut() {
+                    let lim = npos.min(kvc.cap);
+                    if lim > 0 {
+                        for kvh in 0..nkv {
+                            g.sync_kv_bulk_to_cpu(l, kvh, lim, &mut kf[..lim * hd], &mut vf[..lim * hd]);
+                            for p in 0..lim {
+                                for i in 0..hd {
+                                    kf32[i] = kernels::f16_to_f32(kf[p * hd + i]);
+                                    vf32[i] = kernels::f16_to_f32(vf[p * hd + i]);
+                                }
+                                kvc.put_row(kvh, p, hd, &kf32, &vf32);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Seq {
             kv,
             rec,
@@ -2070,6 +2175,10 @@ impl Model {
         #[cfg(all(target_os = "macos", feature = "metal"))]
         if self.metal_dirty_from_gpu {
             self.sync_metal_to_cpu();
+        }
+        #[cfg(feature = "hip")]
+        if self.hip_dirty_from_gpu {
+            self.sync_hip_to_cpu();
         }
         use std::mem::swap;
         for (i, ly) in self.layers.iter_mut().enumerate() {
@@ -2108,6 +2217,12 @@ impl Model {
             self.metal_dirty_from_gpu = false;
             self.metal_gpu_pos_hi = 0;
         }
+        #[cfg(feature = "hip")]
+        {
+            self.hip_dirty_from_cpu = true;
+            self.hip_dirty_from_gpu = false;
+            self.hip_gpu_pos_hi = 0;
+        }
     }
 
     /// The pipeline split of the current sequence (see psplit).
@@ -2143,6 +2258,12 @@ impl Model {
                     {
                         g.sync_rec_to_cpu(l, &mut conv, &mut ssm);
                     }
+                    #[cfg(feature = "hip")]
+                    if self.hip_dirty_from_gpu
+                        && let Some(g) = self.hip_graph.as_ref()
+                    {
+                        g.sync_rec_to_cpu(l, &mut conv, &mut ssm);
+                    }
                     let _ = l;
                     Some((conv, ssm))
                 }
@@ -2164,6 +2285,10 @@ impl Model {
         #[cfg(all(target_os = "macos", feature = "metal"))]
         if self.metal_dirty_from_gpu {
             self.sync_metal_to_cpu();
+        }
+        #[cfg(feature = "hip")]
+        if self.hip_dirty_from_gpu {
+            self.sync_hip_to_cpu();
         }
         let mut b = self.layer_state_bytes(l0, l1, npos);
         match self.hcm.as_ref().and_then(|h| h.ng.as_ref()) {
@@ -2237,6 +2362,12 @@ impl Model {
             self.metal_dirty_from_cpu = true;
             self.metal_dirty_from_gpu = false;
             self.metal_gpu_pos_hi = npos;
+        }
+        #[cfg(feature = "hip")]
+        {
+            self.hip_dirty_from_cpu = true;
+            self.hip_dirty_from_gpu = false;
+            self.hip_gpu_pos_hi = npos;
         }
         Ok(())
     }
@@ -2386,6 +2517,10 @@ impl Model {
         if self.metal_dirty_from_gpu {
             self.sync_metal_kv_to_cpu();
         }
+        #[cfg(feature = "hip")]
+        if self.hip_dirty_from_gpu {
+            self.sync_hip_kv_to_cpu();
+        }
         let mut it = s.iter();
         for ly in &mut self.layers {
             if let Mixer::Rec(_, st) = &mut ly.mixer {
@@ -2402,6 +2537,11 @@ impl Model {
         {
             self.metal_dirty_from_cpu = true;
             self.metal_dirty_from_gpu = false;
+        }
+        #[cfg(feature = "hip")]
+        {
+            self.hip_dirty_from_cpu = true;
+            self.hip_dirty_from_gpu = false;
         }
     }
 
@@ -3469,6 +3609,10 @@ impl Model {
         if self.metal_dirty_from_gpu {
             self.sync_metal_to_cpu();
         }
+        #[cfg(feature = "hip")]
+        if self.hip_dirty_from_gpu {
+            self.sync_hip_to_cpu();
+        }
         let dm = h.d_model as usize;
         let Model { w, hcm, prof, .. } = self;
         let hm = hcm.as_mut().unwrap();
@@ -3490,6 +3634,10 @@ impl Model {
         #[cfg(all(target_os = "macos", feature = "metal"))]
         if self.metal_dirty_from_gpu {
             self.sync_metal_to_cpu();
+        }
+        #[cfg(feature = "hip")]
+        if self.hip_dirty_from_gpu {
+            self.sync_hip_to_cpu();
         }
         let dm = h.d_model as usize;
         let nb = dm / QK;
@@ -3799,6 +3947,301 @@ impl Model {
             }
         }
         self.metal_dirty_from_gpu = false;
+    }
+
+    #[cfg(feature = "hip")]
+    fn try_build_hip_graph(&self) -> Option<kernels::hip::HipQwenGraph> {
+        use kernels::fitq2::Fitq2View;
+        use kernels::hip::{HipFitq2MatDesc, HipQwenConfig, HipQwenGraph, HipQwenLayerDesc, PinnedHipSlab, prepare_qwen_mat_desc};
+
+        if self.h.hc > 0 || self.h.next || self.h.kda || self.h.mla.is_some() {
+            return None;
+        }
+        let is_short = self.h.short_conv > 0;
+        let (ds, nkh, nv, dc, cc) = if is_short {
+            (0usize, 0usize, 0usize, 0usize, 0usize)
+        } else {
+            let ssm = self.h.ssm.as_ref()?;
+            let ds = ssm.ds as usize;
+            let nkh = ssm.n_key_heads as usize;
+            let nv = ssm.n_value_heads as usize;
+            let dc = ssm.d_conv as usize;
+            if ds != 128 {
+                return None;
+            }
+            (ds, nkh, nv, dc, 2 * nkh * ds + nv * ds)
+        };
+        let dm = self.h.d_model as usize;
+        let hd = self.h.head_dim as usize;
+        let nh = self.h.n_head as usize;
+        let nkv = self.h.n_head_kv as usize;
+        if hd > 256 || !dm.is_multiple_of(128) {
+            return None;
+        }
+
+        let mut pinned: Vec<PinnedHipSlab> = Vec::new();
+        let mut make_tensor_mat = |name: &str| -> Option<HipFitq2MatDesc> {
+            let t = self.w.tensor(name)?;
+            if t.t.ty != kernels::TY_FITQ2 {
+                return None;
+            }
+            let view = Fitq2View::parse(t.data)?;
+            let (desc, handle) = prepare_qwen_mat_desc(&view).ok()?;
+            pinned.push(handle);
+            Some(desc)
+        };
+        let mut make_piece_mat = |buf: &[u8], pc: &format::Piece| -> Option<HipFitq2MatDesc> {
+            if pc.ty != kernels::TY_FITQ2 {
+                return None;
+            }
+            let view = Fitq2View::parse(pc.of(buf))?;
+            let (desc, handle) = prepare_qwen_mat_desc(&view).ok()?;
+            pinned.push(handle);
+            Some(desc)
+        };
+
+        let head_t = self.w.head().ok()?;
+        if head_t.t.ty != kernels::TY_FITQ2 {
+            return None;
+        }
+        let head_view = Fitq2View::parse(head_t.data)?;
+        let (lm_head, lm_handle) = prepare_qwen_mat_desc(&head_view).ok()?;
+        pinned.push(lm_handle);
+        let vocab = head_view.rows_n;
+
+        let mut n_ff = 0usize;
+        let mut layer_descs = Vec::with_capacity(self.layers.len());
+        for (l, ly) in self.layers.iter().enumerate() {
+            let lexp = self.w.layer_experts(ly.moe.group);
+            if lexp.n_expert != 1 || ly.moe.shared.is_some() || ly.moe.gelu {
+                return None;
+            }
+            let (ebuf, pack) = self.w.expert(ly.moe.group, 0).ok()?;
+            let ffn_gate = make_piece_mat(ebuf, &pack.gate)?;
+            let ffn_up = make_piece_mat(ebuf, &pack.up)?;
+            let ffn_down = make_piece_mat(ebuf, &pack.down)?;
+            if n_ff == 0 {
+                n_ff = ffn_gate.rows_n as usize;
+            } else if n_ff != ffn_gate.rows_n as usize {
+                return None;
+            }
+
+            let mut desc = HipQwenLayerDesc {
+                attn_norm_ptr: ly.attn_norm.as_ptr(),
+                ffn_norm_ptr: ly.ffn_norm.as_ptr(),
+                post_attn_norm_ptr: ly.post_attn_norm.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+                post_ffn_norm_ptr: ly.post_ffn_norm.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+                ffn_gate,
+                ffn_up,
+                ffn_down,
+                ..Default::default()
+            };
+            match &ly.mixer {
+                Mixer::Rec(rl, _) if rl.short => {
+                    desc.is_attn = 0;
+                    desc.is_short_conv = 1;
+                    desc.attn_qkv = make_tensor_mat(&format!("blk.{l}.shortconv.in_proj.weight"))?;
+                    desc.ssm_out = make_tensor_mat(&format!("blk.{l}.shortconv.out_proj.weight"))?;
+                    desc.conv_taps_ptr = rl.conv_taps.as_ptr();
+                }
+                Mixer::Rec(rl, _) => {
+                    if rl.kda || rl.hc || rl.beta_w.is_empty() || rl.alpha_w.is_empty() {
+                        return None;
+                    }
+                    desc.is_attn = 0;
+                    desc.attn_qkv = make_tensor_mat(&format!("blk.{l}.attn_qkv.weight"))?;
+                    desc.attn_gate = make_tensor_mat(&format!("blk.{l}.attn_gate.weight"))?;
+                    desc.ssm_out = make_tensor_mat(&format!("blk.{l}.ssm_out.weight"))?;
+                    desc.conv_taps_ptr = rl.conv_taps.as_ptr();
+                    desc.dt_bias_ptr = rl.dt_bias.as_ptr();
+                    desc.a_ptr = rl.a.as_ptr();
+                    desc.beta_w_ptr = rl.beta_w.as_ptr();
+                    desc.alpha_w_ptr = rl.alpha_w.as_ptr();
+                    desc.norm_w_ptr = rl.norm_w.as_ptr();
+                }
+                Mixer::Attn(al, _) => {
+                    if al.mla.is_some() || al.ix.is_some() || al.q_norm.is_empty() || al.k_norm.is_empty() {
+                        return None;
+                    }
+                    desc.is_attn = 1;
+                    desc.gated = if al.gated { 1 } else { 0 };
+                    desc.sliding = if al.sliding { 1 } else { 0 };
+                    desc.attn_q = make_tensor_mat(&format!("blk.{l}.attn_q.weight"))?;
+                    desc.attn_k = make_tensor_mat(&format!("blk.{l}.attn_k.weight"))?;
+                    desc.attn_v = make_tensor_mat(&format!("blk.{l}.attn_v.weight"))?;
+                    desc.attn_out = make_tensor_mat(&format!("blk.{l}.attn_output.weight"))?;
+                    desc.q_norm_ptr = al.q_norm.as_ptr();
+                    desc.k_norm_ptr = al.k_norm.as_ptr();
+                    desc.head_gate_w_ptr = if al.head_gate_w.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        al.head_gate_w.as_ptr()
+                    };
+                }
+            }
+            layer_descs.push(desc);
+        }
+
+        let n_rot_eff = if self.h.rope_zero_tail { self.h.head_dim } else { self.h.n_rot };
+        let cfg = HipQwenConfig {
+            n_layers: self.layers.len() as i32,
+            dm: dm as i32,
+            n_ff: n_ff as i32,
+            vocab: vocab as i32,
+            cap: self.n_ctx as i32,
+            eps: self.h.eps,
+            ds: ds as i32,
+            nkh: nkh as i32,
+            nv: nv as i32,
+            dc: dc as i32,
+            cc: cc as i32,
+            hd: hd as i32,
+            nh: nh as i32,
+            nkv: nkv as i32,
+            n_rot: n_rot_eff as i32,
+            short_conv: self.h.short_conv as i32,
+            sliding_window: self.h.sliding_window as i32,
+            n_rot_swa: if self.h.rope_theta_swa > 0.0 { self.h.n_rot_swa as i32 } else { 0 },
+            out_norm_ptr: self.out_norm.as_ptr(),
+            lm_head,
+        };
+        match HipQwenGraph::create(&cfg, &layer_descs, pinned) {
+            Ok(g) => {
+                eprintln!(
+                    "hip-graph: GPU-resident single-stream {} decode active ({} layers, cap={})",
+                    if is_short { "LFM3" } else { "Qwen3.5/3.8" },
+                    self.layers.len(),
+                    self.n_ctx
+                );
+                Some(g)
+            }
+            Err(e) => {
+                eprintln!("hip-graph: init failed, falling back to per-op HIP: {e}");
+                None
+            }
+        }
+    }
+
+    #[cfg(feature = "hip")]
+    fn sync_cpu_to_hip(&mut self, npos: usize) {
+        let Some(g) = self.hip_graph.as_mut() else { return; };
+        let hd = self.h.head_dim as usize;
+        let nkv = self.h.n_head_kv as usize;
+        let mut kf = vec![0u16; npos.max(1) * hd];
+        let mut vf = vec![0u16; npos.max(1) * hd];
+        for (l, ly) in self.layers.iter().enumerate() {
+            match &ly.mixer {
+                Mixer::Rec(_, st) => {
+                    g.sync_rec_to_gpu(l, &st.conv, &st.ssm);
+                }
+                Mixer::Attn(_, kv) => {
+                    let lim = npos.min(kv.cap);
+                    if lim == 0 {
+                        continue;
+                    }
+                    for kvh in 0..nkv {
+                        for p in 0..lim {
+                            let r = kvh * kv.cap + kv.slot(p);
+                            let at = r * hd;
+                            let dst = p * hd;
+                            match kv.fmt() {
+                                crate::attn::KvFmt::I8 => {
+                                    let ks = kv.k_scale[r];
+                                    let vs = kv.v_scale[r];
+                                    for i in 0..hd {
+                                        kf[dst + i] = kops::fp32_to_fp16(kv.k[at + i] as f32 * ks);
+                                        vf[dst + i] = kops::fp32_to_fp16(kv.v[at + i] as f32 * vs);
+                                    }
+                                }
+                                crate::attn::KvFmt::I16 => {
+                                    let ks = kv.k_scale[r];
+                                    let vs = kv.v_scale[r];
+                                    for i in 0..hd {
+                                        kf[dst + i] = kops::fp32_to_fp16(kv.k16[at + i] as f32 * ks);
+                                        vf[dst + i] = kops::fp32_to_fp16(kv.v16[at + i] as f32 * vs);
+                                    }
+                                }
+                                crate::attn::KvFmt::F32 => {
+                                    for i in 0..hd {
+                                        kf[dst + i] = kops::fp32_to_fp16(kv.k32[at + i]);
+                                        vf[dst + i] = kops::fp32_to_fp16(kv.v32[at + i]);
+                                    }
+                                }
+                            }
+                        }
+                        g.sync_kv_bulk_to_gpu(l, kvh, lim, &kf[..lim * hd], &vf[..lim * hd]);
+                    }
+                }
+            }
+        }
+        self.hip_dirty_from_cpu = false;
+        self.hip_gpu_pos_hi = npos;
+    }
+
+    #[cfg(feature = "hip")]
+    fn sync_hip_kv_to_cpu(&mut self) {
+        let Some(g) = self.hip_graph.as_ref() else { return; };
+        let hd = self.h.head_dim as usize;
+        let nkv = self.h.n_head_kv as usize;
+        let npos = self.hip_gpu_pos_hi;
+        if npos == 0 {
+            return;
+        }
+        let mut kf = vec![0u16; npos * hd];
+        let mut vf = vec![0u16; npos * hd];
+        let mut kf32 = vec![0.0f32; hd];
+        let mut vf32 = vec![0.0f32; hd];
+        for (l, ly) in self.layers.iter_mut().enumerate() {
+            if let Mixer::Attn(_, kv) = &mut ly.mixer {
+                let lim = npos.min(kv.cap);
+                for kvh in 0..nkv {
+                    g.sync_kv_bulk_to_cpu(l, kvh, lim, &mut kf[..lim * hd], &mut vf[..lim * hd]);
+                    for p in 0..lim {
+                        for i in 0..hd {
+                            kf32[i] = kernels::f16_to_f32(kf[p * hd + i]);
+                            vf32[i] = kernels::f16_to_f32(vf[p * hd + i]);
+                        }
+                        kv.put_row(kvh, p, hd, &kf32, &vf32);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "hip")]
+    fn sync_hip_to_cpu(&mut self) {
+        let Some(g) = self.hip_graph.as_ref() else { return; };
+        let hd = self.h.head_dim as usize;
+        let nkv = self.h.n_head_kv as usize;
+        let npos = self.hip_gpu_pos_hi;
+        let mut kf = vec![0u16; npos.max(1) * hd];
+        let mut vf = vec![0u16; npos.max(1) * hd];
+        let mut kf32 = vec![0.0f32; hd];
+        let mut vf32 = vec![0.0f32; hd];
+        for (l, ly) in self.layers.iter_mut().enumerate() {
+            match &mut ly.mixer {
+                Mixer::Rec(_, st) => {
+                    g.sync_rec_to_cpu(l, &mut st.conv, &mut st.ssm);
+                }
+                Mixer::Attn(_, kv) => {
+                    let lim = npos.min(kv.cap);
+                    if lim == 0 {
+                        continue;
+                    }
+                    for kvh in 0..nkv {
+                        g.sync_kv_bulk_to_cpu(l, kvh, lim, &mut kf[..lim * hd], &mut vf[..lim * hd]);
+                        for p in 0..lim {
+                            for i in 0..hd {
+                                kf32[i] = kernels::f16_to_f32(kf[p * hd + i]);
+                                vf32[i] = kernels::f16_to_f32(vf[p * hd + i]);
+                            }
+                            kv.put_row(kvh, p, hd, &kf32, &vf32);
+                        }
+                    }
+                }
+            }
+        }
+        self.hip_dirty_from_gpu = false;
     }
 }
 

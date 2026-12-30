@@ -624,6 +624,14 @@ pub fn hip_dense_enabled() -> bool {
     !crate::switches::is("TORC_HIP_DENSE", "0")
 }
 
+/// Opt-in GPU-resident single-stream HIP decode graph for dense Qwen3.5 / Qwen3.8 / LFM3 models.
+/// Default `false` until hardware-qualified; set `MISFIT_HIP_GRAPH=1` to enable.
+#[inline]
+pub fn hip_graph_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switches::on("TORC_HIP_GRAPH"))
+}
+
 /// Returns the configured GTT slab pool chunk size in MiB (`TORC_HIP_SLAB_POOL_MB`, default `64`, `0` disables pooling).
 pub fn hip_slab_pool_mb() -> usize {
     crate::switches::num::<usize>("TORC_HIP_SLAB_POOL_MB").unwrap_or(64)
@@ -2613,6 +2621,343 @@ pub fn fitq2_hip_raw_mac_s32(
         return Err(err_str(&err_buf));
     }
     Ok(())
+}
+
+// ============================================================================
+// GPU-resident single-stream HIP M=1 decode graph (Qwen3.5 / Qwen3.8 / LFM3)
+// ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HipFitq2MatDesc {
+    pub slab_handle: *mut c_void,
+    pub code_idx: i32,
+    pub rows_n: i32,
+    pub cols_k: i32,
+    pub words_per_tile: i32,
+    pub centre_x2: i32,
+    pub unit: f32,
+    pub rot_in: i32,
+    pub rot_out: i32,
+}
+
+impl Default for HipFitq2MatDesc {
+    fn default() -> Self {
+        Self {
+            slab_handle: std::ptr::null_mut(),
+            code_idx: 0,
+            rows_n: 0,
+            cols_k: 0,
+            words_per_tile: 0,
+            centre_x2: 0,
+            unit: 0.0,
+            rot_in: 1,
+            rot_out: 1,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HipQwenLayerDesc {
+    pub is_attn: i32,
+    pub is_short_conv: i32,
+    pub gated: i32,
+    pub sliding: i32,
+    pub attn_norm_ptr: *const f32,
+    pub post_attn_norm_ptr: *const f32,
+    pub ffn_norm_ptr: *const f32,
+    pub post_ffn_norm_ptr: *const f32,
+    pub attn_qkv: HipFitq2MatDesc,
+    pub attn_gate: HipFitq2MatDesc,
+    pub ssm_out: HipFitq2MatDesc,
+    pub conv_taps_ptr: *const f32,
+    pub dt_bias_ptr: *const f32,
+    pub a_ptr: *const f32,
+    pub beta_w_ptr: *const f32,
+    pub alpha_w_ptr: *const f32,
+    pub norm_w_ptr: *const f32,
+    pub attn_q: HipFitq2MatDesc,
+    pub attn_k: HipFitq2MatDesc,
+    pub attn_v: HipFitq2MatDesc,
+    pub attn_out: HipFitq2MatDesc,
+    pub q_norm_ptr: *const f32,
+    pub k_norm_ptr: *const f32,
+    pub head_gate_w_ptr: *const f32,
+    pub ffn_gate: HipFitq2MatDesc,
+    pub ffn_up: HipFitq2MatDesc,
+    pub ffn_down: HipFitq2MatDesc,
+}
+
+impl Default for HipQwenLayerDesc {
+    fn default() -> Self {
+        Self {
+            is_attn: 0,
+            is_short_conv: 0,
+            gated: 0,
+            sliding: 0,
+            attn_norm_ptr: std::ptr::null(),
+            post_attn_norm_ptr: std::ptr::null(),
+            ffn_norm_ptr: std::ptr::null(),
+            post_ffn_norm_ptr: std::ptr::null(),
+            attn_qkv: HipFitq2MatDesc::default(),
+            attn_gate: HipFitq2MatDesc::default(),
+            ssm_out: HipFitq2MatDesc::default(),
+            conv_taps_ptr: std::ptr::null(),
+            dt_bias_ptr: std::ptr::null(),
+            a_ptr: std::ptr::null(),
+            beta_w_ptr: std::ptr::null(),
+            alpha_w_ptr: std::ptr::null(),
+            norm_w_ptr: std::ptr::null(),
+            attn_q: HipFitq2MatDesc::default(),
+            attn_k: HipFitq2MatDesc::default(),
+            attn_v: HipFitq2MatDesc::default(),
+            attn_out: HipFitq2MatDesc::default(),
+            q_norm_ptr: std::ptr::null(),
+            k_norm_ptr: std::ptr::null(),
+            head_gate_w_ptr: std::ptr::null(),
+            ffn_gate: HipFitq2MatDesc::default(),
+            ffn_up: HipFitq2MatDesc::default(),
+            ffn_down: HipFitq2MatDesc::default(),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HipQwenConfig {
+    pub n_layers: i32,
+    pub dm: i32,
+    pub n_ff: i32,
+    pub vocab: i32,
+    pub cap: i32,
+    pub eps: f32,
+    pub ds: i32,
+    pub nkh: i32,
+    pub nv: i32,
+    pub dc: i32,
+    pub cc: i32,
+    pub hd: i32,
+    pub nh: i32,
+    pub nkv: i32,
+    pub n_rot: i32,
+    pub short_conv: i32,
+    pub sliding_window: i32,
+    pub n_rot_swa: i32,
+    pub out_norm_ptr: *const f32,
+    pub lm_head: HipFitq2MatDesc,
+}
+
+unsafe extern "C" {
+    fn misfit_qwen_hip_create(
+        cfg: *const HipQwenConfig,
+        layers: *const HipQwenLayerDesc,
+        out_graph: *mut *mut c_void,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
+    fn misfit_qwen_hip_destroy(graph: *mut c_void);
+    fn misfit_qwen_hip_clear_state(graph: *mut c_void);
+    fn misfit_qwen_hip_sync_rec_to_gpu(
+        graph: *mut c_void,
+        l: i32,
+        conv: *const f32,
+        conv_len: usize,
+        ssm: *const u16,
+        ssm_len: usize,
+    );
+    fn misfit_qwen_hip_sync_rec_to_cpu(
+        graph: *mut c_void,
+        l: i32,
+        conv: *mut f32,
+        conv_len: usize,
+        ssm: *mut u16,
+        ssm_len: usize,
+    );
+    fn misfit_qwen_hip_sync_kv_bulk_to_gpu(
+        graph: *mut c_void,
+        l: i32,
+        kvh: i32,
+        npos: i32,
+        k_f16: *const u16,
+        v_f16: *const u16,
+    );
+    fn misfit_qwen_hip_sync_kv_bulk_to_cpu(
+        graph: *mut c_void,
+        l: i32,
+        kvh: i32,
+        npos: i32,
+        k_f16: *mut u16,
+        v_f16: *mut u16,
+    );
+    fn misfit_qwen_hip_step(
+        graph: *mut c_void,
+        x_in: *const f32,
+        pos: i32,
+        cs: *const f32,
+        sn: *const f32,
+        cs_swa: *const f32,
+        sn_swa: *const f32,
+        logits_out: *mut f32,
+        want_logits: i32,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
+}
+
+/// Opaque pinned handle keeping a cached HIP slab alive for the lifetime of `HipQwenGraph`.
+pub struct PinnedHipSlab(#[allow(dead_code)] Arc<HipSlabHandle>);
+
+/// Uploads (or reuses cached) HIP slab for `view`, returning its C descriptor and pinned handle.
+pub fn prepare_qwen_mat_desc(view: &Fitq2View<'_>) -> Result<(HipFitq2MatDesc, PinnedHipSlab), String> {
+    let slab = get_or_upload_slab(view)?;
+    let desc = HipFitq2MatDesc {
+        slab_handle: slab.ptr,
+        code_idx: view.code_idx as i32,
+        rows_n: view.rows_n as i32,
+        cols_k: view.cols_k as i32,
+        words_per_tile: view.words_per_tile as i32,
+        centre_x2: view.centre_x2,
+        unit: view.unit,
+        rot_in: view.rot_in as i32,
+        rot_out: view.rot_out as i32,
+    };
+    Ok((desc, PinnedHipSlab(slab)))
+}
+
+pub struct HipQwenGraph {
+    raw: *mut c_void,
+    _pinned_slabs: Vec<PinnedHipSlab>,
+}
+
+// SAFETY: HipQwenGraph is owned by a single Model instance and synchronized on its dedicated HIP stream.
+unsafe impl Send for HipQwenGraph {}
+
+impl Drop for HipQwenGraph {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: raw was created by misfit_qwen_hip_create and destroyed once before pinned slabs drop.
+            unsafe { misfit_qwen_hip_destroy(self.raw) };
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+impl HipQwenGraph {
+    pub fn create(
+        cfg: &HipQwenConfig,
+        layers: &[HipQwenLayerDesc],
+        pinned_slabs: Vec<PinnedHipSlab>,
+    ) -> Result<Self, String> {
+        let _ = init_device()?;
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        let mut err = [0u8; 256];
+        let rc = unsafe {
+            misfit_qwen_hip_create(
+                cfg,
+                layers.as_ptr(),
+                &mut raw,
+                err.as_mut_ptr().cast::<c_char>(),
+                err.len() as i32,
+            )
+        };
+        if rc != 0 || raw.is_null() {
+            return Err(read_err(&err));
+        }
+        Ok(Self { raw, _pinned_slabs: pinned_slabs })
+    }
+
+    pub fn clear_state(&mut self) {
+        unsafe { misfit_qwen_hip_clear_state(self.raw) };
+    }
+
+    pub fn sync_rec_to_gpu(&mut self, l: usize, conv: &[f32], ssm: &[u16]) {
+        unsafe {
+            misfit_qwen_hip_sync_rec_to_gpu(
+                self.raw,
+                l as i32,
+                conv.as_ptr(),
+                conv.len(),
+                ssm.as_ptr(),
+                ssm.len(),
+            );
+        }
+    }
+
+    pub fn sync_rec_to_cpu(&self, l: usize, conv: &mut [f32], ssm: &mut [u16]) {
+        unsafe {
+            misfit_qwen_hip_sync_rec_to_cpu(
+                self.raw,
+                l as i32,
+                conv.as_mut_ptr(),
+                conv.len(),
+                ssm.as_mut_ptr(),
+                ssm.len(),
+            );
+        }
+    }
+
+    pub fn sync_kv_bulk_to_gpu(&mut self, l: usize, kvh: usize, npos: usize, k_f16: &[u16], v_f16: &[u16]) {
+        unsafe {
+            misfit_qwen_hip_sync_kv_bulk_to_gpu(
+                self.raw,
+                l as i32,
+                kvh as i32,
+                npos as i32,
+                k_f16.as_ptr(),
+                v_f16.as_ptr(),
+            );
+        }
+    }
+
+    pub fn sync_kv_bulk_to_cpu(&self, l: usize, kvh: usize, npos: usize, k_f16: &mut [u16], v_f16: &mut [u16]) {
+        unsafe {
+            misfit_qwen_hip_sync_kv_bulk_to_cpu(
+                self.raw,
+                l as i32,
+                kvh as i32,
+                npos as i32,
+                k_f16.as_mut_ptr(),
+                v_f16.as_mut_ptr(),
+            );
+        }
+    }
+
+    pub fn step(
+        &mut self,
+        x_in: &[f32],
+        pos: u32,
+        cs: &[f32],
+        sn: &[f32],
+        cs_swa: &[f32],
+        sn_swa: &[f32],
+        logits: Option<&mut [f32]>,
+    ) -> Result<(), String> {
+        let (logits_ptr, want) = match logits {
+            Some(buf) => (buf.as_mut_ptr(), 1),
+            None => (std::ptr::null_mut(), 0),
+        };
+        let mut err = [0u8; 256];
+        let rc = unsafe {
+            misfit_qwen_hip_step(
+                self.raw,
+                x_in.as_ptr(),
+                pos as i32,
+                if cs.is_empty() { std::ptr::null() } else { cs.as_ptr() },
+                if sn.is_empty() { std::ptr::null() } else { sn.as_ptr() },
+                if cs_swa.is_empty() { std::ptr::null() } else { cs_swa.as_ptr() },
+                if sn_swa.is_empty() { std::ptr::null() } else { sn_swa.as_ptr() },
+                logits_ptr,
+                want,
+                err.as_mut_ptr().cast::<c_char>(),
+                err.len() as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(read_err(&err));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
