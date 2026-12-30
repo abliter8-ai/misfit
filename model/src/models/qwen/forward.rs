@@ -4056,7 +4056,7 @@ impl Model {
         }
 
         let mut pinned: Vec<PinnedHipSlab> = Vec::new();
-        let mut make_tensor_mat = |name: &str| -> Option<HipFitq2MatDesc> {
+        let make_tensor_mat = |pinned: &mut Vec<PinnedHipSlab>, name: &str| -> Option<HipFitq2MatDesc> {
             let t = self.w.tensor(name)?;
             if t.t.ty != kernels::TY_FITQ2 {
                 return None;
@@ -4066,7 +4066,7 @@ impl Model {
             pinned.push(handle);
             Some(desc)
         };
-        let mut make_piece_mat = |buf: &[u8], pc: &format::Piece| -> Option<HipFitq2MatDesc> {
+        let make_piece_mat = |pinned: &mut Vec<PinnedHipSlab>, buf: &[u8], pc: &format::Piece| -> Option<HipFitq2MatDesc> {
             if pc.ty != kernels::TY_FITQ2 {
                 return None;
             }
@@ -4093,9 +4093,9 @@ impl Model {
                 return None;
             }
             let (ebuf, pack) = self.w.expert(ly.moe.group, 0).ok()?;
-            let ffn_gate = make_piece_mat(ebuf, &pack.gate)?;
-            let ffn_up = make_piece_mat(ebuf, &pack.up)?;
-            let ffn_down = make_piece_mat(ebuf, &pack.down)?;
+            let ffn_gate = make_piece_mat(&mut pinned, ebuf, &pack.gate)?;
+            let ffn_up = make_piece_mat(&mut pinned, ebuf, &pack.up)?;
+            let ffn_down = make_piece_mat(&mut pinned, ebuf, &pack.down)?;
             if n_ff == 0 {
                 n_ff = ffn_gate.rows_n as usize;
             } else if n_ff != ffn_gate.rows_n as usize {
@@ -4116,8 +4116,8 @@ impl Model {
                 Mixer::Rec(rl, _) if rl.short => {
                     desc.is_attn = 0;
                     desc.is_short_conv = 1;
-                    desc.attn_qkv = make_tensor_mat(&format!("blk.{l}.shortconv.in_proj.weight"))?;
-                    desc.ssm_out = make_tensor_mat(&format!("blk.{l}.shortconv.out_proj.weight"))?;
+                    desc.attn_qkv = make_tensor_mat(&mut pinned, &format!("blk.{l}.shortconv.in_proj.weight"))?;
+                    desc.ssm_out = make_tensor_mat(&mut pinned, &format!("blk.{l}.shortconv.out_proj.weight"))?;
                     desc.conv_taps_ptr = rl.conv_taps.as_ptr();
                 }
                 Mixer::Rec(rl, _) => {
@@ -4125,9 +4125,9 @@ impl Model {
                         return None;
                     }
                     desc.is_attn = 0;
-                    desc.attn_qkv = make_tensor_mat(&format!("blk.{l}.attn_qkv.weight"))?;
-                    desc.attn_gate = make_tensor_mat(&format!("blk.{l}.attn_gate.weight"))?;
-                    desc.ssm_out = make_tensor_mat(&format!("blk.{l}.ssm_out.weight"))?;
+                    desc.attn_qkv = make_tensor_mat(&mut pinned, &format!("blk.{l}.attn_qkv.weight"))?;
+                    desc.attn_gate = make_tensor_mat(&mut pinned, &format!("blk.{l}.attn_gate.weight"))?;
+                    desc.ssm_out = make_tensor_mat(&mut pinned, &format!("blk.{l}.ssm_out.weight"))?;
                     desc.conv_taps_ptr = rl.conv_taps.as_ptr();
                     desc.dt_bias_ptr = rl.dt_bias.as_ptr();
                     desc.a_ptr = rl.a.as_ptr();
@@ -4142,10 +4142,10 @@ impl Model {
                     desc.is_attn = 1;
                     desc.gated = if al.gated { 1 } else { 0 };
                     desc.sliding = if al.sliding { 1 } else { 0 };
-                    desc.attn_q = make_tensor_mat(&format!("blk.{l}.attn_q.weight"))?;
-                    desc.attn_k = make_tensor_mat(&format!("blk.{l}.attn_k.weight"))?;
-                    desc.attn_v = make_tensor_mat(&format!("blk.{l}.attn_v.weight"))?;
-                    desc.attn_out = make_tensor_mat(&format!("blk.{l}.attn_output.weight"))?;
+                    desc.attn_q = make_tensor_mat(&mut pinned, &format!("blk.{l}.attn_q.weight"))?;
+                    desc.attn_k = make_tensor_mat(&mut pinned, &format!("blk.{l}.attn_k.weight"))?;
+                    desc.attn_v = make_tensor_mat(&mut pinned, &format!("blk.{l}.attn_v.weight"))?;
+                    desc.attn_out = make_tensor_mat(&mut pinned, &format!("blk.{l}.attn_output.weight"))?;
                     desc.q_norm_ptr = al.q_norm.as_ptr();
                     desc.k_norm_ptr = al.k_norm.as_ptr();
                     desc.head_gate_w_ptr = if al.head_gate_w.is_empty() {

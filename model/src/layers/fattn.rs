@@ -2407,7 +2407,10 @@ impl Fattn {
         }
         let mut s0 = 0;
         while s0 < slot_count {
+            #[cfg(target_arch = "aarch64")]
             let step = if !sm && slot_count - s0 == 3 { 3 } else { batch(slot_count - s0) };
+            #[cfg(not(target_arch = "aarch64"))]
+            let step = if slot_count - s0 == 3 { 3 } else { batch(slot_count - s0) };
             #[cfg(target_arch = "aarch64")]
             let mut scored = false;
             #[cfg(not(target_arch = "aarch64"))]
