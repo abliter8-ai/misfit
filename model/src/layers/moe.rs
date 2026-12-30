@@ -2594,6 +2594,84 @@ pub(crate) fn run_ejobs_fitq2_f32<A: Fn(&[f32], &[f32], &mut [f32]) + Sync>(
     }
     let mut lap = crate::Laps::start(&RUN_NS);
     let ffmax = jobs.iter().map(|j| j.mats[0].rows).max().unwrap_or(16);
+    // Single-token multi-expert fast path (e.g. Inkling 8 experts on 8 Oryon cores):
+    // Runs each expert's complete `gate -> up -> act -> down` on one core in ONE `par_for_token` sweep,
+    // eliminating 4 thread-pool barriers and 24+ heap allocations per layer pass while keeping SITU L1-resident.
+    if np == jobs.len()
+        && jobs.len() >= 2
+        && !pool::in_job()
+        && !kernels::fitq2::prefers_whole_matrix_dispatch()
+        && jobs.iter().all(|j| j.toks.len() == 1 && j.toks[0] == 0)
+        && dm > 0
+        && xn.len() >= dm
+    {
+        let gv0 = kernels::fitq2::Fitq2View::parse(jobs[0].mats[0].data);
+        let shared_a8: Option<(usize, usize, Option<&[u32]>, kernels::fitq2::Fitq2A8)> = gv0
+            .filter(|v0| {
+                v0.cols_k == dm
+                    && jobs.iter().all(|j| {
+                        kernels::fitq2::Fitq2View::parse(j.mats[0].data)
+                            .is_some_and(|v| v.cols_k == v0.cols_k && v.rot_in == v0.rot_in && v.suh_bits == v0.suh_bits)
+                    })
+            })
+            .map(|v0| {
+                let mut a8 = kernels::fitq2::Fitq2A8::default();
+                a8.prepare_from_f32(xn, dm, 1, v0.cols_k, v0.rot_in, v0.suh_bits, false);
+                (v0.cols_k, v0.rot_in, v0.suh_bits, a8)
+            });
+        let dp = SyncPtr::new(dall);
+        let shared_ref = shared_a8.as_ref();
+        pool::par_for_token(jobs.len(), &|ji| {
+            let j = &jobs[ji];
+            let gv = kernels::fitq2::Fitq2View::parse(j.mats[0].data).expect("valid FTQ2 gate");
+            let uv = kernels::fitq2::Fitq2View::parse(j.mats[1].data).expect("valid FTQ2 up");
+            let dv = kernels::fitq2::Fitq2View::parse(j.mats[2].data).expect("valid FTQ2 down");
+            let mut local_g = kernels::fitq2::Fitq2A8::default();
+            let a8_g: &kernels::fitq2::Fitq2A8 = if let Some((sk, srot, ssuh, sa8)) = shared_ref
+                && gv.cols_k == *sk
+                && gv.rot_in == *srot
+                && gv.suh_bits == *ssuh
+            {
+                sa8
+            } else {
+                local_g.prepare_from_f32(xn, dm, 1, gv.cols_k, gv.rot_in, gv.suh_bits, false);
+                &local_g
+            };
+            let mut local_u = kernels::fitq2::Fitq2A8::default();
+            let a8_u: &kernels::fitq2::Fitq2A8 = if uv.cols_k == gv.cols_k
+                && uv.rot_in == gv.rot_in
+                && uv.suh_bits == gv.suh_bits
+            {
+                a8_g
+            } else {
+                local_u.prepare_from_f32(xn, dm, 1, uv.cols_k, uv.rot_in, uv.suh_bits, false);
+                &local_u
+            };
+            let ff = gv.rows_n;
+            let mut gy = crate::scratch::buf::<f32>("moe.ftq1_g", ff);
+            let mut uy = crate::scratch::buf::<f32>("moe.ftq1_u", ff);
+            let mut hb = crate::scratch::buf::<f32>("moe.ftq1_h", dv.cols_k.max(ff));
+            kernels::fitq2::fitq2_matmul_range(&gv, a8_g, &mut gy[..ff], ff, 0, ff / 16);
+            kernels::fitq2::fitq2_matmul_range(&uv, a8_u, &mut uy[..ff], ff, 0, ff / 16);
+            act(&gy[..ff], &uy[..ff], &mut hb[..ff]);
+            if dv.cols_k > ff {
+                hb[ff..dv.cols_k].fill(0.0);
+            }
+            let mut a8_d = kernels::fitq2::Fitq2A8::default();
+            a8_d.prepare_from_f32(&hb[..dv.cols_k], dv.cols_k, 1, dv.cols_k, dv.rot_in, dv.suh_bits, false);
+            // SAFETY: each job `ji` owns disjoint row `j.g0` of `dall`.
+            let dst_y = unsafe { dp.slice(j.g0 * dm, dm) };
+            if dv.rows_n == dm {
+                kernels::fitq2::fitq2_matmul_range(&dv, &a8_d, dst_y, dm, 0, dv.rows_n / 16);
+            } else {
+                let mut tmp_y = crate::scratch::buf::<f32>("moe.ftq1_d", dv.rows_n);
+                kernels::fitq2::fitq2_matmul_range(&dv, &a8_d, &mut tmp_y[..dv.rows_n], dv.rows_n, 0, dv.rows_n / 16);
+                dst_y.copy_from_slice(&tmp_y[..dm]);
+            }
+        });
+        lap.lap(0);
+        return;
+    }
     // Precompute Hadamard-128 + A8 quantization once per unique token when multiple experts share (dm, rot_in, suh_bits).
     let n_tok = if dm > 0 && xn.len().is_multiple_of(dm) { xn.len() / dm } else { 0 };
     let shared_spec: Option<(usize, usize, Option<Vec<u32>>)> = (|| {
@@ -4466,15 +4544,120 @@ pub fn moe_token_with(
         drc = best;
     }
     let any_fitq2 = mats.iter().any(|m| m.iter().any(|x| x.ty == kernels::TY_FITQ2));
+    // Fast dense 1-job FITQ2 FFN path (e.g. Qwen3.5-2B): deduplicates gate/up `Fitq2A8`, fuses parallel
+    // `glu(gate, up)` + Hadamard-128 + `Fitq2A8` quantization across all cores (eliminating 7-core `OnceLock`
+    // spin-wait and `hf_v` DRAM roundtrip), and skips redundant zero-fills.
+    if job_count == 1
+        && slots.len() == 1
+        && shared_t.is_none()
+        && gpu.is_none()
+        && any_fitq2
+        && mats[0][0].ty == kernels::TY_FITQ2
+        && mats[0][1].ty == kernels::TY_FITQ2
+        && mats[0][2].ty == kernels::TY_FITQ2
+        && !kernels::fitq2::prefers_whole_matrix_dispatch()
+    {
+        let gv = kernels::fitq2::Fitq2View::parse(mats[0][0].data).expect("valid FTQ2 gate");
+        let uv = kernels::fitq2::Fitq2View::parse(mats[0][1].data).expect("valid FTQ2 up");
+        let dv = kernels::fitq2::Fitq2View::parse(mats[0][2].data).expect("valid FTQ2 down");
+        if (gv.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) == 0
+            && (uv.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) == 0
+            && (dv.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) == 0
+            && gv.rows_n == uv.rows_n
+            && dv.rows_n == dm
+        {
+            let ff = gv.rows_n;
+            let mut a8_g = kernels::fitq2::Fitq2A8::default();
+            a8_g.prepare_from_f32(xn, dm, 1, gv.cols_k, gv.rot_in, gv.suh_bits, false);
+            let same_gu = uv.cols_k == gv.cols_k && uv.rot_in == gv.rot_in && uv.suh_bits == gv.suh_bits;
+            let mut a8_u_opt = kernels::fitq2::Fitq2A8::default();
+            let a8_u = if same_gu {
+                &a8_g
+            } else {
+                a8_u_opt.prepare_from_f32(xn, dm, 1, uv.cols_k, uv.rot_in, uv.suh_bits, false);
+                &a8_u_opt
+            };
+            let gr_g = gv.rot_out.max(16);
+            let grc_f = if ff.is_multiple_of(256) && 256usize.is_multiple_of(gr_g) { 256 } else { gr_g };
+            let n_gu_chunks = ff / grc_f;
+            let mut gate_y = crate::scratch::buf::<f32>("moe.d_gate", ff);
+            let mut up_y = crate::scratch::buf::<f32>("moe.d_up", ff);
+            {
+                let gp_s = SyncPtr::new(&mut gate_y[..ff]);
+                let up_s = SyncPtr::new(&mut up_y[..ff]);
+                let (a8g_r, a8u_r) = (&a8_g, a8_u);
+                pool::par_for_token(2 * n_gu_chunks, &|ti| {
+                    let is_up = ti >= n_gu_chunks;
+                    let ci = if is_up { ti - n_gu_chunks } else { ti };
+                    let r0 = ci * grc_f;
+                    let (tb, te) = (r0 / 16, (r0 + grc_f) / 16);
+                    if is_up {
+                        let ys = unsafe { up_s.slice(0, ff) };
+                        kernels::fitq2::fitq2_matmul_range(&uv, a8u_r, ys, ff, tb, te);
+                    } else {
+                        let ys = unsafe { gp_s.slice(0, ff) };
+                        kernels::fitq2::fitq2_matmul_range(&gv, a8g_r, ys, ff, tb, te);
+                    }
+                });
+            }
+            // Fused parallel `glu(gate, up)` + Hadamard + `Fitq2A8` quantization for `down`.
+            let mut a8_d = kernels::fitq2::Fitq2A8::default();
+            a8_d.prepare_space(1, dv.cols_k, dv.rot_in, false);
+            let blk = a8_d.a8_block;
+            let n_blk = a8_d.blocks_per_row;
+            let gelu = ly.gelu;
+            {
+                let qp = SyncPtr::new(&mut a8_d.q8_linear);
+                let sxp = SyncPtr::new(&mut a8_d.sx);
+                let sap = SyncPtr::new(&mut a8_d.sum_a);
+                let (g_ro, u_ro) = (&gate_y[..ff], &up_y[..ff]);
+                let n_parts = th.min(n_blk).max(1);
+                let b_per = n_blk.div_ceil(n_parts);
+                pool::par_for_token(n_parts, &|pi| {
+                    let b0 = pi * b_per;
+                    let b1 = (b0 + b_per).min(n_blk);
+                    let mut tmp = crate::scratch::buf::<f32>("moe.d_act", blk);
+                    for bi in b0..b1 {
+                        let off = bi * blk;
+                        for j in 0..blk {
+                            let idx = off + j;
+                            tmp[j] = if idx < ff { crate::act::glu(gelu, g_ro[idx], u_ro[idx]) } else { 0.0 };
+                        }
+                        // SAFETY: each block `bi` owns disjoint `[off..off+blk]` and `[bi..bi+1]`.
+                        let (qo, so, ao) = unsafe { (qp.slice(off, blk), sxp.slice(bi, 1), sap.slice(bi, 1)) };
+                        let suh_b = dv.suh_bits.map(|sb| &sb[off / 32..(off + blk) / 32]);
+                        kernels::fitq2::Fitq2A8::finish_row_slice(&mut tmp[..blk], qo, so, ao, dv.rot_in, blk, suh_b);
+                    }
+                });
+            }
+            let gr_d = dv.rot_out.max(16);
+            let drc_f = if dm.is_multiple_of(128) && 128usize.is_multiple_of(gr_d) { 128 } else { gr_d };
+            let mut df_v = crate::scratch::buf::<f32>("moe.df", dm);
+            {
+                let dp_s = SyncPtr::new(&mut df_v[..dm]);
+                let a8d_r = &a8_d;
+                pool::par_for_token(dm / drc_f, &|ci| {
+                    let r0 = ci * drc_f;
+                    let ys = unsafe { dp_s.slice(0, dm) };
+                    kernels::fitq2::fitq2_matmul_range(&dv, a8d_r, ys, dm, r0 / 16, (r0 + drc_f) / 16);
+                });
+            }
+            kops::axpy_f32(x, pairs[0].1, &df_v[..dm]);
+            prof.lap(3);
+            return Ok(());
+        }
+    }
     if any_fitq2 && dm.is_multiple_of(128) {
         drc = 128;
     }
     let ffmax = mats.iter().map(|m| m[0].rows.div_ceil(QK) * QK).max().unwrap_or(QK);
-    // the wave's gate/up outputs, activations and down outputs, fresh and zeroed for each layer
-    let mut gu_v = vec![0.0f32; job_count * 2 * ffmax];
-    let mut hf_v = vec![0.0f32; if any_fitq2 { job_count * ffmax } else { 0 }];
+    // the wave's gate/up outputs, activations and down outputs, reused via persistent scratch (zero per-layer allocs)
+    let mut gu_v = crate::scratch::buf::<f32>("moe.gu", job_count * 2 * ffmax);
+    let mut hf_v = crate::scratch::buf::<f32>("moe.hf", if any_fitq2 { job_count * ffmax } else { 0 });
     let mut hq_v = Q8::new(job_count * ffmax / QK);
-    let mut df_v = vec![0.0f32; job_count * dm];
+    let mut df_v = crate::scratch::buf::<f32>("moe.df", job_count * dm);
+    gu_v.fill(0.0);
+    df_v.fill(0.0);
     let (gu, h_q8, dflat): (&mut [f32], Q8m, &mut [f32]) = (&mut gu_v, hq_v.view_mut(), &mut df_v);
     let gp = SyncPtr::new(gu);
     let hfp = SyncPtr::new(&mut hf_v);

@@ -644,11 +644,13 @@ impl Drop for Ggml {
     fn drop(&mut self) {
         // guarded and watched like every call that can reach the driver (see call)
         let (free, be) = (self.f.ggml_backend_free, self.be);
-        let _ = load_call("the NPU was closing", || {
+        if let Err(e) = load_call("the NPU was closing", || {
             // SAFETY: the session this struct opened, freed once (here); the DLLs stay loaded, since their threads may
             // outlive it
             unsafe { free(be) }
-        });
+        }) {
+            eprintln!("npu: cleanup error closing backend: {e}");
+        }
     }
 }
 

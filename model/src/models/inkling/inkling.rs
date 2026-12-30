@@ -412,6 +412,10 @@ pub struct Ink {
     /// Independent per-slot KV+conv states for continuous multi-slot batching (`ensure_slots` / `forward_batch_slots`).
     slot_pass: Vec<Vec<Pass>>,
     slot_ctx: u32,
+    /// Optional exact 2-stage vocabulary head (`TORC_LM_HEAD_2S=<rank>`) for single-box greedy argmax.
+    head_2s: Option<crate::models::nemochonk::nemochonk::LmHead2S>,
+    /// Optional opt-in Subspace-Deflated Split-RaBitQ head (`MISFIT_LM_HEAD_RABITQ=1`).
+    rabitq_head: Option<crate::rabitq_head::RabitqHead>,
 }
 
 /// What a token block's passes carry from one layer pass to the next (forward_range): the stream, the earlier
@@ -493,7 +497,13 @@ impl Carry {
 /// Runs f(i) for i in 0..n: on this thread for a single item, else over the pool (each item writes only its own
 /// rows, so the bits are the same either way).
 fn each(n: usize, f: &(dyn Fn(usize) + Sync)) {
-    if n < 2 { (0..n).for_each(f) } else { crate::pool::par_for(n, f) }
+    if n < 2 {
+        (0..n).for_each(f);
+    } else if n <= 16 {
+        crate::pool::par_for_token(n, f);
+    } else {
+        crate::pool::par_for(n, f);
+    }
 }
 
 /// The rows of x (n x d) quantised for the matrix products.
@@ -866,7 +876,7 @@ fn control(
     dm: usize,
     rank: usize,
 ) {
-    let mut g = vec![0.0f32; n * 2 * dm];
+    let mut g = crate::scratch::buf::<f32>("ink.ctrl_g", n * 2 * dm);
     {
         let gp = SyncPtr::new(&mut g);
         each(n, &|t| {
@@ -877,7 +887,7 @@ fn control(
             rms(&mut gt[dm..], mt, 1e-6);
         });
     }
-    let mut low = vec![0.0f32; n * rank];
+    let mut low = crate::scratch::buf::<f32>("ink.ctrl_low", n * rank);
     if n > 1 {
         sgemm_nt_f32(&g, 2 * dm, &c.down, 2 * dm, &mut low, rank, n, rank, 2 * dm);
         const MT: usize = 16;
@@ -1156,6 +1166,8 @@ fn eval_ink_head(
     h: &InkHp,
     w: &Weights,
     tp: Option<&mut InkTpState>,
+    head_2s: Option<&mut crate::models::nemochonk::nemochonk::LmHead2S>,
+    rabitq_head: Option<&mut crate::rabitq_head::RabitqHead>,
     xo_head: &[f32],
     m: usize,
     mode: HeadMode<'_>,
@@ -1192,6 +1204,18 @@ fn eval_ink_head(
                 for (id, _) in reduced {
                     out_ids.push(id);
                 }
+            } else if m == 1 && let Some(rq) = rabitq_head {
+                let head = w.need("output.weight")?;
+                let hm = Mat::of(&head);
+                let xq = quant(xo_head, 1, dm);
+                let (id, _) = rq.eval_argmax(&xo_head[..dm], Some(xq.view()), hm, h.n_vocab);
+                out_ids.push(id);
+            } else if m == 1 && let Some(h2s) = head_2s {
+                let head = w.need("output.weight")?;
+                let hm = Mat::of(&head);
+                let xq = quant(xo_head, 1, dm);
+                let (id, _) = h2s.eval_mat_argmax(&xo_head[..dm], Some(xq.view()), hm, h.n_vocab);
+                out_ids.push(id);
             } else {
                 let head = w.need("output.weight")?;
                 let nv = head.shape().1;
@@ -1245,10 +1269,10 @@ impl Ink {
     pub fn load(path: &str, n_ctx: u32) -> Result<Ink> {
         let dense_cache_ty = parse_ink_cache_ty("TORC_INK_DENSE_CACHE", 13);
         let exp_cache_ty = parse_ink_cache_ty("TORC_INK_EXP_CACHE", 12);
-        // ARM: the experts on large pages by default (TORC_EXPERTS_LARGE=0 turns it off) when keeping raw FITQ2 experts.
-        // When `TORC_INK_EXP_CACHE` repacks all experts into KLAY, skip the duplicate 8.6 GiB raw THP copy.
+        // Keep raw FITQ2 experts mmap-backed by default on Linux ARM64 (avoiding an 8.64 GiB anonymous THP duplicate
+        // that slows 16K decode and causes swap at 4x32K). Callers can still opt in via MISFIT_EXPERTS_LARGE=1.
         if exp_cache_ty.is_none()
-            && cfg!(target_arch = "aarch64")
+            && cfg!(all(target_arch = "aarch64", not(target_os = "linux")))
             && !crate::switches::given("TORC_EXPERTS_LARGE")
         {
             crate::switches::set("TORC_EXPERTS_LARGE", "1");
@@ -1665,6 +1689,126 @@ impl Ink {
         }
         #[cfg(not(target_arch = "aarch64"))]
         let _ = (dense_cache_ty, exp_cache_ty, exp_filter);
+        // Optional load-time lossless FITQ2 -> plain8 CPU expansion (MISFIT_FITQ2_EXPAND_PRELOAD=dense|hot:<N>|all).
+        // Expands ONLY locally owned slabs (respecting TP=2 sharding) in parallel at load time, preserving 0-bit exact
+        // FITQ2 semantics without secondary quantisation.
+        if let Some(mode) = crate::switches::get(concat!("TORC_", "FITQ2_EXPAND_PRELOAD")) {
+            let mode_s = mode.trim().to_ascii_lowercase();
+            let (do_dense, hot_k, do_all) = if mode_s == "dense" {
+                (true, 0usize, false)
+            } else if mode_s == "all" {
+                (true, h.n_expert, true)
+            } else if let Some(rest) = mode_s.strip_prefix("hot:") {
+                (true, rest.parse::<usize>().unwrap_or(16), false)
+            } else {
+                (false, 0, false)
+            };
+            if do_dense {
+                let te = std::time::Instant::now();
+                let mut slabs: Vec<&[u8]> = Vec::new();
+                if dense_cache.is_empty() {
+                    if let Some(ref tp_st) = tp {
+                        for s in &tp_st.dense {
+                            for m in [&s.q, &s.k, &s.v, &s.gate, &s.out] {
+                                if m.ty == kernels::TY_FITQ2 {
+                                    slabs.push(&m.data);
+                                }
+                            }
+                        }
+                    } else {
+                        for l in 0..h.n_layer {
+                            let lw = l as u32;
+                            for name in [
+                                "attn_q.weight",
+                                "attn_k.weight",
+                                "attn_v.weight",
+                                "attn_gate.weight",
+                                "attn_output.weight",
+                            ] {
+                                if let Ok(t) = w.layer(lw, name)
+                                    && t.t.ty == kernels::TY_FITQ2
+                                {
+                                    slabs.push(t.data);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (do_all || hot_k > 0) && exp_cache.is_empty() {
+                    // Optional hot-expert ordering from MISFIT_NPU_PROFILE / TORC_NPU_PROFILE (u32 counts [n_layer * n_expert]).
+                    let usage_counts: Option<Vec<u32>> = crate::switches::get("TORC_NPU_PROFILE")
+                        .and_then(|p| std::fs::read(p).ok())
+                        .and_then(|b| {
+                            let need = h.n_layer * h.n_expert * 4;
+                            if b.len() >= need {
+                                Some(
+                                    b[..need]
+                                        .chunks_exact(4)
+                                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                        .collect(),
+                                )
+                            } else {
+                                None
+                            }
+                        });
+                    for (l_idx, ly) in layers.iter().enumerate() {
+                        let mut local_exps: Vec<usize> = (0..h.n_expert)
+                            .filter(|&e| !exp_filter.is_some_and(|(r, world)| e % world != r))
+                            .collect();
+                        if !do_all {
+                            if let Some(ref cnts) = usage_counts {
+                                let base = l_idx * h.n_expert;
+                                local_exps.sort_by(|&a, &b| cnts[base + b].cmp(&cnts[base + a]).then(a.cmp(&b)));
+                            }
+                            local_exps.truncate(hot_k);
+                        }
+                        for e in local_exps {
+                            if let Ok((slot, lay)) = w.expert(ly.group, e as u32) {
+                                for m in crate::moe::mats_of(slot, lay) {
+                                    if m.ty == kernels::TY_FITQ2 {
+                                        slabs.push(m.data);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let n_workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                std::thread::scope(|s| {
+                    for _ in 0..n_workers {
+                        s.spawn(|| loop {
+                            let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= slabs.len() {
+                                break;
+                            }
+                            kernels::fitq2::pre_expand_fitq2_slab(slabs[i]);
+                        });
+                    }
+                });
+                kernels::fitq2::lock_fitq2_expand_cache();
+                let (cnt, bytes, _) = kernels::fitq2::fitq2_expand_stats();
+                eprintln!(
+                    "inkling fitq2-expand: mode={mode_s} requested={} expanded={} ({:.1} MiB) in {:.2} s",
+                    slabs.len(),
+                    cnt,
+                    bytes as f64 / 1048576.0,
+                    te.elapsed().as_secs_f64()
+                );
+            }
+        }
+        let rabitq_head = if tp.is_none() {
+            w.need("output.weight").ok().and_then(|t| crate::rabitq_head::RabitqHead::from_env_mat(Mat::of(&t)))
+        } else {
+            None
+        };
+        let head_2s = if tp.is_none() && rabitq_head.is_none() {
+            w.need("output.weight")
+                .ok()
+                .and_then(|t| crate::models::nemochonk::nemochonk::LmHead2S::from_env_mat(Mat::of(&t)))
+        } else {
+            None
+        };
         Ok(Ink {
             h,
             w,
@@ -1685,12 +1829,21 @@ impl Ink {
             card_enabled: card,
             slot_pass: Vec::new(),
             slot_ctx: n_ctx,
+            head_2s,
+            rabitq_head,
         })
     }
 
     /// Returns `true` when 2-rank Tensor Parallelism (`TORC_TP_WORLD=2`) is active.
     pub fn is_tp(&self) -> bool {
         self.tp.is_some()
+    }
+
+    pub fn lm_head_2s_summary_and_reset(&mut self) -> Option<String> {
+        self.rabitq_head
+            .as_mut()
+            .and_then(crate::rabitq_head::RabitqHead::summary_and_reset)
+            .or_else(|| self.head_2s.as_mut().and_then(crate::models::nemochonk::nemochonk::LmHead2S::summary_and_reset))
     }
 
     #[inline]
@@ -1923,7 +2076,7 @@ impl Ink {
         for t in 0..b {
             rms_norm(&mut xo[t * dm..(t + 1) * dm], &mixed[t * dm..(t + 1) * dm], &self.out_norm, h.eps);
         }
-        eval_ink_head(&h, &self.w, self.tp.as_mut(), &xo, b, head_mode)
+        eval_ink_head(&h, &self.w, self.tp.as_mut(), self.head_2s.as_mut(), self.rabitq_head.as_mut(), &xo, b, head_mode)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2946,7 +3099,7 @@ impl Ink {
         }
         let xo_head = if want_all { &xo[..] } else { &xo[(m_all - 1) * dm..] };
         let m = if want_all { n } else { 1 };
-        eval_ink_head(&h, &self.w, self.tp.as_mut(), xo_head, m, head_mode)?;
+        eval_ink_head(&h, &self.w, self.tp.as_mut(), self.head_2s.as_mut(), self.rabitq_head.as_mut(), xo_head, m, head_mode)?;
         lap.lap(0);
         Ok(None)
     }

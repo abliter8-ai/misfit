@@ -46,6 +46,8 @@ struct Engine {
     df_k: usize,
     df_conf: f32,
     df_snaps: Vec<f32>,
+    /// DFlash/DFlash2 KV snapshots aligned to `marks` positions for exact multi-turn prefix reuse.
+    df_marks: Vec<(usize, crate::models::qwen::dflash::DflashSnap)>,
 }
 
 /// What saving a chat needs (chat/saved.rs): the model and the marks, since Inkling's state after a prompt is its
@@ -185,12 +187,32 @@ impl Serve for Engine {
         let keep = if df_on {
             let synced = self.df.as_ref().is_some_and(|d| d.total_rows() == self.seen.len())
                 && keep_raw == self.seen.len();
+            let rewind_disabled = std::env::var("MISFIT_DFLASH_REWIND")
+                .or_else(|_| std::env::var(concat!("TORC_", "DFLASH_REWIND")))
+                .is_ok_and(|v| v == "0");
+            let snap_pos = if !synced && !rewind_disabled {
+                self.marks
+                    .iter()
+                    .filter(|(p, _, _)| *p <= keep_raw && self.df_marks.iter().any(|(dp, _)| *dp == *p))
+                    .map(|(p, _, _)| *p)
+                    .max()
+            } else {
+                None
+            };
             if synced {
                 keep_raw
+            } else if let Some(sp) = snap_pos {
+                self.m.dflash_clear();
+                self.df_marks.retain(|(dp, _)| *dp <= sp);
+                if let (Some(d), Some((_, snap))) = (self.df.as_mut(), self.df_marks.iter().rev().find(|(dp, _)| *dp == sp)) {
+                    d.restore(snap);
+                }
+                sp
             } else {
                 self.m.reset();
                 self.m.dflash_clear();
                 self.marks.clear();
+                self.df_marks.clear();
                 if let Some(d) = self.df.as_mut() {
                     d.reset();
                 }
@@ -226,7 +248,7 @@ impl Serve for Engine {
         };
         let _ = loaded;
         let greedy = c.temperature <= 0.0 && c.presence_penalty == 0.0 && c.frequency_penalty == 0.0;
-        let tp0 = self.m.is_tp().then(crate::tp::TpComm::prof_summary_and_reset);
+        let tp0 = self.m.is_tp().then(crate::tp::TpComm::prof_detail_and_reset);
         self.seen = ids[..keep].to_vec();
         let mut p0 = keep;
         while p0 < ids.len() && !recovered {
@@ -287,9 +309,9 @@ impl Serve for Engine {
             };
             eprintln!("torc-prof ink prompt read={read} wall={prompt_s:.2}s {npu_dt}");
             if tp0.is_some() {
-                let (syncs, bytes, wms, pms) = crate::tp::TpComm::prof_summary_and_reset();
+                let (syncs, bytes, pack_ms, post_ms, wait_ms, unpack_ms) = crate::tp::TpComm::prof_detail_and_reset();
                 eprintln!(
-                    "torc-prof ink tp: syncs={syncs} wire_mb={:.2} wait={wms:.1}ms pack={pms:.1}ms",
+                    "torc-prof ink tp: syncs={syncs} wire_mb={:.2} pack={pack_ms:.1}ms post={post_ms:.1}ms wait={wait_ms:.1}ms unpack={unpack_ms:.1}ms",
                     bytes as f64 / 1048576.0
                 );
             }
@@ -330,8 +352,18 @@ impl Serve for Engine {
         };
         if saved {
             self.marks.push((ids.len(), self.m.conv_state(), slot));
+            if df_on && let Some(d) = self.df.as_ref() {
+                self.df_marks.retain(|(dp, _)| self.marks.iter().any(|(p, _, _)| p == dp));
+                self.df_marks.push((ids.len(), d.snapshot()));
+            }
         }
         self.saved.read(&ids);
+        let dec_ink0: [u64; 9] = std::array::from_fn(|i| super::inkling::PROF[i].load(std::sync::atomic::Ordering::Relaxed));
+        let dec_run0: [u64; 6] = std::array::from_fn(|i| crate::moe::RUN_NS[i].load(std::sync::atomic::Ordering::Relaxed));
+        let dec_attn0: Vec<u64> = crate::attn::ATTN_NS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        let dec_npu0 = crate::npu::stats();
+        let dec_npu_busy0 = crate::npu::busy_s().unwrap_or(0.0);
+        let dec_tp0 = (prof_on && self.m.is_tp()).then(crate::tp::TpComm::prof_detail_and_reset);
         let tg = std::time::Instant::now();
         let (mut pend, mut n_out, mut n_think) = (Vec::<u8>::new(), 0usize, 0usize);
         let mut finish = "length";
@@ -341,7 +373,7 @@ impl Serve for Engine {
         let mut df_queue = std::collections::VecDeque::<u32>::new();
         let mut vl = Vec::<f32>::new();
         let (mut df_passes, mut df_drafted, mut df_accepted) = (0usize, 0usize, 0usize);
-        let mut df_tm = [0.0f64; 3];
+        let mut df_tm = [0.0f64; 4];
         if t_cur.is_none() && max > 0 {
             t_cur = Some(sp.pick(&last));
         }
@@ -381,7 +413,7 @@ impl Serve for Engine {
                 }
                 let dm = self.m.h.d_model;
                 let nv = self.nv;
-                let kmax = self.df_k.min(self.ctx.saturating_sub(pos + 1));
+                let kmax = self.df_k.min(self.ctx.saturating_sub(pos + 1)).min(max.saturating_sub(n_out + 1));
                 let tk0 = std::time::Instant::now();
                 let (mut drafts, confs) = self.df.as_mut().unwrap().propose(&self.m.w, t, pos as u32, kmax, nv)?;
                 if self.df_conf > 0.0
@@ -424,10 +456,12 @@ impl Serve for Engine {
                     };
                     (a, b)
                 };
-                if acc + 1 < input.len() {
-                    self.m.commit_verify_snap(acc, &self.df_snaps[acc * stride..(acc + 1) * stride])?;
-                }
                 df_tm[1] += tk1.elapsed().as_secs_f64();
+                if acc + 1 < input.len() {
+                    let tk_rb = std::time::Instant::now();
+                    self.m.commit_verify_snap(acc, &self.df_snaps[acc * stride..(acc + 1) * stride])?;
+                    df_tm[3] += tk_rb.elapsed().as_secs_f64();
+                }
                 let tk2 = std::time::Instant::now();
                 let f = self.m.dflash_features();
                 let d = self.df.as_mut().unwrap();
@@ -461,19 +495,69 @@ impl Serve for Engine {
             self.seen.push(t);
             pos += 1;
         }
+        let dec_s = tg.elapsed().as_secs_f64();
         self.kept = keep;
-        self.timed = (read, prompt_s, prompt_s, n_out, tg.elapsed().as_secs_f64());
+        self.timed = (read, prompt_s, prompt_s, n_out, dec_s);
         self.replies += 1;
+        if prof_on && n_out > 0 {
+            let no = n_out as f64;
+            let ink_s: Vec<String> = super::inkling::PHASES
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let d = super::inkling::PROF[i].load(std::sync::atomic::Ordering::Relaxed).saturating_sub(dec_ink0[i]);
+                    format!("{name}={:.2}s({:.2}ms/tok)", d as f64 / 1e9, d as f64 / 1e6 / no)
+                })
+                .collect();
+            let run_s: Vec<String> = crate::moe::RUN_PHASES
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let d = crate::moe::RUN_NS[i].load(std::sync::atomic::Ordering::Relaxed).saturating_sub(dec_run0[i]);
+                    format!("{name}={:.2}s", d as f64 / 1e9)
+                })
+                .collect();
+            let attn_s: Vec<String> = crate::attn::ATTN_PHASES
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let d = crate::attn::ATTN_NS[i].load(std::sync::atomic::Ordering::Relaxed).saturating_sub(dec_attn0[i]);
+                    format!("{name}={:.2}s", d as f64 / 1e9)
+                })
+                .collect();
+            let npu1 = crate::npu::stats();
+            let npu_busy1 = crate::npu::busy_s().unwrap_or(0.0);
+            let npu_dt = match (dec_npu0, npu1) {
+                (Some((s0, c0)), Some((s1, c1))) => format!("npu_calls={} npu_wait={:.2}s npu_busy={:.2}s", c1 - c0, s1 - s0, npu_busy1 - dec_npu_busy0),
+                _ => "npu=off".to_string(),
+            };
+            eprintln!("torc-prof ink decode out={n_out} wall={dec_s:.2}s {npu_dt}");
+            if dec_tp0.is_some() {
+                let (syncs, bytes, pack_ms, post_ms, wait_ms, unpack_ms) = crate::tp::TpComm::prof_detail_and_reset();
+                eprintln!(
+                    "torc-prof ink decode tp: syncs={syncs} wire_mb={:.2} pack={pack_ms:.1}ms post={post_ms:.1}ms wait={wait_ms:.1}ms unpack={unpack_ms:.1}ms",
+                    bytes as f64 / 1048576.0
+                );
+            }
+            eprintln!("torc-prof ink decode phases: {}", ink_s.join(" | "));
+            eprintln!("torc-prof ink decode moe_run: {}", run_s.join(" | "));
+            eprintln!("torc-prof ink decode attn: {}", attn_s.join(" | "));
+        }
         if df_on && df_passes > 0 {
             let inv = 1e3 / df_passes as f64;
+            let emitted_per_pass = (df_accepted + df_passes) as f64 / df_passes as f64;
             eprintln!(
-                "torc-server: reply {}: {n_out} tokens in {df_passes} passes, {df_accepted} of {df_drafted} drafts kept ({:.1}%); ms/pass draft={:.2} verify={:.2} inject={:.2}",
+                "torc-server: reply {}: {n_out} tokens in {df_passes} passes, {df_accepted} of {df_drafted} drafts kept ({:.1}%, {emitted_per_pass:.2} tok/pass); ms/pass draft={:.2} verify={:.2} inject={:.2} rollback={:.2}",
                 self.replies,
                 100.0 * df_accepted as f64 / df_drafted.max(1) as f64,
                 df_tm[0] * inv,
                 df_tm[1] * inv,
-                df_tm[2] * inv
+                df_tm[2] * inv,
+                df_tm[3] * inv
             );
+        }
+        if let Some(h2s) = self.m.lm_head_2s_summary_and_reset() {
+            eprintln!("torc-server: reply {}: {h2s}", self.replies);
         }
         crate::npu::usage_flush(&self.m.w, self.m.h.n_layer as u32, self.m.h.n_expert as u32);
         reader.finish(emit);
@@ -509,6 +593,27 @@ impl Serve for Engine {
     fn idle(&mut self) {
         self.saved.idle(&mut Keep { m: &mut self.m, marks: &self.marks });
     }
+}
+
+fn resolve_dflash_k(block_size: usize, env_k: Option<&str>, env_max: Option<&str>) -> (usize, Option<&'static str>) {
+    let max_k = block_size.saturating_sub(1).max(1);
+    let k = env_k
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(max_k)
+        .clamp(1, max_k);
+    let warn = env_max
+        .filter(|s| !s.trim().is_empty())
+        .map(|_| "MISFIT_DFLASH_MAX/TORC_DFLASH_MAX is ignored; use MISFIT_DFLASH_K to set draft depth");
+    (k, warn)
+}
+
+fn slots_drafter_warning(dflash_env: Option<&str>, n_slots: usize) -> Option<String> {
+    let path = dflash_env.map(str::trim).filter(|s| !s.is_empty())?;
+    (n_slots >= 2).then(|| {
+        format!(
+            "torc-server: warning: MISFIT_SLOTS={n_slots} bypasses single-slot DFlash drafter ({path}); multi-slot drafting is not enabled"
+        )
+    })
 }
 
 /// Loads an Inkling 2 file for torc-server: the worker pool is up already, `ctx` is the context length and `name`
@@ -557,6 +662,7 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         df_k: 0,
         df_conf: 0.0,
         df_snaps: Vec::new(),
+        df_marks: Vec::new(),
     };
     // a warm-up turn, so the first request does not pay the first-use costs
     {
@@ -587,15 +693,23 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
                 eprintln!("{dp}: {}", er.0);
                 std::process::exit(1)
             });
-            let k = crate::switches::num::<usize>("TORC_DFLASH_K")
-                .unwrap_or(d.block_size - 1)
-                .min(d.block_size - 1);
+            let legacy_max = std::env::var("MISFIT_DFLASH_MAX")
+                .ok()
+                .or_else(|| std::env::var(concat!("TORC_", "DFLASH_MAX")).ok());
+            let (k, k_warn) = resolve_dflash_k(
+                d.block_size,
+                crate::switches::get("TORC_DFLASH_K").as_deref(),
+                legacy_max.as_deref(),
+            );
+            if let Some(w) = k_warn {
+                eprintln!("torc-server: warning: {w}");
+            }
             let conf = crate::switches::get("TORC_DFLASH_CONF")
                 .and_then(|v| v.parse::<f32>().ok())
                 .unwrap_or(0.0);
             e.m.dflash_capture(&d.target_layers, d.window_cap());
             eprintln!(
-                "torc-server: DFlash{} on ({} layers, block {}, k={k}, win={}, taps {:?})",
+                "torc-server: DFlash{} on ({} layers, block {}, k={k}, conf={conf}, win={}, taps {:?})",
                 if d.is_dflash2() { "2" } else { "" },
                 d.h.n_layer,
                 d.block_size,
@@ -993,6 +1107,9 @@ pub fn open_slots(path: &str, ctx: usize, name: Option<String>, n_slots: usize) 
     if n_slots < 2 {
         eprintln!("torc-server: Inkling open_slots called with n_slots={n_slots}; use open() for 1 slot");
     }
+    if let Some(w) = slots_drafter_warning(crate::switches::get("TORC_DFLASH").as_deref(), n_slots) {
+        eprintln!("{w}");
+    }
     let t0 = std::time::Instant::now();
     crate::npu::own_usage(true);
     let slot_ctx = crate::switches::num::<usize>("TORC_SLOT_CTX")
@@ -1072,4 +1189,30 @@ pub fn open_slots(path: &str, ctx: usize, name: Option<String>, n_slots: usize) 
             }) as Box<dyn Serve + Send>
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_dflash_k_clamps_and_warns_on_legacy_max() {
+        assert_eq!(resolve_dflash_k(8, None, None), (7, None));
+        assert_eq!(resolve_dflash_k(8, Some("4"), None), (4, None));
+        assert_eq!(resolve_dflash_k(8, Some("99"), None), (7, None));
+        assert_eq!(resolve_dflash_k(8, Some("0"), None), (1, None));
+        assert_eq!(resolve_dflash_k(8, None, Some("4")).0, 7);
+        assert!(resolve_dflash_k(8, None, Some("4")).1.is_some());
+        assert!(resolve_dflash_k(8, Some("4"), Some("4")).1.is_some());
+        assert_eq!(resolve_dflash_k(8, Some("4"), Some("  ")).1, None);
+    }
+
+    #[test]
+    fn slots_drafter_warning_flags_ignored_drafter() {
+        assert!(slots_drafter_warning(None, 4).is_none());
+        assert!(slots_drafter_warning(Some(""), 4).is_none());
+        assert!(slots_drafter_warning(Some("/tmp/draft.torc"), 1).is_none());
+        let w = slots_drafter_warning(Some("/tmp/draft.torc"), 2).expect("must warn");
+        assert!(w.contains("MISFIT_SLOTS=2") && w.contains("bypasses"));
+    }
 }

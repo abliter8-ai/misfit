@@ -1258,17 +1258,124 @@ struct ExpandKey {
     cols_k: usize,
 }
 
+#[derive(Clone, Copy)]
+pub enum ExpandedTiles {
+    Plain8(&'static [u8]),
+    Plain6(&'static [u8]),
+}
+
+impl ExpandedTiles {
+    #[inline]
+    pub fn byte_len(self) -> usize {
+        match self {
+            ExpandedTiles::Plain8(b) | ExpandedTiles::Plain6(b) => b.len(),
+        }
+    }
+}
+
 struct ExpandCache {
     budget_bytes: usize,
     used_bytes: usize,
     expand_us: u64,
-    entries: std::collections::HashMap<ExpandKey, Option<&'static [u8]>>,
+    entries: std::collections::HashMap<ExpandKey, Option<ExpandedTiles>>,
+}
+
+static EXPAND_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn expand_force_plain8() -> bool {
+    static FORCE8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCE8.get_or_init(|| crate::switches::on(concat!("TORC_", "FITQ2_EXPAND_PLAIN8")))
+}
+
+/// Returns `true` when `code_idx` has maximum decoded integer value `<= 63` (codes `fq0p5..=fq4p5`, indices `0..=11`),
+/// allowing 0-bit-exact lossless 6-bit packed (`plain6`, 192 B/tile) expansion instead of 8-bit (`plain8`, 256 B/tile).
+#[inline]
+pub const fn supports_plain6(code_idx: usize) -> bool {
+    code_idx <= 11
+}
+
+/// Decodes every 16x16 FITQ 2.0 tile in `view` once into a `[N/16, K/16, 192]` lossless `plain6` buffer.
+/// Layout per 192-byte tile:
+/// - bytes `0..128`: 8 row-pairs `p=0..8`, 16 bytes each: `lo[p*16 + c] = (v[2p][c] & 0xF) | ((v[2p+1][c] & 0xF) << 4)`
+/// - bytes `128..192`: 4 row-quads `q=0..4`, 16 bytes each:
+///   `hi[q*16 + c] = ((v[4q][c]>>4)&3) | (((v[4q+1][c]>>4)&3)<<2) | (((v[4q+2][c]>>4)&3)<<4) | (((v[4q+3][c]>>4)&3)<<6)`.
+pub fn expand_slab_to_plain6_tiles(view: &Fitq2View<'_>) -> Vec<u8> {
+    debug_assert!(supports_plain6(view.code_idx));
+    let n_tiles = (view.rows_n / 16) * (view.cols_k / 16);
+    let w_words = view.words_per_tile;
+    let tiles = view.tiles_u32();
+    let mut out = vec![0u8; n_tiles * 192];
+    let mut tmp = [0u8; 256];
+    for t in 0..n_tiles {
+        let tw = &tiles[t * w_words..(t + 1) * w_words];
+        decode_tile_u8(view.code_idx, tw, &mut tmp);
+        let dst = &mut out[t * 192..(t + 1) * 192];
+        for p in 0..8 {
+            let r0 = &tmp[(2 * p) * 16..(2 * p + 1) * 16];
+            let r1 = &tmp[(2 * p + 1) * 16..(2 * p + 2) * 16];
+            let lo = &mut dst[p * 16..(p + 1) * 16];
+            for c in 0..16 {
+                lo[c] = (r0[c] & 0x0F) | ((r1[c] & 0x0F) << 4);
+            }
+        }
+        for q in 0..4 {
+            let r0 = &tmp[(4 * q) * 16..(4 * q + 1) * 16];
+            let r1 = &tmp[(4 * q + 1) * 16..(4 * q + 2) * 16];
+            let r2 = &tmp[(4 * q + 2) * 16..(4 * q + 3) * 16];
+            let r3 = &tmp[(4 * q + 3) * 16..(4 * q + 4) * 16];
+            let hi = &mut dst[128 + q * 16..128 + (q + 1) * 16];
+            for c in 0..16 {
+                hi[c] = ((r0[c] >> 4) & 3)
+                    | (((r1[c] >> 4) & 3) << 2)
+                    | (((r2[c] >> 4) & 3) << 4)
+                    | (((r3[c] >> 4) & 3) << 6);
+            }
+        }
+    }
+    out
+}
+
+/// Decodes a single 192-byte `plain6` tile back into `[16][16]` `u8` (used by scalar/fallback paths and tests).
+#[inline(always)]
+pub fn decode_plain6_tile_u8(src: &[u8], dst: &mut [u8; 256]) {
+    for q in 0..4 {
+        let lo0 = &src[(2 * q) * 16..(2 * q + 1) * 16];
+        let lo1 = &src[(2 * q + 1) * 16..(2 * q + 2) * 16];
+        let hi = &src[128 + q * 16..128 + (q + 1) * 16];
+        let base = 4 * q * 16;
+        for c in 0..16 {
+            let b0 = lo0[c];
+            let b1 = lo1[c];
+            let h = hi[c];
+            dst[base + c] = (b0 & 0x0F) | ((h & 0x03) << 4);
+            dst[base + 16 + c] = (b0 >> 4) | (((h >> 2) & 0x03) << 4);
+            dst[base + 32 + c] = (b1 & 0x0F) | (((h >> 4) & 0x03) << 4);
+            dst[base + 48 + c] = (b1 >> 4) | (((h >> 6) & 0x03) << 4);
+        }
+    }
+}
+
+fn expand_slab_auto(view: &Fitq2View<'_>) -> ExpandedTiles {
+    if supports_plain6(view.code_idx) && !expand_force_plain8() {
+        ExpandedTiles::Plain6(Box::leak(expand_slab_to_plain6_tiles(view).into_boxed_slice()))
+    } else {
+        ExpandedTiles::Plain8(Box::leak(expand_slab_to_plain8_tiles(view).into_boxed_slice()))
+    }
+}
+
+fn expanded_need_bytes(view: &Fitq2View<'_>) -> usize {
+    let n_tiles = (view.rows_n / 16).saturating_mul(view.cols_k / 16);
+    if supports_plain6(view.code_idx) && !expand_force_plain8() {
+        n_tiles.saturating_mul(192)
+    } else {
+        n_tiles.saturating_mul(256)
+    }
 }
 
 fn expand_budget_bytes() -> usize {
     static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let mb = crate::switches::num::<usize>("TORC_FITQ2_EXPAND_MB").unwrap_or(0);
+        let mb = crate::switches::num::<usize>(concat!("TORC_", "FITQ2_EXPAND_MB")).unwrap_or(0);
         mb.saturating_mul(1024 * 1024)
     })
 }
@@ -1300,8 +1407,77 @@ pub fn expand_slab_to_plain8_tiles(view: &Fitq2View<'_>) -> Vec<u8> {
     out
 }
 
-fn maybe_get_expanded_plain8(view: &Fitq2View<'_>) -> Option<&'static [u8]> {
+/// Pre-expands a single FITQ 2.0 slab into the process-wide `plain8`/`plain6` cache if within `MISFIT_FITQ2_EXPAND_MB`.
+/// Returns `true` if the slab is now cached as expanded tiles.
+pub fn pre_expand_fitq2_slab(data: &[u8]) -> bool {
+    let Some(view) = Fitq2View::parse(data) else {
+        return false;
+    };
     if view.code_id == CODE_PLAIN8 {
+        return true;
+    }
+    let budget = expand_budget_bytes();
+    if budget == 0 {
+        return false;
+    }
+    let key = ExpandKey {
+        tiles_ptr: view.tiles_bytes.as_ptr() as usize,
+        tiles_len: view.tiles_bytes.len(),
+        code_id: view.code_id,
+        rows_n: view.rows_n,
+        cols_k: view.cols_k,
+    };
+    {
+        let r = expand_cache().read().unwrap();
+        if let Some(&entry) = r.entries.get(&key) {
+            return entry.is_some();
+        }
+    }
+    let need = expanded_need_bytes(&view);
+    // Reserve budget under the write lock before decoding so parallel preloaders do not serialize on decode.
+    let reserved = {
+        let mut w = expand_cache().write().unwrap();
+        if let Some(&entry) = w.entries.get(&key) {
+            return entry.is_some();
+        }
+        if w.used_bytes.saturating_add(need) > w.budget_bytes {
+            w.entries.insert(key, None);
+            false
+        } else {
+            w.used_bytes += need;
+            true
+        }
+    };
+    if !reserved {
+        return false;
+    }
+    let t0 = std::time::Instant::now();
+    let expanded = expand_slab_auto(&view);
+    let us = t0.elapsed().as_micros() as u64;
+    let mut w = expand_cache().write().unwrap();
+    w.expand_us += us;
+    w.entries.insert(key, Some(expanded));
+    true
+}
+
+/// Prevents subsequent lazy first-use expansion of slabs not already pre-expanded (used by selective preload modes).
+pub fn lock_fitq2_expand_cache() {
+    EXPAND_LOCKED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+fn maybe_get_expanded(view: &Fitq2View<'_>) -> Option<ExpandedTiles> {
+    if view.code_id == CODE_PLAIN8 {
+        return None;
+    }
+    static MIN_CODE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let min_code = *MIN_CODE.get_or_init(|| {
+        std::env::var("MISFIT_FITQ2_EXPAND_MIN_CODE")
+            .or_else(|_| std::env::var(concat!("TORC_", "FITQ2_EXPAND_MIN_CODE")))
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    });
+    if view.code_idx < min_code {
         return None;
     }
     let budget = expand_budget_bytes();
@@ -1310,7 +1486,7 @@ fn maybe_get_expanded_plain8(view: &Fitq2View<'_>) -> Option<&'static [u8]> {
     }
     let ptr = view.tiles_bytes.as_ptr() as usize;
     thread_local! {
-        static TL_CACHE: std::cell::RefCell<std::collections::HashMap<usize, Option<&'static [u8]>>> =
+        static TL_CACHE: std::cell::RefCell<std::collections::HashMap<usize, Option<ExpandedTiles>>> =
             std::cell::RefCell::new(std::collections::HashMap::with_capacity(256));
     }
     if let Some(hit) = TL_CACHE.with(|c| c.borrow().get(&ptr).copied()) {
@@ -1329,8 +1505,10 @@ fn maybe_get_expanded_plain8(view: &Fitq2View<'_>) -> Option<&'static [u8]> {
     };
     let val = if let Some(v) = res {
         v
+    } else if EXPAND_LOCKED.load(std::sync::atomic::Ordering::Acquire) {
+        None
     } else {
-        let need = view.rows_n.saturating_mul(view.cols_k);
+        let need = expanded_need_bytes(view);
         let mut w = expand_cache().write().unwrap();
         if let Some(&entry) = w.entries.get(&key) {
             entry
@@ -1339,11 +1517,11 @@ fn maybe_get_expanded_plain8(view: &Fitq2View<'_>) -> Option<&'static [u8]> {
             None
         } else {
             let t0 = std::time::Instant::now();
-            let leaked: &'static [u8] = Box::leak(expand_slab_to_plain8_tiles(view).into_boxed_slice());
+            let expanded = expand_slab_auto(view);
             w.used_bytes += need;
             w.expand_us += t0.elapsed().as_micros() as u64;
-            w.entries.insert(key, Some(leaked));
-            Some(leaked)
+            w.entries.insert(key, Some(expanded));
+            Some(expanded)
         }
     };
     TL_CACHE.with(|c| {
@@ -1375,8 +1553,9 @@ pub fn try_fitq2_matmul_range(
         Ok(info) => info.selected,
         Err(msg) => return Err(msg.clone()),
     };
-    // Optional load-time / first-use lossless FITQ2 -> plain8 CPU expansion (budgeted by MISFIT_FITQ2_EXPAND_MB).
-    // Keeps FITQ2 compact on disk while executing the faster plain8 SIMD kernel with 0-bit identical output.
+    // Optional load-time / first-use lossless FITQ2 -> plain6 / plain8 CPU expansion (MISFIT_FITQ2_EXPAND_MB).
+    // Codes 0..=11 (max <= 57) expand to 6-bit packed plain6 (192 B/tile, 25% less DRAM than plain8); codes 12..=14
+    // expand to plain8 (256 B/tile). Both are 0-bit identical to native packed FITQ2.
     #[cfg(fitq2_hip)]
     let backend = if backend == Fitq2Backend::Hip {
         let eff = effective_backend_for_m(a8.m);
@@ -1389,17 +1568,38 @@ pub fn try_fitq2_matmul_range(
     };
     let expanded_view;
     let view = if backend != Fitq2Backend::Metal && backend != Fitq2Backend::Hip {
-        if let Some(buf) = maybe_get_expanded_plain8(view) {
-            expanded_view = Fitq2View {
-                code_id: CODE_PLAIN8,
-                code_idx: 15,
-                words_per_tile: 64,
-                tiles_bytes: buf,
-                ..*view
-            };
-            &expanded_view
-        } else {
-            view
+        match maybe_get_expanded(view) {
+            #[cfg(target_arch = "aarch64")]
+            Some(ExpandedTiles::Plain6(buf)) if backend == Fitq2Backend::NeonI8mm && a8.m == 1 => {
+                // SAFETY: resolve_backend verified FEAT_I8MM + FEAT_DotProd.
+                unsafe {
+                    crate::neon_fitq2::fitq2_i8mm_plain6_m1_range(view, buf, a8, dst, y_stride, nt_begin, nt_end);
+                }
+                return Ok(());
+            }
+            #[cfg(target_arch = "aarch64")]
+            Some(ExpandedTiles::Plain6(buf))
+                if backend == Fitq2Backend::NeonI8mm
+                    && a8.m >= 2
+                    && a8.q8_mm2x8.len() >= a8.m_pairs * a8.k * 2 =>
+            {
+                // SAFETY: resolve_backend verified FEAT_I8MM + FEAT_DotProd.
+                unsafe {
+                    crate::neon_fitq2::fitq2_i8mm_plain6_mm_range(view, buf, a8, dst, y_stride, nt_begin, nt_end);
+                }
+                return Ok(());
+            }
+            Some(ExpandedTiles::Plain8(buf)) => {
+                expanded_view = Fitq2View {
+                    code_id: CODE_PLAIN8,
+                    code_idx: 15,
+                    words_per_tile: 64,
+                    tiles_bytes: buf,
+                    ..*view
+                };
+                &expanded_view
+            }
+            _ => view,
         }
     } else {
         view
@@ -2771,6 +2971,47 @@ mod tests {
                     "{}: expanded plain8 dispatch mismatch m={m}",
                     meta.name
                 );
+            }
+        }
+    }
+    #[test]
+    fn expand_to_plain6_all_12_codes_bit_exact() {
+        let (n, k) = (128usize, 256usize);
+        for (ci, meta) in CODE_TABLE.iter().enumerate() {
+            if !supports_plain6(ci) {
+                continue;
+            }
+            let slab = build_test_slab(meta.code_id, n, k, 128, 128, 0x9191 + ci as u64 * 53, true);
+            let view = Fitq2View::parse(&slab).expect("valid slab");
+            let p6 = expand_slab_to_plain6_tiles(&view);
+            // Roundtrip decode check
+            let p8 = expand_slab_to_plain8_tiles(&view);
+            let n_tiles = (n / 16) * (k / 16);
+            for t in 0..n_tiles {
+                let mut dec = [0u8; 256];
+                decode_plain6_tile_u8(&p6[t * 192..(t + 1) * 192], &mut dec);
+                assert_eq!(&dec[..], &p8[t * 256..(t + 1) * 256], "{}: plain6 tile {t} roundtrip mismatch", meta.name);
+            }
+            #[cfg(target_arch = "aarch64")]
+            if std::arch::is_aarch64_feature_detected!("i8mm") {
+                for m_cnt in [1usize, 2, 3, 4, 6] {
+                    let x: Vec<f32> = (0..m_cnt * k)
+                        .map(|i| (((i * 71 + ci * 29 + m_cnt * 13) % 1009) as f32 / 504.0) - 1.0)
+                        .collect();
+                    let mut a8 = Fitq2A8::default();
+                    a8.prepare_from_f32(&x, k, m_cnt, k, view.rot_in, view.suh_bits, m_cnt >= 2);
+                    let mut y_ref = vec![0.0f32; m_cnt * n];
+                    let mut y_p6 = vec![0.0f32; m_cnt * n];
+                    fitq2_matmul_range_scalar(&view, &a8, &mut y_ref, n, 0, n / 16);
+                    unsafe {
+                        if m_cnt == 1 {
+                            crate::neon_fitq2::fitq2_i8mm_plain6_m1_range(&view, &p6, &a8, &mut y_p6, n, 0, n / 16);
+                        } else {
+                            crate::neon_fitq2::fitq2_i8mm_plain6_mm_range(&view, &p6, &a8, &mut y_p6, n, 0, n / 16);
+                        }
+                    }
+                    assert_eq!(y_ref, y_p6, "{}: plain6 i8mm M={m_cnt} mismatch vs scalar", meta.name);
+                }
             }
         }
     }

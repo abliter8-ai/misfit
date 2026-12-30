@@ -1479,7 +1479,7 @@ impl Drop for Npu {
         let f = &self.g.f;
         // SAFETY: what this object made, freed once. Guarded: after a refused map the driver may throw again while
         // buffers are let go, and that must not end the process either
-        let _ = ggml::load_call("the NPU's buffers were freed", || unsafe {
+        if let Err(e) = ggml::load_call("the NPU's buffers were freed", || unsafe {
             (f.ggml_gallocr_free)(self.galloc);
             for &b in &self.wbuf {
                 (f.ggml_backend_buffer_free)(b);
@@ -1491,7 +1491,9 @@ impl Drop for Npu {
             for &c in &self.wctx {
                 (f.ggml_free)(c);
             }
-        });
+        }) {
+            eprintln!("npu: cleanup error freeing buffers: {e}");
+        }
         // SAFETY: closed once, here, and not used after
         unsafe { ManuallyDrop::drop(&mut self.g) };
     }

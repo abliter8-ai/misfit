@@ -41,6 +41,17 @@ struct ConvMeta {
     proj_dim: usize,
 }
 
+/// Snapshot of DFlash/DFlash2 sliding-window KV cache and stream counters for exact multi-turn prefix rewinds.
+#[derive(Clone)]
+pub struct DflashSnap {
+    ck: Vec<Vec<Vec<i8>>>,
+    cks: Vec<Vec<Vec<f32>>>,
+    cv: Vec<Vec<Vec<i8>>>,
+    cvs: Vec<Vec<Vec<f32>>>,
+    nrs: usize,
+    total: usize,
+}
+
 pub struct Dflash {
     /// the draft file's weights, tensors and metadata
     w: Weights,
@@ -346,6 +357,28 @@ impl Dflash {
     pub fn reset(&mut self) {
         self.nrs = 0;
         self.total = 0;
+    }
+
+    /// Snapshots the sliding-window KV cache and stream counters so multi-turn prefix rewinds restore exact drafter state.
+    pub fn snapshot(&self) -> DflashSnap {
+        DflashSnap {
+            ck: self.ck.clone(),
+            cks: self.cks.clone(),
+            cv: self.cv.clone(),
+            cvs: self.cvs.clone(),
+            nrs: self.nrs,
+            total: self.total,
+        }
+    }
+
+    /// Restores a previously captured `DflashSnap`.
+    pub fn restore(&mut self, snap: &DflashSnap) {
+        self.ck.clone_from(&snap.ck);
+        self.cks.clone_from(&snap.cks);
+        self.cv.clone_from(&snap.cv);
+        self.cvs.clone_from(&snap.cvs);
+        self.nrs = snap.nrs;
+        self.total = snap.total;
     }
 
     /// Inject n rows: `feat` is the main model's capture of those rows - one block of n x d_model per target layer,

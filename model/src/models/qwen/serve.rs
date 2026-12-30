@@ -1223,6 +1223,15 @@ impl Engine {
                         }
                         Err(e) => Err(e),
                     },
+                    (None, None) if sp.temp <= 0.0 && !sp.penalised() && self.m.has_head_2s() => {
+                        match self.m.decode_argmax(t, self.seen.len() as u32) {
+                            Ok(nt) => {
+                                self.seen.push(t);
+                                Ok(nt)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
                     (None, None) => match self.m.decode(t, self.seen.len() as u32, &mut one) {
                         Ok(()) => {
                             self.seen.push(t);
@@ -1319,6 +1328,9 @@ impl Engine {
         }
         self.metric(json!({"event": "reply", "reply": rn, "output_tokens": n}));
         prof_say(&format!("reply {rn}, {n} tokens"), prof_b, self.m.prof, &attn_b, n);
+        if let Some(h2s) = self.m.lm_head_2s_summary_and_reset() {
+            eprintln!("torc-server: reply {rn}: {h2s}");
+        }
         // the experts used so far go into the machine's usage file (a front end stops a server rather than letting it
         // exit)
         match &self.m.w.cache {

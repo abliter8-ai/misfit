@@ -3182,7 +3182,7 @@ fn select_prioritized_draft_ids(meta_bytes: &[u8], n_vocab: usize, dv: usize) ->
 /// Stage 2 evaluates exact `head_half` on top-`k0` candidates and exchanges the 8-byte global lower bound `L`.
 /// Stage 3 proves every remaining row `s_i + e_perp[i]*||x_perp|| + e_q[i]*||x_par|| <= L` (exact Cauchy-Schwarz)
 /// or evaluates only surviving rows (falling back to full `head_half` if survivors > `max_check`).
-struct LmHead2S {
+pub(crate) struct LmHead2S {
     rank: usize,
     dm: usize,
     rows: usize,
@@ -3194,6 +3194,8 @@ struct LmHead2S {
     e_perp: Vec<f32>,
     /// Exact per-row preview quantization error norm `||p_i - dequant(p_q4k[i])||_2`.
     e_q: Vec<f32>,
+    /// Exact per-row weight norm `||w_i||_2` (bounds activation quantization error in exact certificate).
+    w_norm: Vec<f32>,
     k0: usize,
     max_check: usize,
     mode_faf: bool,
@@ -3254,6 +3256,524 @@ fn mgs_orthonormalize(u: &mut [f32], rank: usize, dm: usize) -> usize {
 }
 
 impl LmHead2S {
+    /// Builds a generic 2-stage exact argmax output head from any `Mat` (standard GGML types or `TY_FITQ2`).
+    pub(crate) fn build_from_mat(head: Mat<'_>, rank: usize, basis_path: Option<&str>) -> Option<LmHead2S> {
+        let rows = head.rows;
+        let dm = head.cols;
+        if rank == 0 || !rank.is_multiple_of(256) || rank > dm || !rows.is_multiple_of(4) {
+            return None;
+        }
+        let is_fitq2 = head.ty == kernels::TY_FITQ2;
+        let ftq_view = if is_fitq2 {
+            let v = kernels::fitq2::Fitq2View::parse(head.data)?;
+            if !v.rows_n.is_multiple_of(128) || v.cols_k != dm || v.rot_out > 128 {
+                return None;
+            }
+            Some(v)
+        } else {
+            None
+        };
+        let rb = if is_fitq2 {
+            0
+        } else {
+            let (bs, qk) = kernels::dequant::block_geometry(head.ty)?;
+            let r = (dm / qk) * bs;
+            if head.data.len() < rows * r {
+                return None;
+            }
+            r
+        };
+        let t0 = std::time::Instant::now();
+        let mut u = vec![0.0f32; rank * dm];
+        let mut loaded_basis = false;
+        if let Some(path) = basis_path
+            && let Ok(bytes) = std::fs::read(path)
+            && bytes.len() >= rank * dm * 4
+        {
+            for i in 0..rank * dm {
+                u[i] = f32::from_le_bytes(bytes[i * 4..(i + 1) * 4].try_into().unwrap());
+            }
+            if mgs_orthonormalize(&mut u, rank, dm) == rank {
+                loaded_basis = true;
+            }
+        }
+        if !loaded_basis {
+            let n_sub = rows.min(4096);
+            let mut w_sub = vec![0.0f32; n_sub * dm];
+            let wsp = SyncPtr::new(&mut w_sub);
+            if let Some(ref view) = ftq_view {
+                let ng = view.rows_n / 128;
+                let n_grp = (n_sub / 128).min(ng).max(1);
+                let g_stride = (ng / n_grp).max(1);
+                crate::pool::par_for(n_grp, &|gi| {
+                    let g = (gi * g_stride).min(ng - 1);
+                    let mut gbuf = vec![0.0f32; 128 * dm];
+                    if kernels::fitq2::fitq2_dequant_group128_f32(view, g, &mut gbuf) {
+                        let dst = unsafe { wsp.slice(gi * 128 * dm, 128 * dm) };
+                        dst.copy_from_slice(&gbuf);
+                    }
+                });
+            } else {
+                let stride = (rows / n_sub).max(1);
+                let hdata = head.data;
+                let hty = head.ty;
+                crate::pool::par_for(n_sub, &|si| {
+                    let r = si * stride;
+                    let dst = unsafe { wsp.slice(si * dm, dm) };
+                    kops::dequantize(hty, &hdata[r * rb..(r + 1) * rb], dst);
+                });
+            }
+            let mut seed: u64 = 0x9E37_79B9_7F4A_7C15 ^ (rows as u64);
+            let inv_s = 1.0f32 / (dm as f32).sqrt();
+            for v in u.iter_mut() {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                *v = if (seed & 1) == 0 { inv_s } else { -inv_s };
+            }
+            let mut y = vec![0.0f32; n_sub * rank];
+            for _step in 0..2 {
+                let yp = SyncPtr::new(&mut y);
+                let u_ro: &[f32] = &u;
+                let w_ro: &[f32] = &w_sub;
+                crate::pool::par_for(n_sub, &|si| {
+                    let wr = &w_ro[si * dm..(si + 1) * dm];
+                    let yr = unsafe { yp.slice(si * rank, rank) };
+                    for k in 0..rank {
+                        yr[k] = kops::dot_f32(wr, &u_ro[k * dm..(k + 1) * dm]);
+                    }
+                });
+                let mut u_next = vec![0.0f32; rank * dm];
+                let up = SyncPtr::new(&mut u_next);
+                let y_ro: &[f32] = &y;
+                crate::pool::par_for(rank, &|k| {
+                    let dst = unsafe { up.slice(k * dm, dm) };
+                    dst.fill(0.0);
+                    for si in 0..n_sub {
+                        let c = y_ro[si * rank + k];
+                        let wr = &w_ro[si * dm..(si + 1) * dm];
+                        for j in 0..dm {
+                            dst[j] += c * wr[j];
+                        }
+                    }
+                });
+                if mgs_orthonormalize(&mut u_next, rank, dm) < rank {
+                    return None;
+                }
+                u = u_next;
+            }
+        }
+        let p_rb = (rank / 256) * 144;
+        let mut p_q4k = vec![0u8; rows * p_rb];
+        let mut e_perp = vec![0.0f32; rows];
+        let mut e_q = vec![0.0f32; rows];
+        let mut w_norm = vec![0.0f32; rows];
+        let pp = SyncPtr::new(&mut p_q4k);
+        let epp = SyncPtr::new(&mut e_perp);
+        let eqp = SyncPtr::new(&mut e_q);
+        let wnp = SyncPtr::new(&mut w_norm);
+        let u_ro: &[f32] = &u;
+        if let Some(ref view) = ftq_view {
+            let ng = rows / 128;
+            crate::pool::par_for(ng, &|g| {
+                let mut gbuf = vec![0.0f32; 128 * dm];
+                let mut p_row = vec![0.0f32; rank];
+                let mut p_hat = vec![0.0f32; rank];
+                if !kernels::fitq2::fitq2_dequant_group128_f32(view, g, &mut gbuf) {
+                    return;
+                }
+                for rl in 0..128 {
+                    let r = g * 128 + rl;
+                    let w_row = &gbuf[rl * dm..(rl + 1) * dm];
+                    let nw2 = kops::dot_f32(w_row, w_row) as f64;
+                    let mut np2 = 0.0f64;
+                    for k in 0..rank {
+                        let v = kops::dot_f32(w_row, &u_ro[k * dm..(k + 1) * dm]);
+                        p_row[k] = v;
+                        np2 += (v as f64) * (v as f64);
+                    }
+                    let ep = (nw2 - np2).max(0.0).sqrt() as f32;
+                    let pdst = unsafe { pp.slice(r * p_rb, p_rb) };
+                    quantize_row_q4_k(&p_row, pdst);
+                    kops::dequantize(12, pdst, &mut p_hat);
+                    let mut dq2 = 0.0f64;
+                    for k in 0..rank {
+                        let d = (p_row[k] - p_hat[k]) as f64;
+                        dq2 += d * d;
+                    }
+                    unsafe {
+                        *epp.at(r) = ep;
+                        *eqp.at(r) = dq2.sqrt() as f32;
+                        *wnp.at(r) = nw2.sqrt() as f32;
+                    }
+                }
+            });
+        } else {
+            let hdata = head.data;
+            let hty = head.ty;
+            let chunk = 256usize;
+            let n_chunks = rows.div_ceil(chunk);
+            crate::pool::par_for(n_chunks, &|ci| {
+                let r0 = ci * chunk;
+                let r1 = (r0 + chunk).min(rows);
+                let mut w_row = vec![0.0f32; dm];
+                let mut p_row = vec![0.0f32; rank];
+                let mut p_hat = vec![0.0f32; rank];
+                for r in r0..r1 {
+                    kops::dequantize(hty, &hdata[r * rb..(r + 1) * rb], &mut w_row);
+                    let nw2 = kops::dot_f32(&w_row, &w_row) as f64;
+                    let mut np2 = 0.0f64;
+                    for k in 0..rank {
+                        let v = kops::dot_f32(&w_row, &u_ro[k * dm..(k + 1) * dm]);
+                        p_row[k] = v;
+                        np2 += (v as f64) * (v as f64);
+                    }
+                    let ep = (nw2 - np2).max(0.0).sqrt() as f32;
+                    let pdst = unsafe { pp.slice(r * p_rb, p_rb) };
+                    quantize_row_q4_k(&p_row, pdst);
+                    kops::dequantize(12, pdst, &mut p_hat);
+                    let mut dq2 = 0.0f64;
+                    for k in 0..rank {
+                        let d = (p_row[k] - p_hat[k]) as f64;
+                        dq2 += d * d;
+                    }
+                    unsafe {
+                        *epp.at(r) = ep;
+                        *eqp.at(r) = dq2.sqrt() as f32;
+                        *wnp.at(r) = nw2.sqrt() as f32;
+                    }
+                }
+            });
+        }
+        advise_hugepage(&p_q4k);
+        #[cfg(target_arch = "aarch64")]
+        if crate::repack::klay_on() {
+            let _ = crate::repack::register_many_klay(&[(&p_q4k, rows, rank, 12)]);
+        }
+        let mode_faf = crate::switches::get("TORC_LM_HEAD_2S_MODE").as_deref() == Some("faf");
+        let audit = crate::switches::on("TORC_LM_HEAD_2S_AUDIT");
+        let k0 = crate::switches::num::<usize>("TORC_LM_HEAD_2S_K0").unwrap_or(128).clamp(16, rows);
+        let max_check = crate::switches::num::<usize>("TORC_LM_HEAD_2S_MAX_CHECK").unwrap_or(8192);
+        let m0 = crate::switches::get("TORC_LM_HEAD_2S_M0").and_then(|v| v.parse().ok()).unwrap_or(0.5f32);
+        let kappa = crate::switches::get("TORC_LM_HEAD_2S_KAPPA").and_then(|v| v.parse().ok()).unwrap_or(0.12f32);
+        eprintln!(
+            "lm_head_2s: built R={rank} ty={} ({}, {:.1} MiB Q4_K+KLAY, mode={}, k0={k0}, max_check={max_check}, audit={audit}) in {:.2} s",
+            head.ty,
+            if loaded_basis { "basis-file" } else { "w-svd" },
+            p_q4k.len() as f64 / 1048576.0,
+            if mode_faf { "faf" } else { "exact" },
+            t0.elapsed().as_secs_f64(),
+        );
+        Some(LmHead2S {
+            rank,
+            dm,
+            rows,
+            u,
+            p_q4k,
+            e_perp,
+            e_q,
+            w_norm,
+            k0,
+            max_check,
+            mode_faf,
+            audit,
+            m0,
+            kappa,
+            calls: 0,
+            fast: 0,
+            partial: 0,
+            fallback: 0,
+            checked_rows: 0,
+            audit_ok: 0,
+            audit_mismatch: 0,
+            sum_perp_ratio: 0.0,
+        })
+    }
+
+    /// Evaluates exact argmax for a single row `x[dm]` against any `Mat` (GGML or `TY_FITQ2`), clamped to `n_vocab`.
+    /// When `xq_opt` is `Some(xq)`, activation preparation matches the caller's ordinary full head (`Mat::apply(xq)`).
+    pub(crate) fn eval_mat_argmax(
+        &mut self,
+        x: &[f32],
+        xq_opt: Option<kernels::Q8s<'_>>,
+        head: Mat<'_>,
+        n_vocab: usize,
+    ) -> (u32, f32) {
+        let dm = self.dm;
+        let rank = self.rank;
+        let rows = self.rows;
+        let nv = n_vocab.min(rows);
+        let mut x_par = vec![0.0f32; rank];
+        let nx2 = kops::dot_f32(x, x) as f64;
+        if rank >= 64 && !crate::pool::in_job() {
+            let xpp = SyncPtr::new(&mut x_par);
+            let u_ro: &[f32] = &self.u;
+            let n_parts = crate::pool::get().threads.max(1).min(rank);
+            let chunk = rank.div_ceil(n_parts);
+            crate::pool::par_for_token(n_parts, &|pi| {
+                let k0 = pi * chunk;
+                let k1 = (k0 + chunk).min(rank);
+                for k in k0..k1 {
+                    let v = kops::dot_f32(x, &u_ro[k * dm..(k + 1) * dm]);
+                    unsafe { *xpp.at(k) = v; }
+                }
+            });
+        } else {
+            for k in 0..rank {
+                x_par[k] = kops::dot_f32(x, &self.u[k * dm..(k + 1) * dm]);
+            }
+        }
+        let nxp2 = kops::dot_f32(&x_par, &x_par) as f64;
+        let nx_par = nxp2.sqrt() as f32;
+        let nx_perp = (nx2 - nxp2).max(0.0).sqrt() as f32;
+        self.sum_perp_ratio += if nx2 > 0.0 { (nx_perp as f64) / nx2.sqrt() } else { 0.0 };
+
+        // Conservative activation quantization error slack for `Q8_0`/`Q8_K`/`Fitq2A8` (<= 0.5/127 per dim).
+        // `||x - x_q||_2 <= 0.006 * ||x||_2` and `||x_par - x_par_q8k||_2 <= 0.006 * ||x_par||_2`.
+        let err_act = 0.006 * (nx2.sqrt() as f32) + 0.006 * nx_par;
+
+        thread_local! {
+            static H2S_SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+            static H2S_TMP: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        H2S_SCORES.with(|sc_cell| {
+            let mut scores = sc_cell.borrow_mut();
+            if scores.len() < rows {
+                scores.resize(rows, 0.0);
+            }
+            let scores_sl = &mut scores[..rows];
+            let p_mat = Mat { ty: 12, rows, cols: rank, data: &self.p_q4k };
+            mm_group_cpu(&mut [(p_mat, scores_sl)], &x_par, rank, 1);
+
+            // Parallel top-k0 selection (avoids single-threaded 4 MB Vec alloc + select_nth over 248K rows).
+            let k0 = self.k0.min(nv);
+            let n_parts = crate::pool::get().threads.max(1).min(16);
+            let part_len = nv.div_ceil(n_parts);
+            let mut part_tops: Vec<Vec<(f32, usize)>> = (0..n_parts).map(|_| Vec::new()).collect();
+            let ptp = SyncPtr::new(&mut part_tops);
+            let sc_ro: &[f32] = &scores_sl[..nv];
+            crate::pool::par_for_token(n_parts, &|pi| {
+                let a = pi * part_len;
+                let b = (a + part_len).min(nv);
+                if a >= b {
+                    return;
+                }
+                let mut local: Vec<(f32, usize)> = Vec::with_capacity(k0 + 1);
+                let mut min_v = f32::NEG_INFINITY;
+                let mut min_pos = 0usize;
+                for i in a..b {
+                    let s = sc_ro[i];
+                    if local.len() < k0 {
+                        local.push((s, i));
+                        if local.len() == k0 {
+                            min_pos = 0;
+                            min_v = local[0].0;
+                            for (j, &(v, _)) in local.iter().enumerate().skip(1) {
+                                if v < min_v {
+                                    min_v = v;
+                                    min_pos = j;
+                                }
+                            }
+                        }
+                    } else if s > min_v {
+                        local[min_pos] = (s, i);
+                        min_pos = 0;
+                        min_v = local[0].0;
+                        for (j, &(v, _)) in local.iter().enumerate().skip(1) {
+                            if v < min_v {
+                                min_v = v;
+                                min_pos = j;
+                            }
+                        }
+                    }
+                }
+                unsafe { *ptp.at(pi) = local; }
+            });
+            let mut merged: Vec<(f32, usize)> = Vec::with_capacity(n_parts * k0);
+            for mut v in part_tops {
+                merged.append(&mut v);
+            }
+            if merged.len() > k0 {
+                merged.select_nth_unstable_by(k0 - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                merged.truncate(k0);
+            }
+            let thr = merged.iter().map(|&(s, _)| s).fold(f32::INFINITY, f32::min);
+            let mut top_ids: Vec<usize> = merged.iter().map(|&(_, i)| i).collect();
+            top_ids.sort_unstable();
+
+            let is_fitq2 = head.ty == kernels::TY_FITQ2;
+            let eval_full = || -> (usize, f32, Vec<f32>) {
+                let mut full_lg = vec![0.0f32; rows];
+                if let Some(xq) = xq_opt {
+                    head.apply(xq, &mut full_lg);
+                } else {
+                    mm_group_cpu(&mut [(head, &mut full_lg)], x, dm, 1);
+                }
+                let bi = crate::ops::argmax(&full_lg[..nv]) as usize;
+                let bv = full_lg[bi];
+                (bi, bv, full_lg)
+            };
+            let eval_rows = |cand: &[usize]| -> (usize, f32) {
+                if is_fitq2 {
+                    let view = kernels::fitq2::Fitq2View::parse(head.data).expect("valid FTQ2 head");
+                    let mut a8 = kernels::fitq2::Fitq2A8::default();
+                    if let Some(xq) = xq_opt {
+                        a8.prepare_from_q8g(xq.g, 1, xq.len(), view.cols_k, view.rot_in, view.suh_bits, false);
+                    } else {
+                        a8.prepare_from_f32(x, dm, 1, view.cols_k, view.rot_in, view.suh_bits, false);
+                    }
+                    let gr = view.rot_out.max(16);
+                    let mut groups: Vec<usize> = cand.iter().map(|&r| r / gr).collect();
+                    groups.sort_unstable();
+                    groups.dedup();
+                    let mut g_best = vec![(usize::MAX, f32::NEG_INFINITY); groups.len()];
+                    H2S_TMP.with(|t_cell| {
+                        let mut tmp = t_cell.borrow_mut();
+                        if tmp.len() < view.rows_n {
+                            tmp.resize(view.rows_n, 0.0);
+                        }
+                        let tp = SyncPtr::new(&mut tmp[..view.rows_n]);
+                        let gbp = SyncPtr::new(&mut g_best);
+                        let gref = &groups;
+                        let a8ref = &a8;
+                        crate::pool::par_for_token(gref.len(), &|gi| {
+                            let g = gref[gi];
+                            let r0 = g * gr;
+                            let r1 = (r0 + gr).min(nv);
+                            let ys = unsafe { tp.slice(0, view.rows_n) };
+                            kernels::fitq2::fitq2_matmul_range(&view, a8ref, ys, view.rows_n, r0 / 16, (r0 + gr) / 16);
+                            let mut bi = usize::MAX;
+                            let mut bv = f32::NEG_INFINITY;
+                            for r in r0..r1 {
+                                let v = ys[r];
+                                if v > bv || (v == bv && r < bi) {
+                                    bv = v;
+                                    bi = r;
+                                }
+                            }
+                            unsafe { *gbp.at(gi) = (bi, bv); }
+                        });
+                    });
+                    let mut bi = 0usize;
+                    let mut bv = f32::NEG_INFINITY;
+                    for (r, v) in g_best {
+                        if v > bv || (v == bv && r < bi) {
+                            bv = v;
+                            bi = r;
+                        }
+                    }
+                    (bi, bv)
+                } else {
+                    let (bs, qk) = kernels::dequant::block_geometry(head.ty).unwrap();
+                    let rb = (dm / qk) * bs;
+                    let mut xq_owned;
+                    let xqv = if let Some(xq) = xq_opt {
+                        xq
+                    } else {
+                        xq_owned = Q8::new(dm / QK);
+                        let need_g = matches!(head.ty, 2 | 3 | 6 | 7 | 8 | 20 | 39);
+                        let need_k = matches!(head.ty, 10..=14 | 16..=18 | 21..=23 | 29);
+                        quant_f32_to_q8_mode(x, dm, 1, &mut xq_owned, need_k, need_g);
+                        xq_owned.view()
+                    };
+                    let mut bi = 0usize;
+                    let mut bv = f32::NEG_INFINITY;
+                    for &r in cand {
+                        let mut one = [0.0f32; 1];
+                        crate::moe::dot_rows(head.ty, &head.data[r * rb..(r + 1) * rb], rb, xqv, &mut one);
+                        if one[0] > bv || (one[0] == bv && r < bi) {
+                            bv = one[0];
+                            bi = r;
+                        }
+                    }
+                    (bi, bv)
+                }
+            };
+
+            let (mut best_idx, mut best_val) = eval_rows(&top_ids);
+            self.calls += 1;
+
+            let (chosen_idx, chosen_val, surv_cnt, did_fallback) = if self.mode_faf {
+                let ok = (best_val - thr) > (self.m0 + self.kappa * nx_perp);
+                if ok {
+                    self.fast += 1;
+                    self.checked_rows += k0 as u64;
+                    (best_idx, best_val, 0usize, false)
+                } else {
+                    self.fallback += 1;
+                    self.checked_rows += nv as u64;
+                    let (bi, bv, _) = eval_full();
+                    (bi, bv, nv, true)
+                }
+            } else {
+                let mut survivors: Vec<usize> = Vec::new();
+                for i in 0..nv {
+                    let ub = scores_sl[i]
+                        + self.e_perp[i] * nx_perp
+                        + self.e_q[i] * nx_par
+                        + self.w_norm[i] * err_act
+                        + 1e-3;
+                    if ub > best_val && top_ids.binary_search(&i).is_err() {
+                        survivors.push(i);
+                    }
+                }
+                if survivors.is_empty() {
+                    self.fast += 1;
+                    self.checked_rows += k0 as u64;
+                    (best_idx, best_val, 0usize, false)
+                } else if survivors.len() <= self.max_check {
+                    self.partial += 1;
+                    self.checked_rows += (k0 + survivors.len()) as u64;
+                    let (si, sv) = eval_rows(&survivors);
+                    if sv > best_val || (sv == best_val && si < best_idx) {
+                        best_idx = si;
+                        best_val = sv;
+                    }
+                    (best_idx, best_val, survivors.len(), false)
+                } else {
+                    self.fallback += 1;
+                    self.checked_rows += nv as u64;
+                    let (bi, bv, _) = eval_full();
+                    (bi, bv, survivors.len(), true)
+                }
+            };
+
+            if self.audit && !did_fallback {
+                let (fi, fv, full_lg) = eval_full();
+                if fi == chosen_idx || full_lg[chosen_idx] >= fv {
+                    self.audit_ok += 1;
+                } else {
+                    self.audit_mismatch += 1;
+                    let ub_fi = scores_sl[fi]
+                        + self.e_perp[fi] * nx_perp
+                        + self.e_q[fi] * nx_par
+                        + self.w_norm[fi] * err_act
+                        + 1e-3;
+                    eprintln!(
+                        "lm_head_2s AUDIT MISMATCH call={} mode={} chosen=({chosen_idx},{chosen_val:.5},full={:.5}) full=({fi},{fv:.5}) diff={:.5} k0={k0} surv={surv_cnt} nx_perp={nx_perp:.4} score_fi={:.5} ub_fi={ub_fi:.5}",
+                        self.calls,
+                        if self.mode_faf { "faf" } else { "exact" },
+                        full_lg[chosen_idx],
+                        fv - full_lg[chosen_idx],
+                        scores_sl[fi],
+                    );
+                }
+            } else if self.audit && did_fallback {
+                self.audit_ok += 1;
+            }
+            (chosen_idx as u32, chosen_val)
+        })
+    }
+
+    pub(crate) fn from_env_mat(head: Mat<'_>) -> Option<LmHead2S> {
+        let rank = crate::switches::num::<usize>("TORC_LM_HEAD_2S").unwrap_or(0);
+        if rank == 0 {
+            return None;
+        }
+        let basis_path = crate::switches::get("TORC_LM_HEAD_2S_BASIS");
+        LmHead2S::build_from_mat(head, rank, basis_path.as_deref())
+    }
+
     fn build(head: &OwnedMat, rank: usize, basis_path: Option<&str>) -> Option<LmHead2S> {
         let rows = head.rows;
         let dm = head.cols;
@@ -3341,9 +3861,11 @@ impl LmHead2S {
         let mut p_q4k = vec![0u8; rows * p_rb];
         let mut e_perp = vec![0.0f32; rows];
         let mut e_q = vec![0.0f32; rows];
+        let mut w_norm = vec![0.0f32; rows];
         let pp = SyncPtr::new(&mut p_q4k);
         let epp = SyncPtr::new(&mut e_perp);
         let eqp = SyncPtr::new(&mut e_q);
+        let wnp = SyncPtr::new(&mut w_norm);
         let hdata = &head.data;
         let hty = head.ty;
         let u_ro: &[f32] = &u;
@@ -3377,6 +3899,7 @@ impl LmHead2S {
                 unsafe {
                     *epp.at(r) = ep;
                     *eqp.at(r) = dq2.sqrt() as f32;
+                    *wnp.at(r) = nw2.sqrt() as f32;
                 }
             }
         });
@@ -3406,6 +3929,7 @@ impl LmHead2S {
             p_q4k,
             e_perp,
             e_q,
+            w_norm,
             k0,
             max_check,
             mode_faf,
@@ -3717,7 +4241,7 @@ impl LmHead2S {
         Ok(merged.into_iter().map(|(id, _)| id).collect())
     }
 
-    fn summary_and_reset(&mut self) -> Option<String> {
+    pub(crate) fn summary_and_reset(&mut self) -> Option<String> {
         if self.calls == 0 {
             return None;
         }
@@ -16823,6 +17347,26 @@ mod tests {
         }
         let s = h2s.summary_and_reset().unwrap();
         assert!(s.contains("calls=12"), "unexpected summary: {s}");
+
+        // Also test `eval_mat_argmax` with caller-provided `Q8s` and live `audit = true`.
+        let mut h2s_mat = LmHead2S::build_from_mat(head.as_mat(), rank, None).expect("build_from_mat");
+        h2s_mat.audit = true;
+        let mut xq = Q8::new(dm / QK);
+        for q in 0..12usize {
+            let mut x = vec![0.0f32; dm];
+            for c in 0..dm {
+                x[c] = ((q as f32 * 0.71 + (c % 32) as f32 * 0.13).sin()) * 1.1
+                    + (((q * 19 + c * 7) % 53) as f32 / 53.0 - 0.5) * 0.25;
+            }
+            kops::q8k_quantize(&x, xq.view_mut());
+            let mut full_lg = vec![0.0f32; rows];
+            head.as_mat().apply(xq.view(), &mut full_lg);
+            let want = crate::ops::argmax(&full_lg) as u32;
+            let (got, got_v) = h2s_mat.eval_mat_argmax(&x, Some(xq.view()), head.as_mat(), rows);
+            assert_eq!(got, want, "eval_mat_argmax q={q}: got={got} ({got_v}) vs want={want} ({})", full_lg[want as usize]);
+        }
+        assert_eq!(h2s_mat.audit_mismatch, 0, "eval_mat_argmax audit mismatch!");
+        assert_eq!(h2s_mat.audit_ok, 12);
     }
 
     #[test]

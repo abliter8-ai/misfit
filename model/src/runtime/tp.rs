@@ -24,6 +24,7 @@ pub static TP_WIRE_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static TP_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 pub static TP_POST_NS: AtomicU64 = AtomicU64::new(0);
 pub static TP_PACK_NS: AtomicU64 = AtomicU64::new(0);
+pub static TP_UNPACK_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Wire activation format for `all_reduce_sum`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -808,7 +809,7 @@ impl TpComm {
             // SAFETY: rx_slot holds peer's `bytes` written before imm arrived.
             let rx_slice = unsafe { core::slice::from_raw_parts(ffi::torc_rdma_rx_slot(rdma.ctx, p.slot), bytes) };
             unpack_wire_add_f32(rx_slice, buf, p.wire);
-            TP_PACK_NS.fetch_add(tp.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            TP_UNPACK_NS.fetch_add(tp.elapsed().as_nanos() as u64, Ordering::Relaxed);
             return Ok(());
         }
 
@@ -834,7 +835,7 @@ impl TpComm {
         TP_WAIT_NS.fetch_add(tw.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let tp = Instant::now();
         unpack_wire_add_f32(&self.tcp_rx[..bytes], buf, p.wire);
-        TP_PACK_NS.fetch_add(tp.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        TP_UNPACK_NS.fetch_add(tp.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let _ = p.t0;
         Ok(())
     }
@@ -1588,11 +1589,18 @@ impl TpComm {
     }
 
     pub fn prof_summary_and_reset() -> (u64, u64, f64, f64) {
+        let (syncs, bytes, pack_ms, _post_ms, wait_ms, unpack_ms) = Self::prof_detail_and_reset();
+        (syncs, bytes, wait_ms, pack_ms + unpack_ms)
+    }
+
+    pub fn prof_detail_and_reset() -> (u64, u64, f64, f64, f64, f64) {
         let syncs = TP_SYNCS.swap(0, Ordering::Relaxed);
         let bytes = TP_WIRE_BYTES.swap(0, Ordering::Relaxed);
-        let wait_ms = TP_WAIT_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
         let pack_ms = TP_PACK_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
-        (syncs, bytes, wait_ms, pack_ms)
+        let post_ms = TP_POST_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
+        let wait_ms = TP_WAIT_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
+        let unpack_ms = TP_UNPACK_NS.swap(0, Ordering::Relaxed) as f64 / 1e6;
+        (syncs, bytes, pack_ms, post_ms, wait_ms, unpack_ms)
     }
 }
 
