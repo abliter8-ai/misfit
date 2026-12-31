@@ -360,47 +360,34 @@ unsafe fn avx512_plain6_panel<const BM: usize>(
                         _mm_prefetch(pf.add(64), _MM_HINT_T0);
                         _mm_prefetch(pf.add(128), _MM_HINT_T0);
                     }
-                    let lo0 = _mm_loadu_si128(tp.cast());
-                    let lo1 = _mm_loadu_si128(tp.add(16).cast());
-                    let lo2 = _mm_loadu_si128(tp.add(32).cast());
-                    let lo3 = _mm_loadu_si128(tp.add(48).cast());
-                    let lo4 = _mm_loadu_si128(tp.add(64).cast());
-                    let lo5 = _mm_loadu_si128(tp.add(80).cast());
-                    let lo6 = _mm_loadu_si128(tp.add(96).cast());
-                    let lo7 = _mm_loadu_si128(tp.add(112).cast());
-                    let pair = |a: __m128i, b: __m128i| -> __m512i {
-                        let v = _mm512_inserti32x4(_mm512_castsi128_si512(a), a, 1);
-                        let v = _mm512_inserti32x4(v, b, 2);
-                        _mm512_inserti32x4(v, b, 3)
-                    };
-                    let w0 = {
-                        let lo = _mm512_and_si512(_mm512_srlv_epi32(pair(lo0, lo1), sh_lo), mask_lo);
-                        let hi = _mm512_and_si512(_mm512_srlv_epi32(_mm512_broadcast_i32x4(_mm_loadu_si128(tp.add(128).cast())), sh_hi), mask_hi);
-                        _mm512_or_si512(lo, _mm512_slli_epi32::<4>(hi))
-                    };
-                    let w1 = {
-                        let lo = _mm512_and_si512(_mm512_srlv_epi32(pair(lo2, lo3), sh_lo), mask_lo);
-                        let hi = _mm512_and_si512(_mm512_srlv_epi32(_mm512_broadcast_i32x4(_mm_loadu_si128(tp.add(144).cast())), sh_hi), mask_hi);
-                        _mm512_or_si512(lo, _mm512_slli_epi32::<4>(hi))
-                    };
-                    let w2 = {
-                        let lo = _mm512_and_si512(_mm512_srlv_epi32(pair(lo4, lo5), sh_lo), mask_lo);
-                        let hi = _mm512_and_si512(_mm512_srlv_epi32(_mm512_broadcast_i32x4(_mm_loadu_si128(tp.add(160).cast())), sh_hi), mask_hi);
-                        _mm512_or_si512(lo, _mm512_slli_epi32::<4>(hi))
-                    };
-                    let w3 = {
-                        let lo = _mm512_and_si512(_mm512_srlv_epi32(pair(lo6, lo7), sh_lo), mask_lo);
-                        let hi = _mm512_and_si512(_mm512_srlv_epi32(_mm512_broadcast_i32x4(_mm_loadu_si128(tp.add(176).cast())), sh_hi), mask_hi);
-                        _mm512_or_si512(lo, _mm512_slli_epi32::<4>(hi))
-                    };
+                    let lo_a = _mm512_loadu_si512(tp.cast());
+                    let lo_b = _mm512_loadu_si512(tp.add(64).cast());
+                    let hi_all = _mm512_loadu_si512(tp.add(128).cast());
+                    let mut a_b = [_mm512_setzero_si512(); BM];
                     for bm in 0..BM {
                         let ap = act_base.add((m0 + bm) * k + kt * 16);
-                        let a_bcast = _mm512_broadcast_i32x4(_mm_loadu_si128(ap.cast()));
-                        acc[bm][0] = _mm512_dpbusd_epi32(acc[bm][0], w0, a_bcast);
-                        acc[bm][1] = _mm512_dpbusd_epi32(acc[bm][1], w1, a_bcast);
-                        acc[bm][2] = _mm512_dpbusd_epi32(acc[bm][2], w2, a_bcast);
-                        acc[bm][3] = _mm512_dpbusd_epi32(acc[bm][3], w3, a_bcast);
+                        a_b[bm] = _mm512_broadcast_i32x4(_mm_loadu_si128(ap.cast()));
                     }
+                    macro_rules! step_quad {
+                        ($q:expr, $lo_src:expr, $lo_imm:expr, $hi_imm:expr) => {{
+                            let lo = _mm512_and_si512(
+                                _mm512_srlv_epi32(_mm512_shuffle_i64x2::<$lo_imm>($lo_src, $lo_src), sh_lo),
+                                mask_lo,
+                            );
+                            let hi = _mm512_and_si512(
+                                _mm512_srlv_epi32(_mm512_shuffle_i64x2::<$hi_imm>(hi_all, hi_all), sh_hi),
+                                mask_hi,
+                            );
+                            let w = _mm512_or_si512(lo, _mm512_slli_epi32::<4>(hi));
+                            for bm in 0..BM {
+                                acc[bm][$q] = _mm512_dpbusd_epi32(acc[bm][$q], w, a_b[bm]);
+                            }
+                        }};
+                    }
+                    step_quad!(0, lo_a, 0x50, 0x00);
+                    step_quad!(1, lo_a, 0xFA, 0x55);
+                    step_quad!(2, lo_b, 0x50, 0xAA);
+                    step_quad!(3, lo_b, 0xFA, 0xFF);
                 }
                 for bm in 0..BM {
                     let raw16 = reduce_16_zmm(acc[bm][0], acc[bm][1], acc[bm][2], acc[bm][3]);
