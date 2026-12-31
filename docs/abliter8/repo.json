@@ -124,6 +124,15 @@
       "image": "docs/abliter8/gemma4_rtx5060ti.png",
       "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/CR-658-nvidia-rtx5060ti-gemma4-31b-swa-ring-assistant.md"
     },
+    "gemma4_12b_kld": {
+      "type": "bars",
+      "title": "Gemma 4 12B 4.5 bpw vs GGUF",
+      "caption": "Mean KL divergence from BF16 · Identical formula & BOS handling · RTX 5060 Ti (no draft / RaBitQ off)",
+      "unit": "Mean KLD",
+      "better": "lower",
+      "image": "docs/abliter8/gemma4_12b_kld.png",
+      "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/CR-656-nvidia-rtx5060ti-phase2-prefill-speculative-45bpw.md"
+    },
     "gemma4_31b_tasks": {
       "type": "tasks",
       "title": "Gemma 4 31B quality (16 GB)",

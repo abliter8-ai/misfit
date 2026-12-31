@@ -174,15 +174,34 @@ All eight runs execute the exact same `1.60 GiB` Qwen3.5-2B FITQ2 4.5 bpw `.torc
 
 ## Dense Gemma 4 on a 16 GB RTX 5060 Ti
 
+The **Gemma 4 12B `FITQ2 4.5 bpw`** pack (`7.44 GiB`) pairs **4,659 tok/s** (2K) / **3,685 tok/s** (16K) prefill and **232.6 tok/s** code (**266.4** needle) decode with **`38/40` (95.0%)** implied IP-615 quality and lower KL divergence from BF16 than both tested `Q4_K_M` GGUFs on raw WikiText-2 and chat — and **2× lower** than Unsloth `Q5_K_M` on raw WikiText-2.
+
 ![Grouped bar chart comparing plain and assistant-drafted decode for Gemma 4 12B 4.5 bpw and Gemma 4 31B 3.0 bpw on a 16 GB RTX 5060 Ti: 12B needle 2K 61.0 to 266.4 tok/s, 12B code 57.9 to 232.6, 12B math 67.9 to 138.3, 31B math 30.0 to 100.0, 31B code 29.7 to 89.3, and 31B prose 29.7 to 80.1.](./docs/abliter8/gemma4_rtx5060ti.png)
+
+![Grouped bar chart comparing mean KL divergence from BF16 (lower is better) for Gemma 4 12B 4.5 bpw against Unsloth Q5_K_M, Unsloth Q4_K_M, and Bartowski Q4_K_M on raw WikiText-2 10x512 and held-out 4-domain chat 4x512.](./docs/abliter8/gemma4_12b_kld.png)
 
 ![Task scorecard for Gemma 4 31B 3.0 bpw on RTX 5060 Ti scoring 33 out of 40: MMLU-Pro STEM 9/10, LiveCodeBench v6 8/10, MATH-500 8/10, and IFEval and tools 8/10.](./docs/abliter8/gemma4_31b_tasks.png)
 
 <details>
-<summary><strong>CUDA runtime details, KV cache & long-context notes</strong></summary>
+<summary><strong>CUDA runtime details, KLD vs GGUF table & caveats</strong></summary>
 
-- **12B `4.5 bpw` (`7.44 GiB`, `n7_v65536`, `ctx=16K`):** `12,555 MiB` VRAM, `kb32` block-32 `Q8_0` KV default (`-71%` Q8 KLD penalty), multi-slot continuous batching **`180.8–183.9 tok/s` agg** (`c=4`, `14.8×` faster TTFT than queued 1-slot), sampling fix lifts implied IP-615 score to **`38/40 (95.0%)`** ([CR-656](./docs/c-completion_reports/CR-656-nvidia-rtx5060ti-phase2-prefill-speculative-45bpw.md), [CR-657](./docs/c-completion_reports/CR-657-nvidia-rtx5060ti-kb32-kv-sampling-multislot.md)).
+- **12B `4.5 bpw` (`7.44 GiB`, `n7_v65536`, `ctx=16K`):** `4,658.7` (2K) / `4,467.9` (4K) / `3,685.4` (16K, `+309` vs Basalt) tok/s prefill; `232.6` code / `266.4` needle / `138.3` math decode (`12,555 MiB` VRAM); `kb32` block-32 `Q8_0` KV default (`-71%` Q8 KLD penalty); multi-slot continuous batching **`180.8–183.9 tok/s` agg** (`c=4`, `14.8×` faster TTFT than queued 1-slot); sampling fix lifts implied IP-615 score to **`38/40 (95.0%)`** ([CR-656](./docs/c-completion_reports/CR-656-nvidia-rtx5060ti-phase2-prefill-speculative-45bpw.md), [CR-657](./docs/c-completion_reports/CR-657-nvidia-rtx5060ti-kb32-kv-sampling-multislot.md)).
 - **31B `3.0 bpw` (`12.65 GiB`, SWA ring buffer, `Q4_0` assistant, `ctx=8K`):** `15,731 MiB` VRAM, `10.7×` smaller SWA KV, **4/4** plain needle recall to `16K` (`1,213.9 → 958.7` pp) and **3/3** drafted recall to `12K` (`123.8 → 105.1` tg). IP-615 sustained **`89.5 tok/s` HTTP** (`64.6%` draft acceptance, `5.52 tok/round`, `4/4` tool calls passing; `5` greedy loops hit the `4,096`-token cap) ([CR-658](./docs/c-completion_reports/CR-658-nvidia-rtx5060ti-gemma4-31b-swa-ring-assistant.md)).
+
+Teacher-forced KLD vs BF16 (`misfit-kld` and `llama-perplexity` audited for identical formula and BOS handling; drafting and Split-RaBitQ disabled):
+
+| Model / Engine | File size | WT2 `10×512` KLD / top-1 | WT2 `1×2048` KLD / top-1 | Chat 4-dom `4×512` KLD / top-1 |
+| --- | ---: | ---: | ---: | ---: |
+| **MISFIT `4.5 bpw` (`fp16` KV)** | 7.44 GiB | **`0.2659`** / **`81.10%`** | **`0.3971`** / **`76.44%`** | `0.2510` / `88.63%` |
+| **MISFIT `4.5 bpw` (`kb32` KV, default)** | 7.44 GiB | **`0.3088`** / **`79.02%`** | — | `0.2734` / `87.65%` *(lowest chat PPL `22.39`, max KLD `11.28`)* |
+| **MISFIT `4.5 bpw` (`q8h` KV, legacy)** | 7.44 GiB | `0.4135` / `76.04%` | `0.4640` / `75.07%` | `0.2702` / `88.53%` |
+| Unsloth `Q5_K_M` (`llama.cpp`)\* | 7.83 GiB | `0.5606` / `76.04%` | `1.2233` / `61.19%` | **`0.1548`** / **`91.37%`** |
+| Unsloth `Q4_K_M` (`llama.cpp`) | 6.63 GiB | `0.6124` / `72.00%` | `0.8025` / `67.55%` | `0.2890` / `86.96%` |
+| Bartowski `Q4_K_M` (`llama.cpp`) | 7.13 GiB | `0.6551` / `71.41%` | `0.7830` / `69.70%` | `0.3549` / `87.55%` |
+| MISFIT `3.5 bpw` (`q8h` KV) | 6.2 GiB | `0.9302` / `63.41%` | — | `0.7705` / `75.10%` |
+| MISFIT `2.5 bpw` (`q8h` KV) | 5.0 GiB | `1.4059` / `54.35%` | — | `1.2990` / `66.96%` |
+
+\* *Caveats:* Only `4.5 bpw` (`7.44 GiB`, between Bartowski `Q4_K_M` and Unsloth `Q5_K_M` in size) beats the `Q4_K_M`–`Q5_K_M` GGUFs; Unsloth `Q5_K_M` (`7.83 GiB`, `0.39 GiB` larger) won on the chat 4-domain corpus, while its raw WikiText-2 result was flagged as anomalous even with FlashAttention disabled.
 
 </details>
 
