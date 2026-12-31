@@ -3192,13 +3192,22 @@ impl Model {
         let ne = layers.iter().map(|ly| w.layer_experts(ly.moe.group).n_expert as usize).max().unwrap_or(0);
         let (hd, nh, nkv) = (h.head_dim as usize, h.n_head as usize, h.n_head_kv as usize);
         let far = (pos0 as usize + n).div_ceil(256) * 256;
+        // TORC_NPU_ATT_SPAN=n (default 32768, 0 for no limit): an attention layer whose block reaches past n cells runs
+        // on the CPU. Hoisted before arena allocation so NPU_SHARE=1 respects ATT_SPAN when sizing the FastRPC arena.
+        static ATT_SPAN: std::sync::LazyLock<usize> =
+            std::sync::LazyLock::new(|| match crate::switches::num::<usize>("TORC_NPU_ATT_SPAN") {
+                Some(0) => usize::MAX,
+                Some(n) => n,
+                None => 32768,
+            });
+        let att_arena_ok = far <= *ATT_SPAN && far <= 32768;
         // with memory shared with the NPU (npu::arena), its layer graphs read and write these rows in place
         let mut arena = if crate::npu::layer_on("hcl") {
             use crate::npu::arena_bytes as b;
             let half = |k: usize| 2 * b::<f32>(k * d) + 3 * b::<f32>(k * dm) + b::<f32>(k * ne);
             let att = 2 * b::<f32>((n - m) * nh * hd) + 2 * b::<u16>(far * nkv * hd) + b::<u16>((n - m) * far);
             // (attention past TORC_NPU_ATT_SPAN is the CPU's, so its cells and mask need no room)
-            let att = if far > 32768 { 0 } else { att };
+            let att = if att_arena_ok { att } else { 0 };
             crate::npu::arena(half(m) + half(n - m) + att)
         } else {
             None
@@ -3222,7 +3231,7 @@ impl Model {
             Half { res, x, xn, xq, bufs, logits, shared, pre: false, next }
         };
         let mut hs = [mk(rows[0]), mk(rows[1])];
-        if let Some(a) = arena.as_mut().filter(|_| far <= 32768) {
+        if let Some(a) = arena.as_mut().filter(|_| att_arena_ok) {
             (qb, gb) = (a.rows((n - m) * nh * hd), a.rows((n - m) * nh * hd));
             (kf, vf) = (a.rows(far * nkv * hd), a.rows(far * nkv * hd));
             amask = a.rows((n - m) * far);
@@ -3433,15 +3442,6 @@ impl Model {
         // layers do not ask it again; the next block does, so that no block depends on the ones read before it
         let mut att_refused = false;
         let att_on = hcl && crate::npu::layer_on("att");
-        // TORC_NPU_ATT_SPAN=n (default 32768, 0 for no limit): an attention layer whose block reaches past n cells runs
-        // on the CPU. The graph attends over every cell, so its cost a token grows with the context, and the CPU
-        // attends over each row's picks only
-        static ATT_SPAN: std::sync::LazyLock<usize> =
-            std::sync::LazyLock::new(|| match crate::switches::num::<usize>("TORC_NPU_ATT_SPAN") {
-                Some(0) => usize::MAX,
-                Some(n) => n,
-                None => 32768,
-            });
         // the cells a half that ends at row r reads, and whether the block is past the limit from its first half on
         let span_to = |r: usize| (pos0 as usize + r).div_ceil(256) * 256;
         let att_far = span_to(m) > *ATT_SPAN;
