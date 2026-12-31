@@ -1685,6 +1685,17 @@ void misfit_qwen_metal_sync_kv_to_gpu(void* graph, int32_t l, int32_t kvh, int32
     std::memcpy(static_cast<uint16_t*>(gl.kv_v.contents) + off, v_f16, hd * sizeof(uint16_t));
 }
 
+void misfit_qwen_metal_sync_kv_range_to_gpu(void* graph, int32_t l, int32_t kvh, int32_t pos0, int32_t npos, const uint16_t* k_f16, const uint16_t* v_f16) {
+    if (npos <= 0) return;
+    auto* g = static_cast<MetalQwenGraph*>(graph);
+    auto& gl = g->layers[l];
+    const size_t hd = static_cast<size_t>(g->cfg.hd);
+    const size_t off = (static_cast<size_t>(kvh) * static_cast<size_t>(g->cfg.cap) + static_cast<size_t>(pos0)) * hd;
+    const size_t nbytes = static_cast<size_t>(npos) * hd * sizeof(uint16_t);
+    std::memcpy(static_cast<uint16_t*>(gl.kv_k.contents) + off, k_f16, nbytes);
+    std::memcpy(static_cast<uint16_t*>(gl.kv_v.contents) + off, v_f16, nbytes);
+}
+
 void misfit_qwen_metal_sync_kv_to_cpu(void* graph, int32_t l, int32_t kvh, int32_t pos, uint16_t* k_f16, uint16_t* v_f16) {
     auto* g = static_cast<MetalQwenGraph*>(graph);
     auto& gl = g->layers[l];

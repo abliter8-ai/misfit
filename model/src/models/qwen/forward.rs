@@ -695,7 +695,23 @@ impl Model {
             return err("position past the context");
         }
         if self.hcm.is_none() {
-            self.verify(tokens, pos0, &mut [])?;
+            // Run revertible forward WITHOUT skipping the last layer's FFN (logits is empty,
+            // so calling `verify(..., &mut [])` would otherwise enable blind_pass and corrupt `px`!).
+            let nl = self.layers.len();
+            for ly in &mut self.layers[..nl] {
+                if let Mixer::Rec(_, st) = &mut ly.mixer {
+                    st.begin();
+                }
+            }
+            let r = (|| {
+                self.std_embed_at(tokens, pos0)?;
+                self.blind_pass(false);
+                self.std_layers(pos0, n, 0, nl)
+            })();
+            if r.is_err() {
+                self.commit(0);
+            }
+            r?;
             let h = self.h.clone();
             #[cfg(all(target_os = "macos", feature = "metal"))]
             if self.metal_dirty_from_gpu {
@@ -4286,44 +4302,65 @@ impl Model {
         let Some(g) = self.metal_graph.as_mut() else { return; };
         let hd = self.h.head_dim as usize;
         let nkv = self.h.n_head_kv as usize;
-        let mut kf = vec![0u16; hd];
-        let mut vf = vec![0u16; hd];
+        let mut kf_bulk = Vec::new();
+        let mut vf_bulk = Vec::new();
         for (l, ly) in self.layers.iter().enumerate() {
             match &ly.mixer {
                 Mixer::Rec(_, st) => {
                     g.sync_rec_to_gpu(l, &st.conv, &st.ssm);
                 }
                 Mixer::Attn(_, kv) => {
+                    let count = npos.min(kv.cap);
+                    if count == 0 {
+                        continue;
+                    }
+                    let total = count * hd;
+                    if kf_bulk.len() < total {
+                        kf_bulk.resize(total, 0u16);
+                        vf_bulk.resize(total, 0u16);
+                    }
                     for kvh in 0..nkv {
-                        for p in 0..npos.min(kv.cap) {
-                            let r = kvh * kv.cap + kv.slot(p);
-                            let at = r * hd;
-                            match kv.fmt() {
-                                crate::attn::KvFmt::I8 => {
-                                    let ks = kv.k_scale[r];
-                                    let vs = kv.v_scale[r];
-                                    for i in 0..hd {
-                                        kf[i] = kops::fp32_to_fp16(kv.k[at + i] as f32 * ks);
-                                        vf[i] = kops::fp32_to_fp16(kv.v[at + i] as f32 * vs);
+                        let kdst = crate::pool::SyncPtr::new(&mut kf_bulk[..total]);
+                        let vdst = crate::pool::SyncPtr::new(&mut vf_bulk[..total]);
+                        let fmt = kv.fmt();
+                        let nt = crate::pool::get().threads.max(1).min(count / 64).max(1);
+                        let ch = count.div_ceil(nt);
+                        crate::pool::par_for(nt, &|ti| {
+                            let p0 = ti * ch;
+                            let p1 = (p0 + ch).min(count);
+                            for p in p0..p1 {
+                                let r = kvh * kv.cap + kv.slot(p);
+                                let at = r * hd;
+                                let out_off = p * hd;
+                                let kf = unsafe { kdst.slice(out_off, hd) };
+                                let vf = unsafe { vdst.slice(out_off, hd) };
+                                match fmt {
+                                    crate::attn::KvFmt::I8 => {
+                                        let ks = kv.k_scale[r];
+                                        let vs = kv.v_scale[r];
+                                        for i in 0..hd {
+                                            kf[i] = kops::fp32_to_fp16(kv.k[at + i] as f32 * ks);
+                                            vf[i] = kops::fp32_to_fp16(kv.v[at + i] as f32 * vs);
+                                        }
                                     }
-                                }
-                                crate::attn::KvFmt::I16 => {
-                                    let ks = kv.k_scale[r];
-                                    let vs = kv.v_scale[r];
-                                    for i in 0..hd {
-                                        kf[i] = kops::fp32_to_fp16(kv.k16[at + i] as f32 * ks);
-                                        vf[i] = kops::fp32_to_fp16(kv.v16[at + i] as f32 * vs);
+                                    crate::attn::KvFmt::I16 => {
+                                        let ks = kv.k_scale[r];
+                                        let vs = kv.v_scale[r];
+                                        for i in 0..hd {
+                                            kf[i] = kops::fp32_to_fp16(kv.k16[at + i] as f32 * ks);
+                                            vf[i] = kops::fp32_to_fp16(kv.v16[at + i] as f32 * vs);
+                                        }
                                     }
-                                }
-                                crate::attn::KvFmt::F32 => {
-                                    for i in 0..hd {
-                                        kf[i] = kops::fp32_to_fp16(kv.k32[at + i]);
-                                        vf[i] = kops::fp32_to_fp16(kv.v32[at + i]);
+                                    crate::attn::KvFmt::F32 => {
+                                        for i in 0..hd {
+                                            kf[i] = kops::fp32_to_fp16(kv.k32[at + i]);
+                                            vf[i] = kops::fp32_to_fp16(kv.v32[at + i]);
+                                        }
                                     }
                                 }
                             }
-                            g.sync_kv_to_gpu(l, kvh, p, &kf, &vf);
-                        }
+                        });
+                        g.sync_kv_range_to_gpu(l, kvh, 0, count, &kf_bulk[..total], &vf_bulk[..total]);
                     }
                 }
             }

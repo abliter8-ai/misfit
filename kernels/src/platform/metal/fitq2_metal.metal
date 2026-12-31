@@ -634,8 +634,8 @@ kernel void fitq2_matmul_expanded_sgmm(
     const int kt_per_blk = p.a8_block >> 4; // 8 for a8_block=128
     const int k_u32 = p.cols_k >> 2;
 
-    threadgroup half  sh_a[32][16];
-    threadgroup half  sh_w[16][32];
+    threadgroup half  sh_a[32][24];
+    threadgroup half  sh_w[16][40];
     threadgroup float sh_blk[32][32];
 
     const int sg_m = int(simd_gid >> 1); // 0 or 1
@@ -682,10 +682,10 @@ kernel void fitq2_matmul_expanded_sgmm(
             #pragma unroll
             for (int kk = 0; kk < 16; kk += 8) {
                 simdgroup_matrix<half, 8, 8> ma0, ma1, mb0, mb1;
-                simdgroup_load(ma0, &sh_a[sg_m * 16 + 0][kk], 16);
-                simdgroup_load(ma1, &sh_a[sg_m * 16 + 8][kk], 16);
-                simdgroup_load(mb0, &sh_w[kk][sg_n * 16 + 0], 32);
-                simdgroup_load(mb1, &sh_w[kk][sg_n * 16 + 8], 32);
+                simdgroup_load(ma0, &sh_a[sg_m * 16 + 0][kk], 24);
+                simdgroup_load(ma1, &sh_a[sg_m * 16 + 8][kk], 24);
+                simdgroup_load(mb0, &sh_w[kk][sg_n * 16 + 0], 40);
+                simdgroup_load(mb1, &sh_w[kk][sg_n * 16 + 8], 40);
                 simdgroup_multiply_accumulate(acc00, ma0, mb0, acc00);
                 simdgroup_multiply_accumulate(acc01, ma0, mb1, acc01);
                 simdgroup_multiply_accumulate(acc10, ma1, mb0, acc10);

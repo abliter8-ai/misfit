@@ -660,6 +660,15 @@ unsafe extern "C" {
         k_f16: *const u16,
         v_f16: *const u16,
     );
+    fn misfit_qwen_metal_sync_kv_range_to_gpu(
+        graph: *mut c_void,
+        l: i32,
+        kvh: i32,
+        pos0: i32,
+        npos: i32,
+        k_f16: *const u16,
+        v_f16: *const u16,
+    );
     fn misfit_qwen_metal_sync_kv_to_cpu(
         graph: *mut c_void,
         l: i32,
@@ -808,6 +817,28 @@ impl MetalQwenGraph {
                 l as i32,
                 kvh as i32,
                 pos as i32,
+                k_f16.as_ptr(),
+                v_f16.as_ptr(),
+            );
+        }
+    }
+
+    pub fn sync_kv_range_to_gpu(
+        &mut self,
+        l: usize,
+        kvh: usize,
+        pos0: usize,
+        npos: usize,
+        k_f16: &[u16],
+        v_f16: &[u16],
+    ) {
+        unsafe {
+            misfit_qwen_metal_sync_kv_range_to_gpu(
+                self.raw,
+                l as i32,
+                kvh as i32,
+                pos0 as i32,
+                npos as i32,
                 k_f16.as_ptr(),
                 v_f16.as_ptr(),
             );
