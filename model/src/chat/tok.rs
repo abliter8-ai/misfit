@@ -414,6 +414,44 @@ fn split_kimi(s: &str) -> Vec<(usize, usize)> {
     out
 }
 
+/// MiniCPM5 pre-tokenizer (`LLAMA_VOCAB_PRE_TYPE_MINICPM5`): first isolates 1-3 digit runs (`\p{N}{1,3}`), then
+/// applies the standard Qwen2/LLaMA-3 regex (`contractions | [^\r\n\p{L}\p{N}]?\p{L}+ | \p{N}+ | punct | spaces`)
+/// to each remaining slice.
+fn split_minicpm5(s: &str) -> Vec<(usize, usize)> {
+    let cs: Vec<(usize, char)> = s.char_indices().collect();
+    let n = cs.len();
+    let at = |i: usize| if i < n { cs[i].0 } else { s.len() };
+    let mut out = Vec::new();
+    let mut seg = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        if is_n(cs[i].1) {
+            if i > seg {
+                let base = at(seg);
+                for (a, b) in split_qwen(&s[base..at(i)], false, 3) {
+                    out.push((base + a, base + b));
+                }
+            }
+            let mut e = i + 1;
+            while e < n && e - i < 3 && is_n(cs[e].1) {
+                e += 1;
+            }
+            out.push((at(i), at(e)));
+            i = e;
+            seg = e;
+        } else {
+            i += 1;
+        }
+    }
+    if seg < n {
+        let base = at(seg);
+        for (a, b) in split_qwen(&s[base..], false, 3) {
+            out.push((base + a, base + b));
+        }
+    }
+    out
+}
+
 /// GPT-2's byte-to-character map: printable Latin-1 bytes stand for themselves, and the rest map to U+0100 onwards.
 fn byte_chars() -> [char; 256] {
     let mut m = ['\0'; 256];
@@ -463,6 +501,8 @@ struct Bpe {
     gpt4o: bool,
     /// the tekken-num3 pre-tokenizer (NemoChonk / Mistral-5: tekken_words + right-aligned 3-digit numbers)
     tekken_num3: bool,
+    /// the minicpm5 pre-tokenizer (two-stage `\p{N}{1,3}` + qwen2/llama3 regex)
+    minicpm5: bool,
     text: Vec<Vec<u8>>,
     kind: Vec<u8>,
     ids: HashMap<Vec<u8>, u32>,
@@ -503,6 +543,7 @@ impl Bpe {
         let pre = m.str("tokenizer.ggml.pre").unwrap_or("");
         let gpt4o = model == "gpt2" && (pre == "gpt-4o" || pre == "inkling2");
         let tekken_num3 = model == "gpt2" && pre == "tekken-num3";
+        let minicpm5 = model == "gpt2" && pre == "minicpm5";
         let (gpt2, marks) = match (model, pre) {
             ("gpt2", "qwen35") | ("gpt2", "qwen4") => (true, true),
             ("gpt2", "qwen2")
@@ -512,7 +553,8 @@ impl Bpe {
             | ("gpt2", "bailingmoe2")
             | ("gpt2", "gpt-4o")
             | ("gpt2", "inkling2")
-            | ("gpt2", "tekken-num3") => (true, false),
+            | ("gpt2", "tekken-num3")
+            | ("gpt2", "minicpm5") => (true, false),
             ("gemma4", _) | ("llama", _) => (false, false),
             _ => return err(format!("tokenizer {model}/{pre}: not built in MISFIT yet")),
         };
@@ -556,9 +598,9 @@ impl Bpe {
             _ => d,
         };
         let space_prefix = spm && flag("tokenizer.ggml.add_space_prefix", true);
-        // LLaMA 3's pre-tokenizer group (lfm2) adds a BOS too, as llama.cpp does
+        // LLaMA 3's pre-tokenizer group (lfm2) and MiniCPM5 add a BOS when metadata requests it, as llama.cpp does
         let llama3 = pre == "lfm2";
-        let bos = if (spm || llama3) && flag("tokenizer.ggml.add_bos_token", true) {
+        let bos = if (spm || llama3 || minicpm5) && flag("tokenizer.ggml.add_bos_token", true) {
             m.u32("tokenizer.ggml.bos_token_id")
         } else {
             None
@@ -584,12 +626,13 @@ impl Bpe {
             gpt2,
             marks,
             digits,
-            // qwen4 sets llama.cpp's ignore_merges: a word that is a whole vocabulary token is that token, no
-            // merging around it; every other word still merges by rank. Same as the lfm2 (llama3) whole-word path.
-            whole_words: llama3 || pre == "qwen4",
+            // qwen4 and minicpm5 set llama.cpp's ignore_merges: a word that is a whole vocabulary token is that token,
+            // no merging around it; every other word still merges by rank.
+            whole_words: llama3 || pre == "qwen4" || minicpm5,
             kimi,
             gpt4o,
             tekken_num3,
+            minicpm5,
             text,
             kind,
             ids,
@@ -721,6 +764,8 @@ impl Bpe {
                 split_tekken_num3(s)
             } else if self.gpt4o {
                 split_gpt4o(s)
+            } else if self.minicpm5 {
+                split_minicpm5(s)
             } else {
                 split_qwen(s, self.marks, self.digits)
             };
@@ -1000,5 +1045,15 @@ mod tests {
         assert_eq!(words("x = 12;\n\n  y"), ["x", " =", " ", "1", "2", ";\n\n", " ", " y"]);
         assert_eq!(words("end  "), ["end", "  "]);
         assert_eq!(words("a\r\n  \nb"), ["a", "\r\n  \n", "b"]);
+    }
+
+    #[test]
+    fn minicpm5_words() {
+        fn m(s: &str) -> Vec<&str> {
+            split_minicpm5(s).into_iter().map(|(a, b)| &s[a..b]).collect()
+        }
+        assert_eq!(m("Hello world 2026"), ["Hello", " world", " ", "202", "6"]);
+        assert_eq!(m("foo  1234bar"), ["foo", "  ", "123", "4", "bar"]);
+        assert_eq!(m("I'm 42"), ["I", "'m", " ", "42"]);
     }
 }

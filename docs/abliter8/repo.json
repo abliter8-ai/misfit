@@ -2,7 +2,7 @@
   "version": 2,
   "repo": "abliter8-ai/misfit",
   "revision": "main",
-  "reviewed_on": "2026-12-30",
+  "reviewed_on": "2026-12-31",
   "title": "MISFIT",
   "type": "Rust inference engine",
   "description": "Run large language models locally with a Rust engine built for compressed FITQ2 weights.",
@@ -32,8 +32,8 @@
     },
     {
       "system": "Snapdragon X, 32 GB, Ubuntu ARM64",
-      "status": "Post-rename decode optimisation and Split-RaBitQ (CR-643–646): 82 ARM64 FITQ2 symbols, 0 spills. Qwen3.5-2B 4.5 bpw: 56.32 tokens/s lossless plain6 + FFN fusion (0-bit exact), 68.18 tokens/s with opt-in Split-RaBitQ (640/640 audit, 0 misses). Inkling 2 Mini 3.5 bpw: 22.76 tokens/s plain at 17K (768/768 audit, 0 misses), 148.1–161.2 prompt tokens/s (1K–4K), 28.94 (1K) / 23.58 (4K) drafted. Qwen4 35B 4.0 bpw historical: 292.8 prompt / 23.56 decode.",
-      "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/CR-646-misfit-snapdragon-split-rabitq-inkling-attn-and-decode.md"
+      "status": "Post-rename decode optimisation, Split-RaBitQ, and Tri-Engine (CR-643–646, CR-650): 82 ARM64 FITQ2 symbols, 0 spills. MiniCPM5-15B-A2.5B Q4_K_M: 622.2 (1K) / 540.4 (4K) / 422.5 (8K) / 303.1 (16K, Tri-Engine) / 191.6 (32K, Tri-Engine) prompt tok/s; 64.8 (1K) / 48.1 (16K) / 37.3 (32K) plain; 92.95 math / 72.36 tool / 57.64 code (DSpark Q4_0 K=3 + smart vocab filter; 3,463/3,463 Split-RaBitQ audit, 0 misses); 2x32K concurrent (68.5K tokens) @ 20.27 GiB, 0 swap. Qwen3.5-2B 4.5 bpw: 56.32 tokens/s lossless plain6 + FFN fusion (0-bit exact), 68.18 tokens/s with opt-in Split-RaBitQ (640/640 audit, 0 misses). Inkling 2 Mini 3.5 bpw: 22.76 tokens/s plain at 17K (768/768 audit, 0 misses), 148.1–161.2 prompt tokens/s (1K–4K), 28.94 (1K) / 23.58 (4K) drafted. Qwen4 35B 4.0 bpw historical: 292.8 prompt / 23.56 decode.",
+      "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/CR-650-misfit-snapdragon-minicpm5-npu-rabitq-dspark.md"
     },
     {
       "system": "2–3 × Snapdragon X, 32 GB each, Ubuntu ARM64",

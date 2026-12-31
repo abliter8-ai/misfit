@@ -589,6 +589,7 @@ impl Engine {
             Chat::Kimi => crate::models::moonlight::chat::prompt(msgs, tools),
             Chat::Lfm2 => crate::models::lfm2::chat::prompt(msgs, tools),
             Chat::Ling => crate::models::bailing::chat::prompt(msgs, tools, think),
+            Chat::MiniCpm5 => crate::models::minicpm5::chat::prompt(msgs, tools),
         }
     }
 
@@ -1223,16 +1224,27 @@ impl Engine {
                         let mut input = Vec::with_capacity(k + 1);
                         input.push(t);
                         input.extend_from_slice(&drafts);
-                        df_vl.resize(input.len() * nv, 0.0);
                         let tk1 = std::time::Instant::now();
-                        self.m.verify(&input, p as u32, &mut df_vl)?;
                         let mut acc = 0usize;
-                        let bonus = loop {
-                            let pick = sp.pick(&df_vl[acc * nv..(acc + 1) * nv]);
-                            if acc == k || pick != drafts[acc] {
-                                break pick;
+                        let bonus = if sp.temp <= 0.0 && !sp.penalised() && self.m.can_verify_argmax() {
+                            let picks = self.m.verify_argmax(&input, p as u32)?;
+                            loop {
+                                let pick = picks[acc];
+                                if acc == k || pick != drafts[acc] {
+                                    break pick;
+                                }
+                                acc += 1;
                             }
-                            acc += 1;
+                        } else {
+                            df_vl.resize(input.len() * nv, 0.0);
+                            self.m.verify(&input, p as u32, &mut df_vl)?;
+                            loop {
+                                let pick = sp.pick(&df_vl[acc * nv..(acc + 1) * nv]);
+                                if acc == k || pick != drafts[acc] {
+                                    break pick;
+                                }
+                                acc += 1;
+                            }
                         };
                         self.m.commit(acc + 1);
                         df_tm[1] += tk1.elapsed().as_secs_f64();
@@ -1426,6 +1438,7 @@ enum Chat {
     Lfm2,
     Kimi,
     Ling,
+    MiniCpm5,
 }
 static CHAT: std::sync::OnceLock<Chat> = std::sync::OnceLock::new();
 
@@ -1638,6 +1651,7 @@ impl Engine {
             Chat::Ling => crate::models::bailing::chat::read(&calls, &c.tools),
             Chat::Lfm2 => crate::models::lfm2::chat::read(&calls),
             Chat::Ernie | Chat::Kimi => json_calls::read(&calls),
+            Chat::MiniCpm5 => crate::models::minicpm5::chat::read(&calls, &c.tools),
         };
         // a reply whose call didn't read as one ended as text, not as a call
         let finish = if finish == "tool_calls" && calls.is_empty() { "stop" } else { finish };
@@ -1953,6 +1967,7 @@ fn build(path: &str, ctx: usize, name: Option<String>) -> Engine {
         Some((Some("deepseek2"), Some("kimi-k2"))) => Chat::Kimi,
         Some((Some("lfm2moe"), _)) => Chat::Lfm2,
         Some((Some("bailingmoe3"), _)) => Chat::Ling,
+        Some((Some("minicpm5_moe"), _)) => Chat::MiniCpm5,
         // Qwen4's own tokenizer, not its architecture: Flash Next is qwen4exp too, with Qwen's tokenizer and prompt
         Some((Some("qwen4exp"), Some("qwen4"))) => Chat::Qwen4,
         _ => Chat::Qwen,
@@ -1978,6 +1993,7 @@ fn build(path: &str, ctx: usize, name: Option<String>) -> Engine {
         Chat::Lfm2 => crate::models::lfm2::chat::CALL_TAGS,
         Chat::Glm => crate::models::glm::chat::CALL_TAGS,
         Chat::Ling => crate::models::bailing::chat::CALL_TAGS,
+        Chat::MiniCpm5 => crate::models::minicpm5::chat::CALL_TAGS,
         _ => super::chat::CALL_TAGS,
     };
     let (e_tok_find_open, e_tok_find_close) = (tok.find(open_tag), tok.find(close_tag));
@@ -2005,16 +2021,20 @@ fn build(path: &str, ctx: usize, name: Option<String>) -> Engine {
     // whether the model reasons, and whether it does when a request doesn't say: read from how its chat template
     // opens the reply (the part after its last add_generation_prompt). Qwen3-30B-A3B-Instruct-2507 has <think> only
     // to strip it from earlier turns; Qwen3.5 reasons only when asked
-    let (reasons, think_default) = format::meta::Meta::parse(&m.w.file.metadata)
-        .ok()
-        .and_then(|mm| {
-            mm.str("tokenizer.chat_template").map(|t| {
-                let open = t.rsplit("add_generation_prompt").next().unwrap_or("");
-                let reasons = open.contains("<think>");
-                (reasons, reasons && !open.contains("enable_thinking is true"))
+    let (reasons, think_default) = if chat() == Chat::MiniCpm5 {
+        (true, true)
+    } else {
+        format::meta::Meta::parse(&m.w.file.metadata)
+            .ok()
+            .and_then(|mm| {
+                mm.str("tokenizer.chat_template").map(|t| {
+                    let open = t.rsplit("add_generation_prompt").next().unwrap_or("");
+                    let reasons = open.contains("<think>");
+                    (reasons, reasons && !open.contains("enable_thinking is true"))
+                })
             })
-        })
-        .unwrap_or((true, true));
+            .unwrap_or((true, true))
+    };
     let name = name.unwrap_or_else(|| {
         std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
     });
@@ -2070,16 +2090,21 @@ fn build(path: &str, ctx: usize, name: Option<String>) -> Engine {
             eprintln!("{dp}: {}", er.0);
             std::process::exit(1)
         });
-        let k = crate::switches::num::<usize>("TORC_DFLASH_K")
-            .unwrap_or(d.block_size - 1)
-            .min(d.block_size - 1);
+        let max_k = d.max_draft();
+        let k = crate::switches::num::<usize>("TORC_DFLASH_K").unwrap_or(max_k).min(max_k);
         let conf = crate::switches::get("TORC_DFLASH_CONF")
             .and_then(|v| v.parse::<f32>().ok())
             .unwrap_or(0.0);
         e.m.dflash_capture(&d.target_layers, d.window_cap());
+        let kind = if d.is_dspark() {
+            "DSpark"
+        } else if d.is_dflash2() {
+            "DFlash2"
+        } else {
+            "DFlash"
+        };
         eprintln!(
-            "torc-server: DFlash{} on ({} layers, block {}, k={k}, win={}, taps {:?})",
-            if d.is_dflash2() { "2" } else { "" },
+            "torc-server: {kind} on ({} layers, block {}, k={k}, conf={conf:.2}, win={}, taps {:?})",
             d.h.n_layer,
             d.block_size,
             d.window_cap(),

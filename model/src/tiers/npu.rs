@@ -1058,6 +1058,22 @@ mod imp {
         // TORC_NPU_HOT_MB: the hot experts by a budget of NPU memory across all layers instead of k a layer (choose)
         let mb = if dense || k == 0 { 0 } else { crate::switches::num::<usize>("TORC_NPU_HOT_MB").unwrap_or(0) };
         let (mut pick, mut order) = choose_ordered(w, n_layer, groups, k, &profile, mb, exp_filter);
+        // Hybrid models with dense FFN layers packed as 1-expert records (e.g. MiniCPM5 blk.0, GLM, Moonlight)
+        // execute that FFN on 100% of tokens; upload them even on a cold start before a usage profile exists.
+        if asked > 0 {
+            let own = own_layers(n_layer);
+            let mut dense_layers = Vec::new();
+            for (l, &g) in groups.iter().enumerate() {
+                if own.contains(&(l as u32)) && w.layer_experts(g).n_expert == 1 && pick[l].is_empty() {
+                    pick[l].push(0);
+                    dense_layers.push((l, 0));
+                }
+            }
+            if !dense_layers.is_empty() {
+                dense_layers.extend(order);
+                order = dense_layers;
+            }
+        }
         if mb > 0 {
             let n: usize = pick.iter().map(|p| p.len()).sum();
             let most = pick.iter().map(|p| p.len()).max().unwrap_or(0);

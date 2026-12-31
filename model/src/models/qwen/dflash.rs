@@ -35,6 +35,145 @@ struct Selector {
     n_vocab: usize,
 }
 
+/// Compact Q4_K vocab-filtered draft head (`MISFIT_MTP_DRAFT_V` / `MISFIT_MTP_SMART_VOCAB`, inspired by
+/// Cheblan's MTP vocab-filter in `fastasfuck`). Evaluates a prioritized ASCII/code/Latin subset of `output.weight`
+/// quantized to Q4_K (~36 MiB at 32K rows vs 220 MiB full Q6_K), shrinking DSpark's `base_logits` sweep 5–6x while
+/// the target model's full verifier guarantees 100% bit-exact output.
+struct SmartDraftHead {
+    ids: Vec<u32>,
+    q4_k: Vec<u8>,
+    cols: usize,
+}
+
+fn select_dspark_draft_ids(meta_bytes: &[u8], n_vocab: usize, dv: usize, smart: bool) -> Vec<u32> {
+    if dv == 0 || dv >= n_vocab {
+        return Vec::new();
+    }
+    if !smart {
+        return (0..dv as u32).collect();
+    }
+    let Ok(m) = Meta::parse(meta_bytes) else {
+        return (0..dv as u32).collect();
+    };
+    let Some(Value::Array(_, toks)) = m.get("tokenizer.ggml.tokens") else {
+        return (0..dv as u32).collect();
+    };
+    if toks.len() < n_vocab {
+        return (0..dv as u32).collect();
+    }
+    let mut char_to_b = [u16::MAX; 512];
+    let mut extra = 0u32;
+    for b in 0..256u32 {
+        let keep = (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b);
+        let ch = if keep { b } else { extra += 1; 255 + extra };
+        if (ch as usize) < char_to_b.len() {
+            char_to_b[ch as usize] = b as u16;
+        }
+    }
+    let types_opt = match m.get("tokenizer.ggml.token_type") {
+        Some(Value::Array(_, v)) if v.len() >= n_vocab => Some(v),
+        _ => None,
+    };
+    let tail_keep = n_vocab.saturating_sub(1024);
+    let mut ranked: Vec<(u8, u32)> = Vec::with_capacity(n_vocab);
+    let mut raw = Vec::with_capacity(64);
+    for id in 0..n_vocab {
+        let is_special = types_opt
+            .and_then(|ts| ts.get(id))
+            .is_some_and(|v| matches!(v, Value::Int(3 | 4)));
+        if id < 1024 || id >= tail_keep || is_special {
+            ranked.push((0, id as u32));
+            continue;
+        }
+        let Some(Value::Str(s)) = toks.get(id) else {
+            ranked.push((4, id as u32));
+            continue;
+        };
+        let s_plain = s.strip_prefix('\u{2581}').unwrap_or(s);
+        if !s_plain.is_empty() && s_plain.bytes().all(|b| matches!(b, 0x09 | 0x0A | 0x0D | 0x20..=0x7E)) {
+            ranked.push((if s_plain.len() <= 5 { 1 } else { 2 }, id as u32));
+            continue;
+        }
+        raw.clear();
+        let mut ok_gpt2 = true;
+        for ch in s.chars() {
+            let cu = ch as usize;
+            if cu < char_to_b.len() && char_to_b[cu] != u16::MAX {
+                raw.push(char_to_b[cu] as u8);
+            } else {
+                ok_gpt2 = false;
+                break;
+            }
+        }
+        if ok_gpt2 && !raw.is_empty() && raw.iter().all(|&b| matches!(b, 0x09 | 0x0A | 0x0D | 0x20..=0x7E)) {
+            ranked.push((if raw.len() <= 5 { 1 } else { 2 }, id as u32));
+            continue;
+        }
+        if s_plain.chars().all(|c| c <= '\u{03FF}' || ('\u{2000}'..='\u{22FF}').contains(&c)) {
+            ranked.push((3, id as u32));
+        } else {
+            ranked.push((4, id as u32));
+        }
+    }
+    ranked.sort_unstable();
+    let mut ids: Vec<u32> = ranked.into_iter().take(dv).map(|(_, id)| id).collect();
+    ids.sort_unstable();
+    ids
+}
+
+fn build_smart_draft_head(main: &Weights, nv_use: usize) -> Option<SmartDraftHead> {
+    let want_dv = crate::switches::num::<usize>("TORC_MTP_DRAFT_V").unwrap_or(0);
+    if want_dv == 0 || want_dv >= nv_use {
+        return None;
+    }
+    let head = main.head().ok()?;
+    let (cols, rows) = head.shape();
+    if head.t.ty == kernels::TY_FITQ2 || !cols.is_multiple_of(256) || head.row_bytes() == 0 {
+        return None;
+    }
+    kernels::dequant::block_geometry(head.t.ty)?;
+    let dv = (want_dv.min(nv_use).min(rows) / 128) * 128;
+    if dv == 0 || dv >= nv_use {
+        return None;
+    }
+    let smart = !crate::switches::is("TORC_MTP_SMART_VOCAB", "0");
+    let t0 = std::time::Instant::now();
+    let ids = select_dspark_draft_ids(&main.file.metadata, nv_use, dv, smart);
+    if ids.len() != dv {
+        return None;
+    }
+    let ob = (cols / 256) * 144;
+    let mut q4_k = vec![0u8; dv * ob];
+    let op = SyncPtr::new(&mut q4_k);
+    let rb = head.row_bytes();
+    let hty = head.t.ty;
+    let hdata = head.data;
+    crate::pool::par_for(dv, &|i| {
+        let id = ids[i] as usize;
+        let mut row_f = vec![0.0f32; cols];
+        kops::dequantize(hty, &hdata[id * rb..(id + 1) * rb], &mut row_f);
+        // SAFETY: each `i` owns disjoint `[i * ob .. (i + 1) * ob]`.
+        let dst = unsafe { op.slice(i * ob, ob) };
+        crate::models::nemochonk::nemochonk::quantize_row_q4_k_pub(&row_f, dst);
+    });
+    eprintln!(
+        "dspark: built {} Q4_K vocab-filtered draft head ({dv}/{nv_use}x{cols}, {:.1} MiB in {:.2} s)",
+        if smart { "smart" } else { "prefix" },
+        q4_k.len() as f64 / 1048576.0,
+        t0.elapsed().as_secs_f64()
+    );
+    Some(SmartDraftHead { ids, q4_k, cols })
+}
+
+struct DsparkHead {
+    rank: usize,
+    n_vocab: usize,
+    n_vocab_draft: usize,
+    w2_bias: Option<Vec<f32>>,
+    conf_w: Option<Vec<f32>>,
+    conf_b: f32,
+}
+
 struct ConvMeta {
     k: usize,
     g: usize,
@@ -60,8 +199,10 @@ pub struct Dflash {
     pub mask: u32,
     /// the main model's layer inputs the draft reads, ascending
     pub target_layers: Vec<u32>,
-    /// the draft's own maximum block (`dflash.block_size`; k = block_size - 1 mask rows)
+    /// the draft's own maximum block (`dflash.block_size`; k = block_size for anchor-first DSpark, else block_size - 1)
     pub block_size: usize,
+    /// anchor-first DSpark (`dflash.sample_from_anchor = true`): slot 0 (anchor) predicts draft token 0
+    pub sample_from_anchor: bool,
     /// optional embedding norm (present on Inkling DFlash2 drafts)
     tok_norm: Option<Vec<f32>>,
     /// enc.output_norm, after fc, and the draft's own final norm
@@ -77,6 +218,10 @@ pub struct Dflash {
     ffn_conv_base: Vec<Option<Vec<f32>>>,
     /// optional DFlash2 bigram selector
     selector: Option<Selector>,
+    /// optional DSpark semi-autoregressive Markov + confidence head
+    dspark: Option<DsparkHead>,
+    /// optional lazy-built Q4_K vocab-filtered draft head (`MISFIT_MTP_DRAFT_V`, initialized once on first propose)
+    draft_head: Option<Option<SmartDraftHead>>,
     /// optional logit scale and softcap (from `dflash.*` metadata)
     logit_scale: f32,
     softcap: f32,
@@ -206,6 +351,11 @@ impl Dflash {
             .ok_or_else(|| format::Error(format!("{path}: no dflash.target_layers")))?;
         let target_layers: Vec<u32> = target_layers.into_iter().map(|v| v as u32).collect();
         let block_size = meta.u32("dflash.block_size").unwrap_or(16) as usize;
+        let has_dspark = w.tensor("markov_w1.weight").is_some();
+        let sample_from_anchor = match meta.get("dflash.sample_from_anchor") {
+            Some(Value::Bool(b)) => *b,
+            _ => has_dspark,
+        };
         if !(2..=32).contains(&block_size) {
             return err(format!("{path}: dflash.block_size {block_size} out of range"));
         }
@@ -238,6 +388,35 @@ impl Dflash {
                 return err(format!("{path}: invalid DFlash2 selector metadata/shapes"));
             }
             Some(Selector { rank, top_k, n_vocab })
+        } else {
+            None
+        };
+        let dspark = if let Some(w1) = w.tensor("markov_w1.weight") {
+            let w2 = w.need("markov_w2.weight")?;
+            let rank = w1.shape().0;
+            let n_vocab = w1.shape().1;
+            let n_vocab_draft = w2.shape().1;
+            if rank == 0 || w2.shape().0 != rank {
+                return err(format!("{path}: invalid DSpark markov_w1/w2 shapes"));
+            }
+            let w2_bias = w.tensor("markov_w2.bias").map(|t| t.f32s()).transpose()?;
+            let conf_w = match w.tensor("conf_proj.weight") {
+                Some(t) => {
+                    let cols = t.shape().0;
+                    if cols != dm + rank {
+                        return err(format!("{path}: conf_proj.weight cols {cols} != {}", dm + rank));
+                    }
+                    let mut v = vec![0.0f32; cols];
+                    kops::dequantize(t.t.ty, &t.data[..t.row_bytes()], &mut v);
+                    Some(v)
+                }
+                None => None,
+            };
+            let conf_b = match w.tensor("conf_proj.bias") {
+                Some(t) => t.f32s()?.first().copied().unwrap_or(0.0),
+                None => 0.0,
+            };
+            Some(DsparkHead { rank, n_vocab, n_vocab_draft, w2_bias, conf_w, conf_b })
         } else {
             None
         };
@@ -307,6 +486,7 @@ impl Dflash {
             mask,
             target_layers,
             block_size,
+            sample_from_anchor,
             tok_norm,
             enc_norm,
             out_norm,
@@ -318,6 +498,8 @@ impl Dflash {
             attn_conv_base,
             ffn_conv_base,
             selector,
+            dspark,
+            draft_head: None,
             logit_scale,
             softcap,
             softcap_post,
@@ -337,6 +519,15 @@ impl Dflash {
 
     pub fn is_dflash2(&self) -> bool {
         self.selector.is_some()
+    }
+
+    pub fn is_dspark(&self) -> bool {
+        self.dspark.is_some()
+    }
+
+    /// Maximum draft tokens per pass (`block_size` for anchor-first DSpark, `block_size - 1` for DFlash/DFlash2).
+    pub fn max_draft(&self) -> usize {
+        if self.sample_from_anchor { self.block_size } else { self.block_size.saturating_sub(1) }
     }
 
     /// The window's width in rows (the capture cap: features older than this are dropped before injection).
@@ -488,7 +679,8 @@ impl Dflash {
         let h = self.h.clone();
         let (dm, nh, nkv, hd) = (h.d_model as usize, h.n_head as usize, h.n_head_kv as usize, h.head_dim as usize);
         let (qd, kvd, group) = (nh * hd, nkv * hd, nh / nkv);
-        let n = k + 1;
+        let n = if self.sample_from_anchor { k } else { k + 1 };
+        let draft_beg = if self.sample_from_anchor { 0 } else { 1 };
         if n > self.capw {
             return err(format!("dflash propose: block of {n} rows wider than the draft window {}", self.capw));
         }
@@ -700,18 +892,118 @@ impl Dflash {
                 moe_tokens(&self.w, &self.moe[l], &xn, xq.view(), &mut x, n)?;
             }
         }
-        // Only rows 1..=k propose tokens; row 0 (anchor) is never read by DFlash or DFlash2 selector.
+        // Anchor-first DSpark predicts from rows 0..k; DFlash/DFlash2 skip row 0 (anchor) and predict rows 1..=k.
         let mut xq_k = Q8::new(k * (dm / QK));
         for j in 0..k {
-            let t = j + 1;
+            let t = j + draft_beg;
             rms_norm(&mut xn[j * dm..(j + 1) * dm], &x[t * dm..(t + 1) * dm], &self.out_norm, h.eps);
             kops::q8k_quantize(&xn[j * dm..(j + 1) * dm], xq_k.view_mut().sub(j * (dm / QK)..(j + 1) * (dm / QK)));
         }
         let head = main.head()?;
         let nv_full = head.shape().1;
-        let mut logits = vec![0.0f32; k * nv_full];
-        apply_group_multi(&mut [(Mat::of(&head), &mut logits[..])], xq_k.view(), k);
         let nv_use = if nv_unpad > 0 { nv_unpad.min(nv_full) } else { nv_full };
+
+        if let Some(ds) = &self.dspark {
+            let nv_bias = nv_use.min(ds.n_vocab_draft);
+            let smart_head = self.draft_head.get_or_insert_with(|| build_smart_draft_head(main, nv_bias));
+            let (row_stride, map_ids): (usize, Option<&[u32]>) = if let Some(sh) = smart_head.as_ref() {
+                (sh.ids.len(), Some(&sh.ids[..]))
+            } else {
+                (nv_full, None)
+            };
+            let mut logits = crate::scratch::buf::<f32>("dflash.logits", k * row_stride);
+            if let Some(sh) = smart_head.as_ref() {
+                let dmat = Mat { ty: 12, rows: sh.ids.len(), cols: sh.cols, data: &sh.q4_k };
+                apply_group_multi(&mut [(dmat, &mut logits[..])], xq_k.view(), k);
+            } else {
+                apply_group_multi(&mut [(Mat::of(&head), &mut logits[..])], xq_k.view(), k);
+            }
+            let w1 = self.w.need("markov_w1.weight")?;
+            let w2 = self.w.need("markov_w2.weight")?;
+            let w1_rb = w1.row_bytes();
+            let w2_rb = w2.row_bytes();
+            let w2_ty = w2.t.ty;
+            let w2_data = w2.data;
+            let mut prev_vec = vec![0.0f32; ds.rank];
+            let mut rbuf = vec![0.0f32; ds.rank];
+            let mut cands: Vec<(f32, usize)> = Vec::with_capacity(512);
+            let mut ids = Vec::with_capacity(k);
+            let mut confs = Vec::with_capacity(k);
+            let mut prev_tok = last;
+            for j in 0..k {
+                let prev_id = prev_tok.min(ds.n_vocab as u32 - 1);
+                let raw_prev = self.w.table_rows("markov_w1.weight", &[prev_id])?;
+                kops::dequantize(w1.t.ty, &raw_prev[..w1_rb], &mut prev_vec);
+                let conf_opt = ds.conf_w.as_ref().map(|cw| {
+                    let dot = kops::dot_f32(&cw[..dm], &xn[j * dm..(j + 1) * dm])
+                        + kops::dot_f32(&cw[dm..dm + ds.rank], &prev_vec)
+                        + ds.conf_b;
+                    crate::ops::sigmoid(dot)
+                });
+                let base_len = map_ids.map_or(nv_bias, |m| m.len());
+                let base_row = &logits[j * row_stride..j * row_stride + base_len];
+                let w2b = ds.w2_bias.as_deref();
+                // Fast top-candidate shortlist over `base_row + w2_bias` (typically ~40-256 rows instead of 130K,
+                // ~0.1 ms total; the target model still verifies every proposal bit-for-bit).
+                let mut best_base = f32::NEG_INFINITY;
+                let mut best_base_r = 0usize;
+                for (pos_i, &v) in base_row.iter().enumerate() {
+                    let r = map_ids.map_or(pos_i, |m| m[pos_i] as usize);
+                    let b = v + w2b.map_or(0.0, |wb| wb[r]);
+                    if b > best_base {
+                        best_base = b;
+                        best_base_r = r;
+                    }
+                }
+                cands.clear();
+                let mut cut = best_base - 11.0;
+                for (pos_i, &v) in base_row.iter().enumerate() {
+                    let r = map_ids.map_or(pos_i, |m| m[pos_i] as usize);
+                    let b = v + w2b.map_or(0.0, |wb| wb[r]);
+                    if b >= cut {
+                        cands.push((b, r));
+                    }
+                }
+                if cands.len() < 16 {
+                    cands.clear();
+                    cut = best_base - 16.0;
+                    for (pos_i, &v) in base_row.iter().enumerate() {
+                        let r = map_ids.map_or(pos_i, |m| m[pos_i] as usize);
+                        let b = v + w2b.map_or(0.0, |wb| wb[r]);
+                        if b >= cut {
+                            cands.push((b, r));
+                        }
+                    }
+                }
+                if cands.len() > 256 {
+                    let cmp = |a: &(f32, usize), b: &(f32, usize)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
+                    cands.select_nth_unstable_by(255, cmp);
+                    cands.truncate(256);
+                }
+                if cands.is_empty() {
+                    cands.push((best_base, best_base_r));
+                }
+                let mut best_idx = best_base_r;
+                let mut best_val = f32::NEG_INFINITY;
+                for &(b, r) in &cands {
+                    kops::dequantize(w2_ty, &w2_data[r * w2_rb..(r + 1) * w2_rb], &mut rbuf);
+                    let sc = b + kops::dot_f32(&rbuf, &prev_vec);
+                    if sc > best_val || (sc == best_val && r < best_idx) {
+                        best_val = sc;
+                        best_idx = r;
+                    }
+                }
+                let chosen = best_idx;
+                let conf = conf_opt.unwrap_or(1.0);
+                ids.push(chosen as u32);
+                confs.push(conf);
+                prev_tok = chosen as u32;
+            }
+            return Ok((ids, confs));
+        }
+
+        let mut logits = crate::scratch::buf::<f32>("dflash.logits", k * nv_full);
+        apply_group_multi(&mut [(Mat::of(&head), &mut logits[..])], xq_k.view(), k);
 
         if let Some(sel) = &self.selector {
             let nv_sel = nv_use.min(sel.n_vocab);

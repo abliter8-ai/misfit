@@ -543,14 +543,22 @@ pub fn main() {
         if let Some(df) = df.as_mut() {
             // one block pass proposes dmax tokens (at most the draft's block_size - 1 mask rows); the pass keeps the
             // greedy-matching prefix plus the verify block's own bonus token
+            let max_k = df.max_draft();
             let kmax = args
                 .iter()
                 .find_map(|a| a.strip_prefix("dmax="))
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(df.block_size - 1)
-                .min(df.block_size - 1);
+                .unwrap_or(max_k)
+                .min(max_k);
+            let kind = if df.is_dspark() {
+                "dspark"
+            } else if df.is_dflash2() {
+                "dflash2"
+            } else {
+                "dflash"
+            };
             eprintln!(
-                "dflash: {} draft layers, block {}, features from layers {:?}",
+                "{kind}: {} draft layers, block {}, k={kmax}, features from layers {:?}",
                 df.h.n_layer, df.block_size, df.target_layers
             );
             let f = m.dflash_features();

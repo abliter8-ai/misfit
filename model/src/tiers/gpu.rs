@@ -97,6 +97,8 @@ enum Kern {
     Generic,
     /// gpu_attn_gqa8.wgsl: head dim 256, 8 query heads per KV head, int8 (the Qwen 35B's full-attention layers)
     Gqa8,
+    /// gpu_attn_gqa16[_f16].wgsl: head dim 128, 16 query heads per KV head, int8 (MiniCPM5-15B-A2.5B)
+    Gqa16,
     /// gpu_attn_mla.wgsl: one KV head of 576 (MLA's absorbed head: GLM-4.7-Flash, Moonlight)
     Mla,
     /// gpu_attn_ink.wgsl: Inkling's shapes (a bias by distance and a sink per query on every score)
@@ -118,6 +120,8 @@ impl Kern {
             Kern::Generic
         } else if plain && hd == 256 && g == 8 && !k16 {
             Kern::Gqa8
+        } else if plain && hd == 128 && g == 16 && !k16 {
+            Kern::Gqa16
         } else if plain && hd == 576 && nkv == 1 {
             Kern::Mla
         } else {
@@ -129,6 +133,7 @@ impl Kern {
         match self {
             Kern::Generic => "generic",
             Kern::Gqa8 => "gqa8",
+            Kern::Gqa16 => "gqa16",
             Kern::Mla => "mla",
             Kern::Ink => "inkling",
         }
@@ -140,7 +145,7 @@ impl Kern {
         match self {
             Kern::Generic => Some("gpu_share_permille_v2"),
             Kern::Gqa8 | Kern::Mla => Some("gpu_share_permille"),
-            Kern::Ink => None,
+            Kern::Gqa16 | Kern::Ink => None,
         }
     }
 }
@@ -172,6 +177,8 @@ struct Gpu {
     queue: wgpu::Queue,
     /// the adapter's name
     name: String,
+    /// whether SHADER_F16 and >= 31 KiB workgroup storage are available (enables `gpu_attn_gqa16_f16.wgsl`)
+    has_f16: bool,
     /// the kernels compiled so far
     kerns: HashMap<(Kern, Shape), Pipes>,
     /// TORC_GPU_SHARE (None: each share follows the measured speeds)
@@ -316,9 +323,12 @@ impl Gpu {
         let lim = ad.limits();
         let name = ad.get_info().name;
         let max_binding = (lim.max_storage_buffer_binding_size as u64).min(lim.max_buffer_size);
+        let lds_kb = lim.max_compute_workgroup_storage_size / 1024;
+        let has_f16 = ad.features().contains(wgpu::Features::SHADER_F16)
+            && lim.max_compute_workgroup_storage_size >= 31744;
         let (dev, queue) = pollster::block_on(ad.request_device(&wgpu::DeviceDescriptor {
             label: Some("torc"),
-            required_features: wgpu::Features::empty(),
+            required_features: if has_f16 { wgpu::Features::SHADER_F16 } else { wgpu::Features::empty() },
             required_limits: lim,
             experimental_features: Default::default(),
             memory_hints: wgpu::MemoryHints::Performance,
@@ -338,11 +348,14 @@ impl Gpu {
             Some(s) => format!("share {s}"),
             None => "share by measured speed".to_string(),
         };
-        eprintln!("gpu attention: {name}, {how}, blocks of {min} or more seeing {from} keys or more");
+        eprintln!(
+            "gpu attention: {name}, {how}, blocks of {min} or more seeing {from} keys or more (f16={has_f16}, lds={lds_kb}KB)"
+        );
         Ok(Gpu {
             dev,
             queue,
             name,
+            has_f16,
             kerns: HashMap::new(),
             fixed,
             shares: HashMap::new(),
@@ -367,6 +380,13 @@ impl Gpu {
             let vc = 1usize << (512 / (hd / 4)).ilog2();
             let (label, src, tq) = match k {
                 Kern::Gqa8 => ("gpu_attn_gqa8", include_str!("gpu_attn_gqa8.wgsl").to_string(), 8),
+                Kern::Gqa16 => {
+                    if self.has_f16 {
+                        ("gpu_attn_gqa16_f16", include_str!("gpu_attn_gqa16_f16.wgsl").to_string(), 4)
+                    } else {
+                        ("gpu_attn_gqa16", include_str!("gpu_attn_gqa16.wgsl").to_string(), 4)
+                    }
+                }
                 Kern::Mla => {
                     let body = include_str!("gpu_attn_mla.wgsl").replace("/*SINK*/", "//").replace("/*QSA*/", "//");
                     let src = format!(
@@ -433,7 +453,8 @@ impl Gpu {
             let learned = crate::tune::get(&key)
                 .or_else(|| k.old_key().and_then(crate::tune::get))
                 .map(|v| if v == 0 { 0.0 } else { (v as f64 / 1000.0).clamp(SHARE_MIN, 0.95) });
-            let share = self.fixed.or(learned).unwrap_or(0.3);
+            let init = if k == Kern::Gqa16 { 0.06 } else { 0.3 };
+            let share = self.fixed.or(learned).unwrap_or(init);
             let how = match (self.fixed, learned) {
                 (Some(_), _) => "",
                 (None, Some(0.0)) => " (off: measured too slow for this model and layout earlier)",
@@ -832,11 +853,11 @@ fn run_with(
             kp: kv.ix_kp as u32,
             pad: [0; 2],
         };
-        // the gqa8 kernel's parameters are the first 32 bytes (it has no window or picks, and its 8th word is padding)
+        // the gqa8 / gqa16 kernels' parameters are the first 32 bytes (no window or picks, 8th word is padding)
         let pb = bytemuck::bytes_of(&pr);
         let ub = g.dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
-            contents: if kern == Kern::Gqa8 { &pb[..32] } else { pb },
+            contents: if matches!(kern, Kern::Gqa8 | Kern::Gqa16) { &pb[..32] } else { pb },
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let mut me =

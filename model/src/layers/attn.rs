@@ -636,6 +636,8 @@ pub struct AttnLayer {
     /// the q projection interleaves an output-gate head with every query head (qwen35moe, qwen3next, qwen4exp); false
     /// for a plain q projection (qwen3moe), whose attention output goes to attn_output ungated
     pub gated: bool,
+    /// separate attention output gate tensor (`blk.{l}.attn_gate.weight`, `[d_model, n_head * head_dim]`: MiniCPM5 MoE)
+    pub sep_gate: bool,
     /// qwen4exp: the layer's indexer (load_indexer)
     pub ix: Option<Indexer>,
     /// deepseek2: multi-head latent attention (mla.rs) in place of the q, k and v products
@@ -664,12 +666,15 @@ impl AttnLayer {
             },
             None => Vec::new(),
         };
+        let gated = q_rows == 2 * att_width;
+        let sep_gate = !gated && w.tensor(&format!("blk.{l}.attn_gate.weight")).is_some();
         Ok(AttnLayer {
             l,
-            // ernie4_5-moe has no q and k norms (empty: none applied)
+            // ernie4_5-moe and minicpm5_moe have no q and k norms (empty: none applied)
             q_norm: w.tensor(&format!("blk.{l}.attn_q_norm.weight")).map(|t| t.f32s()).transpose()?.unwrap_or_default(),
             k_norm: w.tensor(&format!("blk.{l}.attn_k_norm.weight")).map(|t| t.f32s()).transpose()?.unwrap_or_default(),
-            gated: q_rows == 2 * att_width,
+            gated,
+            sep_gate,
             ix: None,
             mla: None,
             sliding: false,
@@ -684,6 +689,7 @@ impl AttnLayer {
             q_norm: Vec::new(),
             k_norm: Vec::new(),
             gated: false,
+            sep_gate: false,
             ix: None,
             mla: Some(crate::mla::Mla::load(w, h, l)?),
             sliding: false,
@@ -834,11 +840,24 @@ pub fn attn_token(
     let (mut big, mut kk, mut vv) = (buf("attn.big", qw), buf("attn.kk", kvd), buf("attn.vv", kvd));
     let (tq, tk, tv) =
         (w.layer(ly.l, "attn_q.weight")?, w.layer(ly.l, "attn_k.weight")?, w.layer(ly.l, "attn_v.weight")?);
-    crate::moe::apply_group(
-        &mut [(Mat::of(&tq), &mut big[..qw]), (Mat::of(&tk), &mut kk[..]), (Mat::of(&tv), &mut vv[..])],
-        xq,
-    );
     let (mut q, mut gate, mut att) = (buf("attn.q", qd), buf("attn.gate", qd), buf("attn.att", qd));
+    if ly.sep_gate {
+        let tg = w.layer(ly.l, "attn_gate.weight")?;
+        crate::moe::apply_group(
+            &mut [
+                (Mat::of(&tq), &mut big[..qw]),
+                (Mat::of(&tk), &mut kk[..]),
+                (Mat::of(&tv), &mut vv[..]),
+                (Mat::of(&tg), &mut gate[..qd]),
+            ],
+            xq,
+        );
+    } else {
+        crate::moe::apply_group(
+            &mut [(Mat::of(&tq), &mut big[..qw]), (Mat::of(&tk), &mut kk[..]), (Mat::of(&tv), &mut vv[..])],
+            xq,
+        );
+    }
     attn_prep(h, ly, kv, pos, cs, sn, &big, &mut kk, &vv, &mut q, &mut gate);
     // TORC_ATTN_Q8, a token with a selection: the int8 copy of its rows, as attn_block_core
     if kv.qsa && crate::fattn::q8_on() {
@@ -856,11 +875,12 @@ pub fn attn_token(
     let mut out = buf("attn.out", dm);
     let (ap, qp, op, gate) =
         (SyncPtr::new(&mut att), crate::pool::Q8Ptr::new(attq.view_mut()), SyncPtr::new(&mut out), &gate);
+    let has_gate = ly.gated || ly.sep_gate;
     crate::pool::par_stages_dynamic(&[
         Stage::new(qd / QK, &|b| {
             // SAFETY: item b owns att[b * QK..(b + 1) * QK] and attq[b]
             let (a, y) = unsafe { (ap.slice(b * QK, QK), qp.slice(b, 1)) };
-            if ly.gated {
+            if has_gate {
                 for (j, v) in a.iter_mut().enumerate() {
                     *v *= sigmoid(gate[b * QK + j]);
                 }
@@ -935,14 +955,28 @@ pub fn attn_block(
     let mut vv = crate::scratch::buf::<f32>("attn.vv", n * kvd);
     let (tq, tk, tv) =
         (w.layer(ly.l, "attn_q.weight")?, w.layer(ly.l, "attn_k.weight")?, w.layer(ly.l, "attn_v.weight")?);
-    let mut jobs = [(Mat::of(&tq), &mut big[..n * qw]), (Mat::of(&tk), &mut kk[..]), (Mat::of(&tv), &mut vv[..])];
+    let mut gate = crate::scratch::buf::<f32>("attn.gate", n * qd);
     let t0 = std::time::Instant::now();
-    if !crate::npu::apply(&mut jobs, xn, n) {
-        crate::moe::apply_group_multi(&mut jobs, xq, n);
+    if ly.sep_gate {
+        let tg = w.layer(ly.l, "attn_gate.weight")?;
+        let mut jobs = [
+            (Mat::of(&tq), &mut big[..n * qw]),
+            (Mat::of(&tk), &mut kk[..]),
+            (Mat::of(&tv), &mut vv[..]),
+            (Mat::of(&tg), &mut gate[..n * qd]),
+        ];
+        if !crate::npu::apply(&mut jobs, xn, n) {
+            crate::moe::apply_group_multi(&mut jobs, xq, n);
+        }
+    } else {
+        let mut jobs = [(Mat::of(&tq), &mut big[..n * qw]), (Mat::of(&tk), &mut kk[..]), (Mat::of(&tv), &mut vv[..])];
+        if !crate::npu::apply(&mut jobs, xn, n) {
+            crate::moe::apply_group_multi(&mut jobs, xq, n);
+        }
     }
     ATTN_NS[PROJ_IN].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     let mut att = crate::scratch::buf::<f32>("attn.att", n * qd);
-    attn_block_core(h, ly, eng, kv, pos0, pos4, &big, &mut kk, &vv, &mut att, n);
+    attn_block_core(h, ly, eng, kv, pos0, pos4, &big, &mut kk, &vv, &mut gate, &mut att, n);
     apply_head_gate(ly, h, xn, &mut att, n);
     let nbq = qd / QK;
     let mut out = crate::scratch::buf::<f32>("attn.out", n * dm);
@@ -1048,15 +1082,15 @@ fn attn_block_core(
     big: &[f32],
     kk: &mut [f32],
     vv: &[f32],
+    gate: &mut [f32],
     att: &mut [f32],
     n: usize,
 ) {
     let (hd, nh) = (h.head_dim as usize, h.n_head as usize);
     let qd = nh * hd;
     let mut q = crate::scratch::buf::<f32>("attn.q", n * qd);
-    let mut gate = crate::scratch::buf::<f32>("attn.gate", n * qd);
     let tp = std::time::Instant::now();
-    prep_rows(h, ly, kv, pos0, pos4, big, kk, vv, &mut q, &mut gate, n);
+    prep_rows(h, ly, kv, pos0, pos4, big, kk, vv, &mut q, gate, n);
     ATTN_NS[PREP].fetch_add(tp.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     let t = std::time::Instant::now();
     // the GPU tier (gpu feature, TORC_GPU_ATTN=1) runs the block when it covers it, sharing the tokens with the CPU
@@ -1074,8 +1108,8 @@ fn attn_block_core(
     }
     ATTN_NS[CORE].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     let t = std::time::Instant::now();
-    if ly.gated {
-        gate_mul(att, &gate);
+    if ly.gated || ly.sep_gate {
+        gate_mul(att, gate);
     }
     ATTN_NS[GATE].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
 }

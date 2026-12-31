@@ -128,6 +128,7 @@ impl Hparams {
         // says (0: a convolution), no DeltaNet
         let lfm2 = arch == "lfm2moe";
         let lfm3 = arch == "lfm3";
+        let minicpm5 = arch == "minicpm5_moe";
         // bailingmoe3 (Ling 3.0 Tiny): KDA recurrent layers with MLA on the layers its head_count_kv array names,
         // sigmoid MoE like deepseek2's. llama.cpp's bailingmoe3 graph is the reference; where its GGUF carries
         // expert_group_count and expert_group_used_count, its routing keeps only the best groups (moe.rs)
@@ -135,7 +136,7 @@ impl Hparams {
         // qwen3vl (Qwen3 VL): the text half of the vision model, a dense Qwen3 - attention on every layer, no
         // DeltaNet, and no MTP block. Its picture arrives through the vision tower (vision/), which writes rows into
         // the token embeddings the forward pass reads, so nothing here differs from qwen3moe's attention layout.
-        let plain = arch == "qwen3moe" || arch == "qwen3vl" || ernie || ds || lfm2 || lfm3 || arch == "dflash";
+        let plain = arch == "qwen3moe" || arch == "qwen3vl" || ernie || ds || lfm2 || lfm3 || minicpm5 || arch == "dflash";
         let hc_arch = arch == "qwen4exp";
         let need = |k: &str| m.arch_u32(k).ok_or_else(|| format::Error(format!("missing {arch}.{k}")));
         let needf = |k: &str| m.arch_f32(k).ok_or_else(|| format::Error(format!("missing {arch}.{k}")));
@@ -247,6 +248,13 @@ impl Hparams {
             norm_w = true;
             w_scale = m.arch_f32("expert_weights_scale").filter(|&v| v != 0.0).unwrap_or(1.0);
         }
+        if minicpm5 {
+            // MiniCPM5 MoE (llama.cpp minicpm5-moe.cpp): sigmoid gating by default, exp_probs_b bias,
+            // expert_weights_norm, and expert_weights_scale (3.66 on 15B-A2.5B).
+            gate_sigmoid = m.arch_u32("expert_gating_func").is_none_or(|g| g == 2);
+            norm_w = m.arch_u32("expert_weights_norm").is_some_and(|v| v != 0);
+            w_scale = m.arch_f32("expert_weights_scale").filter(|&v| v != 0.0).unwrap_or(1.0);
+        }
         let full_attention_interval = if plain { 1 } else { m.arch_u32("full_attention_interval").unwrap_or(4) };
         let ssm = if plain {
             None
@@ -319,7 +327,7 @@ impl Hparams {
             // bailingmoe3 shares deepseek2's MLA cache, which is at 16 bits because int8 rows drift from llama.cpp;
             // the alias (mla.rs, attn.rs share_v_with_k) already freed the duplicate V rows, so 16-bit K costs what
             // un-aliased 8-bit K and V cost
-            kv16: ernie || ds || lfm2 || lfm3 || ling,
+            kv16: ernie || ds || lfm2 || lfm3 || ling || minicpm5,
             mla,
             mla_layers,
             kda_gate_lb,

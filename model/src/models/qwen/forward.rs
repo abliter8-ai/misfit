@@ -637,9 +637,10 @@ impl Model {
         Ok(picks)
     }
 
-    /// Whether greedy `verify_argmax` is supported for this model (HC + pipeline or local Split-RaBitQ).
+    /// Whether greedy `verify_argmax` is supported for this model (HC + pipeline or local Split-RaBitQ / 2-stage head).
     pub fn can_verify_argmax(&self) -> bool {
-        self.hcm.is_some() && (self.pipe().is_some() || self.rabitq_head.is_some())
+        (self.hcm.is_some() && (self.pipe().is_some() || self.rabitq_head.is_some()))
+            || (self.hcm.is_none() && self.pipe().is_none() && self.has_head_2s())
     }
 
     /// Greedy revertible verify returning only each row's argmax token ID (no `n * n_vocab` logit allocation).
@@ -651,6 +652,41 @@ impl Model {
         }
         if pos0 as usize + n > self.n_ctx as usize {
             return err("position past the context");
+        }
+        if self.hcm.is_none() {
+            self.verify(tokens, pos0, &mut [])?;
+            let h = self.h.clone();
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            if self.metal_dirty_from_gpu {
+                self.sync_metal_to_cpu();
+            }
+            #[cfg(feature = "hip")]
+            if self.hip_dirty_from_gpu {
+                self.sync_hip_to_cpu();
+            }
+            let dm = h.d_model as usize;
+            let nb = dm / QK;
+            let tm = std::time::Instant::now();
+            let mut xn = vec![0.0f32; n * dm];
+            let mut xq = Q8::new(n * nb);
+            norm_rows(&h, &mut xn, xq.view_mut(), &self.px, &self.out_norm, n);
+            self.hidden.clear();
+            self.hidden.extend_from_slice(&xn);
+            let out = self.w.head()?;
+            let m = Mat::of(&out);
+            let mut picks = Vec::with_capacity(n);
+            for r in 0..n {
+                let x_row = &xn[r * dm..(r + 1) * dm];
+                let xq_row = xq.view().sub(r * nb..(r + 1) * nb);
+                let id = if let Some(rq) = self.rabitq_head.as_mut() {
+                    rq.eval_argmax(x_row, Some(xq_row), m, m.rows).0
+                } else {
+                    self.head_2s.as_mut().unwrap().eval_mat_argmax(x_row, Some(xq_row), m, m.rows).0
+                };
+                picks.push(id);
+            }
+            self.prof.out += tm.elapsed().as_secs_f64();
+            return Ok(picks);
         }
         if self.pipe().is_some() {
             self.verify_send(tokens, pos0)?;
@@ -4101,7 +4137,7 @@ impl Model {
                     desc.norm_w_ptr = rl.norm_w.as_ptr();
                 }
                 Mixer::Attn(al, _) => {
-                    if al.mla.is_some() || al.ix.is_some() || al.q_norm.is_empty() || al.k_norm.is_empty() {
+                    if al.mla.is_some() || al.ix.is_some() || al.sep_gate || al.q_norm.is_empty() || al.k_norm.is_empty() {
                         return None;
                     }
                     desc.is_attn = 1;
@@ -4384,7 +4420,7 @@ impl Model {
                     desc.norm_w_ptr = rl.norm_w.as_ptr();
                 }
                 Mixer::Attn(al, _) => {
-                    if al.mla.is_some() || al.ix.is_some() || al.q_norm.is_empty() || al.k_norm.is_empty() {
+                    if al.mla.is_some() || al.ix.is_some() || al.sep_gate || al.q_norm.is_empty() || al.k_norm.is_empty() {
                         return None;
                     }
                     desc.is_attn = 1;
