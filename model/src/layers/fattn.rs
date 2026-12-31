@@ -5182,6 +5182,47 @@ mod neon {
         // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             let nb = hd / Q8B;
+            // Fast path for single-slot 256-dim sparse attention (NS == 1, nb == 8): hoist all 16 query i8 regs and
+            // 2 query scale regs out of the key loop, preserving exact block/lane order.
+            if NS == 1 && nb == 8 {
+                let (qp, qsp) = (qi[0], qs[0]);
+                let q0 = vld1q_s8(qp);
+                let q1 = vld1q_s8(qp.add(16));
+                let q2 = vld1q_s8(qp.add(32));
+                let q3 = vld1q_s8(qp.add(48));
+                let q4 = vld1q_s8(qp.add(64));
+                let q5 = vld1q_s8(qp.add(80));
+                let q6 = vld1q_s8(qp.add(96));
+                let q7 = vld1q_s8(qp.add(112));
+                let q8 = vld1q_s8(qp.add(128));
+                let q9 = vld1q_s8(qp.add(144));
+                let q10 = vld1q_s8(qp.add(160));
+                let q11 = vld1q_s8(qp.add(176));
+                let q12 = vld1q_s8(qp.add(192));
+                let q13 = vld1q_s8(qp.add(208));
+                let q14 = vld1q_s8(qp.add(224));
+                let q15 = vld1q_s8(qp.add(240));
+                let qsv0 = vld1q_f32(qsp);
+                let qsv1 = vld1q_f32(qsp.add(4));
+                for (c, &i) in pl.iter().enumerate() {
+                    let r = row0 + i as usize;
+                    let (kr, kb) = (k.add(r * hd), ks.add(r * nb));
+                    let a0 = q8_sdot(q8_sdot(vdupq_n_s32(0), vld1q_s8(kr), q0), vld1q_s8(kr.add(16)), q1);
+                    let a1 = q8_sdot(q8_sdot(vdupq_n_s32(0), vld1q_s8(kr.add(32)), q2), vld1q_s8(kr.add(48)), q3);
+                    let a2 = q8_sdot(q8_sdot(vdupq_n_s32(0), vld1q_s8(kr.add(64)), q4), vld1q_s8(kr.add(80)), q5);
+                    let a3 = q8_sdot(q8_sdot(vdupq_n_s32(0), vld1q_s8(kr.add(96)), q6), vld1q_s8(kr.add(112)), q7);
+                    let s0 = vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3));
+                    let f0 = vfmaq_f32(vdupq_n_f32(0.0), vmulq_f32(vcvtq_f32_s32(s0), qsv0), vld1q_f32(kb));
+                    let b0 = q8_sdot(q8_sdot(vdupq_n_s32(0), vld1q_s8(kr.add(128)), q8), vld1q_s8(kr.add(144)), q9);
+                    let b1 = q8_sdot(q8_sdot(vdupq_n_s32(0), vld1q_s8(kr.add(160)), q10), vld1q_s8(kr.add(176)), q11);
+                    let b2 = q8_sdot(q8_sdot(vdupq_n_s32(0), vld1q_s8(kr.add(192)), q12), vld1q_s8(kr.add(208)), q13);
+                    let b3 = q8_sdot(q8_sdot(vdupq_n_s32(0), vld1q_s8(kr.add(224)), q14), vld1q_s8(kr.add(240)), q15);
+                    let s1 = vpaddq_s32(vpaddq_s32(b0, b1), vpaddq_s32(b2, b3));
+                    let f1 = vfmaq_f32(f0, vmulq_f32(vcvtq_f32_s32(s1), qsv1), vld1q_f32(kb.add(4)));
+                    *sc.add(c) = vaddvq_f32(f1) * scale;
+                }
+                return;
+            }
             for (c, &i) in pl.iter().enumerate() {
                 let r = row0 + i as usize;
                 let (kr, kb) = (k.add(r * hd), ks.add(r * nb));

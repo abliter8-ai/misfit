@@ -1445,38 +1445,49 @@ impl Ngram {
                 let (res_r, val_r) = (&*res, &val);
                 let (nkey, nq, nconv) = (&self.nkey, &self.nq, &self.nconv);
                 let gate = |j: usize| {
-                    let mut kn = vec![0.0f32; dm];
-                    let mut qn = vec![0.0f32; dm];
-                    // SAFETY: token j owns its key row and its ring row (the positions of a chunk are distinct mod
-                    // RING)
-                    let k = unsafe { kp.slice(j * d, d) };
-                    // SAFETY: as above, the ring row of token j's position
-                    let hist = unsafe { hp.slice(((pos0 + c0 + j) % NG_RING) * d, d) };
-                    let vr = &val_r[j * dm..(j + 1) * dm];
-                    for s in 0..hc {
-                        let r = &res_r[(c0 + j) * d + s * dm..(c0 + j) * d + (s + 1) * dm];
-                        norm_gg(&mut kn, &k[s * dm..(s + 1) * dm], &nkey[s * dm..(s + 1) * dm], eps);
-                        norm_gg(&mut qn, r, &nq[s * dm..(s + 1) * dm], eps);
-                        let mut dot = 0.0f64;
-                        for i in 0..dm {
-                            dot += (kn[i] * qn[i]) as f64;
-                        }
-                        let sc = dot as f32 * sd;
-                        let mag = sc.abs().max(1e-6).sqrt();
-                        let sg = if sc > 0.0 {
-                            1.0
-                        } else if sc < 0.0 {
-                            -1.0
-                        } else {
-                            0.0
-                        };
-                        let g = sigmoid(sg * mag);
-                        let gv = &mut k[s * dm..(s + 1) * dm];
-                        for i in 0..dm {
-                            gv[i] = vr[i] * g;
-                        }
-                        norm_gg(&mut hist[s * dm..(s + 1) * dm], gv, &nconv[s * dm..(s + 1) * dm], eps);
+                    thread_local! {
+                        static BUF: std::cell::RefCell<(Vec<f32>, Vec<f32>)> =
+                            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
                     }
+                    BUF.with(|cell| {
+                        let mut b = cell.borrow_mut();
+                        if b.0.len() < dm {
+                            b.0.resize(dm, 0.0);
+                            b.1.resize(dm, 0.0);
+                        }
+                        let b = &mut *b;
+                        let (kn, qn) = (&mut b.0[..dm], &mut b.1[..dm]);
+                        // SAFETY: token j owns its key row and its ring row (the positions of a chunk are distinct mod
+                        // RING)
+                        let k = unsafe { kp.slice(j * d, d) };
+                        // SAFETY: as above, the ring row of token j's position
+                        let hist = unsafe { hp.slice(((pos0 + c0 + j) % NG_RING) * d, d) };
+                        let vr = &val_r[j * dm..(j + 1) * dm];
+                        for s in 0..hc {
+                            let r = &res_r[(c0 + j) * d + s * dm..(c0 + j) * d + (s + 1) * dm];
+                            norm_gg(kn, &k[s * dm..(s + 1) * dm], &nkey[s * dm..(s + 1) * dm], eps);
+                            norm_gg(qn, r, &nq[s * dm..(s + 1) * dm], eps);
+                            let mut dot = 0.0f64;
+                            for i in 0..dm {
+                                dot += (kn[i] * qn[i]) as f64;
+                            }
+                            let sc = dot as f32 * sd;
+                            let mag = sc.abs().max(1e-6).sqrt();
+                            let sg = if sc > 0.0 {
+                                1.0
+                            } else if sc < 0.0 {
+                                -1.0
+                            } else {
+                                0.0
+                            };
+                            let g = sigmoid(sg * mag);
+                            let gv = &mut k[s * dm..(s + 1) * dm];
+                            for i in 0..dm {
+                                gv[i] = vr[i] * g;
+                            }
+                            norm_gg(&mut hist[s * dm..(s + 1) * dm], gv, &nconv[s * dm..(s + 1) * dm], eps);
+                        }
+                    });
                 };
                 if cn < 2 { (0..cn).for_each(gate) } else { crate::pool::par_for(cn, &gate) }
             }
@@ -1487,18 +1498,20 @@ impl Ngram {
                 let (kern, dil) = (self.kern, self.n);
                 let cv = |j: usize| {
                     let p = pos0 + c0 + j;
-                    let tap: Vec<Option<&[f32]>> = (0..kern)
-                        .map(|k| {
-                            let back = (kern - 1 - k) * dil;
-                            (back <= p).then(|| &hist[((p - back) % NG_RING) * d..][..d])
-                        })
-                        .collect();
+                    debug_assert!(kern <= 8);
+                    let mut tap = [None::<&[f32]>; 8];
+                    for (k, slot) in tap[..kern].iter_mut().enumerate() {
+                        let back = (kern - 1 - k) * dil;
+                        if back <= p {
+                            *slot = Some(&hist[((p - back) % NG_RING) * d..][..d]);
+                        }
+                    }
                     // SAFETY: token j owns its streams
                     let r = unsafe { rp.slice((c0 + j) * d, d) };
                     let gv = &key_r[j * d..(j + 1) * d];
                     for ch in 0..d {
                         let mut acc = 0.0f32;
-                        for (k, t) in tap.iter().enumerate() {
+                        for (k, t) in tap[..kern].iter().enumerate() {
                             let xv = t.map_or(0.0, |t| t[ch]);
                             let tv = xv * conv[k * d + ch];
                             acc = if k > 0 { acc + tv } else { tv };

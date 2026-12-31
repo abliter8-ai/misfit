@@ -215,8 +215,11 @@ pub fn klay_kind(ty: u32) -> Option<(usize, usize)> {
         14 => Some((Q6_K_BLOCK, Q6_LAY_BYTES)),
         // IQ4_NL: Q4_0's blocks, 8 of them to 256 columns, so Q4_0's layout
         20 => Some((8 * kernels::Q4_0_BLOCK, 8 * Q4X4_GROUP)),
-        // IQ3_S and IQ3_XXS as nibbles (lay.rs iq3s_lay4, iq3xxs_lay4): the 4 rows one after another, each of its own
+        // IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S and IQ3_XXS as nibbles (lay.rs): the 4 rows one after another, each of its own
         // laid-out blocks
+        16 => Some((kernels::IQ2_XXS_BLOCK, 4 * kernels::neon::IQ3S_LAY_BLOCK)),
+        17 => Some((kernels::IQ2_XS_BLOCK, 4 * kernels::neon::IQ2H_LAY_BLOCK)),
+        22 => Some((kernels::IQ2_S_BLOCK, 4 * kernels::neon::IQ2H_LAY_BLOCK)),
         21 => Some((kernels::IQ3_S_BLOCK, 4 * kernels::neon::IQ3S_LAY_BLOCK)),
         18 => Some((kernels::IQ3_XXS_BLOCK, 4 * kernels::neon::IQ3S_LAY_BLOCK)),
         _ => None,
@@ -231,6 +234,8 @@ pub fn klay_type_on(ty: u32) -> bool {
     static IQ4: LazyLock<bool> = LazyLock::new(|| crate::switches::on("TORC_KLAY_IQ4"));
     match ty {
         14 => *Q6,
+        16 => iq2xxs_nibbles(),
+        17 | 22 => iq2h_nibbles(),
         20 => *IQ4,
         21 => iq3_nibbles(),
         18 => iq3xxs_nibbles(),
@@ -247,6 +252,20 @@ fn iq3_set() -> Option<bool> {
         _ => None,
     });
     *SET
+}
+
+/// Whether IQ2_XXS matrices are laid out as nibbles (`TORC_KLAY_IQ2=1`, opt-in until verified swap-free on 32 GB).
+#[cfg(target_arch = "aarch64")]
+pub fn iq2xxs_nibbles() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| crate::switches::on("TORC_KLAY_IQ2"));
+    *ON
+}
+
+/// Whether IQ2_XS and IQ2_S matrices are laid out as 138 B nibbles (`TORC_KLAY_IQ2H=1`, opt-in for RAM headroom check).
+#[cfg(target_arch = "aarch64")]
+pub fn iq2h_nibbles() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| crate::switches::on("TORC_KLAY_IQ2H"));
+    *ON
 }
 
 /// Whether IQ3_XXS matrices are laid out as nibbles: only when TORC_KLAY_IQ3=1. Unset it stays off, as the copy gains
@@ -282,6 +301,9 @@ fn lay4(ty: u32, src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
         14 => kernels::neon::q6_lay4(src, row_bytes, nb, out),
         20 => kernels::neon::q4_0_repack4(src, row_bytes, nb, out),
         11 => kernels::neon::q3k_lay4(src, row_bytes, nb, out),
+        16 => kernels::neon::iq2xxs_lay4(src, row_bytes, nb, out),
+        17 => kernels::neon::iq2xs_lay4(src, row_bytes, nb, out),
+        22 => kernels::neon::iq2s_lay4(src, row_bytes, nb, out),
         21 => kernels::neon::iq3s_lay4(src, row_bytes, nb, out),
         18 => kernels::neon::iq3xxs_lay4(src, row_bytes, nb, out),
         _ => unreachable!("klay type {ty}"),
