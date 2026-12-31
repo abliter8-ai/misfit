@@ -72,14 +72,75 @@
   "engine": "MISFIT (based on ToRc v0.1.18 + selective v0.1.19 ports)",
   "upstream": "https://github.com/Rendeverance/ToRc/tree/2fd4641a9eebc7d220362d248dda99dd83abcc96",
   "charts": {
+    "wave_gains": {
+      "type": "bars",
+      "title": "Latest speedups on main",
+      "caption": "Matched model, host and prompt · Single-stream decode before and after merged updates",
+      "unit": "tok/s",
+      "better": "higher",
+      "image": "docs/abliter8/wave_gains.png",
+      "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/README.md"
+    },
+    "models_overview": {
+      "type": "bars",
+      "title": "Decode across all model lines",
+      "caption": "Best single-stream generation speed per model · Plain greedy vs drafted/speculative",
+      "unit": "tok/s",
+      "better": "higher",
+      "image": "docs/abliter8/models_overview.png",
+      "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/README.md"
+    },
+    "prefill_overview": {
+      "type": "bars",
+      "title": "Prompt reading across hosts",
+      "caption": "Cold uncached prompt throughput by model, host and input length",
+      "unit": "tok/s",
+      "better": "higher",
+      "image": "docs/abliter8/prefill_overview.png",
+      "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/README.md"
+    },
     "qwen35_ladder": {
       "type": "bars",
-      "title": "Same FITQ2 model across four platforms",
-      "caption": "Qwen3.5-2B · FITQ2 4.5 bpw (1.60 GiB .torc) · Single-stream greedy decode",
+      "title": "Same FITQ2 model everywhere",
+      "caption": "Qwen3.5-2B · FITQ2 4.5 bpw (1.60 GiB .torc) · Single-stream greedy decode (MTP=0)",
       "unit": "tok/s",
       "better": "higher",
       "image": "docs/abliter8/qwen35_ladder.png",
-      "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/CR-646-misfit-snapdragon-split-rabitq-inkling-attn-and-decode.md"
+      "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/CR-652-misfit-apple-silicon-speed-records-rabitq-mtp-and-catalogue.md"
+    },
+    "gemma4_rtx5060ti": {
+      "type": "bars",
+      "title": "Gemma 4 on 16 GB RTX 5060 Ti",
+      "caption": "100% GPU-resident dense Gemma 4 12B & 31B · Plain decode vs GPU assistant drafter",
+      "unit": "tok/s",
+      "better": "higher",
+      "image": "docs/abliter8/gemma4_rtx5060ti.png",
+      "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/CR-658-nvidia-rtx5060ti-gemma4-31b-swa-ring-assistant.md"
+    },
+    "gemma4_31b_tasks": {
+      "type": "tasks",
+      "title": "Gemma 4 31B quality (16 GB)",
+      "caption": "FITQ2 3.0 bpw (12.65 GiB) · RTX 5060 Ti · ctx=8K · Q4_0 assistant · IP-615 4×10",
+      "per_category": 10,
+      "image": "docs/abliter8/gemma4_31b_tasks.png",
+      "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/CR-658-nvidia-rtx5060ti-gemma4-31b-swa-ring-assistant.md"
+    },
+    "qwen35_fidelity": {
+      "type": "scatter",
+      "title": "File size vs fidelity",
+      "caption": "Qwen3.5-2B · Controlled 5-format study · BF16 KL divergence (128 tokens)",
+      "statistic": "mean",
+      "image": "docs/abliter8/qwen35_fidelity.png",
+      "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/CR-647-misfit-apple-silicon-metal-graph-lfm3-and-catalogue.md"
+    },
+    "nano95b_ladder": {
+      "type": "bars",
+      "title": "Nano 95B across five platforms",
+      "caption": "NemoChonk Nano 95B A7B · FITQ2 1.90 bpw (30.8 GiB) · Single-stream decode",
+      "unit": "tok/s",
+      "better": "higher",
+      "image": "docs/abliter8/nano95b_ladder.png",
+      "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/CR-656-misfit-snapdragon-nemochonk-tp2-q232-and-hillclimb.md"
     },
     "halo_tasks": {
       "type": "tasks",
@@ -97,32 +158,6 @@
       "better": "higher",
       "image": "docs/abliter8/halo_concurrency.png",
       "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/CR-644-misfit-strix-halo-fitq2-optimisation-and-validation.md"
-    },
-    "qwen35_fidelity": {
-      "type": "scatter",
-      "title": "File size vs fidelity",
-      "caption": "Qwen3.5-2B · Controlled 5-format study · BF16 KL divergence (128 tokens)",
-      "statistic": "mean",
-      "image": "docs/abliter8/qwen35_fidelity.png",
-      "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/CR-647-misfit-apple-silicon-metal-graph-lfm3-and-catalogue.md"
-    },
-    "nano95b_ladder": {
-      "type": "bars",
-      "title": "Nano 95B across four platforms",
-      "caption": "NemoChonk Nano 95B A7B · FITQ2 1.90 bpw (30.8 GiB) · Single-stream plain decode",
-      "unit": "tok/s",
-      "better": "higher",
-      "image": "docs/abliter8/nano95b_ladder.png",
-      "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/CR-644-misfit-strix-halo-fitq2-optimisation-and-validation.md"
-    },
-    "models_overview": {
-      "type": "bars",
-      "title": "Verified decode across model families",
-      "caption": "Best single-stream plain greedy decode per FITQ2 model line on MISFIT",
-      "unit": "tok/s",
-      "better": "higher",
-      "image": "docs/abliter8/models_overview.png",
-      "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/README.md"
     }
   },
   "revision_url": "https://github.com/abliter8-ai/misfit",
