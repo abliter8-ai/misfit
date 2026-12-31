@@ -6016,6 +6016,55 @@ mod neon {
         }
     }
 
+    /// HC3 base-2 cubic minimax `2^x` for `x <= 0` (`max rel err = 9.97e-5`), zeroed below `-126.0`.
+    #[inline(always)]
+    unsafe fn exp2_cubic4_q8(d: float32x4_t) -> float32x4_t {
+        // SAFETY: NEON registers only.
+        unsafe {
+            let floor = vdupq_n_f32(-126.0);
+            let keep = vcgeq_f32(d, floor);
+            let dc = vmaxq_f32(d, floor);
+            let k = vrndmq_f32(dc);
+            let f = vsubq_f32(dc, k);
+            let mut p = vdupq_n_f32(0.07896726);
+            p = vfmaq_f32(vdupq_n_f32(0.22469316), p, f);
+            p = vfmaq_f32(vdupq_n_f32(0.69632477), p, f);
+            p = vfmaq_f32(vdupq_n_f32(0.99990029), p, f);
+            let ki = vaddq_s32(vcvtq_s32_f32(k), vdupq_n_s32(127));
+            let val = vmulq_f32(p, vreinterpretq_f32_s32(vshlq_n_s32(ki, 23)));
+            vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(val), keep))
+        }
+    }
+
+    /// Base-2 variant of `q8_weights` for `MISFIT_ATTN_FAST >= 1` (`q8_scores` pre-scaled by `LOG2_E`).
+    #[inline(always)]
+    pub(super) fn q8_weights_exp2(row: &mut [f32], cnt: usize) -> (f32, f32) {
+        let cnt4 = cnt.div_ceil(4) * 4;
+        assert!(cnt > 0 && row.len() >= cnt4);
+        row[cnt..cnt4].fill(f32::NEG_INFINITY);
+        let p = row.as_mut_ptr();
+        // SAFETY: row holds cnt rounded up to 4 numbers (checked).
+        unsafe {
+            let mut mx = vdupq_n_f32(f32::NEG_INFINITY);
+            let mut c = 0;
+            while c < cnt4 {
+                mx = vmaxnmq_f32(mx, vld1q_f32(p.add(c)));
+                c += 4;
+            }
+            let m = vmaxnmvq_f32(mx);
+            let top = vdupq_n_f32(m);
+            let mut sum = vdupq_n_f32(0.0);
+            let mut c = 0;
+            while c < cnt4 {
+                let w = exp2_cubic4_q8(vsubq_f32(vld1q_f32(p.add(c)), top));
+                sum = vaddq_f32(sum, w);
+                vst1q_f32(p.add(c), w);
+                c += 4;
+            }
+            (m, vaddvq_f32(sum))
+        }
+    }
+
     /// Query rows as int8 with a scale per Q8B numbers (the block's largest magnitude / 127, each number rounded to
     /// the nearest step, ties to even; a block of zeros gets scale 0): q[i] is about qi[i] x qs[i / Q8B].
     pub(super) fn q8_quantize(q: &[f32], qi: &mut [i8], qs: &mut [f32]) {
@@ -6108,6 +6157,47 @@ mod neon {
         // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
             let nb = hd / Q8B;
+            // Fast path for single-slot 256-dim sparse attention (NS == 1, nb == 8): hoist all 16 query i8 regs and
+            // 2 query scale regs out of the key loop, preserving exact block/lane order.
+            if NS == 1 && nb == 8 {
+                let (qp, qsp) = (qi[0], qs[0]);
+                let q0 = vld1q_s8(qp);
+                let q1 = vld1q_s8(qp.add(16));
+                let q2 = vld1q_s8(qp.add(32));
+                let q3 = vld1q_s8(qp.add(48));
+                let q4 = vld1q_s8(qp.add(64));
+                let q5 = vld1q_s8(qp.add(80));
+                let q6 = vld1q_s8(qp.add(96));
+                let q7 = vld1q_s8(qp.add(112));
+                let q8 = vld1q_s8(qp.add(128));
+                let q9 = vld1q_s8(qp.add(144));
+                let q10 = vld1q_s8(qp.add(160));
+                let q11 = vld1q_s8(qp.add(176));
+                let q12 = vld1q_s8(qp.add(192));
+                let q13 = vld1q_s8(qp.add(208));
+                let q14 = vld1q_s8(qp.add(224));
+                let q15 = vld1q_s8(qp.add(240));
+                let qsv0 = vld1q_f32(qsp);
+                let qsv1 = vld1q_f32(qsp.add(4));
+                for (c, &i) in pl.iter().enumerate() {
+                    let r = row0 + i as usize;
+                    let (kr, kb) = (k.add(r * hd), ks.add(r * nb));
+                    let a0 = q8_sdot(q8_sdot(vdupq_n_s32(0), vld1q_s8(kr), q0), vld1q_s8(kr.add(16)), q1);
+                    let a1 = q8_sdot(q8_sdot(vdupq_n_s32(0), vld1q_s8(kr.add(32)), q2), vld1q_s8(kr.add(48)), q3);
+                    let a2 = q8_sdot(q8_sdot(vdupq_n_s32(0), vld1q_s8(kr.add(64)), q4), vld1q_s8(kr.add(80)), q5);
+                    let a3 = q8_sdot(q8_sdot(vdupq_n_s32(0), vld1q_s8(kr.add(96)), q6), vld1q_s8(kr.add(112)), q7);
+                    let s0 = vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3));
+                    let f0 = vfmaq_f32(vdupq_n_f32(0.0), vmulq_f32(vcvtq_f32_s32(s0), qsv0), vld1q_f32(kb));
+                    let b0 = q8_sdot(q8_sdot(vdupq_n_s32(0), vld1q_s8(kr.add(128)), q8), vld1q_s8(kr.add(144)), q9);
+                    let b1 = q8_sdot(q8_sdot(vdupq_n_s32(0), vld1q_s8(kr.add(160)), q10), vld1q_s8(kr.add(176)), q11);
+                    let b2 = q8_sdot(q8_sdot(vdupq_n_s32(0), vld1q_s8(kr.add(192)), q12), vld1q_s8(kr.add(208)), q13);
+                    let b3 = q8_sdot(q8_sdot(vdupq_n_s32(0), vld1q_s8(kr.add(224)), q14), vld1q_s8(kr.add(240)), q15);
+                    let s1 = vpaddq_s32(vpaddq_s32(b0, b1), vpaddq_s32(b2, b3));
+                    let f1 = vfmaq_f32(f0, vmulq_f32(vcvtq_f32_s32(s1), qsv1), vld1q_f32(kb.add(4)));
+                    *sc.add(c) = vaddvq_f32(f1) * scale;
+                }
+                return;
+            }
             for (c, &i) in pl.iter().enumerate() {
                 let r = row0 + i as usize;
                 let (kr, kb) = (k.add(r * hd), ks.add(r * nb));
@@ -6495,6 +6585,8 @@ mod neon {
         assert!(sc.len() >= NS * sw && qi.iter().all(|q| q.len() >= hd) && qs.iter().all(|q| q.len() >= nb));
         assert!(out.iter().all(|o| o.len() >= hd) && std::arch::is_aarch64_feature_detected!("dotprod"));
         assert!(!half || std::arch::is_aarch64_feature_detected!("fp16"));
+        let use_exp2 = super::fast_on();
+        let sc_mul = if use_exp2 { scale * std::f32::consts::LOG2_E } else { scale };
         // SAFETY: dotprod is there, and the rows, the queries, their scales and the scores' rows are in bounds (all
         // checked above)
         unsafe {
@@ -6504,14 +6596,18 @@ mod neon {
                 row0,
                 pl,
                 hd,
-                scale,
+                sc_mul,
                 qi.map(|q| q.as_ptr()),
                 qs.map(|q| q.as_ptr()),
                 sc.as_mut_ptr(),
                 sw,
             )
         };
-        let st: [(f32, f32); NS] = std::array::from_fn(|s| q8_weights(&mut sc[s * sw..(s + 1) * sw], cnt));
+        let st: [(f32, f32); NS] = if use_exp2 {
+            std::array::from_fn(|s| q8_weights_exp2(&mut sc[s * sw..(s + 1) * sw], cnt))
+        } else {
+            std::array::from_fn(|s| q8_weights(&mut sc[s * sw..(s + 1) * sw], cnt))
+        };
         let op = out.map(|o| {
             o[..hd].fill(0.0);
             o.as_mut_ptr()

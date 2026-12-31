@@ -55,6 +55,11 @@ pub struct MtpHc {
     /// When `output.weight` is `TY_FITQ2`, pre-dequantized Q4_K rows `0..DRAFT_V` (36 MiB vs 68 MiB Q8_0, automatic ARM64 KLAY)
     /// so MTP drafting avoids slicing an FTQ2 slab or running all 248K vocab rows per draft step.
     fitq2_draft_q4: Option<Vec<u8>>,
+    /// Optional Q4_K vocab-filtered draft head (`MISFIT_MTP_DRAFT_V` / `MISFIT_MTP_SMART_VOCAB`, inspired by
+    /// Cheblan's MTP vocab-filter in `fastasfuck`).
+    smart_head: Option<super::dflash::SmartDraftHead>,
+    /// Marks base draft-head token IDs so `note()` never duplicates them.
+    in_draft: Vec<bool>,
     noted: Vec<u32>,
     noted_rows: Vec<u8>,
     is_noted: Vec<bool>,
@@ -160,6 +165,7 @@ impl MtpHc {
         let head = Mixer::nextn_head(&wm, h, l)?;
         let full = crate::switches::is("TORC_MTP_HEAD", "full");
         let head_t = w.head()?;
+        let n_vocab = head_t.shape().1;
         let fitq2_draft_q4 = if !full && head_t.t.ty == kernels::TY_FITQ2 {
             let t0 = std::time::Instant::now();
             let q4 = crate::models::nemochonk::nemochonk::build_fitq2_draft_q4(head_t.data, DRAFT_V, dm)
@@ -173,11 +179,30 @@ impl MtpHc {
         } else {
             None
         };
-        eprintln!(
-            "mtp: qwen4exp block from {path} (layer {l}, {} experts), {} head",
-            h.n_expert,
-            if full { "full vocabulary" } else { "draft" }
-        );
+        let smart_head = if !full && head_t.t.ty != kernels::TY_FITQ2 {
+            super::dflash::build_smart_draft_head(w, n_vocab)
+        } else {
+            None
+        };
+        let mut in_draft = vec![false; n_vocab];
+        if let Some(ref sh) = smart_head {
+            for &id in &sh.ids {
+                if (id as usize) < n_vocab {
+                    in_draft[id as usize] = true;
+                }
+            }
+        } else if !full {
+            let lim = DRAFT_V.min(n_vocab);
+            in_draft[..lim].fill(true);
+        }
+        let head_desc = if full {
+            format!("full vocabulary ({n_vocab})")
+        } else if let Some(ref sh) = smart_head {
+            format!("Q4_K vocab-filtered draft ({}/{n_vocab})", sh.ids.len())
+        } else {
+            format!("draft ({DRAFT_V}/{n_vocab})")
+        };
+        eprintln!("mtp: qwen4exp block from {path} (layer {l}, {} experts), {head_desc} head", h.n_expert);
         Ok(Some(MtpHc {
             attn,
             kv: KvCache::new(h, n_ctx),
@@ -191,9 +216,11 @@ impl MtpHc {
             own: wm,
             full,
             fitq2_draft_q4,
+            smart_head,
+            in_draft,
             noted: Vec::new(),
             noted_rows: Vec::new(),
-            is_noted: vec![false; head_t.shape().1],
+            is_noted: vec![false; n_vocab],
         }))
     }
 
@@ -240,6 +267,29 @@ impl MtpHc {
             let _ = (quantize_row_q8_0 as fn(&[f32], &mut [u8]), build_fitq2_draft_q8 as fn(&[u8], usize, usize) -> Result<Vec<u8>>);
             return Ok(());
         }
+        if let Some(ref sh) = self.smart_head {
+            let rb = out.row_bytes();
+            let cols = sh.cols;
+            let ob = (cols / 256) * 144;
+            let mut row_f = Vec::new();
+            let mut row_q4 = Vec::new();
+            for &t in ids {
+                let t = t as usize;
+                if t >= self.is_noted.len() || self.in_draft[t] || self.is_noted[t] || self.noted.len() == MAX_NOTED {
+                    continue;
+                }
+                if row_f.is_empty() {
+                    row_f.resize(cols, 0.0);
+                    row_q4.resize(ob, 0);
+                }
+                kops::dequantize(out.t.ty, &out.data[t * rb..(t + 1) * rb], &mut row_f);
+                crate::models::nemochonk::nemochonk::quantize_row_q4_k_pub(&row_f, &mut row_q4);
+                self.noted_rows.extend_from_slice(&row_q4);
+                self.noted.push(t as u32);
+                self.is_noted[t] = true;
+            }
+            return Ok(());
+        }
         let rb = out.row_bytes();
         for &t in ids {
             let t = t as usize;
@@ -253,14 +303,28 @@ impl MtpHc {
         Ok(())
     }
 
-    /// The width of a draft logit row: the vocabulary (with the full head), or DRAFT_V plus the noted ids.
+    /// The width of a draft logit row: the vocabulary (with the full head), or base draft rows plus the noted ids.
     pub fn draft_width(&self) -> usize {
-        if self.full { self.is_noted.len() } else { DRAFT_V + self.noted.len() }
+        if self.full {
+            self.is_noted.len()
+        } else if let Some(ref sh) = self.smart_head {
+            sh.ids.len() + self.noted.len()
+        } else {
+            DRAFT_V + self.noted.len()
+        }
     }
 
     /// The token id of draft logit index i.
     pub fn draft_id(&self, i: usize) -> u32 {
-        if self.full || i < DRAFT_V { i as u32 } else { self.noted[i - DRAFT_V] }
+        if self.full {
+            i as u32
+        } else if let Some(ref sh) = self.smart_head {
+            if i < sh.ids.len() { sh.ids[i] } else { self.noted[i - sh.ids.len()] }
+        } else if i < DRAFT_V {
+            i as u32
+        } else {
+            self.noted[i - DRAFT_V]
+        }
     }
 
     /// Rows j = 0..n at positions pos0 + j: token tokens[j] with the main model's streams hid[j] (n x hc d_model, taken
@@ -481,6 +545,15 @@ impl MtpHc {
             let k = self.noted.len();
             if self.full {
                 Mat::of(&out).apply(last, logits);
+            } else if let Some(ref sh) = self.smart_head {
+                let head = Mat { ty: 12, rows: sh.ids.len(), cols: sh.cols, data: &sh.q4_k };
+                if k == 0 {
+                    apply_group_multi(&mut [(head, logits)], last, 1);
+                } else {
+                    let noted = Mat { ty: 12, rows: k, cols: dm, data: &self.noted_rows };
+                    let (lh, ln) = logits.split_at_mut(sh.ids.len());
+                    apply_group_multi(&mut [(head, lh), (noted, ln)], last, 1);
+                }
             } else if let Some(ref draft_q4) = self.fitq2_draft_q4 {
                 let head = Mat { ty: 12, rows: DRAFT_V, cols: dm, data: draft_q4 };
                 if k == 0 {

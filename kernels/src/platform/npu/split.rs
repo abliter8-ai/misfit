@@ -30,7 +30,7 @@ mod rec;
 
 /// The helper thread's time waiting for graphs (Npu::busy_s).
 static NPU_BUSY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub use att::{AttIo, AttSpec};
+pub use att::{AttFrontIo, AttFrontSpec, AttIo, AttSpec};
 pub use rec::{CpuMul, HcSpec, MixSpec, RecSpec};
 
 /// One product of a group: weight id w, with the output rows written at y[t * y_stride ..] for token t (a y_stride of 0

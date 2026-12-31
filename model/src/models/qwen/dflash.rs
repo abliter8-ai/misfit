@@ -39,27 +39,33 @@ struct Selector {
 /// Cheblan's MTP vocab-filter in `fastasfuck`). Evaluates a prioritized ASCII/code/Latin subset of `output.weight`
 /// quantized to Q4_K (~36 MiB at 32K rows vs 220 MiB full Q6_K), shrinking DSpark's `base_logits` sweep 5–6x while
 /// the target model's full verifier guarantees 100% bit-exact output.
-struct SmartDraftHead {
-    ids: Vec<u32>,
-    q4_k: Vec<u8>,
-    cols: usize,
+pub(crate) struct SmartDraftHead {
+    pub(crate) ids: Vec<u32>,
+    pub(crate) q4_k: Vec<u8>,
+    pub(crate) cols: usize,
 }
 
-fn select_dspark_draft_ids(meta_bytes: &[u8], n_vocab: usize, dv: usize, smart: bool) -> Vec<u32> {
+pub(crate) fn select_smart_draft_ids(meta_bytes: &[u8], n_vocab: usize, dv: usize, smart: bool) -> (Vec<u32>, [usize; 5]) {
     if dv == 0 || dv >= n_vocab {
-        return Vec::new();
+        return (Vec::new(), [0; 5]);
     }
     if !smart {
-        return (0..dv as u32).collect();
+        return ((0..dv as u32).collect(), [0; 5]);
     }
     let Ok(m) = Meta::parse(meta_bytes) else {
-        return (0..dv as u32).collect();
+        eprintln!("smart-vocab: failed to parse metadata; falling back to prefix 0..{dv}");
+        return ((0..dv as u32).collect(), [0; 5]);
     };
     let Some(Value::Array(_, toks)) = m.get("tokenizer.ggml.tokens") else {
-        return (0..dv as u32).collect();
+        eprintln!("smart-vocab: missing tokenizer.ggml.tokens; falling back to prefix 0..{dv}");
+        return ((0..dv as u32).collect(), [0; 5]);
     };
     if toks.len() < n_vocab {
-        return (0..dv as u32).collect();
+        eprintln!(
+            "smart-vocab: tokenizer.ggml.tokens len {} < n_vocab {n_vocab}; falling back to prefix 0..{dv}",
+            toks.len()
+        );
+        return ((0..dv as u32).collect(), [0; 5]);
     }
     let mut char_to_b = [u16::MAX; 512];
     let mut extra = 0u32;
@@ -116,12 +122,17 @@ fn select_dspark_draft_ids(meta_bytes: &[u8], n_vocab: usize, dv: usize, smart: 
         }
     }
     ranked.sort_unstable();
-    let mut ids: Vec<u32> = ranked.into_iter().take(dv).map(|(_, id)| id).collect();
+    let mut kept_buckets = [0usize; 5];
+    let mut ids: Vec<u32> = Vec::with_capacity(dv);
+    for (b, id) in ranked.into_iter().take(dv) {
+        kept_buckets[(b as usize).min(4)] += 1;
+        ids.push(id);
+    }
     ids.sort_unstable();
-    ids
+    (ids, kept_buckets)
 }
 
-fn build_smart_draft_head(main: &Weights, nv_use: usize) -> Option<SmartDraftHead> {
+pub(crate) fn build_smart_draft_head(main: &Weights, nv_use: usize) -> Option<SmartDraftHead> {
     let want_dv = crate::switches::num::<usize>("TORC_MTP_DRAFT_V").unwrap_or(0);
     if want_dv == 0 || want_dv >= nv_use {
         return None;
@@ -138,7 +149,7 @@ fn build_smart_draft_head(main: &Weights, nv_use: usize) -> Option<SmartDraftHea
     }
     let smart = !crate::switches::is("TORC_MTP_SMART_VOCAB", "0");
     let t0 = std::time::Instant::now();
-    let ids = select_dspark_draft_ids(&main.file.metadata, nv_use, dv, smart);
+    let (ids, buckets) = select_smart_draft_ids(&main.file.metadata, nv_use, dv, smart);
     if ids.len() != dv {
         return None;
     }
@@ -157,10 +168,16 @@ fn build_smart_draft_head(main: &Weights, nv_use: usize) -> Option<SmartDraftHea
         crate::models::nemochonk::nemochonk::quantize_row_q4_k_pub(&row_f, dst);
     });
     eprintln!(
-        "dspark: built {} Q4_K vocab-filtered draft head ({dv}/{nv_use}x{cols}, {:.1} MiB in {:.2} s)",
+        "smart-vocab: built {} Q4_K draft head ({dv}/{nv_use}x{cols}, {:.1} MiB in {:.2} s; \
+         special/head/tail={} ascii<=5={} ascii>5={} latin/math={} other={})",
         if smart { "smart" } else { "prefix" },
         q4_k.len() as f64 / 1048576.0,
-        t0.elapsed().as_secs_f64()
+        t0.elapsed().as_secs_f64(),
+        buckets[0],
+        buckets[1],
+        buckets[2],
+        buckets[3],
+        buckets[4],
     );
     Some(SmartDraftHead { ids, q4_k, cols })
 }

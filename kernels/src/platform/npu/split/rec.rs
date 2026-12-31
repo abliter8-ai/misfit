@@ -150,6 +150,7 @@ pub(super) struct RecPend {
     pub(super) channels: usize,
     pub(super) wt: Vec<f32>,
     pub(super) sl: Vec<f32>,
+    pub(super) ssm_len: usize,
     /// what q|k|v's last rows are checked with (right)
     pub(super) check: Option<Check>,
 }
@@ -159,11 +160,48 @@ pub(super) struct RecPend {
 pub(super) struct Check {
     gf: ggml::Graph,
     ins: Vec<(T, *const u8, usize)>,
+    st: T,
     x: T,
     cpu: CpuMul,
 }
 
 impl Npu {
+    /// Copies `n` floats from `src` to `dst` multiplied by `factor`, split across the copy pool when large.
+    ///
+    /// # Safety
+    /// `src` and `dst` must be non-overlapping and valid for `n` f32 elements.
+    unsafe fn scale_copy_f32(&self, dst: *mut f32, src: *const f32, n: usize, factor: f32) {
+        const CHUNK: usize = 16384;
+        match self.par.filter(|_| n >= CHUNK) {
+            Some(par) => {
+                let (da, sa) = (dst as usize, src as usize);
+                let nc = n.div_ceil(CHUNK);
+                par(nc, &|i| {
+                    let o = i * CHUNK;
+                    let len = CHUNK.min(n - o);
+                    // SAFETY: each chunk owns a disjoint slice of `n` elements
+                    unsafe {
+                        let d = std::slice::from_raw_parts_mut((da as *mut f32).add(o), len);
+                        let s = std::slice::from_raw_parts((sa as *const f32).add(o), len);
+                        for (dv, &sv) in d.iter_mut().zip(s) {
+                            *dv = sv * factor;
+                        }
+                    }
+                });
+            }
+            None => {
+                // SAFETY: caller guarantees `src` and `dst` are valid for `n` elements
+                unsafe {
+                    let d = std::slice::from_raw_parts_mut(dst, n);
+                    let s = std::slice::from_raw_parts(src, n);
+                    for (dv, &sv) in d.iter_mut().zip(s) {
+                        *dv = sv * factor;
+                    }
+                }
+            }
+        }
+    }
+
     /// A layer graph's inputs set: (tensor, source, bytes). With the copy pool (set_par, TORC_NPU_PARCOPY) and the
     /// tensors' host addresses, in pieces over the pool, as begin does; else one ggml_backend_tensor_set each. Err with
     /// what ggml threw.
@@ -659,16 +697,28 @@ impl Npu {
             for &(t, src, len) in &ffn_in {
                 ins.push((t, src as *const u8, len * F));
             }
-            let sl: Vec<f32> = std::slice::from_raw_parts(ssm, sn).iter().map(|v| v * LIFT).collect();
-            ins.push((st, sl.as_ptr() as *const u8, sn * F));
+            let direct_ssm = self.g.get_data.is_some();
+            let sl: Vec<f32> = if direct_ssm {
+                Vec::new()
+            } else {
+                let v: Vec<f32> = std::slice::from_raw_parts(ssm, sn).iter().map(|v| v * LIFT).collect();
+                ins.push((st, v.as_ptr() as *const u8, sn * F));
+                v
+            };
             let free = f.ggml_free;
             if let Err(e) = self.put_all(&ins) {
                 free(c);
                 self.fail(e);
                 return false;
             }
+            if direct_ssm && let Some(gd) = self.g.get_data {
+                self.scale_copy_f32(gd(st) as *mut f32, ssm, sn, LIFT);
+            }
             self.copy_in_s += tc.elapsed().as_secs_f64();
-            if !self.queue(gf, super::Kind::Rec) {
+            let async_here = self.async_queue && super::TEST_FAIL.is_none();
+            if async_here {
+                super::count_graph(super::Kind::Rec);
+            } else if !self.queue(gf, super::Kind::Rec) {
                 // as begin: its memory may go once whatever was queued of it is done, waited for with the limit
                 if self.drain() {
                     free(c);
@@ -690,13 +740,15 @@ impl Npu {
                 channels: s.channels,
                 wt,
                 sl,
+                ssm_len: sn,
                 // (wt's and sl's values stay where they are when the vectors move)
-                check: checked_x.zip(cpu).map(|(x, cpu)| Check { gf, ins, x, cpu }),
+                check: checked_x.zip(cpu).map(|(x, cpu)| Check { gf, ins, st, x, cpu }),
             });
-        }
-        // the helper flushes the graph to the DSP and waits; rec_finish waits for the helper, at most TORC_NPU_WAIT_S
-        if self.waiter.start() {
-            return true;
+            // the helper flushes (and with async_queue also queues) the graph to the DSP and waits
+            let started = if async_here { self.waiter.start_graph(gf as usize) } else { self.waiter.start() };
+            if started {
+                return true;
+            }
         }
         // no helper (it ended): what is queued cannot be waited for with a limit, so the NPU is given up with the graph
         // and its buffers left as they are (give_up: the DSP may still write to them), and the CPU runs the layer
@@ -776,13 +828,27 @@ impl Npu {
                 self.fail(e);
                 return false;
             }
-            if !self.queue(ck.gf, super::Kind::Rec) {
-                self.drain();
-                return false;
+            if p.sl.is_empty()
+                && let Some(gd) = self.g.get_data
+            {
+                // SAFETY: `p.ssm` is untouched until `rec_outputs`, and `gd(ck.st)` is this graph's state tensor
+                unsafe { self.scale_copy_f32(gd(ck.st) as *mut f32, p.ssm, p.ssm_len, LIFT) };
             }
-            if !self.waiter.start() {
-                self.give_up("the thread that waits for it has ended".into());
-                return false;
+            if self.async_queue && super::TEST_FAIL.is_none() {
+                super::count_graph(super::Kind::Rec);
+                if !self.waiter.start_graph(ck.gf as usize) {
+                    self.give_up("the thread that waits for it has ended".into());
+                    return false;
+                }
+            } else {
+                if !self.queue(ck.gf, super::Kind::Rec) {
+                    self.drain();
+                    return false;
+                }
+                if !self.waiter.start() {
+                    self.give_up("the thread that waits for it has ended".into());
+                    return false;
+                }
             }
             if !self.wait() {
                 return false;
@@ -799,14 +865,19 @@ impl Npu {
     /// p's graph is computed, and its destinations are valid.
     unsafe fn rec_outputs(&mut self, p: &mut RecPend) -> Result<(), String> {
         const F: usize = 4;
+        let at = self.g.get_data;
         let mut outs: Vec<(T, *mut u8, usize)> = p.plain.iter().map(|&(t, d, l)| (t, d as *mut u8, l * F)).collect();
         if !p.last.is_null() {
             outs.push((p.last, p.wt.as_mut_ptr() as *mut u8, p.wt.len() * F));
-            outs.push((p.new_s, p.sl.as_mut_ptr() as *mut u8, p.sl.len() * F));
+            if at.is_none() || !p.sl.is_empty() {
+                if p.sl.is_empty() {
+                    p.sl.resize(p.ssm_len, 0.0);
+                }
+                outs.push((p.new_s, p.sl.as_mut_ptr() as *mut u8, p.sl.len() * F));
+            }
         }
         // p.over comes straight from the tensors' host addresses: that is the copy ggml_backend_tensor_get makes of a
         // graph's own tensor, and it cannot throw. Where the library gives no addresses it goes through the stage
-        let at = self.g.get_data;
         let mut inj = vec![0f32; p.inj.as_ref().map_or(0, |i| i.n * i.wide)];
         if let Some(i) = &p.inj {
             outs.push((i.t, inj.as_mut_ptr() as *mut u8, inj.len() * F));
@@ -847,8 +918,15 @@ impl Npu {
                         *p.conv.add(r * p.channels + chn) = p.wt[chn * tl + r];
                     }
                 }
-                for (d, v) in std::slice::from_raw_parts_mut(p.ssm, p.sl.len()).iter_mut().zip(&p.sl) {
-                    *d = v / LIFT;
+                const INV_LIFT: f32 = 1.0 / LIFT;
+                if let Some(gd) = at
+                    && p.sl.is_empty()
+                {
+                    self.scale_copy_f32(p.ssm, gd(p.new_s) as *const f32, p.ssm_len, INV_LIFT);
+                } else {
+                    for (d, v) in std::slice::from_raw_parts_mut(p.ssm, p.sl.len()).iter_mut().zip(&p.sl) {
+                        *d = v * INV_LIFT;
+                    }
                 }
             }
         }

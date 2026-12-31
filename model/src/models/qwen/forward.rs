@@ -3337,6 +3337,11 @@ impl Model {
         let planes = pic.planes;
         let block_planes = planes.map(|p| p.block(pos0, n));
         let hashed = hm.ng.as_ref().map(|g| pic.hashed(tokens, pos0, dm, g.picture));
+        let ng_prefetched = hm
+            .ng
+            .as_ref()
+            .filter(|g| g.layer as usize > l0 && (g.layer as usize) < l1)
+            .and_then(|g| g.prefetch_rows(w, hashed.as_deref().unwrap_or(tokens), pos0 as usize));
         use crate::npu::Rows;
         struct Half {
             /// the half's rows of the streams: hm.res's own, or the shared memory's (npu::arena)
@@ -3357,13 +3362,22 @@ impl Model {
         let ne = layers.iter().map(|ly| w.layer_experts(ly.moe.group).n_expert as usize).max().unwrap_or(0);
         let (hd, nh, nkv) = (h.head_dim as usize, h.n_head as usize, h.n_head_kv as usize);
         let far = (pos0 as usize + n).div_ceil(256) * 256;
+        // TORC_NPU_ATT_SPAN=n (default 32768, 0 for no limit): an attention layer whose block reaches past n cells runs
+        // on the CPU. Hoisted before arena allocation so NPU_SHARE=1 respects ATT_SPAN when sizing the FastRPC arena.
+        static ATT_SPAN: std::sync::LazyLock<usize> =
+            std::sync::LazyLock::new(|| match crate::switches::num::<usize>("TORC_NPU_ATT_SPAN") {
+                Some(0) => usize::MAX,
+                Some(n) => n,
+                None => 32768,
+            });
+        let att_arena_ok = far <= *ATT_SPAN && far <= 32768;
         // with memory shared with the NPU (npu::arena), its layer graphs read and write these rows in place
         let mut arena = if crate::npu::layer_on("hcl") {
             use crate::npu::arena_bytes as b;
             let half = |k: usize| 2 * b::<f32>(k * d) + 3 * b::<f32>(k * dm) + b::<f32>(k * ne);
             let att = 2 * b::<f32>((n - m) * nh * hd) + 2 * b::<u16>(far * nkv * hd) + b::<u16>((n - m) * far);
             // (attention past TORC_NPU_ATT_SPAN is the CPU's, so its cells and mask need no room)
-            let att = if far > 32768 { 0 } else { att };
+            let att = if att_arena_ok { att } else { 0 };
             crate::npu::arena(half(m) + half(n - m) + att)
         } else {
             None
@@ -3387,7 +3401,7 @@ impl Model {
             Half { res, x, xn, xq, bufs, logits, shared, pre: false, next }
         };
         let mut hs = [mk(rows[0]), mk(rows[1])];
-        if let Some(a) = arena.as_mut().filter(|_| far <= 32768) {
+        if let Some(a) = arena.as_mut().filter(|_| att_arena_ok) {
             (qb, gb) = (a.rows((n - m) * nh * hd), a.rows((n - m) * nh * hd));
             (kf, vf) = (a.rows(far * nkv * hd), a.rows(far * nkv * hd));
             amask = a.rows((n - m) * far);
@@ -3598,15 +3612,6 @@ impl Model {
         // layers do not ask it again; the next block does, so that no block depends on the ones read before it
         let mut att_refused = false;
         let att_on = hcl && crate::npu::layer_on("att");
-        // TORC_NPU_ATT_SPAN=n (default 32768, 0 for no limit): an attention layer whose block reaches past n cells runs
-        // on the CPU. The graph attends over every cell, so its cost a token grows with the context, and the CPU
-        // attends over each row's picks only
-        static ATT_SPAN: std::sync::LazyLock<usize> =
-            std::sync::LazyLock::new(|| match crate::switches::num::<usize>("TORC_NPU_ATT_SPAN") {
-                Some(0) => usize::MAX,
-                Some(n) => n,
-                None => 32768,
-            });
         // the cells a half that ends at row r reads, and whether the block is past the limit from its first half on
         let span_to = |r: usize| (pos0 as usize + r).div_ceil(256) * 256;
         let att_far = span_to(m) > *ATT_SPAN;
@@ -3653,8 +3658,13 @@ impl Model {
                         owed = Some((lo, true));
                     }
                     // the CPU's front: the half's first mix, the indexer's picks, q / gate / K / V (K, V into the
-                    // cache)
-                    mix(layers, &mut hs, k, l, 0);
+                    // cache). With MISFIT_NPU_ATT_FRONT=1 (and `ix` on CPU), fuse `m0` + `q/k/v` into one NPU graph,
+                    // and with MISFIT_ATT_SPLIT_E>0 (default 48) overlap the first slice of `other`'s MoE experts
+                    // (plus the shared expert add) with that NPU graph so all 8 CPU cores stay busy!
+                    static ATT_FRONT: std::sync::LazyLock<bool> =
+                        std::sync::LazyLock::new(|| crate::switches::on("TORC_NPU_ATT_FRONT"));
+                    static ATT_SPLIT_E: std::sync::LazyLock<usize> =
+                        std::sync::LazyLock::new(|| crate::switches::num::<usize>("TORC_ATT_SPLIT_E").unwrap_or(48));
                     let ml = layers[l].moe.layer;
                     let adr = |name: &str| w.layer(ml, name).map_or(0, |t| t.data.as_ptr() as usize);
                     let (router, shared) = if moe_on {
@@ -3665,16 +3675,134 @@ impl Model {
                     } else {
                         (0, [0; 3])
                     };
-                    let Mixer::Attn(a, kv) = &mut layers[l].mixer else { unreachable!() };
-                    let o = w.layer(a.l, "attn_output.weight").map_or(0, |t| t.data.as_ptr() as usize);
+                    let other =
+                        if k == 0 { owed.map(|(lo, _)| (1usize, lo)) } else { (!unread).then_some((0usize, l)) };
+                    let m0_parts = (*ATT_FRONT && !crate::npu::layer_on("ix"))
+                        .then(|| layers[l].hc.as_ref().unwrap().mix[0].npu_parts(w))
+                        .flatten();
                     let pos4 = block_planes.as_deref().map(|p| &p[r0..r1]);
-                    crate::attn::qsa_prepare(w, &h, a, kv, &hs[k].xn, nk, p0k, planes);
                     qb.resize(nk * nh * hd);
                     gb.resize(nk * nh * hd);
-                    {
+                    let mut att_split_rem: Option<Vec<Vec<(usize, f32)>>> = None;
+                    let fused_ok = if let Some((m0, norm0)) = m0_parts {
+                        let split_routes = if *ATT_SPLIT_E > 0
+                            && let Some((j, lj)) = other
+                            && hs[j].pre
+                            && w.cache.is_none()
+                            && crate::npu::hot_asked() == 0
+                        {
+                            let nj = rows[j].1 - rows[j].0;
+                            let all_r = crate::moe::routes_from_logits(w, &layers[lj].moe, &hs[j].logits, nj);
+                            let se = *ATT_SPLIT_E;
+                            let mut ra = Vec::with_capacity(nj);
+                            let mut rb = Vec::with_capacity(nj);
+                            for row in all_r {
+                                let (a, b): (Vec<_>, Vec<_>) = row.into_iter().partition(|&(e, _)| e < se);
+                                ra.push(a);
+                                rb.push(b);
+                            }
+                            Some((j, lj, nj, ra, rb))
+                        } else {
+                            None
+                        };
+                        let Mixer::Attn(a, _) = &layers[l].mixer else { unreachable!() };
+                        let qw = nh * a.q_stride(hd);
+                        let kvd = nkv * hd;
+                        let mut big = crate::scratch::buf::<f32>("attn.big", nk * qw);
+                        let mut kk = crate::scratch::buf::<f32>("attn.kk", nk * kvd);
+                        let mut vv = crate::scratch::buf::<f32>("attn.vv", nk * kvd);
+                        let q_adr = w.layer(a.l, "attn_q.weight").map_or(0, |t| t.data.as_ptr() as usize);
+                        let k_adr = w.layer(a.l, "attn_k.weight").map_or(0, |t| t.data.as_ptr() as usize);
+                        let v_adr = w.layer(a.l, "attn_v.weight").map_or(0, |t| t.data.as_ptr() as usize);
+                        let hf = &mut hs[k];
+                        hf.bufs.inj.resize(nk * hc, 0.0);
+                        let args = crate::npu::AttFrontArgs {
+                            m0,
+                            norm0,
+                            q: q_adr,
+                            k: k_adr,
+                            v: v_adr,
+                            dm,
+                            hc,
+                            eps: h.eps,
+                            n: nk,
+                            res: hf.res.as_ptr(),
+                            mixed0: hf.xn.as_mut_ptr(),
+                            inj0: hf.bufs.inj.as_mut_ptr(),
+                            q_out: big.as_mut_ptr(),
+                            k_out: kk.as_mut_ptr(),
+                            v_out: vv.as_mut_ptr(),
+                        };
+                        // SAFETY: all input/output buffers live across att_front_begin..rec_finish
+                        let started = unsafe { crate::npu::att_front_begin(&args) };
+                        let ok = if started {
+                            let guard = crate::npu::layer_started();
+                            if let Some((j, lj, nj, ra, rb)) = split_routes {
+                                let hfj = &mut hs[j];
+                                let pre = crate::moe::MoePre {
+                                    logits: None,
+                                    shared: Some(&hfj.shared),
+                                    routes: Some(&ra),
+                                };
+                                crate::moe::moe_tokens_pre(
+                                    w,
+                                    &layers[lj].moe,
+                                    &hfj.xn,
+                                    hfj.xq.view(),
+                                    &mut hfj.x,
+                                    nj,
+                                    &pre,
+                                )?;
+                                att_split_rem = Some(rb);
+                            }
+                            guard.finish()
+                        } else {
+                            false
+                        };
+                        if ok {
+                            let Mixer::Attn(a, kv) = &mut layers[l].mixer else { unreachable!() };
+                            crate::attn::attn_front_from_fused(
+                                w,
+                                &h,
+                                a,
+                                kv,
+                                p0k,
+                                pos4,
+                                &hs[k].xn,
+                                &big,
+                                &mut kk,
+                                &vv,
+                                &mut qb,
+                                &mut gb,
+                                nk,
+                                planes,
+                            )?;
+                        }
+                        ok
+                    } else {
+                        false
+                    };
+                    if !fused_ok {
+                        mix(layers, &mut hs, k, l, 0);
+                        let Mixer::Attn(a, kv) = &mut layers[l].mixer else { unreachable!() };
                         let hf = &hs[k];
-                        crate::attn::attn_front(w, &h, a, kv, p0k, pos4, &hf.xn, hf.xq.view(), &mut qb, &mut gb, nk)?;
+                        crate::attn::attn_front_overlapped(
+                            w,
+                            &h,
+                            a,
+                            kv,
+                            p0k,
+                            pos4,
+                            &hf.xn,
+                            hf.xq.view(),
+                            &mut qb,
+                            &mut gb,
+                            nk,
+                            planes,
+                        )?;
                     }
+                    let Mixer::Attn(a, kv) = &mut layers[l].mixer else { unreachable!() };
+                    let o = w.layer(a.l, "attn_output.weight").map_or(0, |t| t.data.as_ptr() as usize);
                     lap.lap(5);
                     let end = p0k as usize + nk;
                     let span = span_to(r1);
@@ -3695,9 +3823,9 @@ impl Model {
                     crate::attn::qsa_mask(kv, p0k as usize, nk, span, &mut amask);
                     lap.lap(6);
                     let mut with_dense = moe_on && router != 0;
-                    let other =
-                        if k == 0 { owed.map(|(lo, _)| (1usize, lo)) } else { (!unread).then_some((0usize, l)) };
-                    let mut plan = other.filter(|_| cells).and_then(|(j, lj)| hot_plan(layers, &hs, j, lj));
+                    let mut plan = other
+                        .filter(|_| cells && att_split_rem.is_none())
+                        .and_then(|(j, lj)| hot_plan(layers, &hs, j, lj));
                     let mut tries = 0;
                     let started = cells && {
                         let hf = &mut hs[k];
@@ -3756,6 +3884,17 @@ impl Model {
                     }
                     if !started && k == 0 {
                         // refused: the CPU's path for the whole layer below (A's front is redone with the same bits)
+                        if let Some(rb) = att_split_rem.take()
+                            && let Some((j, lj)) = other
+                        {
+                            let nj = rows[j].1 - rows[j].0;
+                            let hfj = &mut hs[j];
+                            let zero = vec![0.0f32; nj * dm];
+                            let pre = crate::moe::MoePre { logits: None, shared: Some(&zero), routes: Some(&rb) };
+                            crate::moe::moe_tokens_pre(w, &layers[lj].moe, &hfj.xn, hfj.xq.view(), &mut hfj.x, nj, &pre)?;
+                            combine(&mut hs, j);
+                            owed = None;
+                        }
                         static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                         if !OFF.swap(true, std::sync::atomic::Ordering::Relaxed) {
                             eprintln!(
@@ -3772,7 +3911,15 @@ impl Model {
                         owed = None;
                     }
                     if started && let Some((j, lj)) = other {
-                        other_cpu(layers, &mut hs, j, lj, plan.as_ref())?;
+                        if let Some(rb) = att_split_rem.take() {
+                            let nj = rows[j].1 - rows[j].0;
+                            let hfj = &mut hs[j];
+                            let zero = vec![0.0f32; nj * dm];
+                            let pre = crate::moe::MoePre { logits: None, shared: Some(&zero), routes: Some(&rb) };
+                            crate::moe::moe_tokens_pre(w, &layers[lj].moe, &hfj.xn, hfj.xq.view(), &mut hfj.x, nj, &pre)?;
+                        } else {
+                            other_cpu(layers, &mut hs, j, lj, plan.as_ref())?;
+                        }
                     }
                     lap.lap(1);
                     let done = graph.is_some_and(|g| g.finish());
@@ -3798,7 +3945,15 @@ impl Model {
                         combine(&mut hs, k);
                         mix(layers, &mut hs, k, l, 1);
                         if !started && let Some((j, lj)) = other {
-                            other_cpu(layers, &mut hs, j, lj, None)?;
+                            if let Some(rb) = att_split_rem.take() {
+                                let nj = rows[j].1 - rows[j].0;
+                                let hfj = &mut hs[j];
+                                let zero = vec![0.0f32; nj * dm];
+                                let pre = crate::moe::MoePre { logits: None, shared: Some(&zero), routes: Some(&rb) };
+                                crate::moe::moe_tokens_pre(w, &layers[lj].moe, &hfj.xn, hfj.xq.view(), &mut hfj.x, nj, &pre)?;
+                            } else {
+                                other_cpu(layers, &mut hs, j, lj, None)?;
+                            }
                             other_end(layers, &mut hs, j, lj, None, false)?;
                         }
                     }
@@ -3821,7 +3976,14 @@ impl Model {
             if hm.ng.as_ref().is_some_and(|g| g.layer as usize == l) {
                 whole_out(hm, &hs);
                 let ng = hm.ng.as_mut().unwrap();
-                ng.apply(w, &h, hashed.as_deref().unwrap_or(tokens), pos0 as usize, &mut hm.res)?;
+                ng.apply_with_rows(
+                    w,
+                    &h,
+                    hashed.as_deref().unwrap_or(tokens),
+                    pos0 as usize,
+                    &mut hm.res,
+                    ng_prefetched.as_deref(),
+                )?;
                 whole_in(hm, &mut hs);
             }
             if !is_rec {

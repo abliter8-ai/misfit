@@ -1493,6 +1493,38 @@ mod imp {
         // SAFETY: by this function's contract
         unsafe { t.npu.att_begin(&s, &io) }
     }
+    pub unsafe fn att_front_begin(a: &super::AttFrontArgs) -> bool {
+        let Some(t) = TIER.get() else { return false };
+        let mut t = t.lock().unwrap();
+        if a.n < t.min_tokens {
+            return false;
+        }
+        let id = |adr: usize| if adr == 0 { -1 } else { t.ids.get(&adr).copied().unwrap_or(-2) };
+        let (m0, q, k, v) = (a.m0.map(id), id(a.q), id(a.k), id(a.v));
+        if m0.iter().any(|&x| x < 0) || q < 0 || k < 0 || v < 0 {
+            return false;
+        }
+        let s = kernels::npu::AttFrontSpec {
+            m0: kernels::npu::MixSpec { down: m0[0], up: m0[1], inj: m0[2], norm: a.norm0 },
+            q,
+            k,
+            v,
+            dm: a.dm,
+            hc: a.hc,
+            eps: a.eps,
+        };
+        let io = kernels::npu::AttFrontIo {
+            n: a.n,
+            res: a.res,
+            mixed0: a.mixed0,
+            inj0: a.inj0,
+            q: a.q_out,
+            k: a.k_out,
+            v: a.v_out,
+        };
+        // SAFETY: by caller's contract
+        unsafe { t.npu.att_front_begin(&s, &io) }
+    }
     pub fn arena(bytes: usize) -> Option<*mut f32> {
         TIER.get()?.lock().unwrap().npu.arena(bytes)
     }
@@ -1816,6 +1848,9 @@ mod imp {
         false
     }
     pub unsafe fn att_begin(_: &super::AttArgs) -> bool {
+        false
+    }
+    pub unsafe fn att_front_begin(_: &super::AttFrontArgs) -> bool {
         false
     }
     pub fn mix_compute() -> bool {
@@ -2308,6 +2343,35 @@ pub struct AttArgs {
 pub unsafe fn att_begin(a: &AttArgs) -> bool {
     // SAFETY: passed on
     unsafe { imp::att_begin(a) }
+}
+
+/// Fused attention-layer front half (`m0` mixer + `attn_q`/`attn_k`/`attn_v` in one NPU graph).
+#[derive(Clone, Copy)]
+pub struct AttFrontArgs {
+    pub m0: [usize; 3],
+    pub norm0: *const f32,
+    pub q: usize,
+    pub k: usize,
+    pub v: usize,
+    pub dm: usize,
+    pub hc: usize,
+    pub eps: f32,
+    pub n: usize,
+    pub res: *const f32,
+    pub mixed0: *mut f32,
+    pub inj0: *mut f32,
+    pub q_out: *mut f32,
+    pub k_out: *mut f32,
+    pub v_out: *mut f32,
+}
+
+/// Starts `AttFrontArgs`' fused graph; `rec_finish` collects `mixed0`, `inj0`, `q_out`, `k_out`, and `v_out`.
+///
+/// # Safety
+/// Every buffer in `a` holds its rows and outputs remain valid until `rec_finish` returns.
+pub unsafe fn att_front_begin(a: &AttFrontArgs) -> bool {
+    // SAFETY: passed on
+    unsafe { imp::att_front_begin(a) }
 }
 
 /// Waits for the layer rec_begin started and writes its outputs; false when none was in flight or it did not run

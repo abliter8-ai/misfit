@@ -502,3 +502,89 @@ mod q2k_lay_tests {
         }
     }
 }
+
+/// The 16 values a laid-out IQ2_XXS nibble n stands for: the grid's three magnitudes (8, 25, 43) by n & 7,
+/// negative when bit 3 is set. Every entry of IQ2XXS_GRID holds only these three magnitudes, so the nibble loses
+/// nothing and eliminates all scalar grid/sign table lookups in inner loops.
+pub const IQ2XXS_LAY_LEVELS: [i8; 16] = [8, 25, 43, 0, 0, 0, 0, 0, -8, -25, -43, 0, 0, 0, 0, 0];
+
+/// The bytes of one laid-out IQ2_XS or IQ2_S block (256 weights): fp16 d, 8 bytes of two 4-bit scale exponents per
+/// 32-weight group (low nibble = first 16 weights, high nibble = second 16 weights), then 128 bytes of nibbles
+/// indexing `IQ2XXS_LAY_LEVELS` (`{0, ±8, ±25, ±43}`).
+pub const IQ2H_LAY_BLOCK: usize = 2 + 8 + 128;
+
+/// Lays out 4 IQ2_XS (`T = 17`) or IQ2_S (`T = 22`) rows as `IQ2H_LAY_BLOCK`-byte nibble blocks reusing
+/// `IQ2XXS_LAY_LEVELS`, preserving exact integer levels, half-group scales, and `d` so products match
+/// `iqg_matmul` / `gemm_iqg` bit-for-bit.
+fn iq2h_lay4<const T: u32>(src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
+    let bb = crate::iqg_block_bytes(T);
+    let sc_off = if T == 17 { 66 } else { 74 };
+    assert!(src.len() >= 3 * row_bytes + nb * bb && out.len() >= 4 * nb * IQ2H_LAY_BLOCK);
+    for r in 0..4 {
+        for b in 0..nb {
+            let bs = &src[r * row_bytes + b * bb..r * row_bytes + (b + 1) * bb];
+            let o = &mut out[(r * nb + b) * IQ2H_LAY_BLOCK..(r * nb + b + 1) * IQ2H_LAY_BLOCK];
+            o[..2].copy_from_slice(&bs[..2]);
+            o[2..10].copy_from_slice(&bs[sc_off..sc_off + 8]);
+            for g in 0..8 {
+                let (l, s, _) = crate::iqg_group::<T>(bs, g);
+                let code = |e: usize| {
+                    let n = match l[e] {
+                        8 => 0u8,
+                        25 => 1u8,
+                        43 => 2u8,
+                        v => panic!("IQ2_{T} level {v} is not one of {{8, 25, 43}}"),
+                    };
+                    n | ((((s >> e) & 1) as u8) << 3)
+                };
+                for j in 0..16 {
+                    o[10 + 16 * g + j] = code(j) | code(16 + j) << 4;
+                }
+            }
+        }
+    }
+}
+
+/// Lays out 4 IQ2_XS rows for `neon::iq2xs_lay_matmul` and `neon::gemm_iq2xs_lay`.
+pub fn iq2xs_lay4(src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
+    iq2h_lay4::<17>(src, row_bytes, nb, out);
+}
+
+/// Lays out 4 IQ2_S rows for `neon::iq2s_lay_matmul` and `neon::gemm_iq2s_lay`.
+pub fn iq2s_lay4(src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
+    iq2h_lay4::<22>(src, row_bytes, nb, out);
+}
+
+/// Lays out 4 IQ2_XXS rows the way iq3s_lay4 lays out IQ3_S (the same block of IQ3S_LAY_BLOCK bytes: fp16 d, the
+/// eight 4-bit scale exponents two to a byte, group g's in bits 4(g % 2) of byte 2 + g / 2, then the nibbles), for
+/// neon::iq2xxs_lay_matmul and neon::gemm_iq2xxs_lay. The integers, scales and d are the source's, so products over
+/// it match iq2xxs_matmul_scalar / gemm_iqg bit-for-bit.
+pub fn iq2xxs_lay4(src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
+    let bb = crate::IQ2_XXS_BLOCK;
+    assert!(src.len() >= 3 * row_bytes + nb * bb && out.len() >= 4 * nb * IQ3S_LAY_BLOCK);
+    for r in 0..4 {
+        for b in 0..nb {
+            let bs = &src[r * row_bytes + b * bb..r * row_bytes + (b + 1) * bb];
+            let o = &mut out[(r * nb + b) * IQ3S_LAY_BLOCK..(r * nb + b + 1) * IQ3S_LAY_BLOCK];
+            o[..2].copy_from_slice(&bs[..2]);
+            o[2..6].fill(0);
+            for g in 0..8 {
+                let a1 = u32::from_le_bytes([bs[6 + 8 * g], bs[7 + 8 * g], bs[8 + 8 * g], bs[9 + 8 * g]]);
+                o[2 + g / 2] |= ((a1 >> 28) as u8) << (4 * (g % 2));
+                let (l, s, _) = crate::iqg_group::<16>(bs, g);
+                let code = |e: usize| {
+                    let n = match l[e] {
+                        8 => 0u8,
+                        25 => 1u8,
+                        43 => 2u8,
+                        v => panic!("IQ2_XXS level {v} is not one of {{8, 25, 43}}"),
+                    };
+                    n | ((((s >> e) & 1) as u8) << 3)
+                };
+                for j in 0..16 {
+                    o[6 + 16 * g + j] = code(j) | code(16 + j) << 4;
+                }
+            }
+        }
+    }
+}

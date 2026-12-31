@@ -377,6 +377,140 @@ fn iq3s_lay_matches_iq3s() {
     }
 }
 
+/// IQ2_XXS laid out as nibbles (iq2xxs_lay4) through iq2xxs_lay_matmul gives iqg_matmul's / scalar's bits for 1-3
+/// vectors, and through gemm_iq2xxs_lay gemm_iqg's.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn iq2xxs_lay_matches_iqg() {
+    if !native() {
+        return;
+    }
+    use kernels::neon;
+    let mut rng = Rng(0x16_2a4c_6e8f_0b3d);
+    let lb = neon::IQ3S_LAY_BLOCK;
+    for (nb, rows) in [(1usize, 4usize), (2, 20), (3, 8), (8, 36), (18, 8)] {
+        let (w, rb) = weights(&mut rng, 16, rows, nb);
+        let mut lay = vec![0u8; rows * nb * lb];
+        for (q, o) in lay.chunks_mut(4 * nb * lb).enumerate() {
+            neon::iq2xxs_lay4(&w[4 * q * rb..], rb, nb, o);
+        }
+        for nv in 1..=3usize {
+            let xq = quantized(&mut rng, nv, nb);
+            let (mut want, mut y, mut sc) = (vec![0f32; nv * rows], vec![0f32; nv * rows], vec![0f32; nv * rows]);
+            // SAFETY: DotProd (native); the kernels assert the sizes; outputs hold nv x rows
+            unsafe {
+                neon::iqg_matmul(16, &w, rb, rows, &xq.k, nv, want.as_mut_ptr(), rows);
+                neon::iq2xxs_lay_matmul(&lay, rows, &xq.k, nv, y.as_mut_ptr(), rows);
+            }
+            kernels::iq2xxs_matmul_scalar(&w, rb, rows, &xq.k, nv, &mut sc, rows);
+            assert_eq!(bits(&y), bits(&want), "iq2xxs_lay vs iqg nb {nb} rows {rows} nv {nv}");
+            assert_eq!(bits(&y), bits(&sc), "iq2xxs_lay vs scalar nb {nb} rows {rows} nv {nv}");
+        }
+        if std::arch::is_aarch64_feature_detected!("i8mm") {
+            for nv in [2usize, 3, 4, 5, 7, 9, 11, 16, 17, 64] {
+                let xq = quantized(&mut rng, nv, nb);
+                let mut pk = vec![neon::PackedQ6::default(); neon::pack_q6_len(nv, nb)];
+                neon::pack_q6(&xq.k, nv, &mut pk);
+                let (mut want, mut y) = (vec![0f32; nv * rows], vec![0f32; nv * rows]);
+                // SAFETY: I8MM checked; rows a multiple of 4; pk packs xq; both outputs hold nv x rows
+                unsafe {
+                    neon::gemm_iqg(16, &w, rb, rows, &pk, nv, nb, want.as_mut_ptr(), rows);
+                    neon::gemm_iq2xxs_lay(&lay, rows, &pk, nv, nb, y.as_mut_ptr(), rows);
+                }
+                assert_eq!(bits(&y), bits(&want), "gemm_iq2xxs_lay nb {nb} rows {rows} nv {nv}");
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn iq2xs_lay_matches_iqg() {
+    if !native() {
+        return;
+    }
+    use kernels::neon;
+    let mut rng = Rng(0x17_3b5d_7f9a_1c4e);
+    let lb = neon::IQ2H_LAY_BLOCK;
+    for (nb, rows) in [(1usize, 4usize), (2, 20), (3, 8), (8, 36), (18, 8)] {
+        let (w, rb) = weights(&mut rng, 17, rows, nb);
+        let mut lay = vec![0u8; rows * nb * lb];
+        for (q, o) in lay.chunks_mut(4 * nb * lb).enumerate() {
+            neon::iq2xs_lay4(&w[4 * q * rb..], rb, nb, o);
+        }
+        for nv in 1..=3usize {
+            let xq = quantized(&mut rng, nv, nb);
+            let (mut want, mut y, mut sc) = (vec![0f32; nv * rows], vec![0f32; nv * rows], vec![0f32; nv * rows]);
+            // SAFETY: DotProd (native); assertions cover sizes
+            unsafe {
+                neon::iqg_matmul(17, &w, rb, rows, &xq.k, nv, want.as_mut_ptr(), rows);
+                neon::iq2xs_lay_matmul(&lay, rows, &xq.k, nv, y.as_mut_ptr(), rows);
+            }
+            kernels::iq2xs_matmul_scalar(&w, rb, rows, &xq.k, nv, &mut sc, rows);
+            assert_eq!(bits(&y), bits(&want), "iq2xs_lay vs iqg nb {nb} rows {rows} nv {nv}");
+            assert_eq!(bits(&y), bits(&sc), "iq2xs_lay vs scalar nb {nb} rows {rows} nv {nv}");
+        }
+        if std::arch::is_aarch64_feature_detected!("i8mm") {
+            for nv in [2usize, 3, 4, 5, 7, 8, 9, 11, 16, 17, 64] {
+                let xq = quantized(&mut rng, nv, nb);
+                let mut pk = vec![neon::PackedQ6::default(); neon::pack_q6_len(nv, nb)];
+                neon::pack_q6(&xq.k, nv, &mut pk);
+                let (mut want, mut y) = (vec![0f32; nv * rows], vec![0f32; nv * rows]);
+                // SAFETY: I8MM checked; assertions cover sizes
+                unsafe {
+                    neon::gemm_iqg(17, &w, rb, rows, &pk, nv, nb, want.as_mut_ptr(), rows);
+                    neon::gemm_iq2xs_lay(&lay, rows, &pk, nv, nb, y.as_mut_ptr(), rows);
+                }
+                assert_eq!(bits(&y), bits(&want), "gemm_iq2xs_lay nb {nb} rows {rows} nv {nv}");
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn iq2s_lay_matches_iqg() {
+    if !native() {
+        return;
+    }
+    use kernels::neon;
+    let mut rng = Rng(0x22_4c6e_8fab_2d5f);
+    let lb = neon::IQ2H_LAY_BLOCK;
+    for (nb, rows) in [(1usize, 4usize), (2, 20), (3, 8), (8, 36), (18, 8)] {
+        let (w, rb) = weights(&mut rng, 22, rows, nb);
+        let mut lay = vec![0u8; rows * nb * lb];
+        for (q, o) in lay.chunks_mut(4 * nb * lb).enumerate() {
+            neon::iq2s_lay4(&w[4 * q * rb..], rb, nb, o);
+        }
+        for nv in 1..=3usize {
+            let xq = quantized(&mut rng, nv, nb);
+            let (mut want, mut y, mut sc) = (vec![0f32; nv * rows], vec![0f32; nv * rows], vec![0f32; nv * rows]);
+            // SAFETY: DotProd (native); assertions cover sizes
+            unsafe {
+                neon::iqg_matmul(22, &w, rb, rows, &xq.k, nv, want.as_mut_ptr(), rows);
+                neon::iq2s_lay_matmul(&lay, rows, &xq.k, nv, y.as_mut_ptr(), rows);
+            }
+            kernels::iq2s_matmul_scalar(&w, rb, rows, &xq.k, nv, &mut sc, rows);
+            assert_eq!(bits(&y), bits(&want), "iq2s_lay vs iqg nb {nb} rows {rows} nv {nv}");
+            assert_eq!(bits(&y), bits(&sc), "iq2s_lay vs scalar nb {nb} rows {rows} nv {nv}");
+        }
+        if std::arch::is_aarch64_feature_detected!("i8mm") {
+            for nv in [2usize, 3, 4, 5, 7, 8, 9, 11, 16, 17, 64] {
+                let xq = quantized(&mut rng, nv, nb);
+                let mut pk = vec![neon::PackedQ6::default(); neon::pack_q6_len(nv, nb)];
+                neon::pack_q6(&xq.k, nv, &mut pk);
+                let (mut want, mut y) = (vec![0f32; nv * rows], vec![0f32; nv * rows]);
+                // SAFETY: I8MM checked; assertions cover sizes
+                unsafe {
+                    neon::gemm_iqg(22, &w, rb, rows, &pk, nv, nb, want.as_mut_ptr(), rows);
+                    neon::gemm_iq2s_lay(&lay, rows, &pk, nv, nb, y.as_mut_ptr(), rows);
+                }
+                assert_eq!(bits(&y), bits(&want), "gemm_iq2s_lay nb {nb} rows {rows} nv {nv}");
+            }
+        }
+    }
+}
+
 /// IQ3_XXS laid out as nibbles (iq3xxs_lay4) through iq3xxs_lay_matmul gives iqg_matmul's bits for 1-3 vectors, and
 /// through gemm_iq3xxs_lay gemm_iqg's.
 #[cfg(target_arch = "aarch64")]
@@ -2082,25 +2216,29 @@ fn bench_iq_grid() {
             // iq3s_lay_matmul / iq3xxs_lay_matmul, 2 and up through SMMLA (gemm_iq3s_lay / gemm_iq3xxs_lay, packing
             // included)
             #[cfg(target_arch = "aarch64")]
-            if ty == 21 || ty == 18 {
+            if matches!(ty, 16 | 17 | 18 | 21 | 22) {
                 use kernels::neon;
-                let lb = neon::IQ3S_LAY_BLOCK;
+                let lb = if ty == 17 || ty == 22 { neon::IQ2H_LAY_BLOCK } else { neon::IQ3S_LAY_BLOCK };
                 let mut lay = vec![0u8; rows * nb * lb];
                 for (q, o) in lay.chunks_mut(4 * nb * lb).enumerate() {
-                    if ty == 21 {
-                        neon::iq3s_lay4(&w[4 * q * rb..], rb, nb, o);
-                    } else {
-                        neon::iq3xxs_lay4(&w[4 * q * rb..], rb, nb, o);
+                    match ty {
+                        21 => neon::iq3s_lay4(&w[4 * q * rb..], rb, nb, o),
+                        18 => neon::iq3xxs_lay4(&w[4 * q * rb..], rb, nb, o),
+                        16 => neon::iq2xxs_lay4(&w[4 * q * rb..], rb, nb, o),
+                        17 => neon::iq2xs_lay4(&w[4 * q * rb..], rb, nb, o),
+                        _ => neon::iq2s_lay4(&w[4 * q * rb..], rb, nb, o),
                     }
                 }
                 let mut y = vec![0f32; nv * rows];
                 if nv <= 3 {
                     // SAFETY: DotProd (native); rows a multiple of 4; y holds nv x rows
                     let g = time(&mut || unsafe {
-                        if ty == 21 {
-                            neon::iq3s_lay_matmul(&lay, rows, &xq.k, nv, y.as_mut_ptr(), rows)
-                        } else {
-                            neon::iq3xxs_lay_matmul(&lay, rows, &xq.k, nv, y.as_mut_ptr(), rows)
+                        match ty {
+                            21 => neon::iq3s_lay_matmul(&lay, rows, &xq.k, nv, y.as_mut_ptr(), rows),
+                            18 => neon::iq3xxs_lay_matmul(&lay, rows, &xq.k, nv, y.as_mut_ptr(), rows),
+                            16 => neon::iq2xxs_lay_matmul(&lay, rows, &xq.k, nv, y.as_mut_ptr(), rows),
+                            17 => neon::iq2xs_lay_matmul(&lay, rows, &xq.k, nv, y.as_mut_ptr(), rows),
+                            _ => neon::iq2s_lay_matmul(&lay, rows, &xq.k, nv, y.as_mut_ptr(), rows),
                         }
                     });
                     line += &format!("  lay {:6.2}", macs / g / 1e9);
@@ -2111,10 +2249,12 @@ fn bench_iq_grid() {
                         neon::pack_q6(&xq.k, nv, &mut pk);
                         // SAFETY: I8MM checked; rows a multiple of 4; pk packs xq; y holds nv x rows
                         unsafe {
-                            if ty == 21 {
-                                neon::gemm_iq3s_lay(&lay, rows, &pk, nv, nb, y.as_mut_ptr(), rows)
-                            } else {
-                                neon::gemm_iq3xxs_lay(&lay, rows, &pk, nv, nb, y.as_mut_ptr(), rows)
+                            match ty {
+                                21 => neon::gemm_iq3s_lay(&lay, rows, &pk, nv, nb, y.as_mut_ptr(), rows),
+                                18 => neon::gemm_iq3xxs_lay(&lay, rows, &pk, nv, nb, y.as_mut_ptr(), rows),
+                                16 => neon::gemm_iq2xxs_lay(&lay, rows, &pk, nv, nb, y.as_mut_ptr(), rows),
+                                17 => neon::gemm_iq2xs_lay(&lay, rows, &pk, nv, nb, y.as_mut_ptr(), rows),
+                                _ => neon::gemm_iq2s_lay(&lay, rows, &pk, nv, nb, y.as_mut_ptr(), rows),
                             }
                         };
                     });

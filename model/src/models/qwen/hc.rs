@@ -1340,12 +1340,12 @@ impl Ngram {
     /// The table rows for the token at position p, one row per head. The window walks back from the token; a position
     /// before the first, or an end-of-sequence token, cuts it there, and that position and everything older read as
     /// that token (the token's own end-of-sequence does not cut its window).
-    fn rows(&self, p: usize, rows: &mut [u32]) {
+    fn rows_into(&self, ring: &[i32], p: usize, rows: &mut [u32]) {
         let mut cc = [0i64; 8];
-        cc[0] = self.tok[p % NG_RING] as i64;
+        cc[0] = ring[p % NG_RING] as i64;
         let mut cut = false;
         for s in 1..self.n {
-            let t = if s <= p { self.tok[(p - s) % NG_RING] } else { -1 };
+            let t = if s <= p { ring[(p - s) % NG_RING] } else { -1 };
             cut = cut || t < 0 || t as u32 == self.eos;
             cc[s] = if cut { self.eos as i64 } else { t as i64 };
         }
@@ -1362,8 +1362,46 @@ impl Ngram {
     }
 
     /// Runs the layer over the residual streams of n consecutive tokens starting at position pos0 (res is n x hc
-    /// d_model), a chunk of NG_CHUNK at a time, so the rings never lose a position a later token of the call reads.
+    /// d_model). Prefetches the whole block's table rows in one coalesced pass and batches dequant + key/val matmuls
+    /// up to 512 tokens (8x fewer NPU round-trips), while keeping `hist`/`cv` inside NG_CHUNK (64) so NG_RING never wraps.
+    /// Issues an early coalesced `table_ahead` prefetch for `tokens` at `pos0` (without mutating `self.tok`).
+    /// Returns the precomputed row indices so `apply_with_rows` skips recomputation and duplicate `madvise`.
+    pub fn prefetch_rows(&self, w: &Weights, tokens: &[u32], pos0: usize) -> Option<Vec<u32>> {
+        if tokens.len() <= 1 {
+            return None;
+        }
+        const TAB: &str = "per_layer_token_embd.weight";
+        let tab = w.tensor(TAB)?;
+        let _ = tab;
+        let te = w.entry(TAB)?;
+        let rb = (te.bytes / te.dims[1].max(1)) as usize;
+        let heads = (self.n - 1) * self.per;
+        let mut ar = vec![0u32; tokens.len() * heads];
+        let mut ring = self.tok.clone();
+        let mut r = [0u32; 64];
+        for (j, &t) in tokens.iter().enumerate() {
+            let p = pos0 + j;
+            ring[p % NG_RING] = self.idmap.get(t as usize).copied().unwrap_or(t) as i32;
+            self.rows_into(&ring, p, &mut r);
+            ar[j * heads..(j + 1) * heads].copy_from_slice(&r[..heads]);
+        }
+        w.table_ahead(&ar, rb);
+        Some(ar)
+    }
+
     pub fn apply(&mut self, w: &Weights, h: &Hparams, tokens: &[u32], pos0: usize, res: &mut [f32]) -> Result<()> {
+        self.apply_with_rows(w, h, tokens, pos0, res, None)
+    }
+
+    pub fn apply_with_rows(
+        &mut self,
+        w: &Weights,
+        h: &Hparams,
+        tokens: &[u32],
+        pos0: usize,
+        res: &mut [f32],
+        prefetched: Option<&[u32]>,
+    ) -> Result<()> {
         let mut prof = crate::Laps::start(&HC_NS);
         let (dm, hc) = (h.d_model as usize, h.hc as usize);
         let d = hc * dm;
@@ -1375,38 +1413,59 @@ impl Ngram {
         let (ty, rb) = (te.ty, (te.bytes / te.dims[1].max(1)) as usize);
         let heads = (self.n - 1) * self.per;
         let (wk, wv) = (self.key.get(w), self.val.get(w));
-        let mut emb = vec![0.0f32; NG_CHUNK * dm];
-        let mut key = vec![0.0f32; NG_CHUNK * d];
-        let mut val = vec![0.0f32; NG_CHUNK * dm];
-        for c0 in (0..n).step_by(NG_CHUNK) {
-            let c1 = (c0 + NG_CHUNK).min(n);
-            let cn = c1 - c0;
-            for j in c0..c1 {
-                let t = tokens[j];
-                self.tok[(pos0 + j) % NG_RING] = self.idmap.get(t as usize).copied().unwrap_or(t) as i32;
+        const NG_BATCH: usize = 2048;
+        let outer = n.min(NG_BATCH);
+        let mut emb = vec![0.0f32; outer * dm];
+        let mut key = vec![0.0f32; outer * d];
+        let mut val = vec![0.0f32; outer * dm];
+        let all_rows = if prefetched.is_some() {
+            Vec::new()
+        } else if n > 1 {
+            let mut ar = vec![0u32; n * heads];
+            let mut ring = self.tok.clone();
+            let mut r = [0u32; 64];
+            for (j, &t) in tokens.iter().enumerate() {
+                let p = pos0 + j;
+                ring[p % NG_RING] = self.idmap.get(t as usize).copied().unwrap_or(t) as i32;
+                self.rows_into(&ring, p, &mut r);
+                ar[j * heads..(j + 1) * heads].copy_from_slice(&r[..heads]);
             }
+            if tab.is_some() {
+                w.table_ahead(&ar, rb);
+            }
+            ar
+        } else {
+            Vec::new()
+        };
+        let all_rows_ref: &[u32] = prefetched.unwrap_or(&all_rows);
+        let mut one_rows = [0u32; 64];
+        if n == 1 && prefetched.is_none() {
+            let t = tokens[0];
+            let mut ring = [0i32; NG_RING];
+            let len = self.tok.len().min(NG_RING);
+            ring[..len].copy_from_slice(&self.tok[..len]);
+            ring[pos0 % NG_RING] = self.idmap.get(t as usize).copied().unwrap_or(t) as i32;
+            self.rows_into(&ring, pos0, &mut one_rows);
+        }
+        for b0 in (0..n).step_by(NG_BATCH) {
+            let b1 = (b0 + NG_BATCH).min(n);
+            let bn = b1 - b0;
+            let rows_slice = if n == 1 && prefetched.is_none() {
+                &one_rows[..heads]
+            } else {
+                &all_rows_ref[b0 * heads..b1 * heads]
+            };
+            let got = match &tab {
+                Some(_) => Vec::new(),
+                None => w.table_rows(TAB, rows_slice)?,
+            };
             {
-                // each token's rows of the table (they page-fault on the mapping, so they are spread over the pool, one
-                // row per item)
-                let mut rows = vec![0u32; cn * heads];
-                for j in 0..cn {
-                    let mut r = [0u32; 64];
-                    self.rows(pos0 + c0 + j, &mut r);
-                    rows[j * heads..(j + 1) * heads].copy_from_slice(&r[..heads]);
-                }
-                // mapless: the rows' bytes read from the file first, in the order of `rows`
-                let got = match &tab {
-                    Some(_) => {
-                        w.table_ahead(&rows, rb);
-                        Vec::new()
-                    }
-                    None => w.table_rows(TAB, &rows)?,
-                };
                 let ep = SyncPtr::new(&mut emb);
                 let dim = self.dim;
-                crate::pool::par_for(cn * heads, &|i| {
+                let need_bf16_round = ty != 30;
+                crate::pool::par_for(bn * heads, &|i| {
                     let (j, hh) = (i / heads, i % heads);
-                    let r = rows[i] as usize;
+                    let r = rows_slice[i] as usize;
                     // SAFETY: item i owns head hh's slice of token j's row
                     let e = unsafe { ep.slice(j * dm + hh * dim, dim) };
                     let src = match &tab {
@@ -1414,101 +1473,127 @@ impl Ngram {
                         None => &got[i * rb..(i + 1) * rb],
                     };
                     kops::dequantize(ty, src, e);
-                    for v in e.iter_mut() {
-                        *v = to_bf16(*v);
+                    if need_bf16_round {
+                        for v in e.iter_mut() {
+                            *v = to_bf16(*v);
+                        }
                     }
                 });
             }
-            // TORC_NPU: both projections of a chunk on the NPU in one graph (they go up with the dense set,
+            // TORC_NPU: both projections of the batch on the NPU in one graph (they go up with the dense set,
             // tiers/npu.rs; abliter8's Qwen4Snap35B sends ple_key / ple_value there too, MIT), else the f64-summed
             // bf16 products here
             let on_npu = match (w.tensor(&self.key.name), w.tensor(&self.val.name)) {
                 (Some(tk), Some(tv)) => crate::npu::apply(
                     &mut [
-                        (crate::moe::Mat::of(&tk), &mut key[..cn * d]),
-                        (crate::moe::Mat::of(&tv), &mut val[..cn * dm]),
+                        (crate::moe::Mat::of(&tk), &mut key[..bn * d]),
+                        (crate::moe::Mat::of(&tv), &mut val[..bn * dm]),
                     ],
-                    &emb[..cn * dm],
-                    cn,
+                    &emb[..bn * dm],
+                    bn,
                 ),
                 _ => false,
             };
             if !on_npu {
-                bf16_mm(wk, d, dm, &emb[..cn * dm], &mut key[..cn * d], cn);
-                bf16_mm(wv, dm, dm, &emb[..cn * dm], &mut val[..cn * dm], cn);
+                bf16_mm(wk, d, dm, &emb[..bn * dm], &mut key[..bn * d], bn);
+                bf16_mm(wv, dm, dm, &emb[..bn * dm], &mut val[..bn * dm], bn);
             }
-            // the gates and the convolution's inputs, token by token (each token's on one thread)
-            let sd = 1.0f32 / (dm as f32).sqrt();
-            let eps = h.eps;
-            {
-                let (kp, hp) = (SyncPtr::new(&mut key), SyncPtr::new(&mut self.hist));
-                let (res_r, val_r) = (&*res, &val);
-                let (nkey, nq, nconv) = (&self.nkey, &self.nq, &self.nconv);
-                let gate = |j: usize| {
-                    let mut kn = vec![0.0f32; dm];
-                    let mut qn = vec![0.0f32; dm];
-                    // SAFETY: token j owns its key row and its ring row (the positions of a chunk are distinct mod
-                    // RING)
-                    let k = unsafe { kp.slice(j * d, d) };
-                    // SAFETY: as above, the ring row of token j's position
-                    let hist = unsafe { hp.slice(((pos0 + c0 + j) % NG_RING) * d, d) };
-                    let vr = &val_r[j * dm..(j + 1) * dm];
-                    for s in 0..hc {
-                        let r = &res_r[(c0 + j) * d + s * dm..(c0 + j) * d + (s + 1) * dm];
-                        norm_gg(&mut kn, &k[s * dm..(s + 1) * dm], &nkey[s * dm..(s + 1) * dm], eps);
-                        norm_gg(&mut qn, r, &nq[s * dm..(s + 1) * dm], eps);
-                        let mut dot = 0.0f64;
-                        for i in 0..dm {
-                            dot += (kn[i] * qn[i]) as f64;
+            for c0 in (b0..b1).step_by(NG_CHUNK) {
+                let c1 = (c0 + NG_CHUNK).min(b1);
+                let cn = c1 - c0;
+                let lo = c0 - b0;
+                for j in c0..c1 {
+                    let t = tokens[j];
+                    self.tok[(pos0 + j) % NG_RING] = self.idmap.get(t as usize).copied().unwrap_or(t) as i32;
+                }
+                let key_c = &mut key[lo * d..(lo + cn) * d];
+                let val_c = &val[lo * dm..(lo + cn) * dm];
+                // the gates and the convolution's inputs, token by token (each token's on one thread)
+                let sd = 1.0f32 / (dm as f32).sqrt();
+                let eps = h.eps;
+                {
+                    let (kp, hp) = (SyncPtr::new(key_c), SyncPtr::new(&mut self.hist));
+                    let (res_r, val_r) = (&*res, val_c);
+                    let (nkey, nq, nconv) = (&self.nkey, &self.nq, &self.nconv);
+                    let gate = |j: usize| {
+                        thread_local! {
+                            static BUF: std::cell::RefCell<(Vec<f32>, Vec<f32>)> =
+                                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
                         }
-                        let sc = dot as f32 * sd;
-                        let mag = sc.abs().max(1e-6).sqrt();
-                        let sg = if sc > 0.0 {
-                            1.0
-                        } else if sc < 0.0 {
-                            -1.0
-                        } else {
-                            0.0
-                        };
-                        let g = sigmoid(sg * mag);
-                        let gv = &mut k[s * dm..(s + 1) * dm];
-                        for i in 0..dm {
-                            gv[i] = vr[i] * g;
-                        }
-                        norm_gg(&mut hist[s * dm..(s + 1) * dm], gv, &nconv[s * dm..(s + 1) * dm], eps);
-                    }
-                };
-                if cn < 2 { (0..cn).for_each(gate) } else { crate::pool::par_for(cn, &gate) }
-            }
-            // the convolution, its SiLU, and the two additions to the streams
-            {
-                let rp = SyncPtr::new(res);
-                let (hist, conv, key_r) = (&self.hist, &self.conv, &key);
-                let (kern, dil) = (self.kern, self.n);
-                let cv = |j: usize| {
-                    let p = pos0 + c0 + j;
-                    let tap: Vec<Option<&[f32]>> = (0..kern)
-                        .map(|k| {
+                        BUF.with(|cell| {
+                            let mut b = cell.borrow_mut();
+                            if b.0.len() < dm {
+                                b.0.resize(dm, 0.0);
+                                b.1.resize(dm, 0.0);
+                            }
+                            let b = &mut *b;
+                            let (kn, qn) = (&mut b.0[..dm], &mut b.1[..dm]);
+                            // SAFETY: token j owns its key row and its ring row (the positions of a chunk are distinct mod
+                            // RING)
+                            let k = unsafe { kp.slice(j * d, d) };
+                            // SAFETY: as above, the ring row of token j's position
+                            let hist = unsafe { hp.slice(((pos0 + c0 + j) % NG_RING) * d, d) };
+                            let vr = &val_r[j * dm..(j + 1) * dm];
+                            for s in 0..hc {
+                                let r = &res_r[(c0 + j) * d + s * dm..(c0 + j) * d + (s + 1) * dm];
+                                norm_gg(kn, &k[s * dm..(s + 1) * dm], &nkey[s * dm..(s + 1) * dm], eps);
+                                norm_gg(qn, r, &nq[s * dm..(s + 1) * dm], eps);
+                                let mut dot = 0.0f64;
+                                for i in 0..dm {
+                                    dot += (kn[i] * qn[i]) as f64;
+                                }
+                                let sc = dot as f32 * sd;
+                                let mag = sc.abs().max(1e-6).sqrt();
+                                let sg = if sc > 0.0 {
+                                    1.0
+                                } else if sc < 0.0 {
+                                    -1.0
+                                } else {
+                                    0.0
+                                };
+                                let g = sigmoid(sg * mag);
+                                let gv = &mut k[s * dm..(s + 1) * dm];
+                                for i in 0..dm {
+                                    gv[i] = vr[i] * g;
+                                }
+                                norm_gg(&mut hist[s * dm..(s + 1) * dm], gv, &nconv[s * dm..(s + 1) * dm], eps);
+                            }
+                        });
+                    };
+                    if cn < 2 { (0..cn).for_each(gate) } else { crate::pool::par_for(cn, &gate) }
+                }
+                // the convolution, its SiLU, and the two additions to the streams
+                {
+                    let rp = SyncPtr::new(res);
+                    let (hist, conv, key_r) = (&self.hist, &self.conv, &*key_c);
+                    let (kern, dil) = (self.kern, self.n);
+                    let cv = |j: usize| {
+                        let p = pos0 + c0 + j;
+                        debug_assert!(kern <= 8);
+                        let mut tap = [None::<&[f32]>; 8];
+                        for (k, slot) in tap[..kern].iter_mut().enumerate() {
                             let back = (kern - 1 - k) * dil;
-                            (back <= p).then(|| &hist[((p - back) % NG_RING) * d..][..d])
-                        })
-                        .collect();
-                    // SAFETY: token j owns its streams
-                    let r = unsafe { rp.slice((c0 + j) * d, d) };
-                    let gv = &key_r[j * d..(j + 1) * d];
-                    for ch in 0..d {
-                        let mut acc = 0.0f32;
-                        for (k, t) in tap.iter().enumerate() {
-                            let xv = t.map_or(0.0, |t| t[ch]);
-                            let tv = xv * conv[k * d + ch];
-                            acc = if k > 0 { acc + tv } else { tv };
+                            if back <= p {
+                                *slot = Some(&hist[((p - back) % NG_RING) * d..][..d]);
+                            }
                         }
-                        let co = silu(acc);
-                        let add = gv[ch] + co;
-                        r[ch] += add;
-                    }
-                };
-                if cn < 2 { (0..cn).for_each(cv) } else { crate::pool::par_for(cn, &cv) }
+                        // SAFETY: token j owns its streams
+                        let r = unsafe { rp.slice((c0 + j) * d, d) };
+                        let gv = &key_r[j * d..(j + 1) * d];
+                        for ch in 0..d {
+                            let mut acc = 0.0f32;
+                            for (k, t) in tap[..kern].iter().enumerate() {
+                                let xv = t.map_or(0.0, |t| t[ch]);
+                                let tv = xv * conv[k * d + ch];
+                                acc = if k > 0 { acc + tv } else { tv };
+                            }
+                            let co = silu(acc);
+                            let add = gv[ch] + co;
+                            r[ch] += add;
+                        }
+                    };
+                    if cn < 2 { (0..cn).for_each(cv) } else { crate::pool::par_for(cn, &cv) }
+                }
             }
         }
         prof.lap(7);

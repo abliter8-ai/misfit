@@ -1325,6 +1325,31 @@ fn rec_core(
             kernels::delta_rule_f32_sigma_end(m32, kp, &cp, sigma, ds);
             t0 = n;
         }
+        // For M=2..n verify passes on f32 DeltaNet state, run 4 state rows (2 KiB, L1D-resident) through all n
+        // tokens before advancing to the next 4 rows, eliminating 2*(n-1) redundant L2/DRAM sweeps of the 64 KiB head
+        // state while staying bit-exact to the token-outer loop (same `delta_rule_f32` calls per row).
+        if f32s && !ly.kda && n >= 2 && t0 == 0 && rows >= 4 && rows.is_multiple_of(4) {
+            // SAFETY: the buffer is 4-aligned (asserted), and these rows are rows * ds f32s (2 u16 each)
+            let m32 = unsafe { std::slice::from_raw_parts_mut(m.as_mut_ptr() as *mut f32, rows * ds) };
+            let s32 = src_rows.map(|s| {
+                // SAFETY: the base buffer is the state's twin (4-aligned, with the same rows)
+                unsafe { std::slice::from_raw_parts(s.as_ptr() as *const f32, rows * ds) }
+            });
+            for j0 in (0..rows).step_by(4) {
+                let m_band = &mut m32[j0 * ds..(j0 + 4) * ds];
+                let s_band = s32.map(|s| &s[j0 * ds..(j0 + 4) * ds]);
+                for t in 0..n {
+                    let row = &cv[t * cc..(t + 1) * cc];
+                    let (q, k) = (&row[kh * ds..(kh + 1) * ds], &row[kd + kh * ds..kd + (kh + 1) * ds]);
+                    let v = &row[2 * kd + vh * ds + r0 + j0..][..4];
+                    // SAFETY: the item owns outputs r0..r0 + rows of value head vh for every token
+                    let o = unsafe { ap.slice(t * d_inner + vh * ds + r0 + j0, 4) };
+                    let src = (t == 0).then_some(s_band).flatten();
+                    kernels::delta_rule_f32(src, m_band, q, k, v, alpha[t * nv + vh], beta[t * nv + vh], scale, o, ds);
+                }
+            }
+            t0 = n;
+        }
         for t in t0..n {
             let row = &cv[t * cc..(t + 1) * cc];
             let (q, k) = (&row[kh * ds..(kh + 1) * ds], &row[kd + kh * ds..kd + (kh + 1) * ds]);
@@ -1466,6 +1491,79 @@ mod tests {
             let xt = &xn[t * dm..(t + 1) * dm];
             beta_alpha(&one, xt, dm, 1, SyncPtr::new(&mut b1), SyncPtr::new(&mut a1), 0);
             assert_eq!((b.to_bits(), al.to_bits()), (b1[0].to_bits(), a1[0].to_bits()), "token {t} head {h}");
+        }
+    }
+
+    #[test]
+    fn rec_band_fusion_bit_exact() {
+        let (rows, ds) = (16usize, 128usize);
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 40) as f32 / (1u64 << 24) as f32) * 0.5 - 0.25
+        };
+        let base: Vec<f32> = (0..rows * ds).map(|_| next()).collect();
+        for with_src in [false, true] {
+            for n in [2usize, 4, 8] {
+                let qs: Vec<Vec<f32>> = (0..n).map(|_| (0..ds).map(|_| next()).collect()).collect();
+                let ks: Vec<Vec<f32>> = (0..n).map(|_| (0..ds).map(|_| next()).collect()).collect();
+                let vs: Vec<Vec<f32>> = (0..n).map(|_| (0..rows).map(|_| next()).collect()).collect();
+                let alphas: Vec<f32> = (0..n).map(|_| 0.8 + next().abs() * 0.2).collect();
+                let betas: Vec<f32> = (0..n).map(|_| 0.1 + next().abs() * 0.5).collect();
+                let scale = 1.0f32 / (ds as f32).sqrt();
+
+                // reference: token-outer
+                let mut m_ref = if with_src { vec![0.0f32; rows * ds] } else { base.clone() };
+                let mut o_ref = vec![0.0f32; n * rows];
+                for t in 0..n {
+                    let src = (with_src && t == 0).then_some(&base[..]);
+                    kernels::delta_rule_f32(
+                        src,
+                        &mut m_ref,
+                        &qs[t],
+                        &ks[t],
+                        &vs[t],
+                        alphas[t],
+                        betas[t],
+                        scale,
+                        &mut o_ref[t * rows..(t + 1) * rows],
+                        ds,
+                    );
+                }
+
+                // fused: 4-row band outer, token inner
+                let mut m_fus = if with_src { vec![0.0f32; rows * ds] } else { base.clone() };
+                let mut o_fus = vec![0.0f32; n * rows];
+                for j0 in (0..rows).step_by(4) {
+                    let m_band = &mut m_fus[j0 * ds..(j0 + 4) * ds];
+                    let s_band = with_src.then_some(&base[j0 * ds..(j0 + 4) * ds]);
+                    for t in 0..n {
+                        let src = (t == 0).then_some(s_band).flatten();
+                        kernels::delta_rule_f32(
+                            src,
+                            m_band,
+                            &qs[t],
+                            &ks[t],
+                            &vs[t][j0..j0 + 4],
+                            alphas[t],
+                            betas[t],
+                            scale,
+                            &mut o_fus[t * rows + j0..t * rows + j0 + 4],
+                            ds,
+                        );
+                    }
+                }
+                assert_eq!(
+                    m_fus.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    m_ref.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    "state mismatch with_src={with_src} n={n}"
+                );
+                assert_eq!(
+                    o_fus.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    o_ref.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    "out mismatch with_src={with_src} n={n}"
+                );
+            }
         }
     }
 }
