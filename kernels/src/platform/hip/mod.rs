@@ -2748,6 +2748,27 @@ pub struct HipQwenConfig {
     pub lm_head: HipFitq2MatDesc,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HipRabitqHeadDesc {
+    pub rows: i32,
+    pub dm: i32,
+    pub rank: i32,
+    pub exact_mode: i32,
+    pub z_thresh: f32,
+    pub u: *const f32,
+    pub p_q8: *const u8,
+    pub e_pq: *const f32,
+    pub rot_s1: *const u32,
+    pub rot_s2: *const u32,
+    pub rot_perm: *const u32,
+    pub code1: *const u8,
+    pub popcnt1: *const u16,
+    pub scale1: *const f32,
+    pub sigma1: *const f32,
+    pub norm_perp: *const f32,
+}
+
 unsafe extern "C" {
     fn misfit_qwen_hip_create(
         cfg: *const HipQwenConfig,
@@ -2800,6 +2821,24 @@ unsafe extern "C" {
         sn_swa: *const f32,
         logits_out: *mut f32,
         want_logits: i32,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
+    fn misfit_qwen_hip_set_rabitq(
+        graph: *mut c_void,
+        desc: *const HipRabitqHeadDesc,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
+    fn misfit_qwen_hip_step_argmax(
+        graph: *mut c_void,
+        x_in: *const f32,
+        pos: i32,
+        cs: *const f32,
+        sn: *const f32,
+        cs_swa: *const f32,
+        sn_swa: *const f32,
+        out_tok: *mut i32,
         err_buf: *mut c_char,
         err_cap: i32,
     ) -> i32;
@@ -2957,6 +2996,53 @@ impl HipQwenGraph {
             return Err(err_str(&err));
         }
         Ok(())
+    }
+
+    pub fn set_rabitq(&mut self, desc: &HipRabitqHeadDesc) -> Result<(), String> {
+        let mut err = [0 as c_char; 256];
+        let rc = unsafe {
+            misfit_qwen_hip_set_rabitq(
+                self.raw,
+                desc,
+                err.as_mut_ptr(),
+                err.len() as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(err_str(&err));
+        }
+        Ok(())
+    }
+
+    pub fn step_argmax(
+        &mut self,
+        x_in: &[f32],
+        pos: u32,
+        cs: &[f32],
+        sn: &[f32],
+        cs_swa: &[f32],
+        sn_swa: &[f32],
+    ) -> Result<u32, String> {
+        let mut out_tok = 0i32;
+        let mut err = [0 as c_char; 256];
+        let rc = unsafe {
+            misfit_qwen_hip_step_argmax(
+                self.raw,
+                x_in.as_ptr(),
+                pos as i32,
+                if cs.is_empty() { std::ptr::null() } else { cs.as_ptr() },
+                if sn.is_empty() { std::ptr::null() } else { sn.as_ptr() },
+                if cs_swa.is_empty() { std::ptr::null() } else { cs_swa.as_ptr() },
+                if sn_swa.is_empty() { std::ptr::null() } else { sn_swa.as_ptr() },
+                &mut out_tok,
+                err.as_mut_ptr(),
+                err.len() as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(err_str(&err));
+        }
+        Ok(out_tok as u32)
     }
 }
 

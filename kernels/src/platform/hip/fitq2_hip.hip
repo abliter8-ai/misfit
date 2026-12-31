@@ -458,6 +458,123 @@ __global__ void __launch_bounds__(128) fitq2_gemv_a8_16x2_m1_kernel(
     }
 }
 
+__device__ __forceinline__ void wht128_wave32_inplace_hip(float (&v)[4], uint32_t lane) {
+    {
+        float a0 = v[0], b0 = v[1], a1 = v[2], b1 = v[3];
+        v[0] = a0 + b0; v[1] = a0 - b0;
+        v[2] = a1 + b1; v[3] = a1 - b1;
+    }
+    {
+        float a0 = v[0], b0 = v[2], a1 = v[1], b1 = v[3];
+        v[0] = a0 + b0; v[2] = a0 - b0;
+        v[1] = a1 + b1; v[3] = a1 - b1;
+    }
+    #pragma unroll
+    for (int s = 1; s < 32; s <<= 1) {
+        const bool hi = (lane & static_cast<uint32_t>(s)) != 0u;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float p = __shfl_xor(v[i], s, 32);
+            v[i] = hi ? (p - v[i]) : (v[i] + p);
+        }
+    }
+    constexpr float INV_SQRT128 = 0.08838834764831843f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] *= INV_SQRT128;
+}
+
+// Evaluates exact FITQ2 + H_128 + svh/svh_zero on a list of 128-row output groups (8 warps = 1 full group/CTA).
+// Used by Wave32 GPU Split-RaBitQ lm_head with zero inter-kernel syncs.
+template <int CODE_IDX>
+__global__ void __launch_bounds__(256) fitq2_eval_exact_groups_m1_kernel(
+    const int32_t* __restrict__ grp_ids,
+    const int32_t* __restrict__ grp_cnt_opt,
+    const uint32_t* __restrict__ tiles,
+    const float* __restrict__ srow,
+    const uint32_t* __restrict__ svh_bits,
+    const uint32_t* __restrict__ svh_zero,
+    const int8_t* __restrict__ a8_linear,
+    const float* __restrict__ sx,
+    const int32_t* __restrict__ sum_a,
+    int cols_k,
+    int words_per_tile,
+    int centre_x2,
+    float half_unit,
+    int rot_out,
+    int a8_block,
+    float* __restrict__ out_val,
+    int32_t* __restrict__ out_tok
+) {
+    const int idx = static_cast<int>(blockIdx.x);
+    if (grp_cnt_opt != nullptr && idx >= __ldg(grp_cnt_opt)) {
+        if (threadIdx.x == 0) { out_val[idx] = -1e38f; out_tok[idx] = 0; }
+        return;
+    }
+    const int g = __ldg(&grp_ids[idx]);
+    const int wave = static_cast<int>(threadIdx.x) >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const int f = static_cast<int>(lane & 15u);
+    const int k_sub = static_cast<int>(lane >> 4u);
+    const int tn = g * 8 + wave;
+    const int kt_total = cols_k >> 4;
+    const int tiles_per_blk = a8_block >> 4;
+    const int n_blk = cols_k / a8_block;
+    const uint32_t* nt_tiles = tiles + static_cast<size_t>(tn) * static_cast<size_t>(kt_total) * static_cast<size_t>(words_per_tile);
+    __shared__ float sm_y[128];
+
+    float facc = 0.0f;
+    for (int kb = 0; kb < n_blk; ++kb) {
+        int32_t raw = 0;
+        const int kt_base = kb * tiles_per_blk;
+        for (int s = k_sub; s < tiles_per_blk; s += 2) {
+            const int kt = kt_base + s;
+            const uint32_t* tw = nt_tiles + static_cast<size_t>(kt) * static_cast<size_t>(words_per_tile);
+            uint32_t w[4];
+            decode_row_u32_ldg<CODE_IDX>(tw, f, w);
+            const uint4 av = __ldg(reinterpret_cast<const uint4*>(a8_linear + kt * 16));
+            raw = sudot4_i8_u8(av.x, w[0], raw);
+            raw = sudot4_i8_u8(av.y, w[1], raw);
+            raw = sudot4_i8_u8(av.z, w[2], raw);
+            raw = sudot4_i8_u8(av.w, w[3], raw);
+        }
+        raw += __shfl_xor(raw, 16, 32);
+        if (k_sub == 0) {
+            const int32_t centered = 2 * raw - centre_x2 * __ldg(sum_a + kb);
+            facc = fmaf(static_cast<float>(centered), __ldg(sx + kb), facc);
+        }
+    }
+    if (k_sub == 0) {
+        const int r = tn * 16 + f;
+        sm_y[wave * 16 + f] = facc * (half_unit * __ldg(srow + r));
+    }
+    __syncthreads();
+
+    if (wave == 0) {
+        const int c0 = static_cast<int>(lane) * 4;
+        float v[4] = { sm_y[c0], sm_y[c0 + 1], sm_y[c0 + 2], sm_y[c0 + 3] };
+        if (rot_out == 128) wht128_wave32_inplace_hip(v, lane);
+        const int r0 = g * 128 + c0;
+        const uint32_t shift = static_cast<uint32_t>(r0 & 31);
+        const uint32_t zmask = (svh_zero != nullptr) ? ((__ldg(&svh_zero[r0 >> 5]) >> shift) & 0xFu) : 0u;
+        const uint32_t smask = (svh_bits != nullptr) ? ((__ldg(&svh_bits[r0 >> 5]) >> shift) & 0xFu) : 0u;
+        float bv = -1e38f;
+        int32_t bi = r0;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if ((zmask & (1u << i)) != 0u) v[i] = 0.0f;
+            else if ((smask & (1u << i)) != 0u) v[i] = -v[i];
+            if (v[i] > bv) { bv = v[i]; bi = r0 + i; }
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor(bv, o, 32);
+            const int32_t oi = __shfl_xor(bi, o, 32);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0u) { out_val[idx] = bv; out_tok[idx] = bi; }
+    }
+}
+
 __device__ __forceinline__ void wmma_i32_16x16x16_iu8(
     const uint32_t (&a_i8x16)[4], const uint32_t (&b_u8x16)[4], int32_t (&acc)[8]) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
@@ -3462,6 +3579,45 @@ extern "C" int misfit_fitq2_hip_launch_gemv_m1_on_stream(
         CASE_GEMV1(8)  CASE_GEMV1(9)  CASE_GEMV1(10) CASE_GEMV1(11)
         CASE_GEMV1(12) CASE_GEMV1(13) CASE_GEMV1(14) CASE_GEMV1(15)
 #undef CASE_GEMV1
+    default:
+        return -2;
+    }
+}
+
+extern "C" int misfit_fitq2_hip_eval_exact_groups_m1_on_stream(
+    void* stream_ptr,
+    void* slab_handle,
+    int32_t code_idx,
+    int32_t cols_k,
+    int32_t words_per_tile,
+    int32_t centre_x2,
+    float unit,
+    int32_t rot_out,
+    int32_t a8_block,
+    const int32_t* d_grp_ids,
+    const int32_t* d_grp_cnt_opt,
+    int32_t max_grps,
+    const int8_t* d_a8,
+    const float* d_sx,
+    const int32_t* d_sum_a,
+    float* d_out_val,
+    int32_t* d_out_tok) {
+    if (!slab_handle || max_grps <= 0 || cols_k <= 0) return -1;
+    const auto* s = static_cast<const HipSlab*>(slab_handle);
+    hipStream_t stream = static_cast<hipStream_t>(stream_ptr);
+    const float half_unit = 0.5f * unit;
+    switch (code_idx) {
+#define CASE_EXG(C) \
+    case C: \
+        fitq2_eval_exact_groups_m1_kernel<C><<<dim3(max_grps, 1, 1), dim3(256, 1, 1), 0, stream>>>( \
+            d_grp_ids, d_grp_cnt_opt, s->d_tiles, s->d_srow, s->d_svh_bits, s->d_svh_zero, \
+            d_a8, d_sx, d_sum_a, cols_k, words_per_tile, centre_x2, half_unit, rot_out, a8_block, d_out_val, d_out_tok); \
+        return 0;
+        CASE_EXG(0)  CASE_EXG(1)  CASE_EXG(2)  CASE_EXG(3)
+        CASE_EXG(4)  CASE_EXG(5)  CASE_EXG(6)  CASE_EXG(7)
+        CASE_EXG(8)  CASE_EXG(9)  CASE_EXG(10) CASE_EXG(11)
+        CASE_EXG(12) CASE_EXG(13) CASE_EXG(14) CASE_EXG(15)
+#undef CASE_EXG
     default:
         return -2;
     }

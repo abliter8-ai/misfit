@@ -9,6 +9,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/platform/hip/mqa_hip.hip");
     println!("cargo:rerun-if-changed=src/platform/hip/gdp_hip.hip");
     println!("cargo:rerun-if-changed=src/platform/hip/qwen_hip.hip");
+    println!("cargo:rerun-if-changed=src/platform/hip/rabitq_hip.cuh");
     println!("cargo:rerun-if-changed=src/platform/metal/fitq2_metal.mm");
     println!("cargo:rerun-if-changed=src/platform/metal/fitq2_metal.metal");
     println!("cargo:rerun-if-changed=src/platform/cuda/fitq2_cuda.cu");
