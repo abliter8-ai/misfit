@@ -83,6 +83,60 @@ __device__ __forceinline__ float wave32_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ float wave32_sum_all(float v) {
+    v += __shfl_xor(v, 16, 32);
+    v += __shfl_xor(v, 8, 32);
+    v += __shfl_xor(v, 4, 32);
+    v += __shfl_xor(v, 2, 32);
+    v += __shfl_xor(v, 1, 32);
+    return v;
+}
+
+__device__ __forceinline__ float wave32_max_all(float v) {
+    v = fmaxf(v, __shfl_xor(v, 16, 32));
+    v = fmaxf(v, __shfl_xor(v, 8, 32));
+    v = fmaxf(v, __shfl_xor(v, 4, 32));
+    v = fmaxf(v, __shfl_xor(v, 2, 32));
+    v = fmaxf(v, __shfl_xor(v, 1, 32));
+    return v;
+}
+
+__device__ __forceinline__ int32_t wave32_sum_i32_all(int32_t v) {
+    v += __shfl_xor(v, 16, 32);
+    v += __shfl_xor(v, 8, 32);
+    v += __shfl_xor(v, 4, 32);
+    v += __shfl_xor(v, 2, 32);
+    v += __shfl_xor(v, 1, 32);
+    return v;
+}
+
+// Pure Wave32 register orthonormal H_128 Walsh-Hadamard transform (32 lanes x 4 floats).
+// ZERO shared memory, ZERO __syncthreads().
+__device__ __forceinline__ void wht128_wave32_inplace(float (&v)[4], uint32_t lane) {
+    {
+        float a0 = v[0], b0 = v[1], a1 = v[2], b1 = v[3];
+        v[0] = a0 + b0; v[1] = a0 - b0;
+        v[2] = a1 + b1; v[3] = a1 - b1;
+    }
+    {
+        float a0 = v[0], b0 = v[2], a1 = v[1], b1 = v[3];
+        v[0] = a0 + b0; v[2] = a0 - b0;
+        v[1] = a1 + b1; v[3] = a1 - b1;
+    }
+    #pragma unroll
+    for (int s = 1; s < 32; s <<= 1) {
+        const bool hi = (lane & static_cast<uint32_t>(s)) != 0u;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float p = __shfl_xor(v[i], s, 32);
+            v[i] = hi ? (p - v[i]) : (v[i] + p);
+        }
+    }
+    constexpr float INV_SQRT128 = 0.08838834764831843f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] *= INV_SQRT128;
+}
+
 // grid = (1), block = (256)
 __global__ void __launch_bounds__(256) qwen_hip_rmsnorm_f32(
     const float* __restrict__ x,
@@ -138,90 +192,141 @@ __global__ void __launch_bounds__(256) qwen_hip_rmsnorm_add_f32(
     }
 }
 
-// grid = (cols_k / 128), block = (128)
+// Pure Wave32 A8 prep (1 warp = 128 elems, 4 warps/CTA). Zero LDS & zero barriers when rot_in == 128 or 1!
+// grid = ((cols_k/128 + 3) / 4), block = (128)
 __global__ void __launch_bounds__(128) qwen_hip_a8_prep_f32(
     const float* __restrict__ x,
     const uint32_t* __restrict__ suh,
     int8_t* __restrict__ q8_lin,
     float* __restrict__ sx_out,
     int32_t* __restrict__ sum_out,
+    int32_t n_blocks,
     int32_t rot_in,
     int32_t has_suh
 ) {
-    const int blk = static_cast<int>(blockIdx.x);
-    const uint32_t tid = threadIdx.x;
-    const int idx = blk * 128 + static_cast<int>(tid);
-    float v = x[idx];
-    if (has_suh != 0 && read_bit_dev(suh, idx)) {
-        v = -v;
+    const int wid = static_cast<int>(threadIdx.x >> 5);
+    const uint32_t lane = threadIdx.x & 31u;
+    const int blk = static_cast<int>(blockIdx.x) * 4 + wid;
+    if (blk >= n_blocks) return;
+    const int c0 = blk * 128 + static_cast<int>(lane) * 4;
+    const float4 xf = *reinterpret_cast<const float4*>(x + c0);
+    float v[4] = { xf.x, xf.y, xf.z, xf.w };
+    if (has_suh != 0) {
+        const uint32_t mask = (suh[c0 >> 5] >> static_cast<uint32_t>(c0 & 31)) & 0xFu;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if ((mask & (1u << i)) != 0u) v[i] = -v[i];
+        }
     }
-    __shared__ float sh[128];
-    sh[tid] = v;
-    if (rot_in > 1) {
-        hadamard_sh_128(sh, tid, rot_in);
-    } else {
-        __syncthreads();
+    if (rot_in == 128) {
+        wht128_wave32_inplace(v, lane);
+    } else if (rot_in > 1) {
+        // Fallback for non-128 power-of-two rotations via lane butterfly
+        for (int h = 1; h < rot_in; h <<= 1) {
+            if (h == 1) {
+                float a0 = v[0], b0 = v[1], a1 = v[2], b1 = v[3];
+                v[0] = a0 + b0; v[1] = a0 - b0; v[2] = a1 + b1; v[3] = a1 - b1;
+            } else if (h == 2) {
+                float a0 = v[0], b0 = v[2], a1 = v[1], b1 = v[3];
+                v[0] = a0 + b0; v[2] = a0 - b0; v[1] = a1 + b1; v[3] = a1 - b1;
+            } else {
+                const int s = h >> 2;
+                const bool hi = (lane & static_cast<uint32_t>(s)) != 0u;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float p = __shfl_xor(v[i], s, 32);
+                    v[i] = hi ? (p - v[i]) : (v[i] + p);
+                }
+            }
+        }
+        const float inv = rsqrtf(static_cast<float>(rot_in));
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] *= inv;
     }
-    const float val = sh[tid];
-
-    __shared__ float sh_max[128];
-    sh_max[tid] = fabsf(val);
-    __syncthreads();
-    for (uint32_t s = 64u; s > 0u; s >>= 1) {
-        if (tid < s) sh_max[tid] = fmaxf(sh_max[tid], sh_max[tid + s]);
-        __syncthreads();
-    }
-    const float mx = sh_max[0];
-    const float sx = mx / 127.0f;
+    float mx = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    mx = wave32_max_all(mx);
+    const float sx = mx * (1.0f / 127.0f);
     const float inv = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
-    int32_t q = static_cast<int32_t>(rintf(val * inv));
-    if (q < -127) q = -127;
-    if (q > 127) q = 127;
-    q8_lin[idx] = static_cast<int8_t>(q);
-
-    __shared__ int32_t sh_sum[128];
-    sh_sum[tid] = q;
-    __syncthreads();
-    for (uint32_t s = 64u; s > 0u; s >>= 1) {
-        if (tid < s) sh_sum[tid] += sh_sum[tid + s];
-        __syncthreads();
+    int8_t q[4];
+    int32_t sa = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int32_t qi = static_cast<int32_t>(rintf(v[i] * inv));
+        if (qi < -127) qi = -127;
+        if (qi > 127) qi = 127;
+        q[i] = static_cast<int8_t>(qi);
+        sa += qi;
     }
-    if (tid == 0u) {
+    sa = wave32_sum_i32_all(sa);
+    const uint32_t packed = static_cast<uint32_t>(static_cast<uint8_t>(q[0]))
+                          | (static_cast<uint32_t>(static_cast<uint8_t>(q[1])) << 8)
+                          | (static_cast<uint32_t>(static_cast<uint8_t>(q[2])) << 16)
+                          | (static_cast<uint32_t>(static_cast<uint8_t>(q[3])) << 24);
+    *reinterpret_cast<uint32_t*>(q8_lin + c0) = packed;
+    if (lane == 0u) {
         sx_out[blk] = sx;
-        sum_out[blk] = sh_sum[0];
+        sum_out[blk] = sa;
     }
 }
 
-// grid = (rows_n / 128), block = (128)
+// Pure Wave32 output epilogue (1 warp = 128 elems, 4 warps/CTA). Zero LDS & zero barriers!
+// grid = ((rows_n/128 + 3) / 4), block = (128)
 __global__ void __launch_bounds__(128) qwen_hip_epilogue_f32(
     float* __restrict__ y,
     float* __restrict__ residual,
     const uint32_t* __restrict__ svh,
     const uint32_t* __restrict__ svh_zero,
+    int32_t n_groups,
     int32_t rot_out,
     int32_t has_svh,
     int32_t has_zero,
     int32_t add_residual
 ) {
-    const uint32_t tid = threadIdx.x;
-    const int idx = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(tid);
-    __shared__ float sh[128];
-    sh[tid] = y[idx];
-    if (rot_out > 1) {
-        hadamard_sh_128(sh, tid, rot_out);
-    } else {
-        __syncthreads();
+    const int wid = static_cast<int>(threadIdx.x >> 5);
+    const uint32_t lane = threadIdx.x & 31u;
+    const int grp = static_cast<int>(blockIdx.x) * 4 + wid;
+    if (grp >= n_groups) return;
+    const int c0 = grp * 128 + static_cast<int>(lane) * 4;
+    const float4 yf = *reinterpret_cast<const float4*>(y + c0);
+    float v[4] = { yf.x, yf.y, yf.z, yf.w };
+    if (rot_out == 128) {
+        wht128_wave32_inplace(v, lane);
+    } else if (rot_out > 1) {
+        for (int h = 1; h < rot_out; h <<= 1) {
+            if (h == 1) {
+                float a0 = v[0], b0 = v[1], a1 = v[2], b1 = v[3];
+                v[0] = a0 + b0; v[1] = a0 - b0; v[2] = a1 + b1; v[3] = a1 - b1;
+            } else if (h == 2) {
+                float a0 = v[0], b0 = v[2], a1 = v[1], b1 = v[3];
+                v[0] = a0 + b0; v[2] = a0 - b0; v[1] = a1 + b1; v[3] = a1 - b1;
+            } else {
+                const int s = h >> 2;
+                const bool hi = (lane & static_cast<uint32_t>(s)) != 0u;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float p = __shfl_xor(v[i], s, 32);
+                    v[i] = hi ? (p - v[i]) : (v[i] + p);
+                }
+            }
+        }
+        const float inv = rsqrtf(static_cast<float>(rot_out));
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] *= inv;
     }
-    float v = sh[tid];
-    if (has_zero != 0 && read_bit_dev(svh_zero, idx)) {
-        v = 0.0f;
-    } else if (has_svh != 0 && read_bit_dev(svh, idx)) {
-        v = -v;
+    const uint32_t shift = static_cast<uint32_t>(c0 & 31);
+    const uint32_t zmask = (has_zero != 0) ? ((svh_zero[c0 >> 5] >> shift) & 0xFu) : 0u;
+    const uint32_t smask = (has_svh != 0) ? ((svh[c0 >> 5] >> shift) & 0xFu) : 0u;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if ((zmask & (1u << i)) != 0u) v[i] = 0.0f;
+        else if ((smask & (1u << i)) != 0u) v[i] = -v[i];
     }
     if (add_residual != 0) {
-        residual[idx] += v;
+        float4 rv = *reinterpret_cast<const float4*>(residual + c0);
+        rv.x += v[0]; rv.y += v[1]; rv.z += v[2]; rv.w += v[3];
+        *reinterpret_cast<float4*>(residual + c0) = rv;
     } else {
-        y[idx] = v;
+        *reinterpret_cast<float4*>(y + c0) = make_float4(v[0], v[1], v[2], v[3]);
     }
 }
 
@@ -944,8 +1049,9 @@ static int launch_fitq2_proj(
     const bool has_suh = (mat.d_suh != nullptr);
     if (a8_cache.x_in != d_x_in || a8_cache.cols_k != mat.cols_k
         || a8_cache.rot_in != mat.rot_in || a8_cache.d_suh != mat.d_suh) {
-        qwen_hip_a8_prep_f32<<<dim3(mat.cols_k / 128, 1, 1), dim3(128, 1, 1), 0, g->stream>>>(
-            d_x_in, mat.d_suh, g->d_a8_lin, g->d_a8_sx, g->d_a8_sum, mat.rot_in, has_suh ? 1 : 0);
+        const int32_t n_blk = mat.cols_k / 128;
+        qwen_hip_a8_prep_f32<<<dim3((n_blk + 3) / 4, 1, 1), dim3(128, 1, 1), 0, g->stream>>>(
+            d_x_in, mat.d_suh, g->d_a8_lin, g->d_a8_sx, g->d_a8_sum, n_blk, mat.rot_in, has_suh ? 1 : 0);
         a8_cache.x_in = d_x_in;
         a8_cache.cols_k = mat.cols_k;
         a8_cache.rot_in = mat.rot_in;
@@ -960,9 +1066,10 @@ static int launch_fitq2_proj(
     const bool has_svh = (mat.d_svh != nullptr);
     const bool has_zero = (mat.d_svh_zero != nullptr);
     if (mat.rot_out > 1 || has_svh || has_zero || add_residual) {
-        qwen_hip_epilogue_f32<<<dim3(mat.rows_n / 128, 1, 1), dim3(128, 1, 1), 0, g->stream>>>(
+        const int32_t n_grp = mat.rows_n / 128;
+        qwen_hip_epilogue_f32<<<dim3((n_grp + 3) / 4, 1, 1), dim3(128, 1, 1), 0, g->stream>>>(
             d_y_out, d_residual, mat.d_svh, mat.d_svh_zero,
-            mat.rot_out, has_svh ? 1 : 0, has_zero ? 1 : 0, add_residual ? 1 : 0);
+            n_grp, mat.rot_out, has_svh ? 1 : 0, has_zero ? 1 : 0, add_residual ? 1 : 0);
     }
     return 0;
 }
