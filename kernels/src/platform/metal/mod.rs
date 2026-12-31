@@ -694,6 +694,19 @@ unsafe extern "C" {
     ) -> i32;
     fn misfit_qwen_metal_attach_rabitq(graph: *mut c_void, desc: *const MetalRabitqDesc) -> i32;
     fn misfit_qwen_metal_rabitq_stats(graph: *mut c_void, out: *mut MetalRabitqStats, reset: i32) -> i32;
+    fn misfit_qwen_metal_verify_batch(
+        graph: *mut c_void,
+        x_in: *const f32,
+        m: i32,
+        pos0: i32,
+        cs_in: *const f32,
+        sn_in: *const f32,
+        hidden_out: *mut f32,
+        picks_out: *mut u32,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
+    fn misfit_qwen_metal_commit_verify(graph: *mut c_void, kept: i32);
 }
 
 #[repr(C)]
@@ -782,6 +795,41 @@ impl MetalQwenGraph {
         let mut out = MetalRabitqStats::default();
         let rc = unsafe { misfit_qwen_metal_rabitq_stats(self.raw, &mut out, if reset { 1 } else { 0 }) };
         if rc == 0 { Some(out) } else { None }
+    }
+
+    pub fn verify_batch(
+        &mut self,
+        x_in: &[f32],
+        m: usize,
+        pos0: u32,
+        cs_in: &[f32],
+        sn_in: &[f32],
+        hidden_out: &mut [f32],
+        picks_out: &mut [u32],
+    ) -> Result<(), String> {
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            misfit_qwen_metal_verify_batch(
+                self.raw,
+                x_in.as_ptr(),
+                m as i32,
+                pos0 as i32,
+                cs_in.as_ptr(),
+                sn_in.as_ptr(),
+                hidden_out.as_mut_ptr(),
+                picks_out.as_mut_ptr(),
+                err_buf.as_mut_ptr(),
+                err_buf.len() as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(err_str(&err_buf));
+        }
+        Ok(())
+    }
+
+    pub fn commit_verify(&mut self, kept: usize) {
+        unsafe { misfit_qwen_metal_commit_verify(self.raw, kept as i32) };
     }
 
     pub fn sync_rec_to_gpu(&mut self, l: usize, conv: &[f32], ssm: &[u16]) {

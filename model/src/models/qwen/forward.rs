@@ -176,6 +176,10 @@ pub struct Model {
     metal_dirty_from_gpu: bool,
     #[cfg(all(target_os = "macos", feature = "metal"))]
     metal_gpu_pos_hi: usize,
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    metal_verify_active: bool,
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    metal_verify_pos0: usize,
     #[cfg(feature = "hip")]
     hip_graph: Option<kernels::hip::HipQwenGraph>,
     #[cfg(feature = "hip")]
@@ -471,6 +475,10 @@ impl Model {
             metal_dirty_from_gpu: false,
             #[cfg(all(target_os = "macos", feature = "metal"))]
             metal_gpu_pos_hi: 0,
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            metal_verify_active: false,
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            metal_verify_pos0: 0,
             #[cfg(feature = "hip")]
             hip_graph: None,
             #[cfg(feature = "hip")]
@@ -678,10 +686,21 @@ impl Model {
         Ok(picks)
     }
 
-    /// Whether greedy `verify_argmax` is supported for this model (HC + pipeline or local Split-RaBitQ / 2-stage head).
+    /// Whether greedy `verify_argmax` is supported for this model (HC + pipeline, Metal GPU graph, or local Split-RaBitQ / 2-stage head).
     pub fn can_verify_argmax(&self) -> bool {
-        (self.hcm.is_some() && (self.pipe().is_some() || self.rabitq_head.is_some()))
-            || (self.hcm.is_none() && self.pipe().is_none() && self.has_head_2s())
+        if self.hcm.is_some() && (self.pipe().is_some() || self.rabitq_head.is_some()) {
+            return true;
+        }
+        if self.hcm.is_none() && self.pipe().is_none() {
+            if self.has_head_2s() {
+                return true;
+            }
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            if self.h.short_conv == 0 && self.can_device_argmax() {
+                return true;
+            }
+        }
+        false
     }
 
     /// Greedy revertible verify returning only each row's argmax token ID (no `n * n_vocab` logit allocation).
@@ -695,6 +714,79 @@ impl Model {
             return err("position past the context");
         }
         if self.hcm.is_none() {
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            if n <= 8
+                && self.h.short_conv == 0
+                && kernels::fitq2::backend_info().selected == kernels::fitq2::Fitq2Backend::Metal
+                && crate::switches::get("TORC_METAL_GRAPH").is_none_or(|v| v != "0")
+                && crate::switches::get("TORC_TRACE").is_none_or(|v| v == "0")
+                && !(self.pipe_off && crate::pipe::client().is_some())
+            {
+                if !self.metal_graph_tried {
+                    self.metal_graph_tried = true;
+                    self.metal_graph = self.try_build_metal_graph();
+                }
+                if self.metal_graph.is_some() {
+                    if self.metal_dirty_from_cpu {
+                        self.sync_cpu_to_metal(pos0 as usize);
+                    }
+                    let h = self.h.clone();
+                    let dm = h.d_model as usize;
+                    let emb = self.w.need("token_embd.weight")?;
+                    let rb = emb.row_bytes();
+                    let mut x_batch = vec![0.0f32; n * dm];
+                    let half = if h.rope_zero_tail { (h.head_dim / 2) as usize } else { (h.n_rot / 2) as usize };
+                    let mut cs_batch = vec![0.0f32; n * half];
+                    let mut sn_batch = vec![0.0f32; n * half];
+                    for (t, &tok) in tokens.iter().enumerate() {
+                        if tok as usize >= emb.shape().1 {
+                            return err("token out of range");
+                        }
+                        kops::dequantize(
+                            emb.t.ty,
+                            &emb.data[tok as usize * rb..(tok as usize + 1) * rb],
+                            &mut x_batch[t * dm..(t + 1) * dm],
+                        );
+                        let p = pos0 + t as u32;
+                        let plane = self.pos4.as_deref().map(|pl| Planes::new(pl, self.pos_shift).at(p as usize));
+                        if h.rope_zero_tail {
+                            crate::ops::rope_row(
+                                &mut cs_batch[t * half..(t + 1) * half],
+                                &mut sn_batch[t * half..(t + 1) * half],
+                                p,
+                                h.head_dim,
+                                h.rope_base,
+                            );
+                            let rot_angles = (h.n_rot / 2) as usize;
+                            for i in rot_angles..half {
+                                cs_batch[t * half + i] = 1.0;
+                                sn_batch[t * half + i] = 0.0;
+                            }
+                        } else {
+                            crate::attn::rope_table(
+                                &h,
+                                &mut cs_batch[t * half..(t + 1) * half],
+                                &mut sn_batch[t * half..(t + 1) * half],
+                                p,
+                                plane,
+                            );
+                        }
+                    }
+                    self.hidden.resize(n * dm, 0.0);
+                    let mut picks = vec![0u32; n];
+                    let t0 = std::time::Instant::now();
+                    if let Some(g) = self.metal_graph.as_mut() {
+                        g.verify_batch(&x_batch, n, pos0, &cs_batch, &sn_batch, &mut self.hidden, &mut picks)
+                            .map_err(format::Error)?;
+                    }
+                    self.prof.moe += t0.elapsed().as_secs_f64();
+                    self.metal_dirty_from_gpu = true;
+                    self.metal_verify_active = true;
+                    self.metal_verify_pos0 = pos0 as usize;
+                    self.metal_gpu_pos_hi = self.metal_gpu_pos_hi.max(pos0 as usize + n);
+                    return Ok(picks);
+                }
+            }
             // Run revertible forward WITHOUT skipping the last layer's FFN (logits is empty,
             // so calling `verify(..., &mut [])` would otherwise enable blind_pass and corrupt `px`!).
             let nl = self.layers.len();
@@ -780,6 +872,15 @@ impl Model {
     /// Keeps the first `kept` tokens of the last verify block, leaving the recurrent state as if only they had been
     /// read (bit for bit: the rolled-back layers replay them from the log).
     pub fn commit(&mut self, kept: usize) {
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        if self.metal_verify_active {
+            if let Some(g) = self.metal_graph.as_mut() {
+                g.commit_verify(kept);
+            }
+            self.metal_verify_active = false;
+            self.metal_gpu_pos_hi = self.metal_verify_pos0 + kept;
+            return;
+        }
         let h = self.h.clone();
         if self.pipe().is_some() {
             let op = crate::pipe::OP_COMMIT | (kept as u32) << crate::pipe::KEPT_SHIFT;

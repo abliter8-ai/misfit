@@ -111,6 +111,14 @@ struct MetalState {
     id<MTLComputePipelineState> p_rq_prep_s2 = nil;
     id<MTLComputePipelineState> p_rq_s2 = nil;
     id<MTLComputePipelineState> p_rq_compact = nil;
+    id<MTLComputePipelineState> p_rmsnorm_a8_batch = nil;
+    id<MTLComputePipelineState> p_a8_prep_batch = nil;
+    id<MTLComputePipelineState> p_ffn_epi_swiglu_a8_batch = nil;
+    id<MTLComputePipelineState> p_epilogue_add_batch = nil;
+    id<MTLComputePipelineState> p_argmax_batch_s1 = nil;
+    id<MTLComputePipelineState> p_argmax_batch_s2 = nil;
+    id<MTLComputePipelineState> p_copy_u32 = nil;
+    id<MTLComputePipelineState> p_expanded_bm_v4[5] = { nil, nil, nil, nil, nil };
 
     // Zero-copy registered mmap regions (whole .torc files in 1-2 MTLBuffers!)
     std::vector<MetalRegion> regions;
@@ -257,7 +265,19 @@ bool ensure_init_locked(MetalState& st, char* err_buf, int err_cap) {
             !make_pipe("rabitq_s1_collect_f32", st.p_rq_s1_collect) ||
             !make_pipe("rabitq_prep_s2_ind_f32", st.p_rq_prep_s2) ||
             !make_pipe("rabitq_stage2_filter_f32", st.p_rq_s2) ||
-            !make_pipe("rabitq_compact_surv_f32", st.p_rq_compact)) {
+            !make_pipe("rabitq_compact_surv_f32", st.p_rq_compact) ||
+            !make_pipe("qwen_rmsnorm_a8_batch_f32", st.p_rmsnorm_a8_batch) ||
+            !make_pipe("fitq2_a8_prep_batch_f32", st.p_a8_prep_batch) ||
+            !make_pipe("qwen_ffn_epi_swiglu_a8_batch_f32", st.p_ffn_epi_swiglu_a8_batch) ||
+            !make_pipe("fitq2_epilogue_add_batch_f32", st.p_epilogue_add_batch) ||
+            !make_pipe("qwen_argmax_batch_s1_f32", st.p_argmax_batch_s1) ||
+            !make_pipe("qwen_argmax_batch_s2_f32", st.p_argmax_batch_s2) ||
+            !make_pipe("copy_u32_buf", st.p_copy_u32) ||
+            !make_pipe("fitq2_matmul_expanded_m1_v4", st.p_expanded_bm_v4[0]) ||
+            !make_pipe("fitq2_matmul_expanded_m2_v4", st.p_expanded_bm_v4[1]) ||
+            !make_pipe("fitq2_matmul_expanded_m3_v4", st.p_expanded_bm_v4[2]) ||
+            !make_pipe("fitq2_matmul_expanded_m4_v4", st.p_expanded_bm_v4[3]) ||
+            !make_pipe("fitq2_matmul_expanded_m5_v4", st.p_expanded_bm_v4[4])) {
             return false;
         }
         uint32_t zero_w = 0;
@@ -1266,6 +1286,36 @@ struct MetalRabitqState {
     float    max_miss_diff = 0.0f;
 };
 
+struct MetalVerifyBatchState {
+    static constexpr int32_t kMaxB = 8;
+    id<MTLBuffer> bx_buf = nil;
+    id<MTLBuffer> bxn_buf = nil;
+    id<MTLBuffer> ba8_lin = nil;
+    id<MTLBuffer> ba8_sx = nil;
+    id<MTLBuffer> ba8_sum = nil;
+    id<MTLBuffer> bmixed_buf = nil;
+    id<MTLBuffer> bz_buf = nil;
+    id<MTLBuffer> bbeta_buf = nil;
+    id<MTLBuffer> balpha_buf = nil;
+    id<MTLBuffer> batt_buf = nil;
+    id<MTLBuffer> bout_tmp = nil;
+    id<MTLBuffer> bbig_buf = nil;
+    id<MTLBuffer> bkk_buf = nil;
+    id<MTLBuffer> bvv_buf = nil;
+    id<MTLBuffer> bcs_buf = nil;
+    id<MTLBuffer> bsn_buf = nil;
+    id<MTLBuffer> bffn_gate = nil;
+    id<MTLBuffer> bffn_up = nil;
+    id<MTLBuffer> blogits = nil;
+    id<MTLBuffer> bargmax_pv = nil;
+    id<MTLBuffer> bargmax_pi = nil;
+    id<MTLBuffer> bargmax_out = nil;
+    // Per-layer recurrent snapshots: [n_layers][kMaxB + 1]
+    std::vector<std::vector<id<MTLBuffer>>> conv_snap;
+    std::vector<std::vector<id<MTLBuffer>>> ssm_snap;
+    int32_t last_m = 0;
+};
+
 struct MetalQwenGraph {
     MetalQwenConfig cfg{};
     id<MTLBuffer> dummy = nil;
@@ -1273,6 +1323,7 @@ struct MetalQwenGraph {
     GpuMat lm_head;
     std::vector<GpuLayer> layers;
     std::unique_ptr<MetalRabitqState> rabitq;
+    std::unique_ptr<MetalVerifyBatchState> vbatch;
 
     // Shared scratch buffers (all persistent across tokens)
     id<MTLBuffer> x_buf = nil;
@@ -2558,6 +2609,490 @@ extern "C" int32_t misfit_qwen_metal_rabitq_stats(void* graph_handle, MetalRabit
         rq.max_miss_diff = 0.0f;
     }
     return 0;
+}
+
+static void ensure_verify_batch_state(MetalState& st, MetalQwenGraph* g) {
+    if (g->vbatch) return;
+    auto vb = std::make_unique<MetalVerifyBatchState>();
+    const auto& c = g->cfg;
+    const size_t B = static_cast<size_t>(MetalVerifyBatchState::kMaxB);
+    const size_t dm = static_cast<size_t>(c.dm);
+    const size_t n_ff = static_cast<size_t>(c.n_ff);
+    const size_t nv = static_cast<size_t>(c.nv);
+    const size_t ds = static_cast<size_t>(c.ds);
+    const size_t cc = static_cast<size_t>(c.cc);
+    const size_t dc = static_cast<size_t>(c.dc);
+    const size_t nh = static_cast<size_t>(c.nh);
+    const size_t nkv = static_cast<size_t>(c.nkv);
+    const size_t hd = static_cast<size_t>(c.hd);
+    const size_t max_k = std::max({dm, n_ff, nv * ds, nh * hd});
+    auto alloc_f = [&](size_t n) {
+        return [st.dev newBufferWithLength:std::max<size_t>(n, 16) * sizeof(float) options:MTLResourceStorageModeShared];
+    };
+    vb->bx_buf = alloc_f(B * dm);
+    vb->bxn_buf = alloc_f(B * dm);
+    vb->ba8_lin = [st.dev newBufferWithLength:B * max_k options:MTLResourceStorageModeShared];
+    vb->ba8_sx = alloc_f(B * (max_k / 128 + 1));
+    vb->ba8_sum = [st.dev newBufferWithLength:B * (max_k / 128 + 1) * sizeof(int32_t) options:MTLResourceStorageModeShared];
+    vb->bmixed_buf = alloc_f(B * std::max(cc, dm));
+    vb->bz_buf = alloc_f(B * std::max(nv * ds, dm));
+    vb->bbeta_buf = alloc_f(B * std::max<size_t>(nv, 1));
+    vb->balpha_buf = alloc_f(B * std::max<size_t>(nv, 1));
+    vb->batt_buf = alloc_f(B * max_k);
+    vb->bout_tmp = alloc_f(B * dm);
+    vb->bbig_buf = alloc_f(B * nh * hd * 2);
+    vb->bkk_buf = alloc_f(B * nkv * hd);
+    vb->bvv_buf = alloc_f(B * nkv * hd);
+    vb->bcs_buf = alloc_f(B * static_cast<size_t>(c.n_rot / 2 + 4));
+    vb->bsn_buf = alloc_f(B * static_cast<size_t>(c.n_rot / 2 + 4));
+    vb->bffn_gate = alloc_f(B * n_ff);
+    vb->bffn_up = alloc_f(B * n_ff);
+    vb->blogits = alloc_f(B * static_cast<size_t>(c.vocab));
+    const size_t n_ag = (static_cast<size_t>(c.vocab) + 1023) / 1024;
+    vb->bargmax_pv = alloc_f(B * std::max<size_t>(n_ag, 16));
+    vb->bargmax_pi = [st.dev newBufferWithLength:B * std::max<size_t>(n_ag, 16) * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    vb->bargmax_out = [st.dev newBufferWithLength:B * 16 options:MTLResourceStorageModeShared];
+
+    vb->conv_snap.resize(c.n_layers);
+    vb->ssm_snap.resize(c.n_layers);
+    const size_t conv_bytes = std::max<size_t>(1, dc > 0 ? dc - 1 : 0) * cc * sizeof(float);
+    const size_t ssm_bytes = nv * ds * ds * sizeof(uint16_t);
+    for (int32_t l = 0; l < c.n_layers; ++l) {
+        if (!g->layers[l].is_attn && !g->layers[l].is_short_conv) {
+            vb->conv_snap[l].resize(B + 1);
+            vb->ssm_snap[l].resize(B + 1);
+            for (size_t s = 0; s <= B; ++s) {
+                vb->conv_snap[l][s] = [st.dev newBufferWithLength:conv_bytes options:MTLResourceStorageModeShared];
+                vb->ssm_snap[l][s] = [st.dev newBufferWithLength:ssm_bytes options:MTLResourceStorageModeShared];
+            }
+        }
+    }
+    g->vbatch = std::move(vb);
+}
+
+extern "C" int32_t misfit_qwen_metal_verify_batch(
+    void* graph_handle,
+    const float* x_in,       // [m, dm]
+    int32_t m,
+    int32_t pos0,
+    const float* cs_in,      // [m, n_rot/2]
+    const float* sn_in,      // [m, n_rot/2]
+    float* hidden_out,       // [m, dm] (out-normed hidden states for MTP)
+    uint32_t* picks_out,     // [m] (exact greedy argmax IDs)
+    char* err_buf,
+    int32_t err_cap
+) {
+    if (!graph_handle || !x_in || !cs_in || !sn_in || !hidden_out || !picks_out ||
+        m <= 0 || m > MetalVerifyBatchState::kMaxB) {
+        set_err(err_buf, err_cap, "invalid arguments to misfit_qwen_metal_verify_batch");
+        return -1;
+    }
+    @autoreleasepool {
+        auto& st = state();
+        auto* g = static_cast<MetalQwenGraph*>(graph_handle);
+        const auto& c = g->cfg;
+        ensure_verify_batch_state(st, g);
+        auto& vb = *g->vbatch;
+        vb.last_m = m;
+        const bool use_exp = (c.use_expanded != 0);
+        const size_t half_rot = static_cast<size_t>(c.n_rot / 2);
+
+        std::memcpy(vb.bx_buf.contents, x_in, static_cast<size_t>(m) * static_cast<size_t>(c.dm) * sizeof(float));
+        std::memcpy(vb.bcs_buf.contents, cs_in, static_cast<size_t>(m) * half_rot * sizeof(float));
+        std::memcpy(vb.bsn_buf.contents, sn_in, static_cast<size_t>(m) * half_rot * sizeof(float));
+
+        id<MTLCommandBuffer> cb = [st.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = metal_serial_enc()
+            ? [cb computeCommandEncoder]
+            : [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+
+        auto enc_copy_u32 = [&](id<MTLBuffer> src, id<MTLBuffer> dst, size_t nbytes) {
+            uint32_t nu32 = static_cast<uint32_t>(nbytes / 4);
+            if (nu32 == 0) return;
+            [enc setComputePipelineState:st.p_copy_u32];
+            [enc setBuffer:src offset:0 atIndex:0];
+            [enc setBuffer:dst offset:0 atIndex:1];
+            [enc setBytes:&nu32 length:sizeof(nu32) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((nu32 + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        };
+
+        auto enc_mm_bm8 = [&](const GpuMat& mat, id<MTLBuffer> dst) {
+            Fitq2Params p{};
+            p.code_idx = mat.code_idx;
+            p.rows_n = mat.rows_n;
+            p.cols_k = mat.cols_k;
+            p.words_per_tile = mat.words_per_tile;
+            p.centre_x2 = mat.centre_x2;
+            p.unit = mat.unit;
+            p.m = m;
+            p.a8_block = 128;
+            p.y_stride = mat.rows_n;
+            p.nt_begin = 0;
+            p.nt_end = mat.rows_n / 16;
+            const bool exp_ok = use_exp && (mat.slab->expanded != nil);
+            const bool use_v4 = exp_ok && (m >= 1 && m <= 5);
+            id<MTLComputePipelineState> pipe = use_v4
+                ? st.p_expanded_bm_v4[m - 1]
+                : (exp_ok ? st.p_expanded_bm8 : st.p_packed_bm8);
+            [enc setComputePipelineState:pipe];
+            [enc setBuffer:(exp_ok ? mat.slab->expanded : mat.slab->tiles)
+                    offset:(exp_ok ? 0 : mat.slab->tiles_offset) atIndex:0];
+            [enc setBuffer:mat.slab->srow offset:mat.slab->srow_offset atIndex:1];
+            [enc setBuffer:vb.ba8_lin offset:0 atIndex:2];
+            [enc setBuffer:vb.ba8_sx offset:0 atIndex:3];
+            [enc setBuffer:vb.ba8_sum offset:0 atIndex:4];
+            [enc setBuffer:dst offset:0 atIndex:5];
+            [enc setBytes:&p length:sizeof(p) atIndex:6];
+            const NSUInteger n_tgs = use_v4
+                ? static_cast<NSUInteger>((mat.rows_n + 31) / 32)
+                : static_cast<NSUInteger>(mat.rows_n / 16);
+            [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        };
+
+        auto enc_epi_batch = [&](const GpuMat& mat, id<MTLBuffer> y, id<MTLBuffer> residual, bool add_res) {
+            if (!add_res && mat.rot_out <= 1 && !mat.has_svh && !mat.has_zero) return;
+            EpilogueParams ep{mat.rows_n, mat.rot_out, mat.has_svh ? 1 : 0, mat.has_zero ? 1 : 0, add_res ? 1 : 0};
+            [enc setComputePipelineState:st.p_epilogue_add_batch];
+            [enc setBuffer:y offset:0 atIndex:0];
+            [enc setBuffer:(residual ? residual : g->dummy) offset:0 atIndex:1];
+            [enc setBuffer:mat.svh offset:0 atIndex:2];
+            [enc setBuffer:mat.svh_zero offset:0 atIndex:3];
+            [enc setBytes:&ep length:sizeof(ep) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(mat.rows_n / 128), static_cast<NSUInteger>(m), 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        };
+
+        auto enc_rmsnorm_a8_batch = [&](id<MTLBuffer> x, id<MTLBuffer> w, id<MTLBuffer> xn, const GpuMat& mat, bool write_xn) {
+            RmsNormA8Params rp{c.dm, c.eps, mat.rot_in, mat.has_suh ? 1 : 0, write_xn ? 1 : 0};
+            [enc setComputePipelineState:st.p_rmsnorm_a8_batch];
+            [enc setBuffer:x offset:0 atIndex:0];
+            [enc setBuffer:w offset:0 atIndex:1];
+            [enc setBuffer:xn offset:0 atIndex:2];
+            [enc setBuffer:mat.suh offset:0 atIndex:3];
+            [enc setBuffer:vb.ba8_lin offset:0 atIndex:4];
+            [enc setBuffer:vb.ba8_sx offset:0 atIndex:5];
+            [enc setBuffer:vb.ba8_sum offset:0 atIndex:6];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.dm / 128), static_cast<NSUInteger>(m), 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        };
+
+        auto enc_a8_prep_batch = [&](id<MTLBuffer> x, const GpuMat& mat) {
+            A8PrepParams ap{mat.cols_k, mat.rot_in, mat.has_suh ? 1 : 0};
+            [enc setComputePipelineState:st.p_a8_prep_batch];
+            [enc setBuffer:x offset:0 atIndex:0];
+            [enc setBuffer:mat.suh offset:0 atIndex:1];
+            [enc setBuffer:vb.ba8_lin offset:0 atIndex:2];
+            [enc setBuffer:vb.ba8_sx offset:0 atIndex:3];
+            [enc setBuffer:vb.ba8_sum offset:0 atIndex:4];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(mat.cols_k / 128), static_cast<NSUInteger>(m), 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        };
+
+        const size_t conv_bytes = std::max<size_t>(1, c.dc > 0 ? static_cast<size_t>(c.dc - 1) : 0) * static_cast<size_t>(c.cc) * sizeof(float);
+        const size_t ssm_bytes = static_cast<size_t>(c.nv) * static_cast<size_t>(c.ds) * static_cast<size_t>(c.ds) * sizeof(uint16_t);
+
+        for (int32_t l = 0; l < c.n_layers; ++l) {
+            const auto& gl = g->layers[l];
+            if (!gl.is_attn) {
+                // Save snapshot 0 (state before verify token 0)
+                enc_copy_u32(gl.conv_state, vb.conv_snap[l][0], conv_bytes);
+                enc_copy_u32(gl.ssm_state, vb.ssm_snap[l][0], ssm_bytes);
+                // RMSNorm + A8 for qkv (and gate if shared)
+                enc_rmsnorm_a8_batch(vb.bx_buf, gl.attn_norm, vb.bxn_buf, gl.attn_qkv, true);
+                mem_barrier(enc);
+                const bool dn_shared = (gl.attn_qkv.cols_k == gl.attn_gate.cols_k &&
+                                        gl.attn_qkv.rot_in == gl.attn_gate.rot_in &&
+                                        gl.attn_qkv.suh_hash == gl.attn_gate.suh_hash);
+                enc_mm_bm8(gl.attn_qkv, vb.bmixed_buf);
+                if (dn_shared) {
+                    enc_mm_bm8(gl.attn_gate, vb.bz_buf);
+                } else {
+                    mem_barrier(enc);
+                    enc_a8_prep_batch(vb.bxn_buf, gl.attn_gate);
+                    mem_barrier(enc);
+                    enc_mm_bm8(gl.attn_gate, vb.bz_buf);
+                }
+                BetaAlphaParams bap{c.dm, c.nv};
+                for (int32_t t = 0; t < m; ++t) {
+                    [enc setComputePipelineState:st.p_beta_alpha];
+                    [enc setBuffer:vb.bxn_buf offset:static_cast<size_t>(t) * c.dm * sizeof(float) atIndex:0];
+                    [enc setBuffer:gl.beta_w offset:0 atIndex:1];
+                    [enc setBuffer:gl.alpha_w offset:0 atIndex:2];
+                    [enc setBuffer:gl.dt_bias offset:0 atIndex:3];
+                    [enc setBuffer:gl.a_vec offset:0 atIndex:4];
+                    [enc setBuffer:vb.bbeta_buf offset:static_cast<size_t>(t) * c.nv * sizeof(float) atIndex:5];
+                    [enc setBuffer:vb.balpha_buf offset:static_cast<size_t>(t) * c.nv * sizeof(float) atIndex:6];
+                    [enc setBytes:&bap length:sizeof(bap) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nv), 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                mem_barrier(enc);
+                enc_epi_batch(gl.attn_qkv, vb.bmixed_buf, nil, false);
+                enc_epi_batch(gl.attn_gate, vb.bz_buf, nil, false);
+                mem_barrier(enc);
+
+                // Sequential recurrence over t = 0..m-1 with per-step GPU state snapshots!
+                DeltaNetParams dnp{c.ds, c.nkh, c.nv, c.dc, c.cc, c.eps, gl.ssm_out.rot_in, gl.ssm_out.has_suh ? 1 : 0};
+                const size_t nv_ds = static_cast<size_t>(c.nv) * static_cast<size_t>(c.ds);
+                for (int32_t t = 0; t < m; ++t) {
+                    [enc setComputePipelineState:st.p_dn_conv];
+                    [enc setBuffer:vb.bmixed_buf offset:static_cast<size_t>(t) * c.cc * sizeof(float) atIndex:0];
+                    [enc setBuffer:gl.conv_taps offset:0 atIndex:1];
+                    [enc setBuffer:gl.conv_state offset:0 atIndex:2];
+                    [enc setBuffer:g->cv_buf offset:0 atIndex:3];
+                    [enc setBytes:&dnp length:sizeof(dnp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nkh), 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    mem_barrier(enc);
+
+                    [enc setComputePipelineState:st.p_dn_gdn];
+                    [enc setBuffer:g->cv_buf offset:0 atIndex:0];
+                    [enc setBuffer:vb.bz_buf offset:static_cast<size_t>(t) * nv_ds * sizeof(float) atIndex:1];
+                    [enc setBuffer:vb.bbeta_buf offset:static_cast<size_t>(t) * c.nv * sizeof(float) atIndex:2];
+                    [enc setBuffer:vb.balpha_buf offset:static_cast<size_t>(t) * c.nv * sizeof(float) atIndex:3];
+                    [enc setBuffer:gl.norm_w offset:0 atIndex:4];
+                    [enc setBuffer:gl.ssm_state offset:0 atIndex:5];
+                    [enc setBuffer:vb.batt_buf offset:static_cast<size_t>(t) * nv_ds * sizeof(float) atIndex:6];
+                    [enc setBuffer:gl.ssm_out.suh offset:0 atIndex:7];
+                    [enc setBuffer:vb.ba8_lin offset:static_cast<size_t>(t) * nv_ds atIndex:8];
+                    [enc setBuffer:vb.ba8_sx offset:static_cast<size_t>(t) * (nv_ds / 128) * sizeof(float) atIndex:9];
+                    [enc setBuffer:vb.ba8_sum offset:static_cast<size_t>(t) * (nv_ds / 128) * sizeof(int32_t) atIndex:10];
+                    [enc setBuffer:g->a8_f32 offset:0 atIndex:11];
+                    [enc setBytes:&dnp length:sizeof(dnp) atIndex:12];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nv), 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    mem_barrier(enc);
+                    enc_copy_u32(gl.conv_state, vb.conv_snap[l][t + 1], conv_bytes);
+                    enc_copy_u32(gl.ssm_state, vb.ssm_snap[l][t + 1], ssm_bytes);
+                    mem_barrier(enc);
+                }
+                // Batched ssm_out projection + residual add!
+                enc_mm_bm8(gl.ssm_out, vb.bout_tmp);
+                mem_barrier(enc);
+                enc_epi_batch(gl.ssm_out, vb.bout_tmp, vb.bx_buf, true);
+                mem_barrier(enc);
+            } else {
+                // Attention layer: batched Q, K, V
+                enc_rmsnorm_a8_batch(vb.bx_buf, gl.attn_norm, vb.bxn_buf, gl.attn_q, true);
+                mem_barrier(enc);
+                const bool qkv_shared = (gl.attn_q.cols_k == gl.attn_k.cols_k && gl.attn_q.cols_k == gl.attn_v.cols_k &&
+                                         gl.attn_q.rot_in == gl.attn_k.rot_in && gl.attn_q.rot_in == gl.attn_v.rot_in &&
+                                         gl.attn_q.suh_hash == gl.attn_k.suh_hash && gl.attn_q.suh_hash == gl.attn_v.suh_hash);
+                enc_mm_bm8(gl.attn_q, vb.bbig_buf);
+                if (qkv_shared) {
+                    enc_mm_bm8(gl.attn_k, vb.bkk_buf);
+                    enc_mm_bm8(gl.attn_v, vb.bvv_buf);
+                } else {
+                    mem_barrier(enc);
+                    enc_a8_prep_batch(vb.bxn_buf, gl.attn_k);
+                    mem_barrier(enc);
+                    enc_mm_bm8(gl.attn_k, vb.bkk_buf);
+                    mem_barrier(enc);
+                    enc_a8_prep_batch(vb.bxn_buf, gl.attn_v);
+                    mem_barrier(enc);
+                    enc_mm_bm8(gl.attn_v, vb.bvv_buf);
+                }
+                mem_barrier(enc);
+                enc_epi_batch(gl.attn_q, vb.bbig_buf, nil, false);
+                enc_epi_batch(gl.attn_k, vb.bkk_buf, nil, false);
+                enc_epi_batch(gl.attn_v, vb.bvv_buf, nil, false);
+                mem_barrier(enc);
+
+                const size_t nh_hd = static_cast<size_t>(c.nh) * static_cast<size_t>(c.hd);
+                const size_t nkv_hd = static_cast<size_t>(c.nkv) * static_cast<size_t>(c.hd);
+                const size_t big_stride = nh_hd * (gl.gated ? 2 : 1);
+                for (int32_t t = 0; t < m; ++t) {
+                    const int32_t pos = pos0 + t;
+                    const int32_t start_pos = (gl.sliding && c.sliding_window > 0 && pos + 1 > c.sliding_window)
+                        ? (pos + 1 - c.sliding_window) : 0;
+                    const int32_t span = pos + 1 - start_pos;
+                    AttnStepParams asp{c.hd, c.nh, c.nkv, c.n_rot, gl.gated, pos, start_pos, c.cap, c.eps};
+                    [enc setComputePipelineState:st.p_attn_prep];
+                    [enc setBuffer:vb.bbig_buf offset:static_cast<size_t>(t) * big_stride * sizeof(float) atIndex:0];
+                    [enc setBuffer:vb.bkk_buf offset:static_cast<size_t>(t) * nkv_hd * sizeof(float) atIndex:1];
+                    [enc setBuffer:vb.bvv_buf offset:static_cast<size_t>(t) * nkv_hd * sizeof(float) atIndex:2];
+                    [enc setBuffer:gl.q_norm offset:0 atIndex:3];
+                    [enc setBuffer:gl.k_norm offset:0 atIndex:4];
+                    [enc setBuffer:vb.bcs_buf offset:static_cast<size_t>(t) * half_rot * sizeof(float) atIndex:5];
+                    [enc setBuffer:vb.bsn_buf offset:static_cast<size_t>(t) * half_rot * sizeof(float) atIndex:6];
+                    [enc setBuffer:g->q_buf offset:0 atIndex:7];
+                    [enc setBuffer:g->gate_buf offset:0 atIndex:8];
+                    [enc setBuffer:gl.kv_k offset:0 atIndex:9];
+                    [enc setBuffer:gl.kv_v offset:0 atIndex:10];
+                    [enc setBytes:&asp length:sizeof(asp) atIndex:11];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nh + c.nkv), 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    mem_barrier(enc);
+
+                    if (span > 64) {
+                        const int32_t n_splits = (span >= 2048) ? 32 : ((span >= 512) ? 16 : 8);
+                        AttnSplitParams sp{c.hd, c.nh, c.nkv, gl.gated, pos, start_pos, c.cap, n_splits};
+                        const int32_t gqa = (c.nkv > 0) ? (c.nh / c.nkv) : 1;
+                        if ((c.hd == 128 || c.hd == 256) && c.nkv > 0 && (c.nh % c.nkv) == 0 && gqa <= 8) {
+                            [enc setComputePipelineState:st.p_attn_gqa_split_fast];
+                            [enc setBuffer:g->q_buf offset:0 atIndex:0];
+                            [enc setBuffer:gl.kv_k offset:0 atIndex:1];
+                            [enc setBuffer:gl.kv_v offset:0 atIndex:2];
+                            [enc setBuffer:g->attn_part_m offset:0 atIndex:3];
+                            [enc setBuffer:g->attn_part_l offset:0 atIndex:4];
+                            [enc setBuffer:g->attn_part_o offset:0 atIndex:5];
+                            [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+                            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nkv), static_cast<NSUInteger>(n_splits), 1)
+                                threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(gqa * 32), 1, 1)];
+                        } else {
+                            [enc setComputePipelineState:st.p_attn_gqa_split];
+                            [enc setBuffer:g->q_buf offset:0 atIndex:0];
+                            [enc setBuffer:gl.kv_k offset:0 atIndex:1];
+                            [enc setBuffer:gl.kv_v offset:0 atIndex:2];
+                            [enc setBuffer:g->attn_part_m offset:0 atIndex:3];
+                            [enc setBuffer:g->attn_part_l offset:0 atIndex:4];
+                            [enc setBuffer:g->attn_part_o offset:0 atIndex:5];
+                            [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+                            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nh), static_cast<NSUInteger>(n_splits), 1)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        }
+                        mem_barrier(enc);
+                        [enc setComputePipelineState:st.p_attn_gqa_merge];
+                        [enc setBuffer:g->gate_buf offset:0 atIndex:0];
+                        [enc setBuffer:g->attn_part_m offset:0 atIndex:1];
+                        [enc setBuffer:g->attn_part_l offset:0 atIndex:2];
+                        [enc setBuffer:g->attn_part_o offset:0 atIndex:3];
+                        [enc setBuffer:vb.batt_buf offset:static_cast<size_t>(t) * nh_hd * sizeof(float) atIndex:4];
+                        [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nh), 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    } else {
+                        [enc setComputePipelineState:st.p_attn_gqa];
+                        [enc setBuffer:g->q_buf offset:0 atIndex:0];
+                        [enc setBuffer:g->gate_buf offset:0 atIndex:1];
+                        [enc setBuffer:gl.kv_k offset:0 atIndex:2];
+                        [enc setBuffer:gl.kv_v offset:0 atIndex:3];
+                        [enc setBuffer:vb.batt_buf offset:static_cast<size_t>(t) * nh_hd * sizeof(float) atIndex:4];
+                        [enc setBytes:&asp length:sizeof(asp) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nh), 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    mem_barrier(enc);
+                }
+                enc_a8_prep_batch(vb.batt_buf, gl.attn_out);
+                mem_barrier(enc);
+                enc_mm_bm8(gl.attn_out, vb.bout_tmp);
+                mem_barrier(enc);
+                enc_epi_batch(gl.attn_out, vb.bout_tmp, vb.bx_buf, true);
+                mem_barrier(enc);
+            }
+
+            // Batched Dense FFN: gate + up -> fused epilogue+SwiGLU+A8 -> down + residual!
+            enc_rmsnorm_a8_batch(vb.bx_buf, gl.ffn_norm, vb.bxn_buf, gl.ffn_gate, false);
+            mem_barrier(enc);
+            const bool ffn_shared = (gl.ffn_gate.cols_k == gl.ffn_up.cols_k &&
+                                     gl.ffn_gate.rot_in == gl.ffn_up.rot_in &&
+                                     gl.ffn_gate.suh_hash == gl.ffn_up.suh_hash);
+            enc_mm_bm8(gl.ffn_gate, vb.bffn_gate);
+            if (ffn_shared) {
+                enc_mm_bm8(gl.ffn_up, vb.bffn_up);
+            } else {
+                mem_barrier(enc);
+                enc_rmsnorm_a8_batch(vb.bx_buf, gl.ffn_norm, vb.bxn_buf, gl.ffn_up, false);
+                mem_barrier(enc);
+                enc_mm_bm8(gl.ffn_up, vb.bffn_up);
+            }
+            mem_barrier(enc);
+
+            FfnFusedParams ffp{
+                c.n_ff,
+                gl.ffn_gate.rot_out, gl.ffn_gate.has_svh ? 1 : 0, gl.ffn_gate.has_zero ? 1 : 0,
+                gl.ffn_up.rot_out,   gl.ffn_up.has_svh ? 1 : 0,   gl.ffn_up.has_zero ? 1 : 0,
+                gl.ffn_down.rot_in,  gl.ffn_down.has_suh ? 1 : 0
+            };
+            [enc setComputePipelineState:st.p_ffn_epi_swiglu_a8_batch];
+            [enc setBuffer:vb.bffn_gate offset:0 atIndex:0];
+            [enc setBuffer:vb.bffn_up offset:0 atIndex:1];
+            [enc setBuffer:gl.ffn_gate.svh offset:0 atIndex:2];
+            [enc setBuffer:gl.ffn_gate.svh_zero offset:0 atIndex:3];
+            [enc setBuffer:gl.ffn_up.svh offset:0 atIndex:4];
+            [enc setBuffer:gl.ffn_up.svh_zero offset:0 atIndex:5];
+            [enc setBuffer:gl.ffn_down.suh offset:0 atIndex:6];
+            [enc setBuffer:vb.ba8_lin offset:0 atIndex:7];
+            [enc setBuffer:vb.ba8_sx offset:0 atIndex:8];
+            [enc setBuffer:vb.ba8_sum offset:0 atIndex:9];
+            [enc setBytes:&ffp length:sizeof(ffp) atIndex:10];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.n_ff / 128), static_cast<NSUInteger>(m), 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            mem_barrier(enc);
+
+            enc_mm_bm8(gl.ffn_down, vb.bout_tmp);
+            mem_barrier(enc);
+            enc_epi_batch(gl.ffn_down, vb.bout_tmp, vb.bx_buf, true);
+            mem_barrier(enc);
+        }
+
+        // Final norm (writes bxn_buf for MTP hidden_out!) + batched lm_head (reads 508 MB ONCE for all m tokens!) + batched argmax!
+        enc_rmsnorm_a8_batch(vb.bx_buf, g->out_norm, vb.bxn_buf, g->lm_head, true);
+        mem_barrier(enc);
+        enc_mm_bm8(g->lm_head, vb.blogits);
+        mem_barrier(enc);
+        enc_epi_batch(g->lm_head, vb.blogits, nil, false);
+        mem_barrier(enc);
+
+        const int32_t n_groups = (c.vocab + 1023) / 1024;
+        ArgmaxParams ap1{c.vocab};
+        [enc setComputePipelineState:st.p_argmax_batch_s1];
+        [enc setBuffer:vb.blogits offset:0 atIndex:0];
+        [enc setBuffer:vb.bargmax_pv offset:0 atIndex:1];
+        [enc setBuffer:vb.bargmax_pi offset:0 atIndex:2];
+        [enc setBytes:&ap1 length:sizeof(ap1) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_groups), static_cast<NSUInteger>(m), 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        mem_barrier(enc);
+
+        ArgmaxParams ap2{n_groups};
+        [enc setComputePipelineState:st.p_argmax_batch_s2];
+        [enc setBuffer:vb.bargmax_pv offset:0 atIndex:0];
+        [enc setBuffer:vb.bargmax_pi offset:0 atIndex:1];
+        [enc setBuffer:vb.bargmax_out offset:0 atIndex:2];
+        [enc setBytes:&ap2 length:sizeof(ap2) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(1, static_cast<NSUInteger>(m), 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusError) {
+            std::string msg = "Metal Qwen verify_batch failed: ";
+            if (cb.error) msg += cb.error.localizedDescription.UTF8String;
+            set_err(err_buf, err_cap, msg.c_str());
+            return -1;
+        }
+        std::memcpy(hidden_out, vb.bxn_buf.contents, static_cast<size_t>(m) * static_cast<size_t>(c.dm) * sizeof(float));
+        const auto* ao = static_cast<const ArgmaxOut*>(vb.bargmax_out.contents);
+        for (int32_t t = 0; t < m; ++t) {
+            picks_out[t] = ao[t].best_id;
+        }
+        st.cmd_buffers.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+}
+
+extern "C" void misfit_qwen_metal_commit_verify(void* graph_handle, int32_t kept) {
+    if (!graph_handle) return;
+    auto* g = static_cast<MetalQwenGraph*>(graph_handle);
+    if (!g->vbatch) return;
+    auto& vb = *g->vbatch;
+    const int32_t k = std::clamp<int32_t>(kept, 0, vb.last_m);
+    const auto& c = g->cfg;
+    const size_t conv_bytes = std::max<size_t>(1, c.dc > 0 ? static_cast<size_t>(c.dc - 1) : 0) * static_cast<size_t>(c.cc) * sizeof(float);
+    const size_t ssm_bytes = static_cast<size_t>(c.nv) * static_cast<size_t>(c.ds) * static_cast<size_t>(c.ds) * sizeof(uint16_t);
+    for (int32_t l = 0; l < c.n_layers; ++l) {
+        auto& gl = g->layers[l];
+        if (!gl.is_attn && !gl.is_short_conv && k < vb.last_m) {
+            std::memcpy(gl.conv_state.contents, vb.conv_snap[l][k].contents, conv_bytes);
+            std::memcpy(gl.ssm_state.contents, vb.ssm_snap[l][k].contents, ssm_bytes);
+        }
+    }
 }
 
 struct MetalMoeMatRef {
