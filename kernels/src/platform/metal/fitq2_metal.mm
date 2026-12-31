@@ -87,6 +87,7 @@ struct MetalState {
     id<MTLComputePipelineState> p_attn_prep = nil;
     id<MTLComputePipelineState> p_attn_gqa = nil;
     id<MTLComputePipelineState> p_attn_gqa_split = nil;
+    id<MTLComputePipelineState> p_attn_gqa_split_fast = nil;
     id<MTLComputePipelineState> p_attn_gqa_merge = nil;
     id<MTLComputePipelineState> p_swiglu = nil;
     id<MTLComputePipelineState> p_rmsnorm_add = nil;
@@ -96,6 +97,65 @@ struct MetalState {
     id<MTLComputePipelineState> p_moe_csqr_a8 = nil;
     id<MTLComputePipelineState> p_moe_weighted_sum = nil;
     id<MTLComputePipelineState> p_q6k_gemv_m1 = nil;
+    id<MTLComputePipelineState> p_argmax_s1 = nil;
+    id<MTLComputePipelineState> p_argmax_s2 = nil;
+    id<MTLComputePipelineState> p_epilogue_batch = nil;
+    id<MTLComputePipelineState> p_rq_prep = nil;
+    id<MTLComputePipelineState> p_rq_s1 = nil;
+    id<MTLComputePipelineState> p_rq_seeds = nil;
+    id<MTLComputePipelineState> p_rq_eval_exp = nil;
+    id<MTLComputePipelineState> p_rq_eval_pk = nil;
+    id<MTLComputePipelineState> p_rq_epi = nil;
+    id<MTLComputePipelineState> p_rq_reduce = nil;
+    id<MTLComputePipelineState> p_rq_s1_collect = nil;
+    id<MTLComputePipelineState> p_rq_prep_s2 = nil;
+    id<MTLComputePipelineState> p_rq_s2 = nil;
+    id<MTLComputePipelineState> p_rq_compact = nil;
+    id<MTLComputePipelineState> p_rmsnorm_a8_batch = nil;
+    id<MTLComputePipelineState> p_a8_prep_batch = nil;
+    id<MTLComputePipelineState> p_ffn_epi_swiglu_a8_batch = nil;
+    id<MTLComputePipelineState> p_epilogue_add_batch = nil;
+    id<MTLComputePipelineState> p_argmax_batch_s1 = nil;
+    id<MTLComputePipelineState> p_argmax_batch_s2 = nil;
+    id<MTLComputePipelineState> p_copy_u32 = nil;
+    id<MTLComputePipelineState> p_expanded_bm_v4[5] = { nil, nil, nil, nil, nil };
+    id<MTLComputePipelineState> p_ink_mix = nil;
+    id<MTLComputePipelineState> p_ink_copy = nil;
+    id<MTLComputePipelineState> p_ink_ctrl_rms_pair = nil;
+    id<MTLComputePipelineState> p_ink_f32_gemv = nil;
+    id<MTLComputePipelineState> p_ink_ctrl_apply = nil;
+    id<MTLComputePipelineState> p_ink_q8_0_gemv = nil;
+    id<MTLComputePipelineState> p_ink_conv_step = nil;
+    id<MTLComputePipelineState> p_ink_attn_prep = nil;
+    id<MTLComputePipelineState> p_ink_attn = nil;
+    id<MTLComputePipelineState> p_ink_post_attn = nil;
+    id<MTLComputePipelineState> p_ink_router_topk = nil;
+    id<MTLComputePipelineState> p_ink_moe_a8 = nil;
+    id<MTLComputePipelineState> p_ink_moe_gu = nil;
+    id<MTLComputePipelineState> p_ink_moe_situ_a8 = nil;
+    id<MTLComputePipelineState> p_ink_moe_down = nil;
+    id<MTLComputePipelineState> p_ink_moe_sum_conv = nil;
+    id<MTLComputePipelineState> p_ink_mix_v2 = nil;
+    id<MTLComputePipelineState> p_ink_f16_gemv_1tg = nil;
+    id<MTLComputePipelineState> p_ink_f32_gemv_1tg = nil;
+    id<MTLComputePipelineState> p_ink_ctrl_apply_f16 = nil;
+    id<MTLComputePipelineState> p_ink_q8_aligned = nil;
+    id<MTLComputePipelineState> p_ink_q8_aligned_16t = nil;
+    id<MTLComputePipelineState> p_ink_q8_aligned_r4 = nil;
+    id<MTLComputePipelineState> p_ink_moe_gu_fast = nil;
+    id<MTLComputePipelineState> p_ink_moe_down_fast = nil;
+    id<MTLComputePipelineState> p_ink_moe_gu_spec[16] = { nil };
+    id<MTLComputePipelineState> p_ink_moe_down_spec[16] = { nil };
+    id<MTLComputePipelineState> p_ink_kv_conv_attn_prep = nil;
+    id<MTLComputePipelineState> p_ink_mix_norm = nil;
+    id<MTLComputePipelineState> p_ink_ctrl_rms_pair_3 = nil;
+    id<MTLComputePipelineState> p_ink_ctrl_down_3_f16 = nil;
+    id<MTLComputePipelineState> p_ink_ctrl_apply_3_f16 = nil;
+    id<MTLComputePipelineState> p_ink_rmsnorm_inplace = nil;
+    id<MTLComputePipelineState> p_ink_rmsnorm_inplace_3 = nil;
+    id<MTLComputePipelineState> p_ink_router_topk_fast = nil;
+    id<MTLComputePipelineState> p_ink_attn_split = nil;
+    id<MTLComputePipelineState> p_ink_attn_merge = nil;
 
     // Zero-copy registered mmap regions (whole .torc files in 1-2 MTLBuffers!)
     std::vector<MetalRegion> regions;
@@ -219,6 +279,7 @@ bool ensure_init_locked(MetalState& st, char* err_buf, int err_cap) {
             !make_pipe("qwen_attn_prep_f32", st.p_attn_prep) ||
             !make_pipe("qwen_attn_gqa_f32", st.p_attn_gqa) ||
             !make_pipe("qwen_attn_gqa_split_f32", st.p_attn_gqa_split) ||
+            !make_pipe("qwen_attn_gqa_split_fast_f32", st.p_attn_gqa_split_fast) ||
             !make_pipe("qwen_attn_gqa_merge_f32", st.p_attn_gqa_merge) ||
             !make_pipe("qwen_swiglu_f32", st.p_swiglu) ||
             !make_pipe("qwen_rmsnorm_add_f32", st.p_rmsnorm_add) ||
@@ -227,7 +288,68 @@ bool ensure_init_locked(MetalState& st, char* err_buf, int err_cap) {
             !make_pipe("moe_situ_a8_f32", st.p_moe_situ_a8) ||
             !make_pipe("moe_csqr_a8_f32", st.p_moe_csqr_a8) ||
             !make_pipe("moe_weighted_sum_f32", st.p_moe_weighted_sum) ||
-            !make_pipe("q6k_gemv_m1_f32", st.p_q6k_gemv_m1)) {
+            !make_pipe("q6k_gemv_m1_f32", st.p_q6k_gemv_m1) ||
+            !make_pipe("qwen_argmax_stage1_f32", st.p_argmax_s1) ||
+            !make_pipe("qwen_argmax_stage2_f32", st.p_argmax_s2) ||
+            !make_pipe("fitq2_epilogue_batch_f32", st.p_epilogue_batch) ||
+            !make_pipe("rabitq_prep_query_f32", st.p_rq_prep) ||
+            !make_pipe("rabitq_stage1_screen_f32", st.p_rq_s1) ||
+            !make_pipe("rabitq_select_seeds_f32", st.p_rq_seeds) ||
+            !make_pipe("rabitq_eval_groups_exp_m1_vec4", st.p_rq_eval_exp) ||
+            !make_pipe("rabitq_eval_groups_pk_m1", st.p_rq_eval_pk) ||
+            !make_pipe("rabitq_epilogue_groups_f32", st.p_rq_epi) ||
+            !make_pipe("rabitq_reduce_best_f32", st.p_rq_reduce) ||
+            !make_pipe("rabitq_s1_collect_f32", st.p_rq_s1_collect) ||
+            !make_pipe("rabitq_prep_s2_ind_f32", st.p_rq_prep_s2) ||
+            !make_pipe("rabitq_stage2_filter_f32", st.p_rq_s2) ||
+            !make_pipe("rabitq_compact_surv_f32", st.p_rq_compact) ||
+            !make_pipe("qwen_rmsnorm_a8_batch_f32", st.p_rmsnorm_a8_batch) ||
+            !make_pipe("fitq2_a8_prep_batch_f32", st.p_a8_prep_batch) ||
+            !make_pipe("qwen_ffn_epi_swiglu_a8_batch_f32", st.p_ffn_epi_swiglu_a8_batch) ||
+            !make_pipe("fitq2_epilogue_add_batch_f32", st.p_epilogue_add_batch) ||
+            !make_pipe("qwen_argmax_batch_s1_f32", st.p_argmax_batch_s1) ||
+            !make_pipe("qwen_argmax_batch_s2_f32", st.p_argmax_batch_s2) ||
+            !make_pipe("copy_u32_buf", st.p_copy_u32) ||
+            !make_pipe("fitq2_matmul_expanded_m1_v4", st.p_expanded_bm_v4[0]) ||
+            !make_pipe("fitq2_matmul_expanded_m2_v4", st.p_expanded_bm_v4[1]) ||
+            !make_pipe("fitq2_matmul_expanded_m3_v4", st.p_expanded_bm_v4[2]) ||
+            !make_pipe("fitq2_matmul_expanded_m4_v4", st.p_expanded_bm_v4[3]) ||
+            !make_pipe("fitq2_matmul_expanded_m5_v4", st.p_expanded_bm_v4[4]) ||
+            !make_pipe("ink_mix_f32", st.p_ink_mix) ||
+            !make_pipe("ink_vec_copy_f32", st.p_ink_copy) ||
+            !make_pipe("ink_ctrl_rms_pair_f32", st.p_ink_ctrl_rms_pair) ||
+            !make_pipe("ink_f32_gemv_f32", st.p_ink_f32_gemv) ||
+            !make_pipe("ink_ctrl_apply_f32", st.p_ink_ctrl_apply) ||
+            !make_pipe("ink_q8_0_gemv_f32", st.p_ink_q8_0_gemv) ||
+            !make_pipe("ink_conv_step_f32", st.p_ink_conv_step) ||
+            !make_pipe("ink_attn_prep_f32", st.p_ink_attn_prep) ||
+            !make_pipe("ink_attn_swa_full_f32", st.p_ink_attn) ||
+            !make_pipe("ink_post_attn_conv_add_f32", st.p_ink_post_attn) ||
+            !make_pipe("ink_router_topk_f32", st.p_ink_router_topk) ||
+            !make_pipe("ink_moe_a8_prep_f32", st.p_ink_moe_a8) ||
+            !make_pipe("ink_moe_gu_packed_m1", st.p_ink_moe_gu) ||
+            !make_pipe("ink_moe_situ_a8_f32", st.p_ink_moe_situ_a8) ||
+            !make_pipe("ink_moe_down_packed_m1", st.p_ink_moe_down) ||
+            !make_pipe("ink_moe_down_sum_conv_add_f32", st.p_ink_moe_sum_conv) ||
+            !make_pipe("ink_mix_v2_f32", st.p_ink_mix_v2) ||
+            !make_pipe("ink_f16_gemv_1tg_f32", st.p_ink_f16_gemv_1tg) ||
+            !make_pipe("ink_f32_gemv_1tg_f32", st.p_ink_f32_gemv_1tg) ||
+            !make_pipe("ink_ctrl_apply_f16_f32", st.p_ink_ctrl_apply_f16) ||
+            !make_pipe("ink_q8_aligned_gemv_f32", st.p_ink_q8_aligned) ||
+            !make_pipe("ink_q8_aligned_gemv_16t_f32", st.p_ink_q8_aligned_16t) ||
+            !make_pipe("ink_q8_aligned_gemv_r4_f32", st.p_ink_q8_aligned_r4) ||
+            !make_pipe("ink_moe_gu_packed_fast", st.p_ink_moe_gu_fast) ||
+            !make_pipe("ink_moe_down_packed_fast", st.p_ink_moe_down_fast) ||
+            !make_pipe("ink_kv_conv_attn_prep_f32", st.p_ink_kv_conv_attn_prep) ||
+            !make_pipe("ink_mix_norm_f32", st.p_ink_mix_norm) ||
+            !make_pipe("ink_ctrl_rms_pair_3_f32", st.p_ink_ctrl_rms_pair_3) ||
+            !make_pipe("ink_ctrl_down_3_f16", st.p_ink_ctrl_down_3_f16) ||
+            !make_pipe("ink_ctrl_apply_3_f16", st.p_ink_ctrl_apply_3_f16) ||
+            !make_pipe("ink_rmsnorm_inplace_f32", st.p_ink_rmsnorm_inplace) ||
+            !make_pipe("ink_rmsnorm_inplace_3_f32", st.p_ink_rmsnorm_inplace_3) ||
+            !make_pipe("ink_router_topk_fast_f32", st.p_ink_router_topk_fast) ||
+            !make_pipe("ink_attn_split_f32", st.p_ink_attn_split) ||
+            !make_pipe("ink_attn_merge_f32", st.p_ink_attn_merge)) {
             return false;
         }
         uint32_t zero_w = 0;
@@ -252,6 +374,14 @@ bool ensure_init_locked(MetalState& st, char* err_buf, int err_cap) {
                 set_err(err_buf, err_cap, msg.c_str());
                 return false;
             }
+            id<MTLFunction> fn_gu = [lib newFunctionWithName:@"ink_moe_gu_spec" constantValues:cv error:&ferr];
+            if (!fn_gu) { set_err(err_buf, err_cap, "Failed to specialize ink_moe_gu_spec"); return false; }
+            st.p_ink_moe_gu_spec[ci] = [st.dev newComputePipelineStateWithFunction:fn_gu error:&perr];
+            if (!st.p_ink_moe_gu_spec[ci]) { set_err(err_buf, err_cap, "Failed PSO ink_moe_gu_spec"); return false; }
+            id<MTLFunction> fn_dn = [lib newFunctionWithName:@"ink_moe_down_spec" constantValues:cv error:&ferr];
+            if (!fn_dn) { set_err(err_buf, err_cap, "Failed to specialize ink_moe_down_spec"); return false; }
+            st.p_ink_moe_down_spec[ci] = [st.dev newComputePipelineStateWithFunction:fn_dn error:&perr];
+            if (!st.p_ink_moe_down_spec[ci]) { set_err(err_buf, err_cap, "Failed PSO ink_moe_down_spec"); return false; }
         }
         st.initialized = true;
         return true;
@@ -727,6 +857,20 @@ struct MetalBatchJob {
     float* dst;
     int32_t y_stride;
     int32_t use_expanded;
+    int32_t rot_out;
+    const uint32_t* svh;
+    size_t svh_words;
+    const uint32_t* svh_zero;
+    size_t svh_zero_words;
+    int32_t* out_gpu_epi_done;
+};
+
+struct BatchEpilogueParams {
+    int32_t rows_n;
+    int32_t y_stride;
+    int32_t rot_out;
+    int32_t has_svh;
+    int32_t has_zero;
 };
 
 static inline size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
@@ -848,6 +992,58 @@ int misfit_fitq2_metal_matmul_batch(
             batch_bytes += (j.use_expanded ? slab->expanded_bytes : slab->tiles_bytes)
                          + static_cast<size_t>(j.m) * static_cast<size_t>(j.cols_k);
         }
+        // Optional GPU batched epilogue (eliminates 1-thread CPU Hadamard bottleneck during prefill!)
+        bool any_epi = false;
+        std::vector<id<MTLBuffer>> epi_svh(n_jobs, nil), epi_zero(n_jobs, nil);
+        std::vector<size_t> epi_svh_off(n_jobs, 0), epi_zero_off(n_jobs, 0);
+        std::vector<bool> do_epi(n_jobs, false);
+        for (int32_t i = 0; i < n_jobs; ++i) {
+            const auto& j = jobs[i];
+            if (j.out_gpu_epi_done) *j.out_gpu_epi_done = 0;
+            const bool needs_epi = (j.rot_out > 1) || (j.svh && j.svh_words > 0) || (j.svh_zero && j.svh_zero_words > 0);
+            if (!needs_epi) {
+                if (j.out_gpu_epi_done) *j.out_gpu_epi_done = 1;
+                continue;
+            }
+            if ((j.rows_n % 128) != 0) continue;
+            bool ok = true;
+            if (j.svh && j.svh_words > 0) {
+                ok = lookup_region(st, j.svh, j.svh_words * sizeof(uint32_t), epi_svh[i], epi_svh_off[i]);
+            } else {
+                epi_svh[i] = st.moe_dummy; epi_svh_off[i] = 0;
+            }
+            if (ok && j.svh_zero && j.svh_zero_words > 0) {
+                ok = lookup_region(st, j.svh_zero, j.svh_zero_words * sizeof(uint32_t), epi_zero[i], epi_zero_off[i]);
+            } else if (ok) {
+                epi_zero[i] = st.moe_dummy; epi_zero_off[i] = 0;
+            }
+            if (ok) {
+                do_epi[i] = true;
+                any_epi = true;
+            }
+        }
+        uint64_t epi_disp = 0;
+        if (any_epi) {
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:st.p_epilogue_batch];
+            for (int32_t i = 0; i < n_jobs; ++i) {
+                if (!do_epi[i]) continue;
+                const auto& j = jobs[i];
+                BatchEpilogueParams ep{
+                    j.rows_n, j.y_stride, j.rot_out,
+                    (j.svh && j.svh_words > 0) ? 1 : 0,
+                    (j.svh_zero && j.svh_zero_words > 0) ? 1 : 0
+                };
+                [enc setBuffer:st.dst_buf offset:off_dst[i] atIndex:0];
+                [enc setBuffer:epi_svh[i] offset:epi_svh_off[i] atIndex:1];
+                [enc setBuffer:epi_zero[i] offset:epi_zero_off[i] atIndex:2];
+                [enc setBytes:&ep length:sizeof(ep) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(j.rows_n / 128), static_cast<NSUInteger>(j.m), 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (j.out_gpu_epi_done) *j.out_gpu_epi_done = 1;
+                epi_disp += 1;
+            }
+        }
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -871,7 +1067,7 @@ int misfit_fitq2_metal_matmul_batch(
                 }
             }
         }
-        st.dispatches.fetch_add(static_cast<uint64_t>(n_jobs), std::memory_order_relaxed);
+        st.dispatches.fetch_add(static_cast<uint64_t>(n_jobs) + epi_disp, std::memory_order_relaxed);
         st.cmd_buffers.fetch_add(1, std::memory_order_relaxed);
         st.bytes_read.fetch_add(batch_bytes, std::memory_order_relaxed);
         return 0;
@@ -1042,12 +1238,172 @@ struct GpuLayer {
     id<MTLBuffer> kv_v = nil;
 };
 
+struct MetalRabitqDesc {
+    int32_t         rows;
+    int32_t         dm;
+    int32_t         rank;
+    int32_t         k0;
+    int32_t         max_check;
+    int32_t         exact_mode;
+    int32_t         audit;
+    float           z_thresh;
+    const float*    u;
+    const uint8_t*  p_q8;
+    size_t          p_q8_bytes;
+    const float*    e_pq;
+    const uint32_t* rot_s1;
+    size_t          rot_s1_words;
+    const uint32_t* rot_s2;
+    size_t          rot_s2_words;
+    const uint32_t* rot_perm;
+    const uint8_t*  code1;
+    size_t          code1_bytes;
+    const uint8_t*  code2_mag;
+    size_t          code2_bytes;
+    const float*    scale1;
+    const float*    sigma1;
+    const float*    scale2;
+    const float*    sigma2;
+    const float*    norm_perp;
+    const float*    w_norm;
+};
+
+struct MetalRabitqStats {
+    uint64_t calls;
+    uint64_t s1_surv_sum;
+    uint64_t s2_surv_sum;
+    uint64_t seed_groups_sum;
+    uint64_t surv_groups_sum;
+    uint64_t fallbacks;
+    uint64_t audit_ok;
+    uint64_t audit_miss;
+    float    max_miss_diff;
+};
+
+struct RabitqParams {
+    int32_t rows;
+    int32_t dm;
+    int32_t rank;
+    int32_t k0;
+    int32_t max_check;
+    int32_t max_groups;
+    int32_t gr;
+    int32_t n_total_groups;
+    int32_t n_bit_words;
+    int32_t n_s1_tgs;
+    int32_t tgs_per_group;
+    int32_t exact_mode;
+    float   z_thresh;
+};
+
+struct RabitqCtrlHost {
+    uint32_t s1_cnt;
+    uint32_t s2_cnt;
+    uint32_t n_seed_groups;
+    uint32_t n_surv_groups;
+    uint32_t fallback;
+    uint32_t best_id;
+    float    best_val;
+    uint32_t pad;
+};
+
+struct MetalRabitqState {
+    RabitqParams params{};
+    bool audit = false;
+    size_t s1_bytes = 0;
+
+    // Immutable index buffers
+    id<MTLBuffer> u = nil;
+    id<MTLBuffer> p_qs = nil; // [rows, rank] aligned int8 (char4)
+    id<MTLBuffer> p_ds = nil; // [rows, rank/32] aligned half scales
+    id<MTLBuffer> e_pq = nil;
+    id<MTLBuffer> rot_s1 = nil;
+    id<MTLBuffer> rot_s2 = nil;
+    id<MTLBuffer> rot_perm = nil;
+    id<MTLBuffer> code1 = nil;
+    id<MTLBuffer> code2_mag = nil;
+    id<MTLBuffer> scale1 = nil;
+    id<MTLBuffer> sigma1 = nil;
+    id<MTLBuffer> scale2 = nil;
+    id<MTLBuffer> sigma2 = nil;
+    id<MTLBuffer> norm_perp = nil;
+    id<MTLBuffer> w_norm = nil;
+
+    // Persistent scratch buffers
+    id<MTLBuffer> x_par = nil;
+    id<MTLBuffer> y_rot = nil;
+    id<MTLBuffer> qp_planes = nil;
+    id<MTLBuffer> qmeta = nil;
+    id<MTLBuffer> ctrl = nil;
+    id<MTLBuffer> s_par = nil;
+    id<MTLBuffer> d1 = nil;
+    id<MTLBuffer> ub1 = nil;
+    id<MTLBuffer> s1_rows = nil;
+    id<MTLBuffer> ind_s2 = nil;
+    id<MTLBuffer> tg_top_val = nil;
+    id<MTLBuffer> tg_top_idx = nil;
+    id<MTLBuffer> seed_group_bits = nil;
+    id<MTLBuffer> surv_group_bits = nil;
+    id<MTLBuffer> seed_groups = nil;
+    id<MTLBuffer> surv_groups = nil;
+    id<MTLBuffer> ind_mm_seed = nil;
+    id<MTLBuffer> ind_epi_seed = nil;
+    id<MTLBuffer> ind_mm_surv = nil;
+    id<MTLBuffer> ind_epi_surv = nil;
+    id<MTLBuffer> group_tmp = nil;
+    id<MTLBuffer> group_best_val = nil;
+    id<MTLBuffer> group_best_idx = nil;
+
+    // Telemetry
+    uint64_t calls = 0;
+    uint64_t s1_surv_sum = 0;
+    uint64_t s2_surv_sum = 0;
+    uint64_t seed_groups_sum = 0;
+    uint64_t surv_groups_sum = 0;
+    uint64_t fallbacks = 0;
+    uint64_t audit_ok = 0;
+    uint64_t audit_miss = 0;
+    float    max_miss_diff = 0.0f;
+};
+
+struct MetalVerifyBatchState {
+    static constexpr int32_t kMaxB = 8;
+    id<MTLBuffer> bx_buf = nil;
+    id<MTLBuffer> bxn_buf = nil;
+    id<MTLBuffer> ba8_lin = nil;
+    id<MTLBuffer> ba8_sx = nil;
+    id<MTLBuffer> ba8_sum = nil;
+    id<MTLBuffer> bmixed_buf = nil;
+    id<MTLBuffer> bz_buf = nil;
+    id<MTLBuffer> bbeta_buf = nil;
+    id<MTLBuffer> balpha_buf = nil;
+    id<MTLBuffer> batt_buf = nil;
+    id<MTLBuffer> bout_tmp = nil;
+    id<MTLBuffer> bbig_buf = nil;
+    id<MTLBuffer> bkk_buf = nil;
+    id<MTLBuffer> bvv_buf = nil;
+    id<MTLBuffer> bcs_buf = nil;
+    id<MTLBuffer> bsn_buf = nil;
+    id<MTLBuffer> bffn_gate = nil;
+    id<MTLBuffer> bffn_up = nil;
+    id<MTLBuffer> blogits = nil;
+    id<MTLBuffer> bargmax_pv = nil;
+    id<MTLBuffer> bargmax_pi = nil;
+    id<MTLBuffer> bargmax_out = nil;
+    // Per-layer recurrent snapshots: [n_layers][kMaxB + 1]
+    std::vector<std::vector<id<MTLBuffer>>> conv_snap;
+    std::vector<std::vector<id<MTLBuffer>>> ssm_snap;
+    int32_t last_m = 0;
+};
+
 struct MetalQwenGraph {
     MetalQwenConfig cfg{};
     id<MTLBuffer> dummy = nil;
     id<MTLBuffer> out_norm = nil;
     GpuMat lm_head;
     std::vector<GpuLayer> layers;
+    std::unique_ptr<MetalRabitqState> rabitq;
+    std::unique_ptr<MetalVerifyBatchState> vbatch;
 
     // Shared scratch buffers (all persistent across tokens)
     id<MTLBuffer> x_buf = nil;
@@ -1079,6 +1435,9 @@ struct MetalQwenGraph {
     id<MTLBuffer> attn_part_m = nil;
     id<MTLBuffer> attn_part_l = nil;
     id<MTLBuffer> attn_part_o = nil;
+    id<MTLBuffer> argmax_part_val = nil;
+    id<MTLBuffer> argmax_part_idx = nil;
+    id<MTLBuffer> argmax_out = nil;
 };
 
 id<MTLBuffer> upload_bytes(id<MTLDevice> dev, const void* ptr, size_t nbytes) {
@@ -1406,6 +1765,10 @@ int misfit_qwen_metal_create(
         g->attn_part_m = alloc_f32(nh * kMaxSplits);
         g->attn_part_l = alloc_f32(nh * kMaxSplits);
         g->attn_part_o = alloc_f32(nh * kMaxSplits * hd);
+        const size_t n_ag = (static_cast<size_t>(cfg->vocab) + 1023) / 1024;
+        g->argmax_part_val = alloc_f32(std::max<size_t>(n_ag, 16));
+        g->argmax_part_idx = [st.dev newBufferWithLength:std::max<size_t>(n_ag, 16) * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        g->argmax_out = [st.dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
 
         *out_graph = g;
         return 0;
@@ -1453,6 +1816,17 @@ void misfit_qwen_metal_sync_kv_to_gpu(void* graph, int32_t l, int32_t kvh, int32
     std::memcpy(static_cast<uint16_t*>(gl.kv_v.contents) + off, v_f16, hd * sizeof(uint16_t));
 }
 
+void misfit_qwen_metal_sync_kv_range_to_gpu(void* graph, int32_t l, int32_t kvh, int32_t pos0, int32_t npos, const uint16_t* k_f16, const uint16_t* v_f16) {
+    if (npos <= 0) return;
+    auto* g = static_cast<MetalQwenGraph*>(graph);
+    auto& gl = g->layers[l];
+    const size_t hd = static_cast<size_t>(g->cfg.hd);
+    const size_t off = (static_cast<size_t>(kvh) * static_cast<size_t>(g->cfg.cap) + static_cast<size_t>(pos0)) * hd;
+    const size_t nbytes = static_cast<size_t>(npos) * hd * sizeof(uint16_t);
+    std::memcpy(static_cast<uint16_t*>(gl.kv_k.contents) + off, k_f16, nbytes);
+    std::memcpy(static_cast<uint16_t*>(gl.kv_v.contents) + off, v_f16, nbytes);
+}
+
 void misfit_qwen_metal_sync_kv_to_cpu(void* graph, int32_t l, int32_t kvh, int32_t pos, uint16_t* k_f16, uint16_t* v_f16) {
     auto* g = static_cast<MetalQwenGraph*>(graph);
     auto& gl = g->layers[l];
@@ -1462,6 +1836,10 @@ void misfit_qwen_metal_sync_kv_to_cpu(void* graph, int32_t l, int32_t kvh, int32
     std::memcpy(v_f16, static_cast<const uint16_t*>(gl.kv_v.contents) + off, hd * sizeof(uint16_t));
 }
 
+struct ArgmaxParams { int32_t n; };
+struct ArgmaxOut { uint32_t best_id; float best_score; };
+
+// output_mode: 0 = NoOutput, 1 = FullLogits, 2 = FullArgmax (GPU reduction -> 8B readback)
 int misfit_qwen_metal_step(
     void* graph,
     const float* x_in,
@@ -1471,7 +1849,9 @@ int misfit_qwen_metal_step(
     const float* cs_swa,
     const float* sn_swa,
     float* logits_out,
-    int32_t want_logits,
+    int32_t output_mode,
+    uint32_t* out_argmax_id,
+    float* out_argmax_score,
     char* err_buf,
     int err_cap
 ) {
@@ -1670,19 +2050,33 @@ int misfit_qwen_metal_step(
                 disp += 1;
                 mem_barrier(enc);
 
-                if (span > 256) {
-                    const int32_t n_splits = (span >= 4096) ? 32 : 16;
+                if (span > 64) {
+                    const int32_t n_splits = (span >= 2048) ? 32 : ((span >= 512) ? 16 : 8);
                     AttnSplitParams sp{c.hd, c.nh, c.nkv, gl.gated, pos, start_pos, c.cap, n_splits};
-                    [enc setComputePipelineState:st.p_attn_gqa_split];
-                    [enc setBuffer:g->q_buf offset:0 atIndex:0];
-                    [enc setBuffer:gl.kv_k offset:0 atIndex:1];
-                    [enc setBuffer:gl.kv_v offset:0 atIndex:2];
-                    [enc setBuffer:g->attn_part_m offset:0 atIndex:3];
-                    [enc setBuffer:g->attn_part_l offset:0 atIndex:4];
-                    [enc setBuffer:g->attn_part_o offset:0 atIndex:5];
-                    [enc setBytes:&sp length:sizeof(sp) atIndex:6];
-                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nh), static_cast<NSUInteger>(n_splits), 1)
-                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    const int32_t gqa = (c.nkv > 0) ? (c.nh / c.nkv) : 1;
+                    if ((c.hd == 128 || c.hd == 256) && c.nkv > 0 && (c.nh % c.nkv) == 0 && gqa <= 8) {
+                        [enc setComputePipelineState:st.p_attn_gqa_split_fast];
+                        [enc setBuffer:g->q_buf offset:0 atIndex:0];
+                        [enc setBuffer:gl.kv_k offset:0 atIndex:1];
+                        [enc setBuffer:gl.kv_v offset:0 atIndex:2];
+                        [enc setBuffer:g->attn_part_m offset:0 atIndex:3];
+                        [enc setBuffer:g->attn_part_l offset:0 atIndex:4];
+                        [enc setBuffer:g->attn_part_o offset:0 atIndex:5];
+                        [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nkv), static_cast<NSUInteger>(n_splits), 1)
+                            threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(gqa * 32), 1, 1)];
+                    } else {
+                        [enc setComputePipelineState:st.p_attn_gqa_split];
+                        [enc setBuffer:g->q_buf offset:0 atIndex:0];
+                        [enc setBuffer:gl.kv_k offset:0 atIndex:1];
+                        [enc setBuffer:gl.kv_v offset:0 atIndex:2];
+                        [enc setBuffer:g->attn_part_m offset:0 atIndex:3];
+                        [enc setBuffer:g->attn_part_l offset:0 atIndex:4];
+                        [enc setBuffer:g->attn_part_o offset:0 atIndex:5];
+                        [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nh), static_cast<NSUInteger>(n_splits), 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
                     disp += 1;
                     mem_barrier(enc);
 
@@ -1826,10 +2220,228 @@ int misfit_qwen_metal_step(
             }
         }
 
-        if (want_logits != 0) {
-            encode_rmsnorm_a8(enc, st, g, g->x_buf, g->out_norm, g->xn_buf, g->lm_head, c.dm, c.eps, false, a8c, disp);
+        uint64_t head_bytes = 0;
+        const bool use_rabitq = (output_mode == 2 && g->rabitq != nullptr && g->lm_head.code_idx >= 0);
+        const bool run_head = (output_mode == 1 || output_mode == 2);
+        if (use_rabitq) {
+            auto& rq = *g->rabitq;
+            const uint64_t b0 = bytes;
+            // Final norm + A8 prep for lm_head (write_xn=true so xn_buf holds exact unrotated out_norm(x)!)
+            encode_rmsnorm_a8(enc, st, g, g->x_buf, g->out_norm, g->xn_buf, g->lm_head, c.dm, c.eps, true, a8c, disp);
+            mem_barrier(enc);
+
+            // Stage 0: Query projection + orthogonal rotation + 4-bit bit-planes + reset ctrl
+            [enc setComputePipelineState:st.p_rq_prep];
+            [enc setBuffer:g->xn_buf offset:0 atIndex:0];
+            [enc setBuffer:rq.u offset:0 atIndex:1];
+            [enc setBuffer:rq.rot_s1 offset:0 atIndex:2];
+            [enc setBuffer:rq.rot_s2 offset:0 atIndex:3];
+            [enc setBuffer:rq.rot_perm offset:0 atIndex:4];
+            [enc setBuffer:rq.x_par offset:0 atIndex:5];
+            [enc setBuffer:rq.y_rot offset:0 atIndex:6];
+            [enc setBuffer:rq.qp_planes offset:0 atIndex:7];
+            [enc setBuffer:rq.qmeta offset:0 atIndex:8];
+            [enc setBuffer:rq.ctrl offset:0 atIndex:9];
+            [enc setBuffer:rq.seed_group_bits offset:0 atIndex:10];
+            [enc setBuffer:rq.surv_group_bits offset:0 atIndex:11];
+            [enc setBytes:&rq.params length:sizeof(rq.params) atIndex:12];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            disp += 1;
+            mem_barrier(enc);
+
+            // Stage 1: High-occupancy 4-bit popcount full-vocab coarse screen (aligned char4 p_qs + 1-bit code1)
+            [enc setComputePipelineState:st.p_rq_s1];
+            [enc setBuffer:rq.p_qs offset:0 atIndex:0];
+            [enc setBuffer:rq.code1 offset:0 atIndex:1];
+            [enc setBuffer:rq.scale1 offset:0 atIndex:2];
+            [enc setBuffer:rq.sigma1 offset:0 atIndex:3];
+            [enc setBuffer:rq.e_pq offset:0 atIndex:4];
+            [enc setBuffer:rq.norm_perp offset:0 atIndex:5];
+            [enc setBuffer:rq.w_norm offset:0 atIndex:6];
+            [enc setBuffer:rq.x_par offset:0 atIndex:7];
+            [enc setBuffer:rq.qp_planes offset:0 atIndex:8];
+            [enc setBuffer:rq.qmeta offset:0 atIndex:9];
+            [enc setBuffer:rq.s_par offset:0 atIndex:10];
+            [enc setBuffer:rq.d1 offset:0 atIndex:11];
+            [enc setBuffer:rq.ub1 offset:0 atIndex:12];
+            [enc setBuffer:rq.tg_top_val offset:0 atIndex:13];
+            [enc setBuffer:rq.tg_top_idx offset:0 atIndex:14];
+            [enc setBytes:&rq.params length:sizeof(rq.params) atIndex:15];
+            [enc setBuffer:rq.p_ds offset:0 atIndex:16];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(rq.params.n_s1_tgs), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            disp += 1;
+            bytes += rq.s1_bytes;
+            mem_barrier(enc);
+
+            // Select top-K0 unique groups + indirect dispatch args
+            [enc setComputePipelineState:st.p_rq_seeds];
+            [enc setBuffer:rq.tg_top_val offset:0 atIndex:0];
+            [enc setBuffer:rq.tg_top_idx offset:0 atIndex:1];
+            [enc setBuffer:rq.seed_group_bits offset:0 atIndex:2];
+            [enc setBuffer:rq.seed_groups offset:0 atIndex:3];
+            [enc setBuffer:rq.ind_mm_seed offset:0 atIndex:4];
+            [enc setBuffer:rq.ind_epi_seed offset:0 atIndex:5];
+            [enc setBuffer:rq.ctrl offset:0 atIndex:6];
+            [enc setBytes:&rq.params length:sizeof(rq.params) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            disp += 1;
+            mem_barrier(enc);
+
+            Fitq2Params fp{};
+            fp.code_idx = g->lm_head.code_idx;
+            fp.rows_n = g->lm_head.rows_n;
+            fp.cols_k = g->lm_head.cols_k;
+            fp.words_per_tile = g->lm_head.words_per_tile;
+            fp.centre_x2 = g->lm_head.centre_x2;
+            fp.unit = g->lm_head.unit;
+            fp.m = 1;
+            fp.a8_block = 128;
+            fp.y_stride = g->lm_head.rows_n;
+            fp.nt_begin = 0;
+            fp.nt_end = g->lm_head.rows_n / 16;
+
+            EpilogueParams ep{};
+            ep.rows_n = g->lm_head.rows_n;
+            ep.rot_out = g->lm_head.rot_out;
+            ep.has_svh = g->lm_head.has_svh ? 1 : 0;
+            ep.has_zero = g->lm_head.has_zero ? 1 : 0;
+            ep.add_residual = 0;
+
+            auto encode_sparse_groups = [&](id<MTLBuffer> glist, id<MTLBuffer> ind_mm, id<MTLBuffer> ind_epi, int32_t is_surv) {
+                const bool head_exp = use_exp && (g->lm_head.slab->expanded != nil);
+                [enc setComputePipelineState:(head_exp ? st.p_rq_eval_exp : st.p_rq_eval_pk)];
+                [enc setBuffer:(head_exp ? g->lm_head.slab->expanded : g->lm_head.slab->tiles)
+                        offset:(head_exp ? 0 : g->lm_head.slab->tiles_offset) atIndex:0];
+                [enc setBuffer:g->lm_head.slab->srow offset:g->lm_head.slab->srow_offset atIndex:1];
+                [enc setBuffer:g->a8_f32 offset:0 atIndex:2];
+                [enc setBuffer:g->a8_sx offset:0 atIndex:3];
+                [enc setBuffer:g->a8_sum offset:0 atIndex:4];
+                [enc setBuffer:glist offset:0 atIndex:5];
+                [enc setBuffer:rq.group_tmp offset:0 atIndex:6];
+                [enc setBytes:&fp length:sizeof(fp) atIndex:7];
+                [enc setBytes:&rq.params length:sizeof(rq.params) atIndex:8];
+                [enc dispatchThreadgroupsWithIndirectBuffer:ind_mm indirectBufferOffset:0
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                disp += 1;
+                mem_barrier(enc);
+
+                [enc setComputePipelineState:st.p_rq_epi];
+                [enc setBuffer:glist offset:0 atIndex:0];
+                [enc setBuffer:rq.group_tmp offset:0 atIndex:1];
+                [enc setBuffer:g->lm_head.svh offset:0 atIndex:2];
+                [enc setBuffer:g->lm_head.svh_zero offset:0 atIndex:3];
+                [enc setBuffer:rq.group_best_val offset:0 atIndex:4];
+                [enc setBuffer:rq.group_best_idx offset:0 atIndex:5];
+                [enc setBuffer:rq.ctrl offset:0 atIndex:6];
+                [enc setBytes:&ep length:sizeof(ep) atIndex:7];
+                [enc setBytes:&rq.params length:sizeof(rq.params) atIndex:8];
+                [enc dispatchThreadgroupsWithIndirectBuffer:ind_epi indirectBufferOffset:0
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                disp += 1;
+                mem_barrier(enc);
+
+                [enc setComputePipelineState:st.p_rq_reduce];
+                [enc setBuffer:rq.group_best_val offset:0 atIndex:0];
+                [enc setBuffer:rq.group_best_idx offset:0 atIndex:1];
+                [enc setBuffer:rq.ctrl offset:0 atIndex:2];
+                [enc setBytes:&is_surv length:sizeof(is_surv) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                disp += 1;
+                mem_barrier(enc);
+            };
+
+            // Evaluate seed groups -> establishes exact lower bound L in ctrl->best_val
+            encode_sparse_groups(rq.seed_groups, rq.ind_mm_seed, rq.ind_epi_seed, 0);
+
+            // Stage 2a: Compact Stage-1 survivors (ub1 > L) into s1_rows[]
+            [enc setComputePipelineState:st.p_rq_s1_collect];
+            [enc setBuffer:rq.ub1 offset:0 atIndex:0];
+            [enc setBuffer:rq.seed_group_bits offset:0 atIndex:1];
+            [enc setBuffer:rq.s1_rows offset:0 atIndex:2];
+            [enc setBuffer:rq.surv_group_bits offset:0 atIndex:3];
+            [enc setBuffer:rq.ctrl offset:0 atIndex:4];
+            [enc setBytes:&rq.params length:sizeof(rq.params) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((rq.params.rows + 255) / 256), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            disp += 1;
+            mem_barrier(enc);
+
+            // Prepare indirect dispatch for Stage 2b
+            [enc setComputePipelineState:st.p_rq_prep_s2];
+            [enc setBuffer:rq.ctrl offset:0 atIndex:0];
+            [enc setBuffer:rq.ind_s2 offset:0 atIndex:1];
+            [enc setBytes:&rq.params length:sizeof(rq.params) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            disp += 1;
+            mem_barrier(enc);
+
+            // Stage 2b: Zero-divergence 4-bit popcount 2nd-bit refinement ONLY on compacted s1_rows[]
+            [enc setComputePipelineState:st.p_rq_s2];
+            [enc setBuffer:rq.s1_rows offset:0 atIndex:0];
+            [enc setBuffer:rq.s_par offset:0 atIndex:1];
+            [enc setBuffer:rq.d1 offset:0 atIndex:2];
+            [enc setBuffer:rq.code1 offset:0 atIndex:3];
+            [enc setBuffer:rq.code2_mag offset:0 atIndex:4];
+            [enc setBuffer:rq.scale2 offset:0 atIndex:5];
+            [enc setBuffer:rq.sigma2 offset:0 atIndex:6];
+            [enc setBuffer:rq.e_pq offset:0 atIndex:7];
+            [enc setBuffer:rq.w_norm offset:0 atIndex:8];
+            [enc setBuffer:rq.qp_planes offset:0 atIndex:9];
+            [enc setBuffer:rq.qmeta offset:0 atIndex:10];
+            [enc setBuffer:rq.surv_group_bits offset:0 atIndex:11];
+            [enc setBuffer:rq.ctrl offset:0 atIndex:12];
+            [enc setBytes:&rq.params length:sizeof(rq.params) atIndex:13];
+            [enc dispatchThreadgroupsWithIndirectBuffer:rq.ind_s2 indirectBufferOffset:0
+                                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            disp += 1;
+            mem_barrier(enc);
+
+            // Compact surviving groups -> indirect dispatch args (or fallback=1)
+            [enc setComputePipelineState:st.p_rq_compact];
+            [enc setBuffer:rq.surv_group_bits offset:0 atIndex:0];
+            [enc setBuffer:rq.surv_groups offset:0 atIndex:1];
+            [enc setBuffer:rq.ind_mm_surv offset:0 atIndex:2];
+            [enc setBuffer:rq.ind_epi_surv offset:0 atIndex:3];
+            [enc setBuffer:rq.ctrl offset:0 atIndex:4];
+            [enc setBytes:&rq.params length:sizeof(rq.params) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            disp += 1;
+            mem_barrier(enc);
+
+            // Rescore surviving groups & merge into ctrl->best_val/best_id
+            encode_sparse_groups(rq.surv_groups, rq.ind_mm_surv, rq.ind_epi_surv, 1);
+            head_bytes = bytes - b0;
+        } else if (run_head) {
+            const uint64_t b0 = bytes;
+            encode_rmsnorm_a8(enc, st, g, g->x_buf, g->out_norm, g->xn_buf, g->lm_head, c.dm, c.eps, true, a8c, disp);
             mem_barrier(enc);
             encode_fitq2_proj(enc, st, g, g->lm_head, g->xn_buf, g->logits_buf, nil, false, use_exp, a8c, disp, bytes);
+            head_bytes = bytes - b0;
+            if (output_mode == 2) {
+                mem_barrier(enc);
+                const int32_t n_groups = (c.vocab + 1023) / 1024;
+                ArgmaxParams ap1{c.vocab};
+                [enc setComputePipelineState:st.p_argmax_s1];
+                [enc setBuffer:g->logits_buf offset:0 atIndex:0];
+                [enc setBuffer:g->argmax_part_val offset:0 atIndex:1];
+                [enc setBuffer:g->argmax_part_idx offset:0 atIndex:2];
+                [enc setBytes:&ap1 length:sizeof(ap1) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_groups), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                disp += 1;
+                mem_barrier(enc);
+
+                ArgmaxParams ap2{n_groups};
+                [enc setComputePipelineState:st.p_argmax_s2];
+                [enc setBuffer:g->argmax_part_val offset:0 atIndex:0];
+                [enc setBuffer:g->argmax_part_idx offset:0 atIndex:1];
+                [enc setBuffer:g->argmax_out offset:0 atIndex:2];
+                [enc setBytes:&ap2 length:sizeof(ap2) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                disp += 1;
+            }
         }
 
         [enc endEncoding];
@@ -1843,8 +2455,99 @@ int misfit_qwen_metal_step(
             set_err(err_buf, err_cap, msg.c_str());
             return -1;
         }
-        if (want_logits != 0 && logits_out != nullptr) {
+        // Optional Metal hidden-state dump for activation-PCA calibration (MISFIT_RABITQ_DUMP_X)
+        if (run_head) {
+            static const char* dump_path = []() -> const char* {
+                const char* p = std::getenv("MISFIT_RABITQ_DUMP_X");
+                if (!p || !p[0]) p = std::getenv("TORC_RABITQ_DUMP_X");
+                return (p && p[0]) ? p : nullptr;
+            }();
+            static std::atomic<uint64_t> dump_rows{0};
+            if (dump_path != nullptr && dump_rows.fetch_add(1, std::memory_order_relaxed) < 4096) {
+                if (FILE* f = std::fopen(dump_path, "ab")) {
+                    std::fwrite(g->xn_buf.contents, sizeof(float), static_cast<size_t>(c.dm), f);
+                    std::fclose(f);
+                }
+            }
+        }
+        uint32_t winner_id = 0;
+        float winner_score = 0.0f;
+        if (output_mode == 1 && logits_out != nullptr) {
             std::memcpy(logits_out, g->logits_buf.contents, static_cast<size_t>(c.vocab) * sizeof(float));
+        } else if (use_rabitq) {
+            auto& rq = *g->rabitq;
+            const auto* rc = static_cast<const RabitqCtrlHost*>(rq.ctrl.contents);
+            rq.calls += 1;
+            rq.s1_surv_sum += rc->s1_cnt;
+            rq.s2_surv_sum += rc->s2_cnt;
+            rq.seed_groups_sum += rc->n_seed_groups;
+            rq.surv_groups_sum += rc->n_surv_groups;
+            winner_id = rc->best_id;
+            winner_score = rc->best_val;
+            const bool need_full = (rc->fallback != 0u) || (winner_id == 0xFFFFFFFFu) || rq.audit;
+            if (rc->fallback != 0u || winner_id == 0xFFFFFFFFu) {
+                rq.fallbacks += 1;
+            }
+            if (need_full) {
+                // Run ordinary full Metal head on the already-computed xn_buf / a8_f32!
+                id<MTLCommandBuffer> cb2 = [st.queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc2 = metal_serial_enc()
+                    ? [cb2 computeCommandEncoder]
+                    : [cb2 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                uint64_t fb_disp = 0, fb_bytes = 0;
+                A8Cache a8c2;
+                a8c2.x = g->xn_buf;
+                a8c2.cols_k = g->lm_head.cols_k;
+                a8c2.rot_in = g->lm_head.rot_in;
+                a8c2.suh_hash = g->lm_head.suh_hash;
+                encode_fitq2_proj(enc2, st, g, g->lm_head, g->xn_buf, g->logits_buf, nil, false, use_exp, a8c2, fb_disp, fb_bytes);
+                mem_barrier(enc2);
+                const int32_t n_groups = (c.vocab + 1023) / 1024;
+                ArgmaxParams ap1{c.vocab};
+                [enc2 setComputePipelineState:st.p_argmax_s1];
+                [enc2 setBuffer:g->logits_buf offset:0 atIndex:0];
+                [enc2 setBuffer:g->argmax_part_val offset:0 atIndex:1];
+                [enc2 setBuffer:g->argmax_part_idx offset:0 atIndex:2];
+                [enc2 setBytes:&ap1 length:sizeof(ap1) atIndex:3];
+                [enc2 dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_groups), 1, 1)
+                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                mem_barrier(enc2);
+                ArgmaxParams ap2{n_groups};
+                [enc2 setComputePipelineState:st.p_argmax_s2];
+                [enc2 setBuffer:g->argmax_part_val offset:0 atIndex:0];
+                [enc2 setBuffer:g->argmax_part_idx offset:0 atIndex:1];
+                [enc2 setBuffer:g->argmax_out offset:0 atIndex:2];
+                [enc2 setBytes:&ap2 length:sizeof(ap2) atIndex:3];
+                [enc2 dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc2 endEncoding];
+                [cb2 commit];
+                [cb2 waitUntilCompleted];
+                const auto* ao = static_cast<const ArgmaxOut*>(g->argmax_out.contents);
+                if (rq.audit && rc->fallback == 0u && winner_id != 0xFFFFFFFFu) {
+                    if (winner_id == ao->best_id) {
+                        rq.audit_ok += 1;
+                    } else {
+                        rq.audit_miss += 1;
+                        float diff = std::fabs(ao->best_score - winner_score);
+                        if (diff > rq.max_miss_diff) rq.max_miss_diff = diff;
+                    }
+                }
+                if (rc->fallback != 0u || winner_id == 0xFFFFFFFFu) {
+                    winner_id = ao->best_id;
+                    winner_score = ao->best_score;
+                    bytes += fb_bytes;
+                    head_bytes += fb_bytes;
+                }
+            }
+            if (out_argmax_id) *out_argmax_id = winner_id;
+            if (out_argmax_score) *out_argmax_score = winner_score;
+        } else if (output_mode == 2) {
+            const auto* ao = static_cast<const ArgmaxOut*>(g->argmax_out.contents);
+            winner_id = ao->best_id;
+            winner_score = ao->best_score;
+            if (out_argmax_id) *out_argmax_id = winner_id;
+            if (out_argmax_score) *out_argmax_score = winner_score;
         }
         const auto t_end = std::chrono::steady_clock::now();
         if (prof_on) {
@@ -1853,13 +2556,15 @@ int misfit_qwen_metal_step(
             prof_wait_ms += std::chrono::duration<double, std::milli>(t_wait - t_enc).count();
             prof_gpu_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
             prof_copy_ms += std::chrono::duration<double, std::milli>(t_end - t_wait).count();
-            if (prof_steps == 64 || prof_steps == 128) {
+            if (prof_steps == 1 || prof_steps == 64 || prof_steps == 128) {
                 double n = static_cast<double>(prof_steps);
                 double g_ms = prof_gpu_ms / n;
                 double gbps = (static_cast<double>(bytes) / 1e9) / (g_ms / 1e3);
+                const char* mstr = use_rabitq ? "rabitq" : ((output_mode == 2) ? "argmax" : ((output_mode == 1) ? "logits" : "none"));
                 std::fprintf(stderr,
-                    "metal-prof (n=%llu): disp=%llu bytes=%.1fMB | encode=%.2fms wait=%.2fms gpu=%.2fms copy=%.2fms | %.1f GB/s\n",
-                    prof_steps, disp, static_cast<double>(bytes) / 1e6,
+                    "metal-prof (n=%llu, mode=%s, head_ran=%d, head_MB=%.1f, winner=%u): disp=%llu bytes=%.1fMB | encode=%.2fms wait=%.2fms gpu=%.2fms copy=%.2fms | %.1f GB/s\n",
+                    prof_steps, mstr, run_head ? 1 : 0, static_cast<double>(head_bytes) / 1e6, winner_id,
+                    disp, static_cast<double>(bytes) / 1e6,
                     prof_enc_ms / n, prof_wait_ms / n, g_ms, prof_copy_ms / n, gbps);
             }
         }
@@ -1867,6 +2572,606 @@ int misfit_qwen_metal_step(
         st.cmd_buffers.fetch_add(1, std::memory_order_relaxed);
         st.bytes_read.fetch_add(bytes, std::memory_order_relaxed);
         return 0;
+    }
+}
+
+extern "C" int32_t misfit_qwen_metal_attach_rabitq(void* graph_handle, const MetalRabitqDesc* desc) {
+    if (!graph_handle || !desc) return -1;
+    @autoreleasepool {
+        auto& st = state();
+        auto* g = static_cast<MetalQwenGraph*>(graph_handle);
+        if (desc->dm > 4096 || desc->rank > 256 || desc->rows <= 0 || g->lm_head.code_idx < 0) {
+            return -1;
+        }
+        auto rq = std::make_unique<MetalRabitqState>();
+        const int32_t gr = std::max<int32_t>(g->lm_head.rot_out, 16);
+        const int32_t n_total_groups = (desc->rows + gr - 1) / gr;
+        const int32_t n_bit_words = (n_total_groups + 31) / 32;
+        const int32_t n_s1_tgs = (desc->rows + 127) / 128;
+        const bool head_exp = (g->cfg.use_expanded != 0) && (g->lm_head.slab->expanded != nil);
+        const int32_t tgs_per_group = head_exp ? std::max<int32_t>(gr / 32, 1) : (gr / 16);
+        const int32_t max_groups = std::min<int32_t>(n_total_groups, std::max<int32_t>(desc->max_check, 64));
+
+        rq->params = RabitqParams{
+            desc->rows, desc->dm, desc->rank, desc->k0, desc->max_check, max_groups,
+            gr, n_total_groups, n_bit_words, n_s1_tgs, tgs_per_group,
+            desc->exact_mode, desc->z_thresh
+        };
+        rq->audit = (desc->audit != 0);
+        rq->s1_bytes = desc->p_q8_bytes + desc->code1_bytes + static_cast<size_t>(desc->rows) * 20;
+
+        rq->u = upload_bytes(st.dev, desc->u, static_cast<size_t>(desc->rank) * static_cast<size_t>(desc->dm) * sizeof(float));
+        // Repack unaligned 34-byte Q8_0 blocks into 4-byte-aligned char4 quants + half scales once at load
+        {
+            const size_t nrows = static_cast<size_t>(desc->rows);
+            const size_t p_nb = static_cast<size_t>(desc->rank / 32);
+            const size_t p_rb = p_nb * 34;
+            rq->p_qs = [st.dev newBufferWithLength:(nrows * static_cast<size_t>(desc->rank)) options:MTLResourceStorageModeShared];
+            rq->p_ds = [st.dev newBufferWithLength:(nrows * p_nb * sizeof(uint16_t)) options:MTLResourceStorageModeShared];
+            uint8_t* qs_dst = static_cast<uint8_t*>(rq->p_qs.contents);
+            uint16_t* ds_dst = static_cast<uint16_t*>(rq->p_ds.contents);
+            for (size_t r = 0; r < nrows; ++r) {
+                const uint8_t* src_r = desc->p_q8 + r * p_rb;
+                uint8_t* q_r = qs_dst + r * static_cast<size_t>(desc->rank);
+                uint16_t* d_r = ds_dst + r * p_nb;
+                for (size_t b = 0; b < p_nb; ++b) {
+                    const uint8_t* blk = src_r + b * 34;
+                    d_r[b] = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+                    std::memcpy(q_r + b * 32, blk + 2, 32);
+                }
+            }
+        }
+        rq->e_pq = upload_bytes(st.dev, desc->e_pq, static_cast<size_t>(desc->rows) * sizeof(float));
+        rq->rot_s1 = upload_bytes(st.dev, desc->rot_s1, desc->rot_s1_words * sizeof(uint32_t));
+        rq->rot_s2 = upload_bytes(st.dev, desc->rot_s2, std::max<size_t>(desc->rot_s2_words, 1) * sizeof(uint32_t));
+        rq->rot_perm = upload_bytes(st.dev, desc->rot_perm, static_cast<size_t>(desc->dm) * sizeof(uint32_t));
+        rq->code1 = upload_bytes(st.dev, desc->code1, desc->code1_bytes);
+        rq->code2_mag = upload_bytes(st.dev, desc->code2_mag, desc->code2_bytes);
+        rq->scale1 = upload_bytes(st.dev, desc->scale1, static_cast<size_t>(desc->rows) * sizeof(float));
+        rq->sigma1 = upload_bytes(st.dev, desc->sigma1, static_cast<size_t>(desc->rows) * sizeof(float));
+        rq->scale2 = upload_bytes(st.dev, desc->scale2, static_cast<size_t>(desc->rows) * sizeof(float));
+        rq->sigma2 = upload_bytes(st.dev, desc->sigma2, static_cast<size_t>(desc->rows) * sizeof(float));
+        rq->norm_perp = upload_bytes(st.dev, desc->norm_perp, static_cast<size_t>(desc->rows) * sizeof(float));
+        rq->w_norm = upload_bytes(st.dev, desc->w_norm, static_cast<size_t>(desc->rows) * sizeof(float));
+
+        auto alloc_b = [&](size_t bytes_n) {
+            return [st.dev newBufferWithLength:std::max<size_t>(bytes_n, 16) options:MTLResourceStorageModeShared];
+        };
+        rq->x_par = alloc_b(static_cast<size_t>(desc->rank) * sizeof(float));
+        rq->y_rot = alloc_b(static_cast<size_t>(desc->dm) * sizeof(float));
+        rq->qp_planes = alloc_b(4 * static_cast<size_t>(desc->dm / 32) * sizeof(uint32_t));
+        rq->qmeta = alloc_b(8 * sizeof(float));
+        rq->ctrl = alloc_b(sizeof(RabitqCtrlHost));
+        rq->s_par = alloc_b(static_cast<size_t>(desc->rows) * sizeof(float));
+        rq->d1 = alloc_b(static_cast<size_t>(desc->rows) * sizeof(float));
+        rq->ub1 = alloc_b(static_cast<size_t>(desc->rows) * sizeof(float));
+        rq->s1_rows = alloc_b(static_cast<size_t>(desc->max_check * 8) * sizeof(uint32_t));
+        rq->ind_s2 = alloc_b(16);
+        rq->tg_top_val = alloc_b(static_cast<size_t>(n_s1_tgs) * 2 * sizeof(float));
+        rq->tg_top_idx = alloc_b(static_cast<size_t>(n_s1_tgs) * 2 * sizeof(uint32_t));
+        rq->seed_group_bits = alloc_b(static_cast<size_t>(n_bit_words) * sizeof(uint32_t));
+        rq->surv_group_bits = alloc_b(static_cast<size_t>(n_bit_words) * sizeof(uint32_t));
+        rq->seed_groups = alloc_b(64 * sizeof(uint32_t));
+        rq->surv_groups = alloc_b(static_cast<size_t>(max_groups) * sizeof(uint32_t));
+        rq->ind_mm_seed = alloc_b(16);
+        rq->ind_epi_seed = alloc_b(16);
+        rq->ind_mm_surv = alloc_b(16);
+        rq->ind_epi_surv = alloc_b(16);
+        rq->group_tmp = alloc_b(static_cast<size_t>(max_groups) * static_cast<size_t>(gr) * sizeof(float));
+        rq->group_best_val = alloc_b(static_cast<size_t>(max_groups) * sizeof(float));
+        rq->group_best_idx = alloc_b(static_cast<size_t>(max_groups) * sizeof(uint32_t));
+
+        g->rabitq = std::move(rq);
+        std::fprintf(stderr,
+            "metal-rabitq: attached native GPU Split-RaBitQ (R=%d dm=%d rows=%d gr=%d k0=%d z=%.2f exact=%d audit=%d s1=%.1fMB)\n",
+            desc->rank, desc->dm, desc->rows, gr, desc->k0, desc->z_thresh, desc->exact_mode, desc->audit,
+            static_cast<double>(g->rabitq->s1_bytes) / 1e6);
+        return 0;
+    }
+}
+
+extern "C" int32_t misfit_qwen_metal_rabitq_stats(void* graph_handle, MetalRabitqStats* out, int32_t reset) {
+    if (!graph_handle || !out) return -1;
+    auto* g = static_cast<MetalQwenGraph*>(graph_handle);
+    if (!g->rabitq) return -1;
+    auto& rq = *g->rabitq;
+    out->calls = rq.calls;
+    out->s1_surv_sum = rq.s1_surv_sum;
+    out->s2_surv_sum = rq.s2_surv_sum;
+    out->seed_groups_sum = rq.seed_groups_sum;
+    out->surv_groups_sum = rq.surv_groups_sum;
+    out->fallbacks = rq.fallbacks;
+    out->audit_ok = rq.audit_ok;
+    out->audit_miss = rq.audit_miss;
+    out->max_miss_diff = rq.max_miss_diff;
+    if (reset) {
+        rq.calls = rq.s1_surv_sum = rq.s2_surv_sum = rq.seed_groups_sum = rq.surv_groups_sum = rq.fallbacks = rq.audit_ok = rq.audit_miss = 0;
+        rq.max_miss_diff = 0.0f;
+    }
+    return 0;
+}
+
+static void ensure_verify_batch_state(MetalState& st, MetalQwenGraph* g) {
+    if (g->vbatch) return;
+    auto vb = std::make_unique<MetalVerifyBatchState>();
+    const auto& c = g->cfg;
+    const size_t B = static_cast<size_t>(MetalVerifyBatchState::kMaxB);
+    const size_t dm = static_cast<size_t>(c.dm);
+    const size_t n_ff = static_cast<size_t>(c.n_ff);
+    const size_t nv = static_cast<size_t>(c.nv);
+    const size_t ds = static_cast<size_t>(c.ds);
+    const size_t cc = static_cast<size_t>(c.cc);
+    const size_t dc = static_cast<size_t>(c.dc);
+    const size_t nh = static_cast<size_t>(c.nh);
+    const size_t nkv = static_cast<size_t>(c.nkv);
+    const size_t hd = static_cast<size_t>(c.hd);
+    const size_t max_k = std::max({dm, n_ff, nv * ds, nh * hd});
+    auto alloc_f = [&](size_t n) {
+        return [st.dev newBufferWithLength:std::max<size_t>(n, 16) * sizeof(float) options:MTLResourceStorageModeShared];
+    };
+    vb->bx_buf = alloc_f(B * dm);
+    vb->bxn_buf = alloc_f(B * dm);
+    vb->ba8_lin = [st.dev newBufferWithLength:B * max_k options:MTLResourceStorageModeShared];
+    vb->ba8_sx = alloc_f(B * (max_k / 128 + 1));
+    vb->ba8_sum = [st.dev newBufferWithLength:B * (max_k / 128 + 1) * sizeof(int32_t) options:MTLResourceStorageModeShared];
+    vb->bmixed_buf = alloc_f(B * std::max(cc, dm));
+    vb->bz_buf = alloc_f(B * std::max(nv * ds, dm));
+    vb->bbeta_buf = alloc_f(B * std::max<size_t>(nv, 1));
+    vb->balpha_buf = alloc_f(B * std::max<size_t>(nv, 1));
+    vb->batt_buf = alloc_f(B * max_k);
+    vb->bout_tmp = alloc_f(B * dm);
+    vb->bbig_buf = alloc_f(B * nh * hd * 2);
+    vb->bkk_buf = alloc_f(B * nkv * hd);
+    vb->bvv_buf = alloc_f(B * nkv * hd);
+    vb->bcs_buf = alloc_f(B * static_cast<size_t>(c.n_rot / 2 + 4));
+    vb->bsn_buf = alloc_f(B * static_cast<size_t>(c.n_rot / 2 + 4));
+    vb->bffn_gate = alloc_f(B * n_ff);
+    vb->bffn_up = alloc_f(B * n_ff);
+    vb->blogits = alloc_f(B * static_cast<size_t>(c.vocab));
+    const size_t n_ag = (static_cast<size_t>(c.vocab) + 1023) / 1024;
+    vb->bargmax_pv = alloc_f(B * std::max<size_t>(n_ag, 16));
+    vb->bargmax_pi = [st.dev newBufferWithLength:B * std::max<size_t>(n_ag, 16) * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    vb->bargmax_out = [st.dev newBufferWithLength:B * 16 options:MTLResourceStorageModeShared];
+
+    vb->conv_snap.resize(c.n_layers);
+    vb->ssm_snap.resize(c.n_layers);
+    const size_t conv_bytes = std::max<size_t>(1, dc > 0 ? dc - 1 : 0) * cc * sizeof(float);
+    const size_t ssm_bytes = nv * ds * ds * sizeof(uint16_t);
+    for (int32_t l = 0; l < c.n_layers; ++l) {
+        if (!g->layers[l].is_attn && !g->layers[l].is_short_conv) {
+            vb->conv_snap[l].resize(B + 1);
+            vb->ssm_snap[l].resize(B + 1);
+            for (size_t s = 0; s <= B; ++s) {
+                vb->conv_snap[l][s] = [st.dev newBufferWithLength:conv_bytes options:MTLResourceStorageModeShared];
+                vb->ssm_snap[l][s] = [st.dev newBufferWithLength:ssm_bytes options:MTLResourceStorageModeShared];
+            }
+        }
+    }
+    g->vbatch = std::move(vb);
+}
+
+extern "C" int32_t misfit_qwen_metal_verify_batch(
+    void* graph_handle,
+    const float* x_in,       // [m, dm]
+    int32_t m,
+    int32_t pos0,
+    const float* cs_in,      // [m, n_rot/2]
+    const float* sn_in,      // [m, n_rot/2]
+    float* hidden_out,       // [m, dm] (out-normed hidden states for MTP)
+    uint32_t* picks_out,     // [m] (exact greedy argmax IDs)
+    char* err_buf,
+    int32_t err_cap
+) {
+    if (!graph_handle || !x_in || !cs_in || !sn_in || !hidden_out || !picks_out ||
+        m <= 0 || m > MetalVerifyBatchState::kMaxB) {
+        set_err(err_buf, err_cap, "invalid arguments to misfit_qwen_metal_verify_batch");
+        return -1;
+    }
+    @autoreleasepool {
+        auto& st = state();
+        auto* g = static_cast<MetalQwenGraph*>(graph_handle);
+        const auto& c = g->cfg;
+        ensure_verify_batch_state(st, g);
+        auto& vb = *g->vbatch;
+        vb.last_m = m;
+        const bool use_exp = (c.use_expanded != 0);
+        const size_t half_rot = static_cast<size_t>(c.n_rot / 2);
+
+        std::memcpy(vb.bx_buf.contents, x_in, static_cast<size_t>(m) * static_cast<size_t>(c.dm) * sizeof(float));
+        std::memcpy(vb.bcs_buf.contents, cs_in, static_cast<size_t>(m) * half_rot * sizeof(float));
+        std::memcpy(vb.bsn_buf.contents, sn_in, static_cast<size_t>(m) * half_rot * sizeof(float));
+
+        id<MTLCommandBuffer> cb = [st.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = metal_serial_enc()
+            ? [cb computeCommandEncoder]
+            : [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+
+        auto enc_copy_u32 = [&](id<MTLBuffer> src, id<MTLBuffer> dst, size_t nbytes) {
+            uint32_t nu32 = static_cast<uint32_t>(nbytes / 4);
+            if (nu32 == 0) return;
+            [enc setComputePipelineState:st.p_copy_u32];
+            [enc setBuffer:src offset:0 atIndex:0];
+            [enc setBuffer:dst offset:0 atIndex:1];
+            [enc setBytes:&nu32 length:sizeof(nu32) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((nu32 + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        };
+
+        auto enc_mm_bm8 = [&](const GpuMat& mat, id<MTLBuffer> dst) {
+            Fitq2Params p{};
+            p.code_idx = mat.code_idx;
+            p.rows_n = mat.rows_n;
+            p.cols_k = mat.cols_k;
+            p.words_per_tile = mat.words_per_tile;
+            p.centre_x2 = mat.centre_x2;
+            p.unit = mat.unit;
+            p.m = m;
+            p.a8_block = 128;
+            p.y_stride = mat.rows_n;
+            p.nt_begin = 0;
+            p.nt_end = mat.rows_n / 16;
+            const bool exp_ok = use_exp && (mat.slab->expanded != nil);
+            const bool use_v4 = exp_ok && (m >= 1 && m <= 5);
+            id<MTLComputePipelineState> pipe = use_v4
+                ? st.p_expanded_bm_v4[m - 1]
+                : (exp_ok ? st.p_expanded_bm8 : st.p_packed_bm8);
+            [enc setComputePipelineState:pipe];
+            [enc setBuffer:(exp_ok ? mat.slab->expanded : mat.slab->tiles)
+                    offset:(exp_ok ? 0 : mat.slab->tiles_offset) atIndex:0];
+            [enc setBuffer:mat.slab->srow offset:mat.slab->srow_offset atIndex:1];
+            [enc setBuffer:vb.ba8_lin offset:0 atIndex:2];
+            [enc setBuffer:vb.ba8_sx offset:0 atIndex:3];
+            [enc setBuffer:vb.ba8_sum offset:0 atIndex:4];
+            [enc setBuffer:dst offset:0 atIndex:5];
+            [enc setBytes:&p length:sizeof(p) atIndex:6];
+            const NSUInteger n_tgs = use_v4
+                ? static_cast<NSUInteger>((mat.rows_n + 31) / 32)
+                : static_cast<NSUInteger>(mat.rows_n / 16);
+            [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        };
+
+        auto enc_epi_batch = [&](const GpuMat& mat, id<MTLBuffer> y, id<MTLBuffer> residual, bool add_res) {
+            if (!add_res && mat.rot_out <= 1 && !mat.has_svh && !mat.has_zero) return;
+            EpilogueParams ep{mat.rows_n, mat.rot_out, mat.has_svh ? 1 : 0, mat.has_zero ? 1 : 0, add_res ? 1 : 0};
+            [enc setComputePipelineState:st.p_epilogue_add_batch];
+            [enc setBuffer:y offset:0 atIndex:0];
+            [enc setBuffer:(residual ? residual : g->dummy) offset:0 atIndex:1];
+            [enc setBuffer:mat.svh offset:0 atIndex:2];
+            [enc setBuffer:mat.svh_zero offset:0 atIndex:3];
+            [enc setBytes:&ep length:sizeof(ep) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(mat.rows_n / 128), static_cast<NSUInteger>(m), 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        };
+
+        auto enc_rmsnorm_a8_batch = [&](id<MTLBuffer> x, id<MTLBuffer> w, id<MTLBuffer> xn, const GpuMat& mat, bool write_xn) {
+            RmsNormA8Params rp{c.dm, c.eps, mat.rot_in, mat.has_suh ? 1 : 0, write_xn ? 1 : 0};
+            [enc setComputePipelineState:st.p_rmsnorm_a8_batch];
+            [enc setBuffer:x offset:0 atIndex:0];
+            [enc setBuffer:w offset:0 atIndex:1];
+            [enc setBuffer:xn offset:0 atIndex:2];
+            [enc setBuffer:mat.suh offset:0 atIndex:3];
+            [enc setBuffer:vb.ba8_lin offset:0 atIndex:4];
+            [enc setBuffer:vb.ba8_sx offset:0 atIndex:5];
+            [enc setBuffer:vb.ba8_sum offset:0 atIndex:6];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.dm / 128), static_cast<NSUInteger>(m), 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        };
+
+        auto enc_a8_prep_batch = [&](id<MTLBuffer> x, const GpuMat& mat) {
+            A8PrepParams ap{mat.cols_k, mat.rot_in, mat.has_suh ? 1 : 0};
+            [enc setComputePipelineState:st.p_a8_prep_batch];
+            [enc setBuffer:x offset:0 atIndex:0];
+            [enc setBuffer:mat.suh offset:0 atIndex:1];
+            [enc setBuffer:vb.ba8_lin offset:0 atIndex:2];
+            [enc setBuffer:vb.ba8_sx offset:0 atIndex:3];
+            [enc setBuffer:vb.ba8_sum offset:0 atIndex:4];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(mat.cols_k / 128), static_cast<NSUInteger>(m), 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        };
+
+        const size_t conv_bytes = std::max<size_t>(1, c.dc > 0 ? static_cast<size_t>(c.dc - 1) : 0) * static_cast<size_t>(c.cc) * sizeof(float);
+        const size_t ssm_bytes = static_cast<size_t>(c.nv) * static_cast<size_t>(c.ds) * static_cast<size_t>(c.ds) * sizeof(uint16_t);
+
+        for (int32_t l = 0; l < c.n_layers; ++l) {
+            const auto& gl = g->layers[l];
+            if (!gl.is_attn) {
+                // Save snapshot 0 (state before verify token 0)
+                enc_copy_u32(gl.conv_state, vb.conv_snap[l][0], conv_bytes);
+                enc_copy_u32(gl.ssm_state, vb.ssm_snap[l][0], ssm_bytes);
+                // RMSNorm + A8 for qkv (and gate if shared)
+                enc_rmsnorm_a8_batch(vb.bx_buf, gl.attn_norm, vb.bxn_buf, gl.attn_qkv, true);
+                mem_barrier(enc);
+                const bool dn_shared = (gl.attn_qkv.cols_k == gl.attn_gate.cols_k &&
+                                        gl.attn_qkv.rot_in == gl.attn_gate.rot_in &&
+                                        gl.attn_qkv.suh_hash == gl.attn_gate.suh_hash);
+                enc_mm_bm8(gl.attn_qkv, vb.bmixed_buf);
+                if (dn_shared) {
+                    enc_mm_bm8(gl.attn_gate, vb.bz_buf);
+                } else {
+                    mem_barrier(enc);
+                    enc_a8_prep_batch(vb.bxn_buf, gl.attn_gate);
+                    mem_barrier(enc);
+                    enc_mm_bm8(gl.attn_gate, vb.bz_buf);
+                }
+                BetaAlphaParams bap{c.dm, c.nv};
+                for (int32_t t = 0; t < m; ++t) {
+                    [enc setComputePipelineState:st.p_beta_alpha];
+                    [enc setBuffer:vb.bxn_buf offset:static_cast<size_t>(t) * c.dm * sizeof(float) atIndex:0];
+                    [enc setBuffer:gl.beta_w offset:0 atIndex:1];
+                    [enc setBuffer:gl.alpha_w offset:0 atIndex:2];
+                    [enc setBuffer:gl.dt_bias offset:0 atIndex:3];
+                    [enc setBuffer:gl.a_vec offset:0 atIndex:4];
+                    [enc setBuffer:vb.bbeta_buf offset:static_cast<size_t>(t) * c.nv * sizeof(float) atIndex:5];
+                    [enc setBuffer:vb.balpha_buf offset:static_cast<size_t>(t) * c.nv * sizeof(float) atIndex:6];
+                    [enc setBytes:&bap length:sizeof(bap) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nv), 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                mem_barrier(enc);
+                enc_epi_batch(gl.attn_qkv, vb.bmixed_buf, nil, false);
+                enc_epi_batch(gl.attn_gate, vb.bz_buf, nil, false);
+                mem_barrier(enc);
+
+                // Sequential recurrence over t = 0..m-1 with per-step GPU state snapshots!
+                DeltaNetParams dnp{c.ds, c.nkh, c.nv, c.dc, c.cc, c.eps, gl.ssm_out.rot_in, gl.ssm_out.has_suh ? 1 : 0};
+                const size_t nv_ds = static_cast<size_t>(c.nv) * static_cast<size_t>(c.ds);
+                for (int32_t t = 0; t < m; ++t) {
+                    [enc setComputePipelineState:st.p_dn_conv];
+                    [enc setBuffer:vb.bmixed_buf offset:static_cast<size_t>(t) * c.cc * sizeof(float) atIndex:0];
+                    [enc setBuffer:gl.conv_taps offset:0 atIndex:1];
+                    [enc setBuffer:gl.conv_state offset:0 atIndex:2];
+                    [enc setBuffer:g->cv_buf offset:0 atIndex:3];
+                    [enc setBytes:&dnp length:sizeof(dnp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nkh), 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    mem_barrier(enc);
+
+                    [enc setComputePipelineState:st.p_dn_gdn];
+                    [enc setBuffer:g->cv_buf offset:0 atIndex:0];
+                    [enc setBuffer:vb.bz_buf offset:static_cast<size_t>(t) * nv_ds * sizeof(float) atIndex:1];
+                    [enc setBuffer:vb.bbeta_buf offset:static_cast<size_t>(t) * c.nv * sizeof(float) atIndex:2];
+                    [enc setBuffer:vb.balpha_buf offset:static_cast<size_t>(t) * c.nv * sizeof(float) atIndex:3];
+                    [enc setBuffer:gl.norm_w offset:0 atIndex:4];
+                    [enc setBuffer:gl.ssm_state offset:0 atIndex:5];
+                    [enc setBuffer:vb.batt_buf offset:static_cast<size_t>(t) * nv_ds * sizeof(float) atIndex:6];
+                    [enc setBuffer:gl.ssm_out.suh offset:0 atIndex:7];
+                    [enc setBuffer:vb.ba8_lin offset:static_cast<size_t>(t) * nv_ds atIndex:8];
+                    [enc setBuffer:vb.ba8_sx offset:static_cast<size_t>(t) * (nv_ds / 128) * sizeof(float) atIndex:9];
+                    [enc setBuffer:vb.ba8_sum offset:static_cast<size_t>(t) * (nv_ds / 128) * sizeof(int32_t) atIndex:10];
+                    [enc setBuffer:g->a8_f32 offset:0 atIndex:11];
+                    [enc setBytes:&dnp length:sizeof(dnp) atIndex:12];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nv), 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    mem_barrier(enc);
+                    enc_copy_u32(gl.conv_state, vb.conv_snap[l][t + 1], conv_bytes);
+                    enc_copy_u32(gl.ssm_state, vb.ssm_snap[l][t + 1], ssm_bytes);
+                    mem_barrier(enc);
+                }
+                // Batched ssm_out projection + residual add!
+                enc_mm_bm8(gl.ssm_out, vb.bout_tmp);
+                mem_barrier(enc);
+                enc_epi_batch(gl.ssm_out, vb.bout_tmp, vb.bx_buf, true);
+                mem_barrier(enc);
+            } else {
+                // Attention layer: batched Q, K, V
+                enc_rmsnorm_a8_batch(vb.bx_buf, gl.attn_norm, vb.bxn_buf, gl.attn_q, true);
+                mem_barrier(enc);
+                const bool qkv_shared = (gl.attn_q.cols_k == gl.attn_k.cols_k && gl.attn_q.cols_k == gl.attn_v.cols_k &&
+                                         gl.attn_q.rot_in == gl.attn_k.rot_in && gl.attn_q.rot_in == gl.attn_v.rot_in &&
+                                         gl.attn_q.suh_hash == gl.attn_k.suh_hash && gl.attn_q.suh_hash == gl.attn_v.suh_hash);
+                enc_mm_bm8(gl.attn_q, vb.bbig_buf);
+                if (qkv_shared) {
+                    enc_mm_bm8(gl.attn_k, vb.bkk_buf);
+                    enc_mm_bm8(gl.attn_v, vb.bvv_buf);
+                } else {
+                    mem_barrier(enc);
+                    enc_a8_prep_batch(vb.bxn_buf, gl.attn_k);
+                    mem_barrier(enc);
+                    enc_mm_bm8(gl.attn_k, vb.bkk_buf);
+                    mem_barrier(enc);
+                    enc_a8_prep_batch(vb.bxn_buf, gl.attn_v);
+                    mem_barrier(enc);
+                    enc_mm_bm8(gl.attn_v, vb.bvv_buf);
+                }
+                mem_barrier(enc);
+                enc_epi_batch(gl.attn_q, vb.bbig_buf, nil, false);
+                enc_epi_batch(gl.attn_k, vb.bkk_buf, nil, false);
+                enc_epi_batch(gl.attn_v, vb.bvv_buf, nil, false);
+                mem_barrier(enc);
+
+                const size_t nh_hd = static_cast<size_t>(c.nh) * static_cast<size_t>(c.hd);
+                const size_t nkv_hd = static_cast<size_t>(c.nkv) * static_cast<size_t>(c.hd);
+                const size_t big_stride = nh_hd * (gl.gated ? 2 : 1);
+                for (int32_t t = 0; t < m; ++t) {
+                    const int32_t pos = pos0 + t;
+                    const int32_t start_pos = (gl.sliding && c.sliding_window > 0 && pos + 1 > c.sliding_window)
+                        ? (pos + 1 - c.sliding_window) : 0;
+                    const int32_t span = pos + 1 - start_pos;
+                    AttnStepParams asp{c.hd, c.nh, c.nkv, c.n_rot, gl.gated, pos, start_pos, c.cap, c.eps};
+                    [enc setComputePipelineState:st.p_attn_prep];
+                    [enc setBuffer:vb.bbig_buf offset:static_cast<size_t>(t) * big_stride * sizeof(float) atIndex:0];
+                    [enc setBuffer:vb.bkk_buf offset:static_cast<size_t>(t) * nkv_hd * sizeof(float) atIndex:1];
+                    [enc setBuffer:vb.bvv_buf offset:static_cast<size_t>(t) * nkv_hd * sizeof(float) atIndex:2];
+                    [enc setBuffer:gl.q_norm offset:0 atIndex:3];
+                    [enc setBuffer:gl.k_norm offset:0 atIndex:4];
+                    [enc setBuffer:vb.bcs_buf offset:static_cast<size_t>(t) * half_rot * sizeof(float) atIndex:5];
+                    [enc setBuffer:vb.bsn_buf offset:static_cast<size_t>(t) * half_rot * sizeof(float) atIndex:6];
+                    [enc setBuffer:g->q_buf offset:0 atIndex:7];
+                    [enc setBuffer:g->gate_buf offset:0 atIndex:8];
+                    [enc setBuffer:gl.kv_k offset:0 atIndex:9];
+                    [enc setBuffer:gl.kv_v offset:0 atIndex:10];
+                    [enc setBytes:&asp length:sizeof(asp) atIndex:11];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nh + c.nkv), 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    mem_barrier(enc);
+
+                    if (span > 64) {
+                        const int32_t n_splits = (span >= 2048) ? 32 : ((span >= 512) ? 16 : 8);
+                        AttnSplitParams sp{c.hd, c.nh, c.nkv, gl.gated, pos, start_pos, c.cap, n_splits};
+                        const int32_t gqa = (c.nkv > 0) ? (c.nh / c.nkv) : 1;
+                        if ((c.hd == 128 || c.hd == 256) && c.nkv > 0 && (c.nh % c.nkv) == 0 && gqa <= 8) {
+                            [enc setComputePipelineState:st.p_attn_gqa_split_fast];
+                            [enc setBuffer:g->q_buf offset:0 atIndex:0];
+                            [enc setBuffer:gl.kv_k offset:0 atIndex:1];
+                            [enc setBuffer:gl.kv_v offset:0 atIndex:2];
+                            [enc setBuffer:g->attn_part_m offset:0 atIndex:3];
+                            [enc setBuffer:g->attn_part_l offset:0 atIndex:4];
+                            [enc setBuffer:g->attn_part_o offset:0 atIndex:5];
+                            [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+                            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nkv), static_cast<NSUInteger>(n_splits), 1)
+                                threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(gqa * 32), 1, 1)];
+                        } else {
+                            [enc setComputePipelineState:st.p_attn_gqa_split];
+                            [enc setBuffer:g->q_buf offset:0 atIndex:0];
+                            [enc setBuffer:gl.kv_k offset:0 atIndex:1];
+                            [enc setBuffer:gl.kv_v offset:0 atIndex:2];
+                            [enc setBuffer:g->attn_part_m offset:0 atIndex:3];
+                            [enc setBuffer:g->attn_part_l offset:0 atIndex:4];
+                            [enc setBuffer:g->attn_part_o offset:0 atIndex:5];
+                            [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+                            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nh), static_cast<NSUInteger>(n_splits), 1)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        }
+                        mem_barrier(enc);
+                        [enc setComputePipelineState:st.p_attn_gqa_merge];
+                        [enc setBuffer:g->gate_buf offset:0 atIndex:0];
+                        [enc setBuffer:g->attn_part_m offset:0 atIndex:1];
+                        [enc setBuffer:g->attn_part_l offset:0 atIndex:2];
+                        [enc setBuffer:g->attn_part_o offset:0 atIndex:3];
+                        [enc setBuffer:vb.batt_buf offset:static_cast<size_t>(t) * nh_hd * sizeof(float) atIndex:4];
+                        [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nh), 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    } else {
+                        [enc setComputePipelineState:st.p_attn_gqa];
+                        [enc setBuffer:g->q_buf offset:0 atIndex:0];
+                        [enc setBuffer:g->gate_buf offset:0 atIndex:1];
+                        [enc setBuffer:gl.kv_k offset:0 atIndex:2];
+                        [enc setBuffer:gl.kv_v offset:0 atIndex:3];
+                        [enc setBuffer:vb.batt_buf offset:static_cast<size_t>(t) * nh_hd * sizeof(float) atIndex:4];
+                        [enc setBytes:&asp length:sizeof(asp) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nh), 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    mem_barrier(enc);
+                }
+                enc_a8_prep_batch(vb.batt_buf, gl.attn_out);
+                mem_barrier(enc);
+                enc_mm_bm8(gl.attn_out, vb.bout_tmp);
+                mem_barrier(enc);
+                enc_epi_batch(gl.attn_out, vb.bout_tmp, vb.bx_buf, true);
+                mem_barrier(enc);
+            }
+
+            // Batched Dense FFN: gate + up -> fused epilogue+SwiGLU+A8 -> down + residual!
+            enc_rmsnorm_a8_batch(vb.bx_buf, gl.ffn_norm, vb.bxn_buf, gl.ffn_gate, false);
+            mem_barrier(enc);
+            const bool ffn_shared = (gl.ffn_gate.cols_k == gl.ffn_up.cols_k &&
+                                     gl.ffn_gate.rot_in == gl.ffn_up.rot_in &&
+                                     gl.ffn_gate.suh_hash == gl.ffn_up.suh_hash);
+            enc_mm_bm8(gl.ffn_gate, vb.bffn_gate);
+            if (ffn_shared) {
+                enc_mm_bm8(gl.ffn_up, vb.bffn_up);
+            } else {
+                mem_barrier(enc);
+                enc_rmsnorm_a8_batch(vb.bx_buf, gl.ffn_norm, vb.bxn_buf, gl.ffn_up, false);
+                mem_barrier(enc);
+                enc_mm_bm8(gl.ffn_up, vb.bffn_up);
+            }
+            mem_barrier(enc);
+
+            FfnFusedParams ffp{
+                c.n_ff,
+                gl.ffn_gate.rot_out, gl.ffn_gate.has_svh ? 1 : 0, gl.ffn_gate.has_zero ? 1 : 0,
+                gl.ffn_up.rot_out,   gl.ffn_up.has_svh ? 1 : 0,   gl.ffn_up.has_zero ? 1 : 0,
+                gl.ffn_down.rot_in,  gl.ffn_down.has_suh ? 1 : 0
+            };
+            [enc setComputePipelineState:st.p_ffn_epi_swiglu_a8_batch];
+            [enc setBuffer:vb.bffn_gate offset:0 atIndex:0];
+            [enc setBuffer:vb.bffn_up offset:0 atIndex:1];
+            [enc setBuffer:gl.ffn_gate.svh offset:0 atIndex:2];
+            [enc setBuffer:gl.ffn_gate.svh_zero offset:0 atIndex:3];
+            [enc setBuffer:gl.ffn_up.svh offset:0 atIndex:4];
+            [enc setBuffer:gl.ffn_up.svh_zero offset:0 atIndex:5];
+            [enc setBuffer:gl.ffn_down.suh offset:0 atIndex:6];
+            [enc setBuffer:vb.ba8_lin offset:0 atIndex:7];
+            [enc setBuffer:vb.ba8_sx offset:0 atIndex:8];
+            [enc setBuffer:vb.ba8_sum offset:0 atIndex:9];
+            [enc setBytes:&ffp length:sizeof(ffp) atIndex:10];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.n_ff / 128), static_cast<NSUInteger>(m), 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            mem_barrier(enc);
+
+            enc_mm_bm8(gl.ffn_down, vb.bout_tmp);
+            mem_barrier(enc);
+            enc_epi_batch(gl.ffn_down, vb.bout_tmp, vb.bx_buf, true);
+            mem_barrier(enc);
+        }
+
+        // Final norm (writes bxn_buf for MTP hidden_out!) + batched lm_head (reads 508 MB ONCE for all m tokens!) + batched argmax!
+        enc_rmsnorm_a8_batch(vb.bx_buf, g->out_norm, vb.bxn_buf, g->lm_head, true);
+        mem_barrier(enc);
+        enc_mm_bm8(g->lm_head, vb.blogits);
+        mem_barrier(enc);
+        enc_epi_batch(g->lm_head, vb.blogits, nil, false);
+        mem_barrier(enc);
+
+        const int32_t n_groups = (c.vocab + 1023) / 1024;
+        ArgmaxParams ap1{c.vocab};
+        [enc setComputePipelineState:st.p_argmax_batch_s1];
+        [enc setBuffer:vb.blogits offset:0 atIndex:0];
+        [enc setBuffer:vb.bargmax_pv offset:0 atIndex:1];
+        [enc setBuffer:vb.bargmax_pi offset:0 atIndex:2];
+        [enc setBytes:&ap1 length:sizeof(ap1) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_groups), static_cast<NSUInteger>(m), 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        mem_barrier(enc);
+
+        ArgmaxParams ap2{n_groups};
+        [enc setComputePipelineState:st.p_argmax_batch_s2];
+        [enc setBuffer:vb.bargmax_pv offset:0 atIndex:0];
+        [enc setBuffer:vb.bargmax_pi offset:0 atIndex:1];
+        [enc setBuffer:vb.bargmax_out offset:0 atIndex:2];
+        [enc setBytes:&ap2 length:sizeof(ap2) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(1, static_cast<NSUInteger>(m), 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusError) {
+            std::string msg = "Metal Qwen verify_batch failed: ";
+            if (cb.error) msg += cb.error.localizedDescription.UTF8String;
+            set_err(err_buf, err_cap, msg.c_str());
+            return -1;
+        }
+        std::memcpy(hidden_out, vb.bxn_buf.contents, static_cast<size_t>(m) * static_cast<size_t>(c.dm) * sizeof(float));
+        const auto* ao = static_cast<const ArgmaxOut*>(vb.bargmax_out.contents);
+        for (int32_t t = 0; t < m; ++t) {
+            picks_out[t] = ao[t].best_id;
+        }
+        st.cmd_buffers.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+}
+
+extern "C" void misfit_qwen_metal_commit_verify(void* graph_handle, int32_t kept) {
+    if (!graph_handle) return;
+    auto* g = static_cast<MetalQwenGraph*>(graph_handle);
+    if (!g->vbatch) return;
+    auto& vb = *g->vbatch;
+    const int32_t k = std::clamp<int32_t>(kept, 0, vb.last_m);
+    const auto& c = g->cfg;
+    const size_t conv_bytes = std::max<size_t>(1, c.dc > 0 ? static_cast<size_t>(c.dc - 1) : 0) * static_cast<size_t>(c.cc) * sizeof(float);
+    const size_t ssm_bytes = static_cast<size_t>(c.nv) * static_cast<size_t>(c.ds) * static_cast<size_t>(c.ds) * sizeof(uint16_t);
+    for (int32_t l = 0; l < c.n_layers; ++l) {
+        auto& gl = g->layers[l];
+        if (!gl.is_attn && !gl.is_short_conv && k < vb.last_m) {
+            std::memcpy(gl.conv_state.contents, vb.conv_snap[l][k].contents, conv_bytes);
+            std::memcpy(gl.ssm_state.contents, vb.ssm_snap[l][k].contents, ssm_bytes);
+        }
     }
 }
 
@@ -2395,6 +3700,1419 @@ int misfit_metal_q6k_gemv_batch(
         st.dispatches.fetch_add(static_cast<uint64_t>(n_jobs), std::memory_order_relaxed);
         st.cmd_buffers.fetch_add(1, std::memory_order_relaxed);
         st.bytes_read.fetch_add(bytes, std::memory_order_relaxed);
+        return 0;
+    }
+}
+
+
+// ============================================================================
+// GPU-Resident Single-Command-Buffer Decode Graph (Inkling 2 Mini M=1)
+// ============================================================================
+
+struct InkMixParams { int32_t dm, n_blocks, nq; };
+struct InkMixNormParams { int32_t dm, n_blocks; float eps; };
+struct InkCtrlApplyAllParams { int32_t dm, rank; };
+struct InkFusedAttnPrepParams { int32_t nh, nkv, hd, nr, cap, slot, has_dyn; float conv_scale, qk_clip, rel_clip, tau, eps; };
+struct InkCopyParams { int32_t n; };
+struct InkCtrlPairParams { int32_t dm, msg_off; };
+struct InkF32GemvParams { int32_t rows, cols; };
+struct InkCtrlApplyParams { int32_t dm, rank, msg_off; };
+struct InkQ8GemvParams { int32_t rows, cols; float softcap; };
+struct InkConvParams { int32_t c, heads, has_dyn; float scale; };
+struct InkAttnPrepParams { int32_t nh, nkv, hd, nr, cap, slot; float qk_clip, rel_clip, tau, eps; };
+struct InkAttnParams { int32_t nh, nkv, hd, nr, ext, cap, pos, start; float scale; };
+struct InkAttnSplitParams { int32_t nh, nkv, hd, nr, ext, cap, pos, start, n_splits; float scale; };
+struct InkPostAttnParams { int32_t dm, rot_out, has_svh, has_zero, push_block, block_slot; float conv_scale; };
+struct InkRouterTopkParams { int32_t n_expert, n_used; float w_scale; };
+struct InkMoeA8Params { int32_t dm; };
+struct InkMoeMatmulParams { int32_t rows_n, cols_k; };
+struct InkMoeSituParams { int32_t d_ff; float beta, inv_beta, lb, inv_lb; };
+struct InkMoeSumConvParams { int32_t dm, n_used; float conv_scale; };
+
+struct MetalInkMatRef {
+    uint64_t tiles_off;
+    uint64_t srow_off;
+    uint64_t suh_off;
+    uint64_t svh_off;
+    uint64_t zero_off;
+    int32_t  code_idx;
+    int32_t  words_per_tile;
+    int32_t  centre_x2;
+    int32_t  rot_in;
+    int32_t  rot_out;
+    int32_t  flags;
+    float    unit;
+    int32_t  _pad;
+};
+
+struct MetalInkExpertDesc {
+    MetalInkMatRef gate;
+    MetalInkMatRef up;
+    MetalInkMatRef down;
+};
+
+struct MetalInkLayerDesc {
+    int32_t swa;
+    int32_t looped;
+    int32_t n_in_norm;
+    int32_t n_attn_query;
+    MetalFitq2MatDesc q;
+    MetalFitq2MatDesc k;
+    MetalFitq2MatDesc v;
+    MetalFitq2MatDesc gate;
+    MetalFitq2MatDesc out;
+    const uint8_t* rel_ptr;
+    size_t rel_bytes;
+    const uint8_t* sink_ptr;
+    size_t sink_bytes;
+    const uint8_t* ktap_ptr;
+    size_t ktap_bytes;
+    const uint8_t* vtap_ptr;
+    size_t vtap_bytes;
+    const float* in_norm[3];
+    const float* ffn_norm;
+    const float* q_clip;
+    const float* rel_clip;
+    const float* rel_bias;
+    const float* k_conv;
+    const float* v_conv;
+    const float* attn_conv;
+    const float* ffn_conv;
+    const float* attn_query;
+    const float* ffn_query;
+    const float* router;
+    const float* pick_bias;
+    const float* msg_query;
+    const float* ctrl_down[4];
+    const float* ctrl_gain[4];
+    const float* ctrl_forget[4];
+    const void* exp_base_ptr;
+    size_t exp_base_len;
+    const MetalInkExpertDesc* experts_ptr;
+};
+
+struct MetalInkConfig {
+    int32_t n_layer;
+    int32_t n_pass;
+    int32_t dm;
+    int32_t n_head;
+    int32_t n_head_kv;
+    int32_t head_dim;
+    int32_t n_vocab;
+    int32_t n_vocab_pad;
+    int32_t window;
+    int32_t n_expert;
+    int32_t n_used;
+    int32_t d_ff;
+    int32_t block;
+    int32_t n_rel;
+    int32_t extent;
+    int32_t loop_start;
+    int32_t loop_end;
+    int32_t loop_count;
+    int32_t rank;
+    int32_t use_expanded;
+    float eps;
+    float qk_clip;
+    float rel_clip;
+    float log_floor;
+    float log_alpha;
+    float situ_beta;
+    float situ_lb;
+    float w_scale;
+    float softcap;
+    const float* out_norm_ptr;
+    const float* out_query_ptr;
+    const uint8_t* out_head_q8_ptr;
+    size_t out_head_q8_bytes;
+    const int32_t* pass_cap_ptr;
+    const int32_t* pass_layer_ptr;
+    const int32_t* pass_loop_ptr;
+};
+
+
+struct GpuAlignedQ8 {
+    id<MTLBuffer> qs = nil;
+    id<MTLBuffer> ds = nil;
+    int32_t rows = 0;
+    int32_t cols = 0;
+};
+
+static GpuAlignedQ8 upload_aligned_q8(id<MTLDevice> dev, const uint8_t* src, size_t bytes, int32_t rows, int32_t cols) {
+    GpuAlignedQ8 out;
+    if (!src || bytes == 0 || rows <= 0 || cols <= 0 || (cols & 31) != 0) return out;
+    const size_t nblk = static_cast<size_t>(cols / 32);
+    const size_t row_bytes = nblk * 34;
+    if (bytes < static_cast<size_t>(rows) * row_bytes) return out;
+    const size_t total_blks = static_cast<size_t>(rows) * nblk;
+    id<MTLBuffer> qbuf = [dev newBufferWithLength:total_blks * 32 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> dbuf = [dev newBufferWithLength:total_blks * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+    if (!qbuf || !dbuf) return out;
+    uint8_t* qd = static_cast<uint8_t*>(qbuf.contents);
+    uint16_t* dd = static_cast<uint16_t*>(dbuf.contents);
+    for (int32_t r = 0; r < rows; ++r) {
+        const uint8_t* rp = src + static_cast<size_t>(r) * row_bytes;
+        uint8_t* qr = qd + static_cast<size_t>(r) * nblk * 32;
+        uint16_t* dr = dd + static_cast<size_t>(r) * nblk;
+        for (size_t b = 0; b < nblk; ++b) {
+            const uint8_t* bp = rp + b * 34;
+            dr[b] = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8);
+            std::memcpy(qr + b * 32, bp + 2, 32);
+        }
+    }
+    out.qs = qbuf;
+    out.ds = dbuf;
+    out.rows = rows;
+    out.cols = cols;
+    return out;
+}
+
+static id<MTLBuffer> upload_f32_as_f16(id<MTLDevice> dev, const float* src, size_t count) {
+    if (!src || count == 0) return nil;
+    id<MTLBuffer> buf = [dev newBufferWithLength:count * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+    if (!buf) return nil;
+    _Float16* dst = static_cast<_Float16*>(buf.contents);
+    for (size_t i = 0; i < count; ++i) dst[i] = static_cast<_Float16>(src[i]);
+    return buf;
+}
+
+static inline bool ink_fp16_aux() {
+    static const bool on = !(std::getenv("MISFIT_INK_FP16_AUX") != nullptr && std::getenv("MISFIT_INK_FP16_AUX")[0] == '0');
+    return on;
+}
+
+struct GpuInkLayer {
+    int32_t swa = 0;
+    int32_t looped = 0;
+    int32_t n_in_norm = 1;
+    int32_t n_attn_query = 0;
+    GpuMat q, k, v, gate, out;
+    GpuAlignedQ8 rel_aq;
+    GpuAlignedQ8 sink_aq;
+    GpuAlignedQ8 ktap_aq;
+    GpuAlignedQ8 vtap_aq;
+    id<MTLBuffer> in_norm[3] = { nil, nil, nil };
+    id<MTLBuffer> ffn_norm = nil;
+    id<MTLBuffer> q_clip = nil;
+    id<MTLBuffer> rel_clip = nil;
+    id<MTLBuffer> rel_bias = nil;
+    id<MTLBuffer> k_conv = nil;
+    id<MTLBuffer> v_conv = nil;
+    id<MTLBuffer> attn_conv = nil;
+    id<MTLBuffer> ffn_conv = nil;
+    id<MTLBuffer> attn_query = nil;
+    id<MTLBuffer> ffn_query = nil;
+    id<MTLBuffer> router = nil;
+    id<MTLBuffer> pick_bias = nil;
+    id<MTLBuffer> msg_query = nil;
+    id<MTLBuffer> ctrl_down[4] = { nil, nil, nil, nil };
+    id<MTLBuffer> ctrl_gain[4] = { nil, nil, nil, nil };
+    id<MTLBuffer> ctrl_forget[4] = { nil, nil, nil, nil };
+    id<MTLBuffer> exp_buf = nil;
+    size_t exp_base_off = 0; // alignment delta subtracted from base ptr -> added to MetalInkMatRef offsets
+    id<MTLBuffer> exp_descs = nil;
+    uint32_t exp_gu_mask = 0;
+    uint32_t exp_down_mask = 0;
+};
+
+struct GpuInkPassState {
+    int32_t layer = 0;
+    int32_t loop_pass = -1;
+    int32_t cap = 0;
+    id<MTLBuffer> k_cache = nil;
+    id<MTLBuffer> v_cache = nil;
+    id<MTLBuffer> hist = nil;
+};
+
+struct MetalInkGraph {
+    MetalInkConfig cfg{};
+    id<MTLBuffer> dummy = nil;
+    id<MTLBuffer> out_norm = nil;
+    id<MTLBuffer> out_query = nil;
+    GpuAlignedQ8 out_head_aq;
+    bool use_f16_aux = true;
+    std::vector<GpuInkLayer> layers;
+    std::vector<GpuInkPassState> passes;
+
+    // Persistent scratch buffers
+    id<MTLBuffer> x_buf = nil;
+    id<MTLBuffer> blocks_buf = nil;
+    id<MTLBuffer> prelude_x = nil;
+    id<MTLBuffer> prelude_blocks = nil;
+    id<MTLBuffer> bank_blocks = nil;
+    id<MTLBuffer> bank_x = nil;
+    id<MTLBuffer> msg_buf = nil;
+    id<MTLBuffer> ins_buf[3] = { nil, nil, nil };
+    id<MTLBuffer> xn_buf = nil;
+    id<MTLBuffer> ctrl_g = nil;
+    id<MTLBuffer> ctrl_low = nil;
+    id<MTLBuffer> a8_lin = nil;
+    id<MTLBuffer> a8_f32 = nil;
+    id<MTLBuffer> a8_sx = nil;
+    id<MTLBuffer> a8_sum = nil;
+    id<MTLBuffer> q_buf = nil;
+    id<MTLBuffer> rel_buf = nil;
+    id<MTLBuffer> sink_buf = nil;
+    id<MTLBuffer> gate_buf = nil;
+    id<MTLBuffer> k_buf = nil;
+    id<MTLBuffer> v_buf = nil;
+    id<MTLBuffer> ktap_buf = nil;
+    id<MTLBuffer> vtap_buf = nil;
+    id<MTLBuffer> att_buf = nil;
+    id<MTLBuffer> out_tmp = nil;
+    id<MTLBuffer> router_logits = nil;
+    id<MTLBuffer> sel_ids = nil;
+    id<MTLBuffer> sel_w = nil;
+    id<MTLBuffer> moe_gu = nil;
+    id<MTLBuffer> moe_af = nil;
+    id<MTLBuffer> moe_sx = nil;
+    id<MTLBuffer> moe_sum = nil;
+    id<MTLBuffer> moe_part = nil;
+    id<MTLBuffer> logits_buf = nil;
+    id<MTLBuffer> argmax_part_val = nil;
+    id<MTLBuffer> argmax_part_idx = nil;
+    id<MTLBuffer> argmax_out = nil;
+    id<MTLBuffer> attn_part_m = nil;
+    id<MTLBuffer> attn_part_l = nil;
+    id<MTLBuffer> attn_part_o = nil;
+};
+
+static inline void ink_a8_prep(id<MTLComputeCommandEncoder> enc, MetalState& st, MetalInkGraph* g,
+                               const GpuMat& mat, id<MTLBuffer> x_in, A8Cache& a8c, uint64_t& disp) {
+    if (a8c.x != x_in || a8c.cols_k != mat.cols_k || a8c.rot_in != mat.rot_in || a8c.suh_hash != mat.suh_hash) {
+        A8PrepParams ap{mat.cols_k, mat.rot_in, mat.has_suh ? 1 : 0};
+        [enc setComputePipelineState:st.p_a8_prep];
+        [enc setBuffer:x_in offset:0 atIndex:0];
+        [enc setBuffer:mat.suh offset:0 atIndex:1];
+        [enc setBuffer:g->a8_lin offset:0 atIndex:2];
+        [enc setBuffer:g->a8_sx offset:0 atIndex:3];
+        [enc setBuffer:g->a8_sum offset:0 atIndex:4];
+        [enc setBuffer:g->a8_f32 offset:0 atIndex:5];
+        [enc setBytes:&ap length:sizeof(ap) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(mat.cols_k / 128), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        disp += 1;
+        a8c.x = x_in;
+        a8c.cols_k = mat.cols_k;
+        a8c.rot_in = mat.rot_in;
+        a8c.suh_hash = mat.suh_hash;
+        mem_barrier(enc);
+    }
+}
+
+static inline void ink_matmul_only(id<MTLComputeCommandEncoder> enc, MetalState& st, MetalInkGraph* g,
+                                   const GpuMat& mat, id<MTLBuffer> y_out, bool use_exp,
+                                   uint64_t& disp, uint64_t& bytes) {
+    bool exp_ok = use_exp && (mat.slab->expanded != nil);
+    Fitq2Params fp{};
+    fp.code_idx = mat.code_idx;
+    fp.rows_n = mat.rows_n;
+    fp.cols_k = mat.cols_k;
+    fp.words_per_tile = mat.words_per_tile;
+    fp.centre_x2 = mat.centre_x2;
+    fp.unit = mat.unit;
+    fp.m = 1;
+    fp.a8_block = 128;
+    fp.y_stride = mat.rows_n;
+    fp.nt_begin = 0;
+    fp.nt_end = mat.rows_n / 16;
+    if (exp_ok) {
+        const bool use_r4 = (mat.rows_n >= 2048 && (mat.rows_n & 63) == 0);
+        [enc setComputePipelineState:(use_r4 ? st.p_expanded_m1_vec4_r4 : st.p_expanded_m1_vec4)];
+        [enc setBuffer:mat.slab->expanded offset:0 atIndex:0];
+        [enc setBuffer:mat.slab->srow offset:mat.slab->srow_offset atIndex:1];
+        [enc setBuffer:(use_r4 ? g->a8_lin : g->a8_f32) offset:0 atIndex:2];
+        [enc setBuffer:g->a8_sx offset:0 atIndex:3];
+        [enc setBuffer:g->a8_sum offset:0 atIndex:4];
+        [enc setBuffer:y_out offset:0 atIndex:5];
+        [enc setBytes:&fp length:sizeof(fp) atIndex:6];
+        const NSUInteger ntg = use_r4 ? static_cast<NSUInteger>(mat.rows_n / 64)
+                                      : static_cast<NSUInteger>((mat.rows_n + 31) / 32);
+        [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else if (mat.code_idx >= 0 && mat.code_idx < 16) {
+        [enc setComputePipelineState:st.p_packed_m1[mat.code_idx]];
+        [enc setBuffer:mat.slab->tiles offset:mat.slab->tiles_offset atIndex:0];
+        [enc setBuffer:mat.slab->srow offset:mat.slab->srow_offset atIndex:1];
+        [enc setBuffer:g->a8_f32 offset:0 atIndex:2];
+        [enc setBuffer:g->a8_sx offset:0 atIndex:3];
+        [enc setBuffer:g->a8_sum offset:0 atIndex:4];
+        [enc setBuffer:y_out offset:0 atIndex:5];
+        [enc setBytes:&fp length:sizeof(fp) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(mat.rows_n / 16), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+    disp += 1;
+    bytes += (exp_ok ? mat.slab->expanded_bytes : mat.slab->tiles_bytes);
+}
+
+static inline void ink_epilogue_only(id<MTLComputeCommandEncoder> enc, MetalState& st, MetalInkGraph* g,
+                                     const GpuMat& mat, id<MTLBuffer> y_out, uint64_t& disp) {
+    if (mat.rot_out > 1 || mat.has_svh || mat.has_zero) {
+        EpilogueParams ep{mat.rows_n, mat.rot_out, mat.has_svh ? 1 : 0, mat.has_zero ? 1 : 0, 0};
+        [enc setComputePipelineState:st.p_epilogue];
+        [enc setBuffer:y_out offset:0 atIndex:0];
+        [enc setBuffer:g->dummy offset:0 atIndex:1];
+        [enc setBuffer:mat.svh offset:0 atIndex:2];
+        [enc setBuffer:mat.svh_zero offset:0 atIndex:3];
+        [enc setBytes:&ep length:sizeof(ep) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(mat.rows_n / 128), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        disp += 1;
+    }
+}
+
+static inline void ink_aq8_gemv(id<MTLComputeCommandEncoder> enc, MetalState& st,
+                                const GpuAlignedQ8& w, id<MTLBuffer> x, id<MTLBuffer> dst,
+                                float softcap, bool use_r4, uint64_t& disp, uint64_t& bytes) {
+    InkQ8GemvParams qp{w.rows, w.cols, softcap};
+    if (use_r4) {
+        [enc setComputePipelineState:st.p_ink_q8_aligned_r4];
+        [enc setBuffer:w.qs offset:0 atIndex:0];
+        [enc setBuffer:w.ds offset:0 atIndex:1];
+        [enc setBuffer:x offset:0 atIndex:2];
+        [enc setBuffer:dst offset:0 atIndex:3];
+        [enc setBytes:&qp length:sizeof(qp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((w.rows + 15) / 16), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else if (w.rows <= 64) {
+        [enc setComputePipelineState:st.p_ink_q8_aligned_16t];
+        [enc setBuffer:w.qs offset:0 atIndex:0];
+        [enc setBuffer:w.ds offset:0 atIndex:1];
+        [enc setBuffer:x offset:0 atIndex:2];
+        [enc setBuffer:dst offset:0 atIndex:3];
+        [enc setBytes:&qp length:sizeof(qp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((w.rows + 7) / 8), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else {
+        [enc setComputePipelineState:st.p_ink_q8_aligned];
+        [enc setBuffer:w.qs offset:0 atIndex:0];
+        [enc setBuffer:w.ds offset:0 atIndex:1];
+        [enc setBuffer:x offset:0 atIndex:2];
+        [enc setBuffer:dst offset:0 atIndex:3];
+        [enc setBytes:&qp length:sizeof(qp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((w.rows + 3) / 4), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+    disp += 1;
+    bytes += static_cast<uint64_t>(w.rows) * static_cast<uint64_t>(w.cols / 32) * 34ULL;
+}
+
+static inline void ink_copy(id<MTLComputeCommandEncoder> enc, MetalState& st,
+                            id<MTLBuffer> src, size_t src_off,
+                            id<MTLBuffer> dst, size_t dst_off,
+                            int32_t n, uint64_t& disp) {
+    InkCopyParams cp{n};
+    [enc setComputePipelineState:st.p_ink_copy];
+    [enc setBuffer:src offset:src_off atIndex:0];
+    [enc setBuffer:dst offset:dst_off atIndex:1];
+    [enc setBytes:&cp length:sizeof(cp) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((n + 255) / 256), 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    disp += 1;
+}
+
+static inline void ink_mix(id<MTLComputeCommandEncoder> enc, MetalState& st,
+                           id<MTLBuffer> blocks, id<MTLBuffer> cur, id<MTLBuffer> query,
+                           id<MTLBuffer> out, int32_t dm, int32_t n_blocks, int32_t nq,
+                           uint64_t& disp) {
+    InkMixParams mp{dm, n_blocks, nq};
+    [enc setComputePipelineState:st.p_ink_mix_v2];
+    [enc setBuffer:blocks offset:0 atIndex:0];
+    [enc setBuffer:cur offset:0 atIndex:1];
+    [enc setBuffer:query offset:0 atIndex:2];
+    [enc setBuffer:out offset:0 atIndex:3];
+    [enc setBytes:&mp length:sizeof(mp) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    disp += 1;
+}
+
+static inline void ink_control(id<MTLComputeCommandEncoder> enc, MetalState& st, MetalInkGraph* g,
+                               const GpuInkLayer& gl, int32_t ctrl_idx,
+                               id<MTLBuffer> x_in, int32_t msg_off, uint64_t& disp, uint64_t& bytes) {
+    const int32_t dm = g->cfg.dm;
+    const int32_t rank = g->cfg.rank;
+    InkCtrlPairParams pp{dm, msg_off};
+    [enc setComputePipelineState:st.p_ink_ctrl_rms_pair];
+    [enc setBuffer:x_in offset:0 atIndex:0];
+    [enc setBuffer:g->msg_buf offset:0 atIndex:1];
+    [enc setBuffer:g->ctrl_g offset:0 atIndex:2];
+    [enc setBytes:&pp length:sizeof(pp) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    disp += 1;
+    mem_barrier(enc);
+
+    InkF32GemvParams gp{rank, 2 * dm};
+    [enc setComputePipelineState:(g->use_f16_aux ? st.p_ink_f16_gemv_1tg : st.p_ink_f32_gemv_1tg)];
+    [enc setBuffer:gl.ctrl_down[ctrl_idx] offset:0 atIndex:0];
+    [enc setBuffer:g->ctrl_g offset:0 atIndex:1];
+    [enc setBuffer:g->ctrl_low offset:0 atIndex:2];
+    [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(rank), 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    disp += 1;
+    bytes += static_cast<uint64_t>(rank) * static_cast<uint64_t>(2 * dm) * (g->use_f16_aux ? 2ULL : 4ULL);
+    mem_barrier(enc);
+
+    InkCtrlApplyParams ap{dm, rank, msg_off};
+    [enc setComputePipelineState:(g->use_f16_aux ? st.p_ink_ctrl_apply_f16 : st.p_ink_ctrl_apply)];
+    [enc setBuffer:x_in offset:0 atIndex:0];
+    [enc setBuffer:g->msg_buf offset:0 atIndex:1];
+    [enc setBuffer:g->ctrl_low offset:0 atIndex:2];
+    [enc setBuffer:gl.ctrl_gain[ctrl_idx] offset:0 atIndex:3];
+    [enc setBuffer:gl.ctrl_forget[ctrl_idx] offset:0 atIndex:4];
+    [enc setBytes:&ap length:sizeof(ap) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((dm + 7) / 8), 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    disp += 1;
+    bytes += 2ULL * static_cast<uint64_t>(dm) * static_cast<uint64_t>(rank) * (g->use_f16_aux ? 2ULL : 4ULL);
+    mem_barrier(enc);
+}
+
+int misfit_ink_metal_create(
+    const MetalInkConfig* cfg,
+    const MetalInkLayerDesc* layers,
+    void** out_graph,
+    char* err_buf,
+    int err_cap
+) {
+    if (!cfg || !layers || !out_graph) {
+        set_err(err_buf, err_cap, "null argument to misfit_ink_metal_create");
+        return -1;
+    }
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (!ensure_init_locked(st, err_buf, err_cap)) return -1;
+    @autoreleasepool {
+        auto* g = new MetalInkGraph();
+        g->cfg = *cfg;
+        uint32_t zero_w = 0;
+        g->dummy = [st.dev newBufferWithBytes:&zero_w length:4 options:MTLResourceStorageModeShared];
+        const size_t dm = static_cast<size_t>(cfg->dm);
+        const size_t nh = static_cast<size_t>(cfg->n_head);
+        const size_t nkv = static_cast<size_t>(cfg->n_head_kv);
+        const size_t hd = static_cast<size_t>(cfg->head_dim);
+        const size_t qd = nh * hd;
+        const size_t kvd = nkv * hd;
+        const size_t nr = static_cast<size_t>(cfg->n_rel);
+        const size_t ext = static_cast<size_t>(cfg->extent);
+        const size_t ne = static_cast<size_t>(cfg->n_expert);
+        const size_t nu = static_cast<size_t>(cfg->n_used);
+        const size_t ff = static_cast<size_t>(cfg->d_ff);
+        const size_t rk = static_cast<size_t>(cfg->rank);
+
+        g->out_norm = upload_bytes(st.dev, cfg->out_norm_ptr, dm * sizeof(float));
+        g->out_query = upload_bytes(st.dev, cfg->out_query_ptr, dm * sizeof(float));
+        g->use_f16_aux = ink_fp16_aux();
+        g->out_head_aq = upload_aligned_q8(st.dev, cfg->out_head_q8_ptr, cfg->out_head_q8_bytes, cfg->n_vocab, cfg->dm);
+        if (!g->out_head_aq.qs) {
+            delete g;
+            set_err(err_buf, err_cap, "failed to create Inkling output head Metal buffer");
+            return -1;
+        }
+
+        const uintptr_t page_sz = static_cast<uintptr_t>(getpagesize());
+        g->layers.resize(static_cast<size_t>(cfg->n_layer));
+        for (int32_t l = 0; l < cfg->n_layer; ++l) {
+            const auto& d = layers[l];
+            auto& gl = g->layers[l];
+            gl.swa = d.swa;
+            gl.looped = d.looped;
+            gl.n_in_norm = d.n_in_norm;
+            gl.n_attn_query = d.n_attn_query;
+            gl.q = build_gpu_mat(st.dev, g->dummy, d.q);
+            gl.k = build_gpu_mat(st.dev, g->dummy, d.k);
+            gl.v = build_gpu_mat(st.dev, g->dummy, d.v);
+            gl.gate = build_gpu_mat(st.dev, g->dummy, d.gate);
+            gl.out = build_gpu_mat(st.dev, g->dummy, d.out);
+            gl.rel_aq = upload_aligned_q8(st.dev, d.rel_ptr, d.rel_bytes, static_cast<int32_t>(nh * nr), cfg->dm);
+            gl.sink_aq = upload_aligned_q8(st.dev, d.sink_ptr, d.sink_bytes, static_cast<int32_t>(nh), cfg->dm);
+            if (d.ktap_ptr && d.ktap_bytes > 0) {
+                gl.ktap_aq = upload_aligned_q8(st.dev, d.ktap_ptr, d.ktap_bytes, static_cast<int32_t>(nkv * 4), cfg->dm);
+                gl.vtap_aq = upload_aligned_q8(st.dev, d.vtap_ptr, d.vtap_bytes, static_cast<int32_t>(nkv * 4), cfg->dm);
+            }
+            for (int i = 0; i < d.n_in_norm; ++i) {
+                gl.in_norm[i] = upload_bytes(st.dev, d.in_norm[i], dm * sizeof(float));
+            }
+            gl.ffn_norm = upload_bytes(st.dev, d.ffn_norm, dm * sizeof(float));
+            gl.q_clip = upload_bytes(st.dev, d.q_clip, qd * sizeof(float));
+            gl.rel_clip = upload_bytes(st.dev, d.rel_clip, nh * nr * sizeof(float));
+            gl.rel_bias = upload_bytes(st.dev, d.rel_bias, nr * ext * sizeof(float));
+            gl.k_conv = upload_bytes(st.dev, d.k_conv, kvd * 4 * sizeof(float));
+            gl.v_conv = upload_bytes(st.dev, d.v_conv, kvd * 4 * sizeof(float));
+            gl.attn_conv = upload_bytes(st.dev, d.attn_conv, dm * 4 * sizeof(float));
+            gl.ffn_conv = upload_bytes(st.dev, d.ffn_conv, dm * 4 * sizeof(float));
+            gl.attn_query = (d.attn_query && d.n_attn_query > 0)
+                ? upload_bytes(st.dev, d.attn_query, static_cast<size_t>(d.n_attn_query) * dm * sizeof(float))
+                : g->dummy;
+            gl.ffn_query = upload_bytes(st.dev, d.ffn_query, dm * sizeof(float));
+            gl.router = g->use_f16_aux ? upload_f32_as_f16(st.dev, d.router, ne * dm) : upload_bytes(st.dev, d.router, ne * dm * sizeof(float));
+            gl.pick_bias = upload_bytes(st.dev, d.pick_bias, ne * sizeof(float));
+            if (d.looped) {
+                gl.msg_query = upload_bytes(st.dev, d.msg_query, 4 * dm * sizeof(float));
+                for (int j = 0; j < 4; ++j) {
+                    gl.ctrl_down[j] = g->use_f16_aux ? upload_f32_as_f16(st.dev, d.ctrl_down[j], rk * 2 * dm) : upload_bytes(st.dev, d.ctrl_down[j], rk * 2 * dm * sizeof(float));
+                    gl.ctrl_gain[j] = g->use_f16_aux ? upload_f32_as_f16(st.dev, d.ctrl_gain[j], dm * rk) : upload_bytes(st.dev, d.ctrl_gain[j], dm * rk * sizeof(float));
+                    gl.ctrl_forget[j] = g->use_f16_aux ? upload_f32_as_f16(st.dev, d.ctrl_forget[j], dm * rk) : upload_bytes(st.dev, d.ctrl_forget[j], dm * rk * sizeof(float));
+                }
+            }
+            const uintptr_t base = reinterpret_cast<uintptr_t>(d.exp_base_ptr);
+            const uintptr_t abase = base & ~(page_sz - 1);
+            const uintptr_t aend = (base + d.exp_base_len + page_sz - 1) & ~(page_sz - 1);
+            gl.exp_base_off = static_cast<size_t>(base - abase);
+            gl.exp_buf = [st.dev newBufferWithBytesNoCopy:reinterpret_cast<void*>(abase)
+                                                  length:static_cast<size_t>(aend - abase)
+                                                 options:MTLResourceStorageModeShared
+                                             deallocator:nil];
+            if (!gl.exp_buf) {
+                delete g;
+                set_err(err_buf, err_cap, "failed to map Inkling layer experts zero-copy MTLBuffer");
+                return -1;
+            }
+            // Shift every descriptor offset by gl.exp_base_off once so shaders read exp_buf + off directly.
+            std::vector<MetalInkExpertDesc> descs(d.experts_ptr, d.experts_ptr + ne);
+            auto shift_ref = [&](MetalInkMatRef& r) {
+                r.tiles_off += gl.exp_base_off;
+                r.srow_off += gl.exp_base_off;
+                if (r.flags & 1) r.suh_off += gl.exp_base_off;
+                if (r.flags & 2) r.svh_off += gl.exp_base_off;
+                if (r.flags & 4) r.zero_off += gl.exp_base_off;
+            };
+            uint32_t gu_m = 0, dn_m = 0;
+            for (auto& ex : descs) {
+                shift_ref(ex.gate);
+                shift_ref(ex.up);
+                shift_ref(ex.down);
+                if (ex.gate.code_idx >= 0 && ex.gate.code_idx < 16) gu_m |= (1u << ex.gate.code_idx);
+                if (ex.up.code_idx >= 0 && ex.up.code_idx < 16) gu_m |= (1u << ex.up.code_idx);
+                if (ex.down.code_idx >= 0 && ex.down.code_idx < 16) dn_m |= (1u << ex.down.code_idx);
+            }
+            gl.exp_gu_mask = gu_m;
+            gl.exp_down_mask = dn_m;
+
+            gl.exp_descs = upload_bytes(st.dev, descs.data(), descs.size() * sizeof(MetalInkExpertDesc));
+        }
+
+        g->passes.resize(static_cast<size_t>(cfg->n_pass));
+        const size_t hist_len = 3 * (2 * kvd + 2 * dm);
+        for (int32_t s = 0; s < cfg->n_pass; ++s) {
+            auto& ps = g->passes[s];
+            ps.layer = cfg->pass_layer_ptr[s];
+            ps.loop_pass = cfg->pass_loop_ptr[s];
+            ps.cap = cfg->pass_cap_ptr[s];
+            const size_t kv_bytes = nkv * static_cast<size_t>(ps.cap) * hd * sizeof(uint16_t);
+            ps.k_cache = [st.dev newBufferWithLength:kv_bytes options:MTLResourceStorageModeShared];
+            ps.v_cache = [st.dev newBufferWithLength:kv_bytes options:MTLResourceStorageModeShared];
+            ps.hist = [st.dev newBufferWithLength:hist_len * sizeof(float) options:MTLResourceStorageModeShared];
+            if (!ps.k_cache || !ps.v_cache || !ps.hist) {
+                delete g;
+                set_err(err_buf, err_cap, "failed to allocate Inkling KV/conv buffers");
+                return -1;
+            }
+            std::memset(ps.hist.contents, 0, hist_len * sizeof(float));
+        }
+
+        const size_t max_k = std::max({dm, qd, kvd, ff});
+        const size_t max_blks = max_k / 128;
+        const size_t max_moe_af = std::max(2 * nu * dm, nu * ff);
+        const size_t max_moe_blks = std::max(2 * nu * (dm / 128), nu * (ff / 128));
+        auto alloc = [&](size_t bytes) -> id<MTLBuffer> {
+            return [st.dev newBufferWithLength:std::max<size_t>(bytes, 16) options:MTLResourceStorageModeShared];
+        };
+        g->x_buf = alloc(dm * sizeof(float));
+        g->blocks_buf = alloc(8 * dm * sizeof(float));
+        g->prelude_x = alloc(dm * sizeof(float));
+        g->prelude_blocks = alloc(4 * dm * sizeof(float));
+        g->bank_blocks = alloc(4 * dm * sizeof(float));
+        g->bank_x = alloc(dm * sizeof(float));
+        g->msg_buf = alloc(4 * dm * sizeof(float));
+        for (int i = 0; i < 3; ++i) g->ins_buf[i] = alloc(dm * sizeof(float));
+        g->xn_buf = alloc(dm * sizeof(float));
+        g->ctrl_g = alloc(3 * 2 * dm * sizeof(float));
+        g->ctrl_low = alloc(3 * rk * sizeof(float));
+        g->a8_lin = alloc(max_k);
+        g->a8_f32 = alloc(max_k * sizeof(float));
+        g->a8_sx = alloc(max_blks * sizeof(float));
+        g->a8_sum = alloc(max_blks * sizeof(int32_t));
+        g->q_buf = alloc(qd * sizeof(float));
+        g->rel_buf = alloc(nh * nr * sizeof(float));
+        g->sink_buf = alloc(nh * sizeof(float));
+        g->gate_buf = alloc(qd * sizeof(float));
+        g->k_buf = alloc(kvd * sizeof(float));
+        g->v_buf = alloc(kvd * sizeof(float));
+        g->ktap_buf = alloc(nkv * 4 * sizeof(float));
+        g->vtap_buf = alloc(nkv * 4 * sizeof(float));
+        g->att_buf = alloc(qd * sizeof(float));
+        g->out_tmp = alloc(dm * sizeof(float));
+        g->router_logits = alloc(ne * sizeof(float));
+        g->sel_ids = alloc(nu * sizeof(uint32_t));
+        g->sel_w = alloc(nu * sizeof(float));
+        g->moe_gu = alloc(2 * nu * ff * sizeof(float));
+        g->moe_af = alloc(max_moe_af * sizeof(float));
+        g->moe_sx = alloc(max_moe_blks * sizeof(float));
+        g->moe_sum = alloc(max_moe_blks * sizeof(int32_t));
+        g->moe_part = alloc(nu * dm * sizeof(float));
+        g->logits_buf = alloc(static_cast<size_t>(cfg->n_vocab) * sizeof(float));
+        const size_t n_ag = (static_cast<size_t>(cfg->n_vocab) + 1023) / 1024;
+        g->argmax_part_val = alloc(n_ag * sizeof(float));
+        g->argmax_part_idx = alloc(n_ag * sizeof(uint32_t));
+        g->argmax_out = alloc(8);
+        g->attn_part_m = alloc(nh * 32 * sizeof(float));
+        g->attn_part_l = alloc(nh * 32 * sizeof(float));
+        g->attn_part_o = alloc(nh * 32 * hd * sizeof(float));
+
+        *out_graph = g;
+        return 0;
+    }
+}
+
+void misfit_ink_metal_destroy(void* graph) {
+    if (!graph) return;
+    delete static_cast<MetalInkGraph*>(graph);
+}
+
+void misfit_ink_metal_clear_state(void* graph) {
+    if (!graph) return;
+    auto* g = static_cast<MetalInkGraph*>(graph);
+    const size_t kvd = static_cast<size_t>(g->cfg.n_head_kv) * static_cast<size_t>(g->cfg.head_dim);
+    const size_t hist_bytes = 3 * (2 * kvd + 2 * static_cast<size_t>(g->cfg.dm)) * sizeof(float);
+    for (auto& ps : g->passes) {
+        std::memset(ps.hist.contents, 0, hist_bytes);
+    }
+}
+
+void misfit_ink_metal_sync_conv_to_gpu(void* graph, int32_t pass_idx, const float* hist, size_t len) {
+    auto* g = static_cast<MetalInkGraph*>(graph);
+    if (!g || pass_idx < 0 || pass_idx >= static_cast<int32_t>(g->passes.size()) || !hist) return;
+    std::memcpy(g->passes[pass_idx].hist.contents, hist, len * sizeof(float));
+}
+
+void misfit_ink_metal_sync_conv_from_gpu(void* graph, int32_t pass_idx, float* hist, size_t len) {
+    auto* g = static_cast<MetalInkGraph*>(graph);
+    if (!g || pass_idx < 0 || pass_idx >= static_cast<int32_t>(g->passes.size()) || !hist) return;
+    std::memcpy(hist, g->passes[pass_idx].hist.contents, len * sizeof(float));
+}
+
+void misfit_ink_metal_sync_kv_range_to_gpu(
+    void* graph, int32_t pass_idx, int32_t slot0, int32_t count,
+    const uint16_t* k_f16, const uint16_t* v_f16
+) {
+    auto* g = static_cast<MetalInkGraph*>(graph);
+    if (!g || pass_idx < 0 || pass_idx >= static_cast<int32_t>(g->passes.size()) || count <= 0) return;
+    auto& ps = g->passes[pass_idx];
+    const int32_t nkv = g->cfg.n_head_kv;
+    const int32_t hd = g->cfg.head_dim;
+    const int32_t cap = ps.cap;
+    const size_t row_elems = static_cast<size_t>(count) * static_cast<size_t>(hd);
+    uint16_t* kd = static_cast<uint16_t*>(ps.k_cache.contents);
+    uint16_t* vd = static_cast<uint16_t*>(ps.v_cache.contents);
+    for (int32_t h = 0; h < nkv; ++h) {
+        const size_t dst_off = (static_cast<size_t>(h) * static_cast<size_t>(cap) + static_cast<size_t>(slot0)) * static_cast<size_t>(hd);
+        const size_t src_off = static_cast<size_t>(h) * row_elems;
+        std::memcpy(kd + dst_off, k_f16 + src_off, row_elems * sizeof(uint16_t));
+        std::memcpy(vd + dst_off, v_f16 + src_off, row_elems * sizeof(uint16_t));
+    }
+}
+
+void misfit_ink_metal_sync_kv_range_from_gpu(
+    void* graph, int32_t pass_idx, int32_t slot0, int32_t count,
+    uint16_t* k_f16, uint16_t* v_f16
+) {
+    auto* g = static_cast<MetalInkGraph*>(graph);
+    if (!g || pass_idx < 0 || pass_idx >= static_cast<int32_t>(g->passes.size()) || count <= 0) return;
+    auto& ps = g->passes[pass_idx];
+    const int32_t nkv = g->cfg.n_head_kv;
+    const int32_t hd = g->cfg.head_dim;
+    const int32_t cap = ps.cap;
+    const size_t row_elems = static_cast<size_t>(count) * static_cast<size_t>(hd);
+    const uint16_t* kd = static_cast<const uint16_t*>(ps.k_cache.contents);
+    const uint16_t* vd = static_cast<const uint16_t*>(ps.v_cache.contents);
+    for (int32_t h = 0; h < nkv; ++h) {
+        const size_t src_off = (static_cast<size_t>(h) * static_cast<size_t>(cap) + static_cast<size_t>(slot0)) * static_cast<size_t>(hd);
+        const size_t dst_off = static_cast<size_t>(h) * row_elems;
+        std::memcpy(k_f16 + dst_off, kd + src_off, row_elems * sizeof(uint16_t));
+        std::memcpy(v_f16 + dst_off, vd + src_off, row_elems * sizeof(uint16_t));
+    }
+}
+
+// Single-command-buffer Inkling 2 Mini M=1 decode step.
+// output_mode: 0 = no head, 1 = full logits (with softcap), 2 = GPU argmax (8-byte readback).
+int misfit_ink_metal_step(
+    void* graph,
+    const float* x_in,
+    int32_t pos,
+    int32_t output_mode,
+    float* out_logits,
+    uint32_t* out_argmax,
+    char* err_buf,
+    int err_cap
+) {
+    auto* g = static_cast<MetalInkGraph*>(graph);
+    if (!g || !x_in) {
+        set_err(err_buf, err_cap, "null argument to misfit_ink_metal_step");
+        return -1;
+    }
+    auto& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    @autoreleasepool {
+        const auto& c = g->cfg;
+        const bool use_exp = (c.use_expanded != 0);
+        const int32_t dm = c.dm;
+        const int32_t hd = c.head_dim;
+        const int32_t nh = c.n_head;
+        const int32_t nkv = c.n_head_kv;
+        const int32_t kvd = nkv * hd;
+        const int32_t nr = c.n_rel;
+        const int32_t ff = c.d_ff;
+        const int32_t ne = c.n_expert;
+        const int32_t nu = c.n_used;
+        const size_t dm_bytes = static_cast<size_t>(dm) * sizeof(float);
+        std::memcpy(g->x_buf.contents, x_in, dm_bytes);
+
+        static const bool prof_on = (std::getenv("MISFIT_METAL_PROF") != nullptr && std::getenv("MISFIT_METAL_PROF")[0] != '0');
+        static uint64_t prof_steps = 0;
+        static double prof_enc_ms = 0, prof_wait_ms = 0, prof_gpu_ms = 0;
+        const auto t0 = std::chrono::steady_clock::now();
+
+        static const bool stage_prof = (std::getenv("MISFIT_INK_STAGE_PROF") != nullptr && std::getenv("MISFIT_INK_STAGE_PROF")[0] != '0');
+        static uint64_t sp_steps = 0;
+        static double sp_ms[16] = {0};
+        const bool do_sp = stage_prof && (prof_steps == 10 || prof_steps == 40);
+        id<MTLCommandBuffer> cb = [st.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = metal_serial_enc()
+            ? [cb computeCommandEncoder]
+            : [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        uint64_t disp = 0;
+        uint64_t bytes = 0;
+        auto sp_mark = [&](int idx) {
+            if (!do_sp) return;
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.GPUEndTime > cb.GPUStartTime) sp_ms[idx] += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+            cb = [st.queue commandBuffer];
+            enc = metal_serial_enc()
+                ? [cb computeCommandEncoder]
+                : [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        };
+
+        int32_t n_blocks = 0;
+        int32_t prelude_nb = 0;
+        int32_t bank_nb = 0;
+        bool have_bank = false;
+
+        const int32_t span = c.loop_end - c.loop_start;
+        const int32_t n_calls = c.loop_start + span * c.loop_count + (c.n_layer - c.loop_end);
+        for (int32_t ci = 0; ci < n_calls; ++ci) {
+            int32_t s = 0, l = 0, lp = -1;
+            if (ci < c.loop_start) {
+                s = ci; l = ci; lp = -1;
+            } else {
+                const int32_t c2 = ci - c.loop_start;
+                if (c2 < span * c.loop_count) {
+                    lp = c2 / span;
+                    const int32_t i = c2 % span;
+                    l = c.loop_start + i;
+                    s = (lp == 0) ? l : (c.n_layer + (lp - 1) * span + i);
+                } else {
+                    l = c.loop_end + (c2 - span * c.loop_count);
+                    s = l; lp = -1;
+                }
+            }
+            const auto& gl = g->layers[l];
+            const auto& ps = g->passes[s];
+
+            if (lp >= 0 && l == c.loop_start) {
+                if (lp == 0) {
+                    ink_copy(enc, st, g->x_buf, 0, g->prelude_x, 0, dm, disp);
+                    if (n_blocks > 0) {
+                        ink_copy(enc, st, g->blocks_buf, 0, g->prelude_blocks, 0, n_blocks * dm, disp);
+                    }
+                    prelude_nb = n_blocks;
+                    mem_barrier(enc);
+                } else {
+                    bank_nb = n_blocks - (prelude_nb + 1);
+                    if (bank_nb > 0) {
+                        ink_copy(enc, st, g->blocks_buf, static_cast<size_t>(prelude_nb + 1) * dm_bytes,
+                                 g->bank_blocks, 0, bank_nb * dm, disp);
+                    }
+                    ink_copy(enc, st, g->x_buf, 0, g->bank_x, 0, dm, disp);
+                    mem_barrier(enc);
+                    ink_copy(enc, st, g->prelude_x, 0, g->x_buf, 0, dm, disp);
+                    if (prelude_nb > 0) {
+                        ink_copy(enc, st, g->prelude_blocks, 0, g->blocks_buf, 0, prelude_nb * dm, disp);
+                    }
+                    n_blocks = prelude_nb;
+                    have_bank = true;
+                    mem_barrier(enc);
+                }
+            }
+
+            const bool use_msg = (lp > 0 && gl.looped && have_bank);
+            if (use_msg) {
+                ink_mix(enc, st, g->bank_blocks, g->bank_x, gl.msg_query, g->msg_buf, dm, bank_nb, 4, disp);
+                mem_barrier(enc);
+            }
+
+            // 1. Attention inputs (mix + optional loop controls + RMSNorm)
+            int32_t n_ins = 1;
+            if (gl.n_attn_query == 0) {
+                ink_copy(enc, st, g->x_buf, 0, g->ins_buf[0], 0, dm, disp);
+                n_ins = 1;
+            } else if (gl.n_attn_query == 1) {
+                ink_mix(enc, st, g->blocks_buf, g->x_buf, gl.attn_query, g->ins_buf[0], dm, n_blocks, 1, disp);
+                n_ins = 1;
+            } else {
+                // nq == 3: write to moe_gu (18432 floats >= 3*2304 = 6912), then split into ins_buf[0..3].
+                ink_mix(enc, st, g->blocks_buf, g->x_buf, gl.attn_query, g->moe_gu, dm, n_blocks, 3, disp);
+                mem_barrier(enc);
+                ink_copy(enc, st, g->moe_gu, 0, g->ins_buf[0], 0, dm, disp);
+                ink_copy(enc, st, g->moe_gu, dm_bytes, g->ins_buf[1], 0, dm, disp);
+                ink_copy(enc, st, g->moe_gu, 2 * dm_bytes, g->ins_buf[2], 0, dm, disp);
+                n_ins = 3;
+            }
+            mem_barrier(enc);
+
+            if (use_msg) {
+                while (n_ins < 3) {
+                    ink_copy(enc, st, g->ins_buf[0], 0, g->ins_buf[n_ins], 0, dm, disp);
+                    n_ins += 1;
+                }
+                mem_barrier(enc);
+                if (g->use_f16_aux) {
+                    InkCopyParams cp_dm{dm};
+                    [enc setComputePipelineState:st.p_ink_ctrl_rms_pair_3];
+                    [enc setBuffer:g->ins_buf[0] offset:0 atIndex:0];
+                    [enc setBuffer:g->ins_buf[1] offset:0 atIndex:1];
+                    [enc setBuffer:g->ins_buf[2] offset:0 atIndex:2];
+                    [enc setBuffer:g->msg_buf offset:0 atIndex:3];
+                    [enc setBuffer:g->ctrl_g offset:0 atIndex:4];
+                    [enc setBytes:&cp_dm length:sizeof(cp_dm) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(3, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    disp += 1;
+                    mem_barrier(enc);
+
+                    InkF32GemvParams gp3{c.rank, 2 * dm};
+                    [enc setComputePipelineState:st.p_ink_ctrl_down_3_f16];
+                    [enc setBuffer:gl.ctrl_down[0] offset:0 atIndex:0];
+                    [enc setBuffer:gl.ctrl_down[1] offset:0 atIndex:1];
+                    [enc setBuffer:gl.ctrl_down[2] offset:0 atIndex:2];
+                    [enc setBuffer:g->ctrl_g offset:0 atIndex:3];
+                    [enc setBuffer:g->ctrl_low offset:0 atIndex:4];
+                    [enc setBytes:&gp3 length:sizeof(gp3) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.rank), 3, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    disp += 1;
+                    bytes += 3ULL * static_cast<uint64_t>(c.rank) * static_cast<uint64_t>(2 * dm) * 2ULL;
+                    mem_barrier(enc);
+
+                    InkCtrlApplyAllParams ap3{dm, c.rank};
+                    [enc setComputePipelineState:st.p_ink_ctrl_apply_3_f16];
+                    [enc setBuffer:g->ins_buf[0] offset:0 atIndex:0];
+                    [enc setBuffer:g->ins_buf[1] offset:0 atIndex:1];
+                    [enc setBuffer:g->ins_buf[2] offset:0 atIndex:2];
+                    [enc setBuffer:g->msg_buf offset:0 atIndex:3];
+                    [enc setBuffer:g->ctrl_low offset:0 atIndex:4];
+                    [enc setBuffer:gl.ctrl_gain[0] offset:0 atIndex:5];
+                    [enc setBuffer:gl.ctrl_forget[0] offset:0 atIndex:6];
+                    [enc setBuffer:gl.ctrl_gain[1] offset:0 atIndex:7];
+                    [enc setBuffer:gl.ctrl_forget[1] offset:0 atIndex:8];
+                    [enc setBuffer:gl.ctrl_gain[2] offset:0 atIndex:9];
+                    [enc setBuffer:gl.ctrl_forget[2] offset:0 atIndex:10];
+                    [enc setBytes:&ap3 length:sizeof(ap3) atIndex:11];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((dm + 7) / 8), 3, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    disp += 1;
+                    bytes += 6ULL * static_cast<uint64_t>(dm) * static_cast<uint64_t>(c.rank) * 2ULL;
+                    mem_barrier(enc);
+                } else {
+                    for (int j = 0; j < 3; ++j) {
+                        ink_control(enc, st, g, gl, j, g->ins_buf[j], j * dm, disp, bytes);
+                    }
+                }
+            }
+
+            if (n_ins == 3) {
+                RmsNormParams rp{dm, c.eps};
+                [enc setComputePipelineState:st.p_ink_rmsnorm_inplace_3];
+                [enc setBuffer:g->ins_buf[0] offset:0 atIndex:0];
+                [enc setBuffer:g->ins_buf[1] offset:0 atIndex:1];
+                [enc setBuffer:g->ins_buf[2] offset:0 atIndex:2];
+                [enc setBuffer:gl.in_norm[0] offset:0 atIndex:3];
+                [enc setBuffer:(gl.n_in_norm == 3 ? gl.in_norm[1] : gl.in_norm[0]) offset:0 atIndex:4];
+                [enc setBuffer:(gl.n_in_norm == 3 ? gl.in_norm[2] : gl.in_norm[0]) offset:0 atIndex:5];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(3, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                disp += 1;
+                mem_barrier(enc);
+            } else {
+                RmsNormParams rp{dm, c.eps};
+                [enc setComputePipelineState:st.p_ink_rmsnorm_inplace];
+                [enc setBuffer:g->ins_buf[0] offset:0 atIndex:0];
+                [enc setBuffer:gl.in_norm[0] offset:0 atIndex:1];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                disp += 1;
+                mem_barrier(enc);
+            }
+
+            sp_mark(0); // mix+ctrl+norm
+            // 2. Q, rel, sink, gate from ins[0]; K, V (+ ktap, vtap on full-attn) from ins[ki], ins[vi]
+            const int32_t ki = (n_ins - 1 < 1) ? (n_ins - 1) : 1;
+            const int32_t vi = n_ins - 1;
+            A8Cache a8c;
+
+            // Group Q & gate (concurrent when suh+rot_in match) + Q8_0 rel & sink
+            const bool qg_shared = (gl.q.cols_k == gl.gate.cols_k && gl.q.rot_in == gl.gate.rot_in && gl.q.suh_hash == gl.gate.suh_hash);
+            const bool all_qkvg_shared = (ki == 0 && vi == 0 && qg_shared &&
+                                          gl.q.cols_k == gl.k.cols_k && gl.q.rot_in == gl.k.rot_in && gl.q.suh_hash == gl.k.suh_hash &&
+                                          gl.q.cols_k == gl.v.cols_k && gl.q.rot_in == gl.v.rot_in && gl.q.suh_hash == gl.v.suh_hash);
+            if (all_qkvg_shared) {
+                ink_a8_prep(enc, st, g, gl.q, g->ins_buf[0], a8c, disp);
+                ink_matmul_only(enc, st, g, gl.q, g->q_buf, use_exp, disp, bytes);
+                ink_matmul_only(enc, st, g, gl.gate, g->gate_buf, use_exp, disp, bytes);
+                ink_matmul_only(enc, st, g, gl.k, g->k_buf, use_exp, disp, bytes);
+                ink_matmul_only(enc, st, g, gl.v, g->v_buf, use_exp, disp, bytes);
+                ink_aq8_gemv(enc, st, gl.rel_aq, g->ins_buf[0], g->rel_buf, 0.0f, false, disp, bytes);
+                ink_aq8_gemv(enc, st, gl.sink_aq, g->ins_buf[0], g->sink_buf, 0.0f, false, disp, bytes);
+                if (!gl.swa) {
+                    ink_aq8_gemv(enc, st, gl.ktap_aq, g->ins_buf[0], g->ktap_buf, 0.0f, false, disp, bytes);
+                    ink_aq8_gemv(enc, st, gl.vtap_aq, g->ins_buf[0], g->vtap_buf, 0.0f, false, disp, bytes);
+                }
+                mem_barrier(enc);
+                ink_epilogue_only(enc, st, g, gl.q, g->q_buf, disp);
+                ink_epilogue_only(enc, st, g, gl.gate, g->gate_buf, disp);
+                ink_epilogue_only(enc, st, g, gl.k, g->k_buf, disp);
+                ink_epilogue_only(enc, st, g, gl.v, g->v_buf, disp);
+                mem_barrier(enc);
+            } else {
+                // Q, gate, rel, sink from ins_buf[0]
+                if (qg_shared) {
+                    ink_a8_prep(enc, st, g, gl.q, g->ins_buf[0], a8c, disp);
+                    ink_matmul_only(enc, st, g, gl.q, g->q_buf, use_exp, disp, bytes);
+                    ink_matmul_only(enc, st, g, gl.gate, g->gate_buf, use_exp, disp, bytes);
+                    ink_aq8_gemv(enc, st, gl.rel_aq, g->ins_buf[0], g->rel_buf, 0.0f, false, disp, bytes);
+                    ink_aq8_gemv(enc, st, gl.sink_aq, g->ins_buf[0], g->sink_buf, 0.0f, false, disp, bytes);
+                    mem_barrier(enc);
+                    ink_epilogue_only(enc, st, g, gl.q, g->q_buf, disp);
+                    ink_epilogue_only(enc, st, g, gl.gate, g->gate_buf, disp);
+                } else {
+                    ink_a8_prep(enc, st, g, gl.q, g->ins_buf[0], a8c, disp);
+                    ink_matmul_only(enc, st, g, gl.q, g->q_buf, use_exp, disp, bytes);
+                    ink_aq8_gemv(enc, st, gl.rel_aq, g->ins_buf[0], g->rel_buf, 0.0f, false, disp, bytes);
+                    ink_aq8_gemv(enc, st, gl.sink_aq, g->ins_buf[0], g->sink_buf, 0.0f, false, disp, bytes);
+                    mem_barrier(enc);
+                    ink_epilogue_only(enc, st, g, gl.q, g->q_buf, disp);
+                    mem_barrier(enc);
+                    ink_a8_prep(enc, st, g, gl.gate, g->ins_buf[0], a8c, disp);
+                    ink_matmul_only(enc, st, g, gl.gate, g->gate_buf, use_exp, disp, bytes);
+                    mem_barrier(enc);
+                    ink_epilogue_only(enc, st, g, gl.gate, g->gate_buf, disp);
+                }
+                mem_barrier(enc);
+
+                // K, V (+ ktap, vtap)
+                const bool kv_shared = (ki == vi && gl.k.cols_k == gl.v.cols_k && gl.k.rot_in == gl.v.rot_in && gl.k.suh_hash == gl.v.suh_hash);
+                if (kv_shared) {
+                    ink_a8_prep(enc, st, g, gl.k, g->ins_buf[ki], a8c, disp);
+                    ink_matmul_only(enc, st, g, gl.k, g->k_buf, use_exp, disp, bytes);
+                    ink_matmul_only(enc, st, g, gl.v, g->v_buf, use_exp, disp, bytes);
+                    if (!gl.swa) {
+                        ink_aq8_gemv(enc, st, gl.ktap_aq, g->ins_buf[ki], g->ktap_buf, 0.0f, false, disp, bytes);
+                        ink_aq8_gemv(enc, st, gl.vtap_aq, g->ins_buf[vi], g->vtap_buf, 0.0f, false, disp, bytes);
+                    }
+                    mem_barrier(enc);
+                    ink_epilogue_only(enc, st, g, gl.k, g->k_buf, disp);
+                    ink_epilogue_only(enc, st, g, gl.v, g->v_buf, disp);
+                    mem_barrier(enc);
+                } else {
+                    ink_a8_prep(enc, st, g, gl.k, g->ins_buf[ki], a8c, disp);
+                    ink_matmul_only(enc, st, g, gl.k, g->k_buf, use_exp, disp, bytes);
+                    if (!gl.swa) {
+                        ink_aq8_gemv(enc, st, gl.ktap_aq, g->ins_buf[ki], g->ktap_buf, 0.0f, false, disp, bytes);
+                    }
+                    mem_barrier(enc);
+                    ink_epilogue_only(enc, st, g, gl.k, g->k_buf, disp);
+                    mem_barrier(enc);
+                    ink_a8_prep(enc, st, g, gl.v, g->ins_buf[vi], a8c, disp);
+                    ink_matmul_only(enc, st, g, gl.v, g->v_buf, use_exp, disp, bytes);
+                    if (!gl.swa) {
+                        ink_aq8_gemv(enc, st, gl.vtap_aq, g->ins_buf[vi], g->vtap_buf, 0.0f, false, disp, bytes);
+                    }
+                    mem_barrier(enc);
+                    ink_epilogue_only(enc, st, g, gl.v, g->v_buf, disp);
+                    mem_barrier(enc);
+                }
+            }
+
+            sp_mark(1); // qkvg+q8_aux
+            // 3+4. Fused K/V conv + Q/rel/K/V clip/norm + FP16 KV write (1 dispatch!)
+            const float kv_conv_scale = gl.swa ? (1.0f / std::sqrt(5.0f)) : (1.0f / std::sqrt(9.0f));
+            const size_t hk_off = 0;
+            const size_t hv_off = static_cast<size_t>(3 * kvd) * sizeof(float);
+            const size_t ha_off = static_cast<size_t>(6 * kvd) * sizeof(float);
+            const size_t hf_off = static_cast<size_t>(6 * kvd + 3 * dm) * sizeof(float);
+            const int32_t slot = (ps.cap > 0 && pos >= ps.cap) ? (pos % ps.cap) : pos;
+            const float tau = gl.swa
+                ? 1.0f
+                : (1.0f + c.log_alpha * std::log(std::max(1.0f, static_cast<float>(pos + 1) / c.log_floor)));
+            {
+                InkFusedAttnPrepParams fp{nh, nkv, hd, nr, ps.cap, slot, gl.swa ? 0 : 1, kv_conv_scale, c.qk_clip, c.rel_clip, tau, c.eps};
+                [enc setComputePipelineState:st.p_ink_kv_conv_attn_prep];
+                [enc setBuffer:g->q_buf offset:0 atIndex:0];
+                [enc setBuffer:g->rel_buf offset:0 atIndex:1];
+                [enc setBuffer:g->k_buf offset:0 atIndex:2];
+                [enc setBuffer:g->v_buf offset:0 atIndex:3];
+                [enc setBuffer:gl.q_clip offset:0 atIndex:4];
+                [enc setBuffer:gl.rel_clip offset:0 atIndex:5];
+                [enc setBuffer:gl.k_conv offset:0 atIndex:6];
+                [enc setBuffer:gl.v_conv offset:0 atIndex:7];
+                [enc setBuffer:g->ktap_buf offset:0 atIndex:8];
+                [enc setBuffer:g->vtap_buf offset:0 atIndex:9];
+                [enc setBuffer:ps.hist offset:hk_off atIndex:10];
+                [enc setBuffer:ps.hist offset:hv_off atIndex:11];
+                [enc setBuffer:ps.k_cache offset:0 atIndex:12];
+                [enc setBuffer:ps.v_cache offset:0 atIndex:13];
+                [enc setBytes:&fp length:sizeof(fp) atIndex:14];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(nh + 2 * nkv), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                disp += 1;
+            }
+            mem_barrier(enc);
+
+            // 5. Grouped-KV Split-K Flash-Decoding (reads each KV head ONCE for all 3 Q heads!)
+            {
+                const int32_t start = gl.swa ? std::max(0, pos + 1 - c.window) : 0;
+                const int32_t len = pos - start + 1;
+                if (len <= 64 || (nh / nkv) > 4) {
+                    InkAttnParams ap{nh, nkv, hd, nr, c.extent, ps.cap, pos, start, 1.0f / std::sqrt(static_cast<float>(hd))};
+                    [enc setComputePipelineState:st.p_ink_attn];
+                    [enc setBuffer:g->q_buf offset:0 atIndex:0];
+                    [enc setBuffer:g->rel_buf offset:0 atIndex:1];
+                    [enc setBuffer:gl.rel_bias offset:0 atIndex:2];
+                    [enc setBuffer:g->sink_buf offset:0 atIndex:3];
+                    [enc setBuffer:g->gate_buf offset:0 atIndex:4];
+                    [enc setBuffer:ps.k_cache offset:0 atIndex:5];
+                    [enc setBuffer:ps.v_cache offset:0 atIndex:6];
+                    [enc setBuffer:g->att_buf offset:0 atIndex:7];
+                    [enc setBytes:&ap length:sizeof(ap) atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(nh), 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    disp += 1;
+                } else {
+                    const int32_t n_splits = (len <= 256) ? 4 : ((len <= 1024) ? 16 : 32);
+                    InkAttnSplitParams sp{nh, nkv, hd, nr, c.extent, ps.cap, pos, start, n_splits, 1.0f / std::sqrt(static_cast<float>(hd))};
+                    [enc setComputePipelineState:st.p_ink_attn_split];
+                    [enc setBuffer:g->q_buf offset:0 atIndex:0];
+                    [enc setBuffer:g->rel_buf offset:0 atIndex:1];
+                    [enc setBuffer:gl.rel_bias offset:0 atIndex:2];
+                    [enc setBuffer:ps.k_cache offset:0 atIndex:3];
+                    [enc setBuffer:ps.v_cache offset:0 atIndex:4];
+                    [enc setBuffer:g->attn_part_m offset:0 atIndex:5];
+                    [enc setBuffer:g->attn_part_l offset:0 atIndex:6];
+                    [enc setBuffer:g->attn_part_o offset:0 atIndex:7];
+                    [enc setBytes:&sp length:sizeof(sp) atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(nkv), static_cast<NSUInteger>(n_splits), 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    disp += 1;
+                    mem_barrier(enc);
+
+                    [enc setComputePipelineState:st.p_ink_attn_merge];
+                    [enc setBuffer:g->attn_part_m offset:0 atIndex:0];
+                    [enc setBuffer:g->attn_part_l offset:0 atIndex:1];
+                    [enc setBuffer:g->attn_part_o offset:0 atIndex:2];
+                    [enc setBuffer:g->sink_buf offset:0 atIndex:3];
+                    [enc setBuffer:g->gate_buf offset:0 atIndex:4];
+                    [enc setBuffer:g->att_buf offset:0 atIndex:5];
+                    [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(nh), 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    disp += 1;
+                }
+            }
+            mem_barrier(enc);
+
+            sp_mark(3); // attn
+            // 6. Output projection + fused epilogue/attn_conv/block push or residual add
+            a8c.invalidate();
+            ink_a8_prep(enc, st, g, gl.out, g->att_buf, a8c, disp);
+            ink_matmul_only(enc, st, g, gl.out, g->out_tmp, use_exp, disp, bytes);
+            mem_barrier(enc);
+            {
+                const int32_t push_blk = (l % c.block == 0) ? 1 : 0;
+                InkPostAttnParams pap{
+                    dm, gl.out.rot_out, gl.out.has_svh ? 1 : 0, gl.out.has_zero ? 1 : 0,
+                    push_blk, n_blocks, 1.0f / std::sqrt(5.0f)
+                };
+                [enc setComputePipelineState:st.p_ink_post_attn];
+                [enc setBuffer:g->out_tmp offset:0 atIndex:0];
+                [enc setBuffer:gl.out.svh offset:0 atIndex:1];
+                [enc setBuffer:gl.out.svh_zero offset:0 atIndex:2];
+                [enc setBuffer:gl.attn_conv offset:0 atIndex:3];
+                [enc setBuffer:ps.hist offset:ha_off atIndex:4];
+                [enc setBuffer:g->x_buf offset:0 atIndex:5];
+                [enc setBuffer:g->blocks_buf offset:0 atIndex:6];
+                [enc setBytes:&pap length:sizeof(pap) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(dm / 128), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                disp += 1;
+                if (push_blk) n_blocks += 1;
+            }
+            mem_barrier(enc);
+
+            sp_mark(4); // attn_out+post_conv
+            // 7. FFN mix + optional loop control[3] + RMSNorm (fused when non-looped!)
+            if (!use_msg) {
+                InkMixNormParams mnp{dm, n_blocks, c.eps};
+                [enc setComputePipelineState:st.p_ink_mix_norm];
+                [enc setBuffer:g->blocks_buf offset:0 atIndex:0];
+                [enc setBuffer:g->x_buf offset:0 atIndex:1];
+                [enc setBuffer:gl.ffn_query offset:0 atIndex:2];
+                [enc setBuffer:gl.ffn_norm offset:0 atIndex:3];
+                [enc setBuffer:g->xn_buf offset:0 atIndex:4];
+                [enc setBytes:&mnp length:sizeof(mnp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                disp += 1;
+                mem_barrier(enc);
+            } else {
+                ink_mix(enc, st, g->blocks_buf, g->x_buf, gl.ffn_query, g->ins_buf[0], dm, n_blocks, 1, disp);
+                mem_barrier(enc);
+                ink_control(enc, st, g, gl, 3, g->ins_buf[0], 3 * dm, disp, bytes);
+                encode_rmsnorm(enc, st, g->ins_buf[0], gl.ffn_norm, g->xn_buf, dm, c.eps);
+                disp += 1;
+                mem_barrier(enc);
+            }
+
+            sp_mark(5); // ffn_mix+ctrl+norm
+            // 8. Router scores + top-k
+            {
+                InkF32GemvParams gp{ne, dm};
+                [enc setComputePipelineState:(g->use_f16_aux ? st.p_ink_f16_gemv_1tg : st.p_ink_f32_gemv_1tg)];
+                [enc setBuffer:gl.router offset:0 atIndex:0];
+                [enc setBuffer:g->xn_buf offset:0 atIndex:1];
+                [enc setBuffer:g->router_logits offset:0 atIndex:2];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(ne), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                disp += 1;
+                bytes += static_cast<uint64_t>(ne) * static_cast<uint64_t>(dm) * (g->use_f16_aux ? 2ULL : 4ULL);
+            }
+            mem_barrier(enc);
+            {
+                InkRouterTopkParams rp{ne, nu, c.w_scale};
+                [enc setComputePipelineState:st.p_ink_router_topk_fast];
+                [enc setBuffer:g->router_logits offset:0 atIndex:0];
+                [enc setBuffer:gl.pick_bias offset:0 atIndex:1];
+                [enc setBuffer:g->sel_ids offset:0 atIndex:2];
+                [enc setBuffer:g->sel_w offset:0 atIndex:3];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                disp += 1;
+            }
+            mem_barrier(enc);
+
+            sp_mark(6); // router
+            // 9. Zero-copy GPU-indexed MoE (all 8 experts in 1 dispatch per stage!)
+            {
+                InkMoeA8Params ma{dm};
+                [enc setComputePipelineState:st.p_ink_moe_a8];
+                [enc setBuffer:g->xn_buf offset:0 atIndex:0];
+                [enc setBuffer:gl.exp_buf offset:0 atIndex:1];
+                [enc setBuffer:gl.exp_descs offset:0 atIndex:2];
+                [enc setBuffer:g->sel_ids offset:0 atIndex:3];
+                [enc setBuffer:g->moe_af offset:0 atIndex:4];
+                [enc setBuffer:g->moe_sx offset:0 atIndex:5];
+                [enc setBuffer:g->moe_sum offset:0 atIndex:6];
+                [enc setBytes:&ma length:sizeof(ma) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(dm / 128), static_cast<NSUInteger>(2 * nu), 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                disp += 1;
+            }
+            mem_barrier(enc);
+            {
+                sp_mark(7); // moe_a8
+                InkMoeMatmulParams mm{ff, dm};
+                [enc setBuffer:gl.exp_buf offset:0 atIndex:0];
+                [enc setBuffer:gl.exp_descs offset:0 atIndex:1];
+                [enc setBuffer:g->sel_ids offset:0 atIndex:2];
+                [enc setBuffer:g->moe_af offset:0 atIndex:3];
+                [enc setBuffer:g->moe_sx offset:0 atIndex:4];
+                [enc setBuffer:g->moe_sum offset:0 atIndex:5];
+                [enc setBuffer:g->moe_gu offset:0 atIndex:6];
+                [enc setBytes:&mm length:sizeof(mm) atIndex:7];
+                for (int ci = 0; ci < 16; ++ci) {
+                    if ((gl.exp_gu_mask & (1u << ci)) == 0u) continue;
+                    [enc setComputePipelineState:st.p_ink_moe_gu_spec[ci]];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(ff / 16), static_cast<NSUInteger>(2 * nu), 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    disp += 1;
+                }
+            }
+            mem_barrier(enc);
+            {
+                sp_mark(8); // moe_gu
+                InkMoeSituParams sp{
+                    ff, c.situ_beta, (c.situ_beta > 0.0f ? 1.0f / c.situ_beta : 0.0f),
+                    c.situ_lb, (c.situ_lb > 0.0f ? 1.0f / c.situ_lb : 0.0f)
+                };
+                [enc setComputePipelineState:st.p_ink_moe_situ_a8];
+                [enc setBuffer:g->moe_gu offset:0 atIndex:0];
+                [enc setBuffer:gl.exp_buf offset:0 atIndex:1];
+                [enc setBuffer:gl.exp_descs offset:0 atIndex:2];
+                [enc setBuffer:g->sel_ids offset:0 atIndex:3];
+                [enc setBuffer:g->moe_af offset:0 atIndex:4];
+                [enc setBuffer:g->moe_sx offset:0 atIndex:5];
+                [enc setBuffer:g->moe_sum offset:0 atIndex:6];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(ff / 128), static_cast<NSUInteger>(nu), 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                disp += 1;
+            }
+            mem_barrier(enc);
+            {
+                sp_mark(9); // moe_situ
+                InkMoeMatmulParams mm{dm, ff};
+                [enc setBuffer:gl.exp_buf offset:0 atIndex:0];
+                [enc setBuffer:gl.exp_descs offset:0 atIndex:1];
+                [enc setBuffer:g->sel_ids offset:0 atIndex:2];
+                [enc setBuffer:g->moe_af offset:0 atIndex:3];
+                [enc setBuffer:g->moe_sx offset:0 atIndex:4];
+                [enc setBuffer:g->moe_sum offset:0 atIndex:5];
+                [enc setBuffer:g->moe_part offset:0 atIndex:6];
+                [enc setBytes:&mm length:sizeof(mm) atIndex:7];
+                for (int ci = 0; ci < 16; ++ci) {
+                    if ((gl.exp_down_mask & (1u << ci)) == 0u) continue;
+                    [enc setComputePipelineState:st.p_ink_moe_down_spec[ci]];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(dm / 16), static_cast<NSUInteger>(nu), 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    disp += 1;
+                }
+            }
+            mem_barrier(enc);
+            {
+                sp_mark(10); // moe_down
+                InkMoeSumConvParams scp{dm, nu, 1.0f / std::sqrt(5.0f)};
+                [enc setComputePipelineState:st.p_ink_moe_sum_conv];
+                [enc setBuffer:g->moe_part offset:0 atIndex:0];
+                [enc setBuffer:gl.exp_buf offset:0 atIndex:1];
+                [enc setBuffer:gl.exp_descs offset:0 atIndex:2];
+                [enc setBuffer:g->sel_ids offset:0 atIndex:3];
+                [enc setBuffer:g->sel_w offset:0 atIndex:4];
+                [enc setBuffer:gl.ffn_conv offset:0 atIndex:5];
+                [enc setBuffer:ps.hist offset:hf_off atIndex:6];
+                [enc setBuffer:g->x_buf offset:0 atIndex:7];
+                [enc setBytes:&scp length:sizeof(scp) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(dm / 128), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                disp += 1;
+            }
+            mem_barrier(enc);
+        }
+
+            sp_mark(11); // moe_sum_conv
+        // Output mix + norm + Q8_0 head (+ optional GPU argmax)
+        if (output_mode != 0) {
+            {
+                InkMixNormParams mnp{dm, n_blocks, c.eps};
+                [enc setComputePipelineState:st.p_ink_mix_norm];
+                [enc setBuffer:g->blocks_buf offset:0 atIndex:0];
+                [enc setBuffer:g->x_buf offset:0 atIndex:1];
+                [enc setBuffer:g->out_query offset:0 atIndex:2];
+                [enc setBuffer:g->out_norm offset:0 atIndex:3];
+                [enc setBuffer:g->xn_buf offset:0 atIndex:4];
+                [enc setBytes:&mnp length:sizeof(mnp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                disp += 1;
+                mem_barrier(enc);
+            }
+            const float sc = (output_mode == 1) ? c.softcap : 0.0f;
+            sp_mark(12); // out_mix_norm
+            ink_aq8_gemv(enc, st, g->out_head_aq, g->xn_buf, g->logits_buf, sc, true, disp, bytes);
+            if (output_mode == 2) {
+                mem_barrier(enc);
+                const int32_t n_groups = (c.n_vocab + 1023) / 1024;
+                int32_t n_val = c.n_vocab;
+                [enc setComputePipelineState:st.p_argmax_s1];
+                [enc setBuffer:g->logits_buf offset:0 atIndex:0];
+                [enc setBuffer:g->argmax_part_val offset:0 atIndex:1];
+                [enc setBuffer:g->argmax_part_idx offset:0 atIndex:2];
+                [enc setBytes:&n_val length:sizeof(n_val) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_groups), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                disp += 1;
+                mem_barrier(enc);
+                int32_t ng_val = n_groups;
+                [enc setComputePipelineState:st.p_argmax_s2];
+                [enc setBuffer:g->argmax_part_val offset:0 atIndex:0];
+                [enc setBuffer:g->argmax_part_idx offset:0 atIndex:1];
+                [enc setBuffer:g->argmax_out offset:0 atIndex:2];
+                [enc setBytes:&ng_val length:sizeof(ng_val) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                disp += 1;
+            }
+        }
+
+        sp_mark(13); // head+argmax
+        if (do_sp) {
+            sp_steps += 1;
+            const char* names[14] = {
+                "mix+ctrl+norm", "qkvg+q8_aux", "conv+attn_prep", "attn",
+                "out+post_conv", "ffn_mix+ctrl", "router", "moe_a8",
+                "moe_gu", "moe_situ", "moe_down", "moe_sum_conv",
+                "out_mix_norm", "head+argmax"
+            };
+            double tot = 0;
+            std::fprintf(stderr, "=== INK STAGE PROF (step %llu, pos=%d, exp=%d) ===\n",
+                static_cast<unsigned long long>(prof_steps), pos, c.use_expanded);
+            for (int i = 0; i < 14; ++i) tot += sp_ms[i] / sp_steps;
+            for (int i = 0; i < 14; ++i) {
+                double m = sp_ms[i] / sp_steps;
+                std::fprintf(stderr, "  %-16s %6.2f ms (%5.1f%%)\n", names[i], m, tot > 0 ? 100.0 * m / tot : 0.0);
+            }
+            std::fprintf(stderr, "  TOTAL            %6.2f ms (%.2f tok/s)\n", tot, tot > 0 ? 1000.0 / tot : 0.0);
+        }
+        [enc endEncoding];
+        const auto t_enc = std::chrono::steady_clock::now();
+        [cb commit];
+        [cb waitUntilCompleted];
+        const auto t_done = std::chrono::steady_clock::now();
+
+        if (cb.status == MTLCommandBufferStatusError) {
+            std::string msg = "Inkling Metal graph command buffer failed: ";
+            if (cb.error) msg += cb.error.localizedDescription.UTF8String;
+            set_err(err_buf, err_cap, msg.c_str());
+            return -1;
+        }
+        if (output_mode == 1 && out_logits) {
+            std::memcpy(out_logits, g->logits_buf.contents, static_cast<size_t>(c.n_vocab) * sizeof(float));
+        } else if (output_mode == 2 && out_argmax) {
+            *out_argmax = *static_cast<const uint32_t*>(g->argmax_out.contents);
+        }
+
+        st.dispatches.fetch_add(disp, std::memory_order_relaxed);
+        st.cmd_buffers.fetch_add(1, std::memory_order_relaxed);
+        st.bytes_read.fetch_add(bytes, std::memory_order_relaxed);
+
+        if (prof_on) {
+            const double enc_ms = std::chrono::duration<double, std::milli>(t_enc - t0).count();
+            const double wait_ms = std::chrono::duration<double, std::milli>(t_done - t_enc).count();
+            const double gpu_ms = (cb.GPUEndTime > cb.GPUStartTime) ? (cb.GPUEndTime - cb.GPUStartTime) * 1000.0 : 0.0;
+            prof_steps += 1;
+            prof_enc_ms += enc_ms;
+            prof_wait_ms += wait_ms;
+            prof_gpu_ms += gpu_ms;
+            if (prof_steps == 1 || (prof_steps % 32) == 0) {
+                std::fprintf(stderr,
+                    "ink-metal-prof: steps=%llu avg_enc=%.2fms avg_wait=%.2fms avg_gpu=%.2fms disp=%llu pos=%d mode=%d\n",
+                    static_cast<unsigned long long>(prof_steps),
+                    prof_enc_ms / prof_steps,
+                    prof_wait_ms / prof_steps,
+                    prof_gpu_ms / prof_steps,
+                    static_cast<unsigned long long>(disp),
+                    pos,
+                    output_mode);
+            }
+        }
         return 0;
     }
 }

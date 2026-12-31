@@ -176,6 +176,10 @@ pub struct Model {
     metal_dirty_from_gpu: bool,
     #[cfg(all(target_os = "macos", feature = "metal"))]
     metal_gpu_pos_hi: usize,
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    metal_verify_active: bool,
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    metal_verify_pos0: usize,
     #[cfg(feature = "hip")]
     hip_graph: Option<kernels::hip::HipQwenGraph>,
     #[cfg(feature = "hip")]
@@ -471,6 +475,10 @@ impl Model {
             metal_dirty_from_gpu: false,
             #[cfg(all(target_os = "macos", feature = "metal"))]
             metal_gpu_pos_hi: 0,
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            metal_verify_active: false,
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            metal_verify_pos0: 0,
             #[cfg(feature = "hip")]
             hip_graph: None,
             #[cfg(feature = "hip")]
@@ -497,7 +505,48 @@ impl Model {
         self.rabitq_head.is_some() || self.head_2s.is_some()
     }
 
+    /// True when greedy unpenalised decode can pick the winning token directly on device (Metal GPU
+    /// full-head argmax or screened head) without allocating or reading back the full vocabulary logits.
+    pub fn can_device_argmax(&self) -> bool {
+        if self.has_head_2s() {
+            return true;
+        }
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        if kernels::fitq2::backend_info().selected == kernels::fitq2::Fitq2Backend::Metal
+            && crate::switches::get("TORC_METAL_GRAPH").is_none_or(|v| v != "0")
+            && crate::switches::get("TORC_TRACE").is_none_or(|v| v == "0")
+            && !(self.pipe_off && crate::pipe::client().is_some())
+            && (self.metal_graph.is_some() || !self.metal_graph_tried)
+        {
+            return true;
+        }
+        false
+    }
+
     pub fn lm_head_2s_summary_and_reset(&mut self) -> Option<String> {
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        if let Some(g) = self.metal_graph.as_ref()
+            && let Some(st) = g.rabitq_stats(true)
+            && st.calls > 0
+        {
+            let c = st.calls as f64;
+            let audit_s = if st.audit_ok + st.audit_miss > 0 {
+                format!(" audit={}/{} miss={} max_diff={:.4}", st.audit_ok, st.audit_ok + st.audit_miss, st.audit_miss, st.max_miss_diff)
+            } else {
+                String::new()
+            };
+            return Some(format!(
+                "metal-rabitq: calls={} s1_avg={:.1} s2_avg={:.1} seed_grp={:.1} surv_grp={:.1} fb={}({:.1}%){}",
+                st.calls,
+                st.s1_surv_sum as f64 / c,
+                st.s2_surv_sum as f64 / c,
+                st.seed_groups_sum as f64 / c,
+                st.surv_groups_sum as f64 / c,
+                st.fallbacks,
+                100.0 * st.fallbacks as f64 / c,
+                audit_s
+            ));
+        }
         self.rabitq_head
             .as_mut()
             .and_then(crate::rabitq_head::RabitqHead::summary_and_reset)
@@ -637,10 +686,21 @@ impl Model {
         Ok(picks)
     }
 
-    /// Whether greedy `verify_argmax` is supported for this model (HC + pipeline or local Split-RaBitQ / 2-stage head).
+    /// Whether greedy `verify_argmax` is supported for this model (HC + pipeline, Metal GPU graph, or local Split-RaBitQ / 2-stage head).
     pub fn can_verify_argmax(&self) -> bool {
-        (self.hcm.is_some() && (self.pipe().is_some() || self.rabitq_head.is_some()))
-            || (self.hcm.is_none() && self.pipe().is_none() && self.has_head_2s())
+        if self.hcm.is_some() && (self.pipe().is_some() || self.rabitq_head.is_some()) {
+            return true;
+        }
+        if self.hcm.is_none() && self.pipe().is_none() {
+            if self.has_head_2s() {
+                return true;
+            }
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            if self.h.short_conv == 0 && self.can_device_argmax() {
+                return true;
+            }
+        }
+        false
     }
 
     /// Greedy revertible verify returning only each row's argmax token ID (no `n * n_vocab` logit allocation).
@@ -654,7 +714,96 @@ impl Model {
             return err("position past the context");
         }
         if self.hcm.is_none() {
-            self.verify(tokens, pos0, &mut [])?;
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            if n <= 8
+                && self.h.short_conv == 0
+                && kernels::fitq2::backend_info().selected == kernels::fitq2::Fitq2Backend::Metal
+                && crate::switches::get("TORC_METAL_GRAPH").is_none_or(|v| v != "0")
+                && crate::switches::get("TORC_TRACE").is_none_or(|v| v == "0")
+                && !(self.pipe_off && crate::pipe::client().is_some())
+            {
+                if !self.metal_graph_tried {
+                    self.metal_graph_tried = true;
+                    self.metal_graph = self.try_build_metal_graph();
+                }
+                if self.metal_graph.is_some() {
+                    if self.metal_dirty_from_cpu {
+                        self.sync_cpu_to_metal(pos0 as usize);
+                    }
+                    let h = self.h.clone();
+                    let dm = h.d_model as usize;
+                    let emb = self.w.need("token_embd.weight")?;
+                    let rb = emb.row_bytes();
+                    let mut x_batch = vec![0.0f32; n * dm];
+                    let half = if h.rope_zero_tail { (h.head_dim / 2) as usize } else { (h.n_rot / 2) as usize };
+                    let mut cs_batch = vec![0.0f32; n * half];
+                    let mut sn_batch = vec![0.0f32; n * half];
+                    for (t, &tok) in tokens.iter().enumerate() {
+                        if tok as usize >= emb.shape().1 {
+                            return err("token out of range");
+                        }
+                        kops::dequantize(
+                            emb.t.ty,
+                            &emb.data[tok as usize * rb..(tok as usize + 1) * rb],
+                            &mut x_batch[t * dm..(t + 1) * dm],
+                        );
+                        let p = pos0 + t as u32;
+                        let plane = self.pos4.as_deref().map(|pl| Planes::new(pl, self.pos_shift).at(p as usize));
+                        if h.rope_zero_tail {
+                            crate::ops::rope_row(
+                                &mut cs_batch[t * half..(t + 1) * half],
+                                &mut sn_batch[t * half..(t + 1) * half],
+                                p,
+                                h.head_dim,
+                                h.rope_base,
+                            );
+                            let rot_angles = (h.n_rot / 2) as usize;
+                            for i in rot_angles..half {
+                                cs_batch[t * half + i] = 1.0;
+                                sn_batch[t * half + i] = 0.0;
+                            }
+                        } else {
+                            crate::attn::rope_table(
+                                &h,
+                                &mut cs_batch[t * half..(t + 1) * half],
+                                &mut sn_batch[t * half..(t + 1) * half],
+                                p,
+                                plane,
+                            );
+                        }
+                    }
+                    self.hidden.resize(n * dm, 0.0);
+                    let mut picks = vec![0u32; n];
+                    let t0 = std::time::Instant::now();
+                    if let Some(g) = self.metal_graph.as_mut() {
+                        g.verify_batch(&x_batch, n, pos0, &cs_batch, &sn_batch, &mut self.hidden, &mut picks)
+                            .map_err(format::Error)?;
+                    }
+                    self.prof.moe += t0.elapsed().as_secs_f64();
+                    self.metal_dirty_from_gpu = true;
+                    self.metal_verify_active = true;
+                    self.metal_verify_pos0 = pos0 as usize;
+                    self.metal_gpu_pos_hi = self.metal_gpu_pos_hi.max(pos0 as usize + n);
+                    return Ok(picks);
+                }
+            }
+            // Run revertible forward WITHOUT skipping the last layer's FFN (logits is empty,
+            // so calling `verify(..., &mut [])` would otherwise enable blind_pass and corrupt `px`!).
+            let nl = self.layers.len();
+            for ly in &mut self.layers[..nl] {
+                if let Mixer::Rec(_, st) = &mut ly.mixer {
+                    st.begin();
+                }
+            }
+            let r = (|| {
+                self.std_embed_at(tokens, pos0)?;
+                self.blind_pass(false);
+                self.std_layers(pos0, n, 0, nl)
+            })();
+            if r.is_err() {
+                self.commit(0);
+            }
+            r?;
             let h = self.h.clone();
             #[cfg(all(target_os = "macos", feature = "metal"))]
             if self.metal_dirty_from_gpu {
@@ -723,6 +872,15 @@ impl Model {
     /// Keeps the first `kept` tokens of the last verify block, leaving the recurrent state as if only they had been
     /// read (bit for bit: the rolled-back layers replay them from the log).
     pub fn commit(&mut self, kept: usize) {
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        if self.metal_verify_active {
+            if let Some(g) = self.metal_graph.as_mut() {
+                g.commit_verify(kept);
+            }
+            self.metal_verify_active = false;
+            self.metal_gpu_pos_hi = self.metal_verify_pos0 + kept;
+            return;
+        }
         let h = self.h.clone();
         if self.pipe().is_some() {
             let op = crate::pipe::OP_COMMIT | (kept as u32) << crate::pipe::KEPT_SHIFT;
@@ -1045,13 +1203,14 @@ impl Model {
         Ok(())
     }
 
-    /// Single-token greedy decode using exact 2-stage `LmHead2S` / Split-RaBitQ when enabled (avoids scanning the full output head).
+    /// Single-token greedy decode using Metal GPU full-head argmax or 2-stage `LmHead2S` / Split-RaBitQ
+    /// when enabled (avoids allocating/reading back full vocabulary logits).
     pub fn decode_argmax(&mut self, token: u32, pos: u32) -> Result<u32> {
         if self.hcm.is_some() && !self.piped() && self.rabitq_head.is_some() {
             let _w = crate::pool::Width::decode();
             return self.forward_hc_argmax(token, pos);
         }
-        if !self.has_head_2s() || self.piped() || self.hcm.is_some() {
+        if !self.can_device_argmax() || self.piped() || self.hcm.is_some() {
             let nv = self.n_vocab()?;
             let mut lg = vec![0.0f32; nv];
             self.decode(token, pos, &mut lg)?;
@@ -1130,11 +1289,13 @@ impl Model {
                         0
                     }
                     None => {
-                        let mut lg = vec![0.0f32; self.n_vocab()?];
                         if let Some(g) = self.metal_graph.as_mut() {
-                            g.step(&x, pos, &cs, &sn, &cs_swa, &sn_swa, Some(&mut lg)).map_err(format::Error)?;
+                            let (best_id, _score) =
+                                g.step_argmax(&x, pos, &cs, &sn, &cs_swa, &sn_swa).map_err(format::Error)?;
+                            best_id
+                        } else {
+                            0
                         }
-                        crate::ops::argmax(&lg) as u32
                     }
                 };
                 self.prof.moe += t0.elapsed().as_secs_f64();
@@ -1283,9 +1444,13 @@ impl Model {
         } else if let Some(rq) = self.rabitq_head.as_mut() {
             let (id, _) = rq.eval_argmax(&xn, Some(xq.view()), m, m.rows);
             id
-        } else {
-            let (id, _) = self.head_2s.as_mut().unwrap().eval_mat_argmax(&xn, Some(xq.view()), m, m.rows);
+        } else if let Some(h2s) = self.head_2s.as_mut() {
+            let (id, _) = h2s.eval_mat_argmax(&xn, Some(xq.view()), m, m.rows);
             id
+        } else {
+            let mut full = vec![0.0f32; m.rows];
+            m.apply(xq.view(), &mut full);
+            crate::ops::argmax(&full) as u32
         };
         lap(&mut p.out, &mut t);
         self.prof = p;
@@ -4184,13 +4349,46 @@ impl Model {
             n_rot_swa: if self.h.rope_theta_swa > 0.0 { self.h.n_rot_swa as i32 } else { 0 },
         };
         match MetalQwenGraph::create(&cfg, &layer_descs) {
-            Ok(g) => {
+            Ok(mut g) => {
                 eprintln!(
                     "metal-graph: GPU-resident single-CB {} decode active ({} layers, expanded={})",
                     if is_short { "LFM3" } else { "Qwen3.5" },
                     self.layers.len(),
                     use_expanded
                 );
+                if let Some(rq) = self.rabitq_head.as_ref() {
+                    let idx = &rq.idx;
+                    let desc = kernels::metal::MetalRabitqDesc {
+                        rows: idx.rows as i32,
+                        dm: idx.dm as i32,
+                        rank: idx.rank as i32,
+                        k0: rq.k0 as i32,
+                        max_check: rq.max_check as i32,
+                        exact_mode: if rq.exact_mode { 1 } else { 0 },
+                        audit: if rq.audit { 1 } else { 0 },
+                        z_thresh: rq.z_thresh,
+                        u: idx.u.as_ptr(),
+                        p_q8: idx.p_q8.as_ptr(),
+                        p_q8_bytes: idx.p_q8.len(),
+                        e_pq: idx.e_pq.as_ptr(),
+                        rot_s1: idx.rot_s1.as_ptr(),
+                        rot_s1_words: idx.rot_s1.len(),
+                        rot_s2: idx.rot_s2.as_ptr(),
+                        rot_s2_words: idx.rot_s2.len(),
+                        rot_perm: idx.rot_perm.as_ptr(),
+                        code1: idx.code1.as_ptr(),
+                        code1_bytes: idx.code1.len(),
+                        code2_mag: idx.code2_mag.as_ptr(),
+                        code2_bytes: idx.code2_mag.len(),
+                        scale1: idx.scale1.as_ptr(),
+                        sigma1: idx.sigma1.as_ptr(),
+                        scale2: idx.scale2.as_ptr(),
+                        sigma2: idx.sigma2.as_ptr(),
+                        norm_perp: idx.norm_perp.as_ptr(),
+                        w_norm: idx.w_norm.as_ptr(),
+                    };
+                    let _ = g.attach_rabitq(&desc);
+                }
                 Some(g)
             }
             Err(e) => {
@@ -4205,44 +4403,65 @@ impl Model {
         let Some(g) = self.metal_graph.as_mut() else { return; };
         let hd = self.h.head_dim as usize;
         let nkv = self.h.n_head_kv as usize;
-        let mut kf = vec![0u16; hd];
-        let mut vf = vec![0u16; hd];
+        let mut kf_bulk = Vec::new();
+        let mut vf_bulk = Vec::new();
         for (l, ly) in self.layers.iter().enumerate() {
             match &ly.mixer {
                 Mixer::Rec(_, st) => {
                     g.sync_rec_to_gpu(l, &st.conv, &st.ssm);
                 }
                 Mixer::Attn(_, kv) => {
+                    let count = npos.min(kv.cap);
+                    if count == 0 {
+                        continue;
+                    }
+                    let total = count * hd;
+                    if kf_bulk.len() < total {
+                        kf_bulk.resize(total, 0u16);
+                        vf_bulk.resize(total, 0u16);
+                    }
                     for kvh in 0..nkv {
-                        for p in 0..npos.min(kv.cap) {
-                            let r = kvh * kv.cap + kv.slot(p);
-                            let at = r * hd;
-                            match kv.fmt() {
-                                crate::attn::KvFmt::I8 => {
-                                    let ks = kv.k_scale[r];
-                                    let vs = kv.v_scale[r];
-                                    for i in 0..hd {
-                                        kf[i] = kops::fp32_to_fp16(kv.k[at + i] as f32 * ks);
-                                        vf[i] = kops::fp32_to_fp16(kv.v[at + i] as f32 * vs);
+                        let kdst = crate::pool::SyncPtr::new(&mut kf_bulk[..total]);
+                        let vdst = crate::pool::SyncPtr::new(&mut vf_bulk[..total]);
+                        let fmt = kv.fmt();
+                        let nt = crate::pool::get().threads.max(1).min(count / 64).max(1);
+                        let ch = count.div_ceil(nt);
+                        crate::pool::par_for(nt, &|ti| {
+                            let p0 = ti * ch;
+                            let p1 = (p0 + ch).min(count);
+                            for p in p0..p1 {
+                                let r = kvh * kv.cap + kv.slot(p);
+                                let at = r * hd;
+                                let out_off = p * hd;
+                                let kf = unsafe { kdst.slice(out_off, hd) };
+                                let vf = unsafe { vdst.slice(out_off, hd) };
+                                match fmt {
+                                    crate::attn::KvFmt::I8 => {
+                                        let ks = kv.k_scale[r];
+                                        let vs = kv.v_scale[r];
+                                        for i in 0..hd {
+                                            kf[i] = kops::fp32_to_fp16(kv.k[at + i] as f32 * ks);
+                                            vf[i] = kops::fp32_to_fp16(kv.v[at + i] as f32 * vs);
+                                        }
                                     }
-                                }
-                                crate::attn::KvFmt::I16 => {
-                                    let ks = kv.k_scale[r];
-                                    let vs = kv.v_scale[r];
-                                    for i in 0..hd {
-                                        kf[i] = kops::fp32_to_fp16(kv.k16[at + i] as f32 * ks);
-                                        vf[i] = kops::fp32_to_fp16(kv.v16[at + i] as f32 * vs);
+                                    crate::attn::KvFmt::I16 => {
+                                        let ks = kv.k_scale[r];
+                                        let vs = kv.v_scale[r];
+                                        for i in 0..hd {
+                                            kf[i] = kops::fp32_to_fp16(kv.k16[at + i] as f32 * ks);
+                                            vf[i] = kops::fp32_to_fp16(kv.v16[at + i] as f32 * vs);
+                                        }
                                     }
-                                }
-                                crate::attn::KvFmt::F32 => {
-                                    for i in 0..hd {
-                                        kf[i] = kops::fp32_to_fp16(kv.k32[at + i]);
-                                        vf[i] = kops::fp32_to_fp16(kv.v32[at + i]);
+                                    crate::attn::KvFmt::F32 => {
+                                        for i in 0..hd {
+                                            kf[i] = kops::fp32_to_fp16(kv.k32[at + i]);
+                                            vf[i] = kops::fp32_to_fp16(kv.v32[at + i]);
+                                        }
                                     }
                                 }
                             }
-                            g.sync_kv_to_gpu(l, kvh, p, &kf, &vf);
-                        }
+                        });
+                        g.sync_kv_range_to_gpu(l, kvh, 0, count, &kf_bulk[..total], &vf_bulk[..total]);
                     }
                 }
             }

@@ -20,10 +20,22 @@ use crate::weights::Weights;
 use format::{BlockKind, Result, err};
 use kernels::{Q8, Q8m, QK, ops as kops};
 
-/// The draftable token ids: 0..DRAFT_V (a 32k draft head).
+/// Default draftable token ids: 0..DRAFT_V (a 32k draft head); override with `MISFIT_MTP_DRAFT_V`.
 pub const DRAFT_V: usize = 32768;
-/// The most noted ids past DRAFT_V the draft head takes.
+/// The most noted ids past draft_v the draft head takes.
 pub const MAX_NOTED: usize = 8192;
+
+fn configured_draft_v(vocab: usize) -> usize {
+    let raw = crate::switches::get("TORC_MTP_DRAFT_V")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(DRAFT_V);
+    if raw == 0 || raw >= vocab {
+        vocab
+    } else {
+        // Align up to 128 rows so FITQ2 rot_out=128 groups and 16-row tiles never split.
+        raw.div_ceil(128).saturating_mul(128).min(vocab)
+    }
+}
 
 pub struct MtpBlock {
     /// the block's own file (for qwen3next, a separate file of one layer), else None (the main file's layer n_layer,
@@ -39,10 +51,12 @@ pub struct MtpBlock {
     enorm: Vec<f32>,
     hnorm: Vec<f32>,
     head_norm: Vec<f32>,
-    /// the noted ids (>= DRAFT_V, in first-seen order) and their output.weight rows, one after another
+    /// Base draft vocabulary prefix size (0..draft_v), configurable via MISFIT_MTP_DRAFT_V.
+    draft_v: usize,
+    /// the noted ids (>= draft_v, in first-seen order) and their output.weight rows, one after another
     noted: Vec<u32>,
     noted_rows: Vec<u8>,
-    /// is_noted[t]: whether t is in `noted` (ids below DRAFT_V are never noted)
+    /// is_noted[t]: whether t is in `noted` (ids below draft_v are never noted)
     is_noted: Vec<bool>,
 }
 
@@ -92,6 +106,8 @@ impl MtpBlock {
             .or_else(|| src.file.blocks.iter().find(|b| b.layer == l && b.experts.is_some()))
             .and_then(|b| b.experts)
             .ok_or_else(|| format::Error(format!("MTP layer {l}: no routed experts")))?;
+        let vocab = w.head()?.shape().1;
+        let draft_v = configured_draft_v(vocab);
         Ok(MtpBlock {
             own: None,
             eh: format!("blk.{l}.nextn.eh_proj.weight"),
@@ -103,40 +119,41 @@ impl MtpBlock {
             enorm: src.layer(l, "nextn.enorm.weight")?.f32s()?,
             hnorm: src.layer(l, "nextn.hnorm.weight")?.f32s()?,
             head_norm: src.layer(l, "nextn.shared_head_norm.weight")?.f32s()?,
+            draft_v,
             noted: Vec::new(),
             noted_rows: Vec::new(),
-            is_noted: vec![false; w.head()?.shape().1],
+            is_noted: vec![false; vocab],
         })
     }
 
-    /// Notes the ids seen in the prompt or the reply: each id past DRAFT_V not yet noted joins the draft head while it
-    /// has room. Ids outside the vocabulary are skipped.
+    /// Notes the ids seen in the prompt or the reply: each id past `draft_v` not yet noted joins the draft head while
+    /// it has room. Supports both GGML rows and FITQ2 tile-grouped sparse evaluation.
     pub fn note(&mut self, w: &Weights, ids: &[u32]) -> Result<()> {
         let out = w.head()?;
-        if out.t.ty == kernels::TY_FITQ2 {
-            return Ok(());
-        }
-        let rb = out.row_bytes();
+        let is_fitq2 = out.t.ty == kernels::TY_FITQ2;
+        let rb = if is_fitq2 { 0 } else { out.row_bytes() };
         for &t in ids {
             let t = t as usize;
-            if t < DRAFT_V || t >= self.is_noted.len() || self.is_noted[t] || self.noted.len() == MAX_NOTED {
+            if t < self.draft_v || t >= self.is_noted.len() || self.is_noted[t] || self.noted.len() == MAX_NOTED {
                 continue;
             }
-            self.noted_rows.extend_from_slice(&out.data[t * rb..(t + 1) * rb]);
+            if !is_fitq2 {
+                self.noted_rows.extend_from_slice(&out.data[t * rb..(t + 1) * rb]);
+            }
             self.noted.push(t as u32);
             self.is_noted[t] = true;
         }
         Ok(())
     }
 
-    /// The width of a draft logit row: DRAFT_V plus the noted ids.
+    /// The width of a draft logit row: `draft_v` plus the noted ids.
     pub fn draft_width(&self) -> usize {
-        DRAFT_V + self.noted.len()
+        self.draft_v + self.noted.len()
     }
 
     /// The token id of draft logit index i (i < draft_width()).
     pub fn draft_id(&self, i: usize) -> u32 {
-        if i < DRAFT_V { i as u32 } else { self.noted[i - DRAFT_V] }
+        if i < self.draft_v { i as u32 } else { self.noted[i - self.draft_v] }
     }
 
     /// Rows j = 0..n at positions pos0 + j: token tokens[j] with the main hidden state hid[j] (out-normed, d_model
@@ -275,20 +292,70 @@ impl MtpBlock {
             let out = w.head()?;
             let last = xq.sub((n - 1) * nb..);
             if out.t.ty == kernels::TY_FITQ2 {
-                let m = Mat::of(&out);
-                let mut full = vec![0.0f32; m.rows];
-                m.apply(last, &mut full);
-                logits.copy_from_slice(&full[..logits.len()]);
+                // Genuine smaller FITQ2 draft projection: score ONLY 0..draft_v plus unique gr-row groups
+                // for noted high-IDs (avoids scoring the full 248K vocabulary!).
+                let view = kernels::fitq2::Fitq2View::parse(out.data)
+                    .ok_or_else(|| format::Error("mtp fitq2 head: invalid FTQ2 view".into()))?;
+                let mut a8 = kernels::fitq2::Fitq2A8::default();
+                a8.prepare_from_q8g(last.g, 1, last.len(), view.cols_k, view.rot_in, view.suh_bits, false);
+                let dv = self.draft_v.min(view.rows_n);
+                let nt_dv = dv / 16;
+                if nt_dv > 0 {
+                    // Parallelise prefix tile range across decode threads
+                    let gr = view.rot_out.max(16);
+                    let n_grp = dv / gr;
+                    let nt = crate::pool::get().threads.max(1).min(n_grp).max(1);
+                    let ch = n_grp.div_ceil(nt);
+                    let lp = crate::pool::SyncPtr::new(&mut logits[..dv]);
+                    let vref = &view;
+                    let a8ref = &a8;
+                    crate::pool::par_for_token(nt, &|ti| {
+                        let g0 = ti * ch;
+                        let g1 = (g0 + ch).min(n_grp);
+                        if g0 < g1 {
+                            let ys = unsafe { lp.slice(0, dv) };
+                            kernels::fitq2::fitq2_matmul_range(
+                                vref,
+                                a8ref,
+                                ys,
+                                dv,
+                                (g0 * gr) / 16,
+                                (g1 * gr) / 16,
+                            );
+                        }
+                    });
+                }
+                if !self.noted.is_empty() {
+                    let gr = view.rot_out.max(16);
+                    let mut groups: Vec<usize> = self.noted.iter().map(|&t| (t as usize) / gr).collect();
+                    groups.sort_unstable();
+                    groups.dedup();
+                    let mut tmp = vec![0.0f32; view.rows_n];
+                    let tp = crate::pool::SyncPtr::new(&mut tmp);
+                    let gref = &groups;
+                    let vref = &view;
+                    let a8ref = &a8;
+                    crate::pool::par_for_token(gref.len(), &|gi| {
+                        let g = gref[gi];
+                        let r0 = g * gr;
+                        let ys = unsafe { tp.slice(0, vref.rows_n) };
+                        kernels::fitq2::fitq2_matmul_range(vref, a8ref, ys, vref.rows_n, r0 / 16, (r0 + gr) / 16);
+                    });
+                    for (idx, &t) in self.noted.iter().enumerate() {
+                        logits[dv + idx] = tmp[t as usize];
+                    }
+                }
             } else {
                 let orb = out.row_bytes();
-                let head = Mat { ty: out.t.ty, rows: DRAFT_V, cols: dm, data: &out.data[..DRAFT_V * orb] };
+                let dv = self.draft_v;
+                let head = Mat { ty: out.t.ty, rows: dv, cols: dm, data: &out.data[..dv * orb] };
                 let k = self.noted.len();
                 if k == 0 {
                     apply_group_multi(&mut [(head, logits)], last, 1);
                 } else {
                     // both products in one sweep, straight into their parts of the row
                     let noted = Mat { ty: out.t.ty, rows: k, cols: dm, data: &self.noted_rows };
-                    let (lh, ln) = logits.split_at_mut(DRAFT_V);
+                    let (lh, ln) = logits.split_at_mut(dv);
                     apply_group_multi(&mut [(head, lh), (noted, ln)], last, 1);
                 }
             }

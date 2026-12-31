@@ -5120,6 +5120,8 @@ pub struct Nemo {
     pub last_hidden: Vec<f32>,
     /// Optional 2-rank Tensor Parallel runtime + sharded weights.
     tp: Option<TpState>,
+    /// Optional single-box Split-RaBitQ output head (`MISFIT_LM_HEAD_RABITQ=1`) when `tp` is `None`.
+    local_rabitq_head: Option<crate::rabitq_head::RabitqHead>,
     /// Optional load-time pre-unpacked dense weights (`n_layer_all` entries; layers `0..n_layer` + `blk.40` MTP).
     dense_cache: Vec<DenseLayerCache>,
     /// Rank-0 RAM-resident full experts for native MTP layer (`blk.40`) when TP=2 skips `ecache`.
@@ -6701,6 +6703,11 @@ impl Nemo {
 
         let phase = full_mixers.map(|mixers| three_stage::Layouts::new(h.n_layer, mixers));
         let fattn_full = Fattn::new(h.n_head, 1, h.head_dim, Some(1.0 / (h.head_dim as f32).sqrt()), 0);
+        let local_rabitq_head = if tp.is_none() {
+            w.head().ok().and_then(|hd| crate::rabitq_head::RabitqHead::from_env_mat(Mat::of(&hd)))
+        } else {
+            None
+        };
         let n_layer_hip = h.n_layer;
         Ok(Nemo {
             h,
@@ -6719,6 +6726,7 @@ impl Nemo {
             dcap: None,
             last_hidden: Vec::new(),
             tp,
+            local_rabitq_head,
             dense_cache,
             mtp_experts,
             exp_cache: if three_stage && !is_hybrid_r2 { None } else { exp_cache },
@@ -6742,6 +6750,10 @@ impl Nemo {
 
     pub fn is_tp(&self) -> bool {
         self.tp.is_some()
+    }
+
+    pub fn has_fast_argmax(&self) -> bool {
+        self.tp.is_some() || self.local_rabitq_head.is_some()
     }
 
     #[inline]
@@ -7180,6 +7192,9 @@ impl Nemo {
 
     /// Returns and resets 2-stage output head statistics (`TORC_LM_HEAD_2S`) if active.
     pub fn lm_head_2s_summary_and_reset(&mut self) -> Option<String> {
+        if let Some(ref mut rq) = self.local_rabitq_head {
+            return rq.summary_and_reset();
+        }
         self.tp.as_mut().and_then(|t| {
             t.rabitq_head
                 .as_mut()
@@ -9254,9 +9269,19 @@ impl Nemo {
         } else {
             let head = self.w.head()?;
             let nv = self.h.n_vocab;
-            let mut lg = vec![0.0f32; n_rows * nv];
-            mm_group(&mut [(Mat::of(&head), &mut lg)], x_head, dm, n_rows);
-            (0..n_rows).map(|r| crate::ops::argmax(&lg[r * nv..(r + 1) * nv]) as u32).collect()
+            let head_mat = Mat::of(&head);
+            if let Some(ref mut rq) = self.local_rabitq_head {
+                let mut out = Vec::with_capacity(n_rows);
+                for r in 0..n_rows {
+                    let (id, _) = rq.eval_argmax(&x_head[r * dm..(r + 1) * dm], None, head_mat, nv);
+                    out.push(id);
+                }
+                out
+            } else {
+                let mut lg = vec![0.0f32; n_rows * nv];
+                mm_group(&mut [(head_mat, &mut lg)], x_head, dm, n_rows);
+                (0..n_rows).map(|r| crate::ops::argmax(&lg[r * nv..(r + 1) * nv]) as u32).collect()
+            }
         };
         prof_add(0, t_head);
         Ok(picks)

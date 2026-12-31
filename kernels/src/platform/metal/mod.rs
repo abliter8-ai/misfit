@@ -62,6 +62,12 @@ struct MetalBatchJob {
     dst: *mut f32,
     y_stride: i32,
     use_expanded: i32,
+    rot_out: i32,
+    svh: *const u32,
+    svh_words: usize,
+    svh_zero: *const u32,
+    svh_zero_words: usize,
+    out_gpu_epi_done: *mut i32,
 }
 
 unsafe extern "C" {
@@ -357,8 +363,9 @@ pub fn matmul_batch(jobs: &mut [(&Fitq2View<'_>, &Fitq2A8, &mut [f32], usize)]) 
     let use_expanded = *EXPAND.get_or_init(|| crate::switches::on("TORC_FITQ2_METAL_EXPAND"));
     device_info()?;
     let mut c_jobs: Vec<MetalBatchJob> = Vec::with_capacity(jobs.len());
+    let mut gpu_epi_done: Vec<i32> = vec![0; jobs.len()];
     let mut err_buf = [0 as c_char; 512];
-    for (view, a8, dst, y_stride) in jobs.iter_mut() {
+    for (idx, (view, a8, dst, y_stride)) in jobs.iter_mut().enumerate() {
         if a8.m == 0 {
             continue;
         }
@@ -369,6 +376,10 @@ pub fn matmul_batch(jobs: &mut [(&Fitq2View<'_>, &Fitq2A8, &mut [f32], usize)]) 
                 return Err(err_str(&err_buf));
             }
         }
+        let (svh, svh_words) = view.svh_bits.map_or((std::ptr::null(), 0), |s| (s.as_ptr(), s.len()));
+        let (svh_zero, svh_zero_words) = view.svh_zero.map_or((std::ptr::null(), 0), |s| (s.as_ptr(), s.len()));
+        // Skip GPU epilogue when DeltaNet reorder flag (bit 1) is set — CPU epilogue handles reorder.
+        let can_gpu_epi = (view.flags & 2) == 0;
         c_jobs.push(MetalBatchJob {
             handle,
             code_idx: view.code_idx as i32,
@@ -385,6 +396,12 @@ pub fn matmul_batch(jobs: &mut [(&Fitq2View<'_>, &Fitq2A8, &mut [f32], usize)]) 
             dst: dst.as_mut_ptr(),
             y_stride: *y_stride as i32,
             use_expanded: if use_expanded { 1 } else { 0 },
+            rot_out: if can_gpu_epi { view.rot_out as i32 } else { 1 },
+            svh: if can_gpu_epi { svh } else { std::ptr::null() },
+            svh_words: if can_gpu_epi { svh_words } else { 0 },
+            svh_zero: if can_gpu_epi { svh_zero } else { std::ptr::null() },
+            svh_zero_words: if can_gpu_epi { svh_zero_words } else { 0 },
+            out_gpu_epi_done: if can_gpu_epi { &mut gpu_epi_done[idx] } else { std::ptr::null_mut() },
         });
     }
     if c_jobs.is_empty() {
@@ -396,8 +413,8 @@ pub fn matmul_batch(jobs: &mut [(&Fitq2View<'_>, &Fitq2A8, &mut [f32], usize)]) 
     if rc != 0 {
         return Err(err_str(&err_buf));
     }
-    for (view, a8, dst, y_stride) in jobs.iter_mut() {
-        if a8.m > 0 {
+    for (idx, (view, a8, dst, y_stride)) in jobs.iter_mut().enumerate() {
+        if a8.m > 0 && gpu_epi_done[idx] == 0 {
             apply_output_epilogue(view, a8.m, dst, *y_stride, 0, view.rows_n / 16);
         }
     }
@@ -643,6 +660,15 @@ unsafe extern "C" {
         k_f16: *const u16,
         v_f16: *const u16,
     );
+    fn misfit_qwen_metal_sync_kv_range_to_gpu(
+        graph: *mut c_void,
+        l: i32,
+        kvh: i32,
+        pos0: i32,
+        npos: i32,
+        k_f16: *const u16,
+        v_f16: *const u16,
+    );
     fn misfit_qwen_metal_sync_kv_to_cpu(
         graph: *mut c_void,
         l: i32,
@@ -660,10 +686,72 @@ unsafe extern "C" {
         cs_swa: *const f32,
         sn_swa: *const f32,
         logits_out: *mut f32,
-        want_logits: i32,
+        output_mode: i32,
+        out_argmax_id: *mut u32,
+        out_argmax_score: *mut f32,
         err_buf: *mut c_char,
         err_cap: i32,
     ) -> i32;
+    fn misfit_qwen_metal_attach_rabitq(graph: *mut c_void, desc: *const MetalRabitqDesc) -> i32;
+    fn misfit_qwen_metal_rabitq_stats(graph: *mut c_void, out: *mut MetalRabitqStats, reset: i32) -> i32;
+    fn misfit_qwen_metal_verify_batch(
+        graph: *mut c_void,
+        x_in: *const f32,
+        m: i32,
+        pos0: i32,
+        cs_in: *const f32,
+        sn_in: *const f32,
+        hidden_out: *mut f32,
+        picks_out: *mut u32,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
+    fn misfit_qwen_metal_commit_verify(graph: *mut c_void, kept: i32);
+}
+
+#[repr(C)]
+pub struct MetalRabitqDesc {
+    pub rows: i32,
+    pub dm: i32,
+    pub rank: i32,
+    pub k0: i32,
+    pub max_check: i32,
+    pub exact_mode: i32,
+    pub audit: i32,
+    pub z_thresh: f32,
+    pub u: *const f32,
+    pub p_q8: *const u8,
+    pub p_q8_bytes: usize,
+    pub e_pq: *const f32,
+    pub rot_s1: *const u32,
+    pub rot_s1_words: usize,
+    pub rot_s2: *const u32,
+    pub rot_s2_words: usize,
+    pub rot_perm: *const u32,
+    pub code1: *const u8,
+    pub code1_bytes: usize,
+    pub code2_mag: *const u8,
+    pub code2_bytes: usize,
+    pub scale1: *const f32,
+    pub sigma1: *const f32,
+    pub scale2: *const f32,
+    pub sigma2: *const f32,
+    pub norm_perp: *const f32,
+    pub w_norm: *const f32,
+}
+
+#[repr(C)]
+#[derive(Default, Debug, Clone, Copy)]
+pub struct MetalRabitqStats {
+    pub calls: u64,
+    pub s1_surv_sum: u64,
+    pub s2_surv_sum: u64,
+    pub seed_groups_sum: u64,
+    pub surv_groups_sum: u64,
+    pub fallbacks: u64,
+    pub audit_ok: u64,
+    pub audit_miss: u64,
+    pub max_miss_diff: f32,
 }
 
 pub struct MetalQwenGraph {
@@ -699,6 +787,51 @@ impl MetalQwenGraph {
         unsafe { misfit_qwen_metal_clear_state(self.raw) };
     }
 
+    pub fn attach_rabitq(&mut self, desc: &MetalRabitqDesc) -> bool {
+        unsafe { misfit_qwen_metal_attach_rabitq(self.raw, desc) == 0 }
+    }
+
+    pub fn rabitq_stats(&self, reset: bool) -> Option<MetalRabitqStats> {
+        let mut out = MetalRabitqStats::default();
+        let rc = unsafe { misfit_qwen_metal_rabitq_stats(self.raw, &mut out, if reset { 1 } else { 0 }) };
+        if rc == 0 { Some(out) } else { None }
+    }
+
+    pub fn verify_batch(
+        &mut self,
+        x_in: &[f32],
+        m: usize,
+        pos0: u32,
+        cs_in: &[f32],
+        sn_in: &[f32],
+        hidden_out: &mut [f32],
+        picks_out: &mut [u32],
+    ) -> Result<(), String> {
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            misfit_qwen_metal_verify_batch(
+                self.raw,
+                x_in.as_ptr(),
+                m as i32,
+                pos0 as i32,
+                cs_in.as_ptr(),
+                sn_in.as_ptr(),
+                hidden_out.as_mut_ptr(),
+                picks_out.as_mut_ptr(),
+                err_buf.as_mut_ptr(),
+                err_buf.len() as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(err_str(&err_buf));
+        }
+        Ok(())
+    }
+
+    pub fn commit_verify(&mut self, kept: usize) {
+        unsafe { misfit_qwen_metal_commit_verify(self.raw, kept as i32) };
+    }
+
     pub fn sync_rec_to_gpu(&mut self, l: usize, conv: &[f32], ssm: &[u16]) {
         unsafe {
             misfit_qwen_metal_sync_rec_to_gpu(
@@ -732,6 +865,28 @@ impl MetalQwenGraph {
                 l as i32,
                 kvh as i32,
                 pos as i32,
+                k_f16.as_ptr(),
+                v_f16.as_ptr(),
+            );
+        }
+    }
+
+    pub fn sync_kv_range_to_gpu(
+        &mut self,
+        l: usize,
+        kvh: usize,
+        pos0: usize,
+        npos: usize,
+        k_f16: &[u16],
+        v_f16: &[u16],
+    ) {
+        unsafe {
+            misfit_qwen_metal_sync_kv_range_to_gpu(
+                self.raw,
+                l as i32,
+                kvh as i32,
+                pos0 as i32,
+                npos as i32,
                 k_f16.as_ptr(),
                 v_f16.as_ptr(),
             );
@@ -782,6 +937,8 @@ impl MetalQwenGraph {
                 sn_s,
                 l_ptr,
                 want,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
                 err_buf.as_mut_ptr(),
                 err_buf.len() as i32,
             )
@@ -790,6 +947,48 @@ impl MetalQwenGraph {
             return Err(err_str(&err_buf));
         }
         Ok(())
+    }
+
+    /// Runs a full Metal decode step and reduces the full vocabulary logits to `(best_id, best_score)`
+    /// directly on the GPU (8-byte readback, zero host logits allocation, exact lowest-global-ID tie rule).
+    pub fn step_argmax(
+        &mut self,
+        x_in: &[f32],
+        pos: u32,
+        cs: &[f32],
+        sn: &[f32],
+        cs_swa: &[f32],
+        sn_swa: &[f32],
+    ) -> Result<(u32, f32), String> {
+        let mut err_buf = [0 as c_char; 512];
+        let (cs_s, sn_s) = if cs_swa.is_empty() {
+            (std::ptr::null(), std::ptr::null())
+        } else {
+            (cs_swa.as_ptr(), sn_swa.as_ptr())
+        };
+        let mut best_id: u32 = 0;
+        let mut best_score: f32 = 0.0;
+        let rc = unsafe {
+            misfit_qwen_metal_step(
+                self.raw,
+                x_in.as_ptr(),
+                pos as i32,
+                cs.as_ptr(),
+                sn.as_ptr(),
+                cs_s,
+                sn_s,
+                std::ptr::null_mut(),
+                2,
+                &mut best_id,
+                &mut best_score,
+                err_buf.as_mut_ptr(),
+                err_buf.len() as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(err_str(&err_buf));
+        }
+        Ok((best_id, best_score))
     }
 }
 
@@ -1010,4 +1209,294 @@ pub fn q6k_gemv_batch(x_in: &[f32], cols_k: usize, jobs: &mut [(&[u8], usize, &m
         return Err(err_str(&err_buf));
     }
     Ok(true)
+}
+
+// ============================================================================
+// Inkling 2 Mini single-command-buffer Metal graph (`MetalInkGraph`)
+// ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MetalInkMatRef {
+    pub tiles_off: u64,
+    pub srow_off: u64,
+    pub suh_off: u64,
+    pub svh_off: u64,
+    pub zero_off: u64,
+    pub code_idx: i32,
+    pub words_per_tile: i32,
+    pub centre_x2: i32,
+    pub rot_in: i32,
+    pub rot_out: i32,
+    pub flags: i32,
+    pub unit: f32,
+    pub _pad: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MetalInkExpertDesc {
+    pub gate: MetalInkMatRef,
+    pub up: MetalInkMatRef,
+    pub down: MetalInkMatRef,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MetalInkLayerDesc {
+    pub swa: i32,
+    pub looped: i32,
+    pub n_in_norm: i32,
+    pub n_attn_query: i32,
+    pub q: MetalFitq2MatDesc,
+    pub k: MetalFitq2MatDesc,
+    pub v: MetalFitq2MatDesc,
+    pub gate: MetalFitq2MatDesc,
+    pub out: MetalFitq2MatDesc,
+    pub rel_ptr: *const u8,
+    pub rel_bytes: usize,
+    pub sink_ptr: *const u8,
+    pub sink_bytes: usize,
+    pub ktap_ptr: *const u8,
+    pub ktap_bytes: usize,
+    pub vtap_ptr: *const u8,
+    pub vtap_bytes: usize,
+    pub in_norm: [*const f32; 3],
+    pub ffn_norm: *const f32,
+    pub q_clip: *const f32,
+    pub rel_clip: *const f32,
+    pub rel_bias: *const f32,
+    pub k_conv: *const f32,
+    pub v_conv: *const f32,
+    pub attn_conv: *const f32,
+    pub ffn_conv: *const f32,
+    pub attn_query: *const f32,
+    pub ffn_query: *const f32,
+    pub router: *const f32,
+    pub pick_bias: *const f32,
+    pub msg_query: *const f32,
+    pub ctrl_down: [*const f32; 4],
+    pub ctrl_gain: [*const f32; 4],
+    pub ctrl_forget: [*const f32; 4],
+    pub exp_base_ptr: *const c_void,
+    pub exp_base_len: usize,
+    pub experts_ptr: *const MetalInkExpertDesc,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct MetalInkConfig {
+    pub n_layer: i32,
+    pub n_pass: i32,
+    pub dm: i32,
+    pub n_head: i32,
+    pub n_head_kv: i32,
+    pub head_dim: i32,
+    pub n_vocab: i32,
+    pub n_vocab_pad: i32,
+    pub window: i32,
+    pub n_expert: i32,
+    pub n_used: i32,
+    pub d_ff: i32,
+    pub block: i32,
+    pub n_rel: i32,
+    pub extent: i32,
+    pub loop_start: i32,
+    pub loop_end: i32,
+    pub loop_count: i32,
+    pub rank: i32,
+    pub use_expanded: i32,
+    pub eps: f32,
+    pub qk_clip: f32,
+    pub rel_clip: f32,
+    pub log_floor: f32,
+    pub log_alpha: f32,
+    pub situ_beta: f32,
+    pub situ_lb: f32,
+    pub w_scale: f32,
+    pub softcap: f32,
+    pub out_norm_ptr: *const f32,
+    pub out_query_ptr: *const f32,
+    pub out_head_q8_ptr: *const u8,
+    pub out_head_q8_bytes: usize,
+    pub pass_cap_ptr: *const i32,
+    pub pass_layer_ptr: *const i32,
+    pub pass_loop_ptr: *const i32,
+}
+
+unsafe extern "C" {
+    fn misfit_ink_metal_create(
+        cfg: *const MetalInkConfig,
+        layers: *const MetalInkLayerDesc,
+        out_graph: *mut *mut c_void,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
+    fn misfit_ink_metal_destroy(graph: *mut c_void);
+    fn misfit_ink_metal_clear_state(graph: *mut c_void);
+    fn misfit_ink_metal_sync_conv_to_gpu(graph: *mut c_void, pass_idx: i32, hist: *const f32, len: usize);
+    fn misfit_ink_metal_sync_conv_from_gpu(graph: *mut c_void, pass_idx: i32, hist: *mut f32, len: usize);
+    fn misfit_ink_metal_sync_kv_range_to_gpu(
+        graph: *mut c_void,
+        pass_idx: i32,
+        slot0: i32,
+        count: i32,
+        k_f16: *const u16,
+        v_f16: *const u16,
+    );
+    fn misfit_ink_metal_sync_kv_range_from_gpu(
+        graph: *mut c_void,
+        pass_idx: i32,
+        slot0: i32,
+        count: i32,
+        k_f16: *mut u16,
+        v_f16: *mut u16,
+    );
+    fn misfit_ink_metal_step(
+        graph: *mut c_void,
+        x_in: *const f32,
+        pos: i32,
+        output_mode: i32,
+        out_logits: *mut f32,
+        out_argmax: *mut u32,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
+}
+
+pub struct MetalInkGraph {
+    raw: *mut c_void,
+}
+
+// SAFETY: MetalInkGraph is owned by a single Ink instance and synchronized in C++.
+unsafe impl Send for MetalInkGraph {}
+
+impl Drop for MetalInkGraph {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { misfit_ink_metal_destroy(self.raw) };
+        }
+    }
+}
+
+impl MetalInkGraph {
+    pub fn prepare_mat_desc(view: &Fitq2View<'_>, use_expanded: bool) -> Result<MetalFitq2MatDesc, String> {
+        let handle = get_or_upload_slab(view)?;
+        if use_expanded {
+            let mut err_buf = [0 as c_char; 512];
+            let rc = unsafe { misfit_fitq2_metal_ensure_expanded(handle, err_buf.as_mut_ptr(), err_buf.len() as i32) };
+            if rc != 0 {
+                return Err(err_str(&err_buf));
+            }
+        }
+        Ok(MetalFitq2MatDesc {
+            slab_handle: handle,
+            code_idx: view.code_idx as i32,
+            rows_n: view.rows_n as i32,
+            cols_k: view.cols_k as i32,
+            words_per_tile: view.words_per_tile as i32,
+            centre_x2: view.centre_x2,
+            unit: view.unit,
+            rot_in: view.rot_in as i32,
+            rot_out: view.rot_out as i32,
+            suh_ptr: view.suh_bits.map_or(std::ptr::null(), |s| s.as_ptr()),
+            suh_words: view.suh_bits.map_or(0, |s| s.len()),
+            svh_ptr: view.svh_bits.map_or(std::ptr::null(), |s| s.as_ptr()),
+            svh_words: view.svh_bits.map_or(0, |s| s.len()),
+            svh_zero_ptr: view.svh_zero.map_or(std::ptr::null(), |s| s.as_ptr()),
+            svh_zero_words: view.svh_zero.map_or(0, |s| s.len()),
+        })
+    }
+
+    pub fn create(cfg: &MetalInkConfig, layers: &[MetalInkLayerDesc]) -> Result<Self, String> {
+        device_info()?;
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            misfit_ink_metal_create(cfg, layers.as_ptr(), &mut raw, err_buf.as_mut_ptr(), err_buf.len() as i32)
+        };
+        if rc != 0 {
+            return Err(err_str(&err_buf));
+        }
+        Ok(Self { raw })
+    }
+
+    pub fn clear_state(&mut self) {
+        unsafe { misfit_ink_metal_clear_state(self.raw) };
+    }
+
+    pub fn sync_conv_to_gpu(&mut self, pass_idx: usize, hist: &[f32]) {
+        unsafe { misfit_ink_metal_sync_conv_to_gpu(self.raw, pass_idx as i32, hist.as_ptr(), hist.len()) };
+    }
+
+    pub fn sync_conv_from_gpu(&self, pass_idx: usize, hist: &mut [f32]) {
+        unsafe { misfit_ink_metal_sync_conv_from_gpu(self.raw, pass_idx as i32, hist.as_mut_ptr(), hist.len()) };
+    }
+
+    pub fn sync_kv_range_to_gpu(&mut self, pass_idx: usize, slot0: usize, count: usize, k_f16: &[u16], v_f16: &[u16]) {
+        unsafe {
+            misfit_ink_metal_sync_kv_range_to_gpu(
+                self.raw,
+                pass_idx as i32,
+                slot0 as i32,
+                count as i32,
+                k_f16.as_ptr(),
+                v_f16.as_ptr(),
+            );
+        }
+    }
+
+    pub fn sync_kv_range_from_gpu(
+        &self,
+        pass_idx: usize,
+        slot0: usize,
+        count: usize,
+        k_f16: &mut [u16],
+        v_f16: &mut [u16],
+    ) {
+        unsafe {
+            misfit_ink_metal_sync_kv_range_from_gpu(
+                self.raw,
+                pass_idx as i32,
+                slot0 as i32,
+                count as i32,
+                k_f16.as_mut_ptr(),
+                v_f16.as_mut_ptr(),
+            );
+        }
+    }
+
+    /// Runs all 48 Inkling passes inside a single Metal command buffer.
+    /// `output_mode`: 0 = skip head, 1 = full logits (with softcap), 2 = GPU argmax (8-byte readback).
+    pub fn step_mode(
+        &mut self,
+        x_in: &[f32],
+        pos: u32,
+        output_mode: i32,
+        out_logits: Option<&mut [f32]>,
+    ) -> Result<Option<u32>, String> {
+        let mut err_buf = [0 as c_char; 512];
+        let mut argmax_id: u32 = 0;
+        let out_l = match out_logits {
+            Some(s) => s.as_mut_ptr(),
+            None => std::ptr::null_mut(),
+        };
+        let out_a = if output_mode == 2 { &mut argmax_id as *mut u32 } else { std::ptr::null_mut() };
+        let rc = unsafe {
+            misfit_ink_metal_step(
+                self.raw,
+                x_in.as_ptr(),
+                pos as i32,
+                output_mode,
+                out_l,
+                out_a,
+                err_buf.as_mut_ptr(),
+                err_buf.len() as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(err_str(&err_buf));
+        }
+        Ok(if output_mode == 2 { Some(argmax_id) } else { None })
+    }
 }

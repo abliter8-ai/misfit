@@ -584,7 +584,7 @@ impl Serve for Engine {
         let mut reader = Reader::new();
         let mut pos = ids.len();
         let mut sp = crate::chat::serve::sampling(c);
-        let greedy_tp = self.m.is_tp() && c.temperature <= 0.0 && c.presence_penalty == 0.0 && c.frequency_penalty == 0.0;
+        let greedy_tp = self.m.has_fast_argmax() && c.temperature <= 0.0 && c.presence_penalty == 0.0 && c.frequency_penalty == 0.0;
         let mut queue = std::collections::VecDeque::<u32>::new();
         let mut vl = Vec::<f32>::new();
         let (mut sp_passes, mut sp_drafted, mut sp_accepted, mut sp_sfx_passes) = (0usize, 0usize, 0usize, 0usize);
@@ -1195,7 +1195,7 @@ impl NemoBatchHub {
                 if is_last {
                     if !enter_decode {
                         let _ = m.forward_range(chunk, p0 as u32, None, 0, m.h.n_layer, None)?;
-                    } else if greedy && m.is_tp() {
+                    } else if greedy && m.has_fast_argmax() {
                         let picks = m.forward_argmax(chunk, p0 as u32, false)?;
                         first_tok = Some(picks[0]);
                     } else {
