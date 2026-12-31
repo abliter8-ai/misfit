@@ -745,6 +745,59 @@ impl Gemma {
         None
     }
 
+    /// True when the full-GPU CUDA backend is active.
+    pub fn has_cuda_full(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            return self.cuda_full.is_some();
+        }
+        #[cfg(not(feature = "cuda"))]
+        false
+    }
+
+    /// Allocates `n_slots` independent KV caches sharing one GPU weight resident set.
+    #[cfg(feature = "cuda")]
+    pub fn cuda_alloc_slots(&mut self, n_slots: usize) -> Result<()> {
+        let Some(gc) = self.cuda_full.as_mut() else {
+            return err("cuda_alloc_slots: full-GPU CUDA target inactive");
+        };
+        gc.alloc_slots(n_slots).map_err(format::Error)
+    }
+
+    /// Binds a slot's KV cache and CUDA Graph handles as the active single-slot target.
+    #[cfg(feature = "cuda")]
+    pub fn cuda_bind_slot(&mut self, slot_id: usize) {
+        if let Some(gc) = self.cuda_full.as_mut() {
+            gc.bind_slot(slot_id);
+        }
+    }
+
+    /// Copies the last target hidden row into the CUDA assistant drafter input buffer.
+    #[cfg(feature = "cuda")]
+    pub fn cuda_sync_draft_hid(&mut self) {
+        if let Some(gc) = self.cuda_full.as_mut() {
+            gc.sync_draft_hid();
+        }
+    }
+
+    /// Executes one coalesced multi-slot CUDA decode step (`1..=8` slots) sharing one weight read.
+    #[cfg(feature = "cuda")]
+    pub fn cuda_forward_batch_slots(
+        &mut self,
+        slots: &[i32],
+        tokens: &[u32],
+        positions: &[i32],
+        apply_softcap: bool,
+        logits_out: Option<&mut [f32]>,
+        argmax_out: Option<&mut [i32]>,
+    ) -> Result<()> {
+        let Some(gc) = self.cuda_full.as_mut() else {
+            return err("cuda_forward_batch_slots: full-GPU CUDA target inactive");
+        };
+        gc.forward_batch_slots(slots, tokens, positions, apply_softcap, logits_out, argmax_out)
+            .map_err(format::Error)
+    }
+
     /// n tokens at positions pos0.. (n >= 1): writes the logits of the last one (or of all n when `all` is set, n x
     /// n_vocab) into logits.
     pub fn forward(&mut self, tokens: &[u32], pos0: u32, logits: &mut [f32], all: bool) -> Result<()> {

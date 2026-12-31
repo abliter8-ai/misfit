@@ -226,6 +226,30 @@ unsafe extern "C" {
         err_cap: i32,
     ) -> i32;
 
+    fn misfit_gemma_cuda_alloc_slots(
+        handle: *mut c_void,
+        n_slots: i32,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
+
+    fn misfit_gemma_cuda_bind_slot(handle: *mut c_void, slot_id: i32);
+
+    fn misfit_gemma_cuda_sync_draft_hid(handle: *mut c_void);
+
+    fn misfit_gemma_cuda_forward_batch_slots(
+        handle: *mut c_void,
+        h_slots: *const i32,
+        h_tokens: *const u32,
+        h_positions: *const i32,
+        m: i32,
+        apply_softcap: i32,
+        h_logits_out: *mut f32,
+        h_argmax_out: *mut i32,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
+
     fn misfit_gemma_cuda_destroy(handle: *mut c_void);
 }
 
@@ -620,5 +644,81 @@ impl GemmaCuda {
             return Err(err_str(&err_buf));
         }
         Ok((acc[..n_acc as usize].to_vec(), next_tok, n_drafted as usize, draft_ms, verify_ms))
+    }
+
+    pub fn alloc_slots(&mut self, n_slots: usize) -> Result<(), String> {
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            misfit_gemma_cuda_alloc_slots(
+                self.handle,
+                n_slots as i32,
+                err_buf.as_mut_ptr(),
+                err_buf.len() as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(err_str(&err_buf));
+        }
+        Ok(())
+    }
+
+    pub fn bind_slot(&mut self, slot_id: usize) {
+        unsafe { misfit_gemma_cuda_bind_slot(self.handle, slot_id as i32) };
+    }
+
+    pub fn sync_draft_hid(&mut self) {
+        unsafe { misfit_gemma_cuda_sync_draft_hid(self.handle) };
+    }
+
+    pub fn forward_batch_slots(
+        &mut self,
+        slots: &[i32],
+        tokens: &[u32],
+        positions: &[i32],
+        apply_softcap: bool,
+        logits_out: Option<&mut [f32]>,
+        argmax_out: Option<&mut [i32]>,
+    ) -> Result<(), String> {
+        let m = tokens.len();
+        if m == 0 || slots.len() != m || positions.len() != m {
+            return Err("GemmaCuda::forward_batch_slots: mismatched slice lengths".to_string());
+        }
+        let lptr = match logits_out {
+            Some(buf) => {
+                if buf.len() < m * self.n_vocab {
+                    return Err("GemmaCuda::forward_batch_slots: logits buffer too small".to_string());
+                }
+                buf.as_mut_ptr()
+            }
+            None => std::ptr::null_mut(),
+        };
+        let aptr = match argmax_out {
+            Some(buf) => {
+                if buf.len() < m {
+                    return Err("GemmaCuda::forward_batch_slots: argmax buffer too small".to_string());
+                }
+                buf.as_mut_ptr()
+            }
+            None => std::ptr::null_mut(),
+        };
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            misfit_gemma_cuda_forward_batch_slots(
+                self.handle,
+                slots.as_ptr(),
+                tokens.as_ptr(),
+                positions.as_ptr(),
+                m as i32,
+                apply_softcap as i32,
+                lptr,
+                aptr,
+                err_buf.as_mut_ptr(),
+                err_buf.len() as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(err_str(&err_buf));
+        }
+        Ok(())
     }
 }
