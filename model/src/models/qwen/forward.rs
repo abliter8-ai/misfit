@@ -1166,11 +1166,11 @@ impl Model {
                         0
                     }
                     None => {
-                        let mut lg = vec![0.0f32; self.n_vocab()?];
                         if let Some(g) = self.hip_graph.as_mut() {
-                            g.step(&x, pos, &cs, &sn, &cs_swa, &sn_swa, Some(&mut lg)).map_err(format::Error)?;
+                            g.step_argmax(&x, pos, &cs, &sn, &cs_swa, &sn_swa).map_err(format::Error)?
+                        } else {
+                            0
                         }
-                        crate::ops::argmax(&lg) as u32
                     }
                 };
                 self.prof.moe += t0.elapsed().as_secs_f64();
@@ -4466,12 +4466,43 @@ impl Model {
             lm_head,
         };
         match HipQwenGraph::create(&cfg, &layer_descs, pinned) {
-            Ok(g) => {
+            Ok(mut g) => {
+                let mut rq_active = false;
+                if let Some(rq) = self.rabitq_head.as_ref() {
+                    let idx = &rq.idx;
+                    let desc = kernels::hip::HipRabitqHeadDesc {
+                        rows: idx.rows as i32,
+                        dm: idx.dm as i32,
+                        rank: idx.rank as i32,
+                        exact_mode: if rq.exact_mode { 1 } else { 0 },
+                        z_thresh: rq.z_thresh,
+                        u: idx.u.as_ptr(),
+                        p_q8: idx.p_q8.as_ptr(),
+                        e_pq: idx.e_pq.as_ptr(),
+                        rot_s1: idx.rot_s1.as_ptr(),
+                        rot_s2: idx.rot_s2.as_ptr(),
+                        rot_perm: idx.rot_perm.as_ptr(),
+                        code1: idx.code1.as_ptr(),
+                        popcnt1: idx.popcnt1.as_ptr(),
+                        scale1: idx.scale1.as_ptr(),
+                        sigma1: idx.sigma1.as_ptr(),
+                        norm_perp: idx.norm_perp.as_ptr(),
+                    };
+                    match g.set_rabitq(&desc) {
+                        Ok(()) => {
+                            rq_active = true;
+                        }
+                        Err(e) => {
+                            eprintln!("hip-graph: Split-RaBitQ upload skipped (using full GPU lm_head): {e}");
+                        }
+                    }
+                }
                 eprintln!(
-                    "hip-graph: GPU-resident single-stream {} decode active ({} layers, cap={})",
+                    "hip-graph: GPU-resident single-stream {} decode active ({} layers, cap={}, rabitq_gpu={})",
                     if is_short { "LFM3" } else { "Qwen3.5/3.8" },
                     self.layers.len(),
-                    self.n_ctx
+                    self.n_ctx,
+                    rq_active
                 );
                 Some(g)
             }

@@ -1617,6 +1617,14 @@ pub fn try_fitq2_matmul_range(
                 }
                 return Ok(());
             }
+            #[cfg(target_arch = "x86_64")]
+            Some(ExpandedTiles::Plain6(buf)) if backend == Fitq2Backend::X86Avx512Vnni => {
+                // SAFETY: resolve_backend verified AVX-512 F/BW/VL/VNNI.
+                unsafe {
+                    crate::x86_fitq2::fitq2_avx512vnni_plain6_range(view, buf, a8, dst, y_stride, nt_begin, nt_end);
+                }
+                return Ok(());
+            }
             Some(ExpandedTiles::Plain8(buf)) => {
                 expanded_view = Fitq2View {
                     code_id: CODE_PLAIN8,
@@ -3186,6 +3194,27 @@ mod tests {
                         }
                     }
                     assert_eq!(y_ref, y_p6, "{}: plain6 i8mm M={m_cnt} mismatch vs scalar", meta.name);
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+                && std::arch::is_x86_feature_detected!("avx512vnni")
+            {
+                for m_cnt in [1usize, 2, 3, 4, 7] {
+                    let x: Vec<f32> = (0..m_cnt * k)
+                        .map(|i| (((i * 71 + ci * 29 + m_cnt * 13) % 1009) as f32 / 504.0) - 1.0)
+                        .collect();
+                    let mut a8 = Fitq2A8::default();
+                    a8.prepare_from_f32(&x, k, m_cnt, k, view.rot_in, view.suh_bits, false);
+                    let mut y_ref = vec![0.0f32; m_cnt * n];
+                    let mut y_p6 = vec![0.0f32; m_cnt * n];
+                    fitq2_matmul_range_scalar(&view, &a8, &mut y_ref, n, 0, n / 16);
+                    unsafe {
+                        crate::x86_fitq2::fitq2_avx512vnni_plain6_range(&view, &p6, &a8, &mut y_p6, n, 0, n / 16);
+                    }
+                    assert_eq!(y_ref, y_p6, "{}: plain6 avx512vnni M={m_cnt} mismatch vs scalar", meta.name);
                 }
             }
         }

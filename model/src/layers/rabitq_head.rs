@@ -114,6 +114,14 @@ fn wht_pow2_inplace(v: &mut [f32]) {
         }
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    if n >= 8 && std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: avx2 + fma verified and `n` is a power of two >= 8.
+        unsafe {
+            kernels::x86_fitq2::hadamard_avx2_f32(v, n);
+        }
+        return;
+    }
     let mut h = 1usize;
     while h < n {
         let step = h << 1;
@@ -286,6 +294,22 @@ fn dot_q8_0_q8_0(a: &[u8], b: &[u8], b_scales: &[f32], nb: usize) -> f32 {
             return unsafe { dot_q8_0_q8_0_neon(a, b, b_scales, nb) };
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS_AVX512F_BW: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512bw")
+        });
+        if *HAS_AVX512F_BW {
+            // SAFETY: avx512f + avx512bw detected once above; `a` and `b` hold `nb * 34` bytes and `b_scales` holds `nb`.
+            return unsafe { dot_q8_0_q8_0_avx512(a, b, b_scales, nb) };
+        }
+        static HAS_AVX2: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::arch::is_x86_feature_detected!("avx2"));
+        if *HAS_AVX2 {
+            // SAFETY: avx2 detected once above.
+            return unsafe { dot_q8_0_q8_0_avx2(a, b, b_scales, nb) };
+        }
+    }
     let mut sum = 0.0f32;
     for blk in 0..nb {
         let pa = &a[blk * 34..(blk + 1) * 34];
@@ -297,6 +321,60 @@ fn dot_q8_0_q8_0(a: &[u8], b: &[u8], b_scales: &[f32], nb: usize) -> f32 {
             s += (pa[2 + i] as i8 as i32) * (pb[2 + i] as i8 as i32);
         }
         sum = (da * db).mul_add(s as f32, sum);
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn dot_q8_0_q8_0_avx512(a: &[u8], b: &[u8], b_scales: &[f32], nb: usize) -> f32 {
+    use core::arch::x86_64::*;
+    let mut sum = 0.0f32;
+    unsafe {
+        let ap = a.as_ptr();
+        let bp = b.as_ptr();
+        for blk in 0..nb {
+            let pa = ap.add(blk * 34);
+            let pb = bp.add(blk * 34);
+            let da = f16_bits_to_f32(u16::from_le_bytes([*pa, *pa.add(1)]));
+            let db = *b_scales.get_unchecked(blk);
+            let va = _mm512_cvtepi8_epi16(_mm256_loadu_si256(pa.add(2).cast()));
+            let vb = _mm512_cvtepi8_epi16(_mm256_loadu_si256(pb.add(2).cast()));
+            let prod = _mm512_madd_epi16(va, vb);
+            let s = _mm512_reduce_add_epi32(prod);
+            sum = (da * db).mul_add(s as f32, sum);
+        }
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_q8_0_q8_0_avx2(a: &[u8], b: &[u8], b_scales: &[f32], nb: usize) -> f32 {
+    use core::arch::x86_64::*;
+    let mut sum = 0.0f32;
+    unsafe {
+        let ap = a.as_ptr();
+        let bp = b.as_ptr();
+        for blk in 0..nb {
+            let pa = ap.add(blk * 34);
+            let pb = bp.add(blk * 34);
+            let da = f16_bits_to_f32(u16::from_le_bytes([*pa, *pa.add(1)]));
+            let db = *b_scales.get_unchecked(blk);
+            let va0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(pa.add(2).cast()));
+            let vb0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(pb.add(2).cast()));
+            let va1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(pa.add(18).cast()));
+            let vb1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(pb.add(18).cast()));
+            let acc = _mm256_add_epi32(_mm256_madd_epi16(va0, vb0), _mm256_madd_epi16(va1, vb1));
+            let hi = _mm256_extracti128_si256::<1>(acc);
+            let s4 = _mm_add_epi32(_mm256_castsi256_si128(acc), hi);
+            let s2 = _mm_add_epi32(s4, _mm_shuffle_epi32::<0b01_00_11_10>(s4));
+            let s1 = _mm_add_epi32(s2, _mm_shuffle_epi32::<0b10_11_00_01>(s2));
+            let s = _mm_cvtsi128_si32(s1);
+            sum = (da * db).mul_add(s as f32, sum);
+        }
     }
     sum
 }
@@ -477,6 +555,16 @@ pub fn dot_b1_bitplanes(code1: &[u8], popcnt1: u16, qp: &QueryBitPlanes, dm: usi
             return unsafe { dot_b1_bitplanes_neon(code1, popcnt1, qp, dm) };
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS_VPOPCNT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512vpopcntdq")
+        });
+        if *HAS_VPOPCNT && qp.n_bytes.is_multiple_of(64) {
+            // SAFETY: avx512f + avx512vpopcntdq verified once above; `nb % 64 == 0` when `dm % 512 == 0`.
+            return unsafe { dot_b1_bitplanes_avx512_vpopcnt(code1, popcnt1, qp, dm) };
+        }
+    }
     let (mut c0, mut c1, mut c2, mut c3) = (0u32, 0u32, 0u32, 0u32);
     for i in 0..qp.n_bytes {
         let w = code1[i];
@@ -487,6 +575,40 @@ pub fn dot_b1_bitplanes(code1: &[u8], popcnt1: u16, qp: &QueryBitPlanes, dm: usi
     }
     let dot_u = (c0 + (c1 << 1) + (c2 << 2) + (c3 << 3)) as f32;
     qp.y_step * (2.0 * dot_u - qp.sum_yq) + qp.y_min * (2.0 * popcnt1 as f32 - dm as f32)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512vpopcntdq")]
+unsafe fn dot_b1_bitplanes_avx512_vpopcnt(code1: &[u8], popcnt1: u16, qp: &QueryBitPlanes, dm: usize) -> f32 {
+    use core::arch::x86_64::*;
+    let nb = qp.n_bytes;
+    unsafe {
+        let cp = code1.as_ptr();
+        let p0 = qp.planes[0].as_ptr();
+        let p1 = qp.planes[1].as_ptr();
+        let p2 = qp.planes[2].as_ptr();
+        let p3 = qp.planes[3].as_ptr();
+        let mut a0 = _mm512_setzero_si512();
+        let mut a1 = _mm512_setzero_si512();
+        let mut a2 = _mm512_setzero_si512();
+        let mut a3 = _mm512_setzero_si512();
+        let mut i = 0usize;
+        while i < nb {
+            let w = _mm512_loadu_si512(cp.add(i).cast());
+            a0 = _mm512_add_epi64(a0, _mm512_popcnt_epi64(_mm512_and_si512(w, _mm512_loadu_si512(p0.add(i).cast()))));
+            a1 = _mm512_add_epi64(a1, _mm512_popcnt_epi64(_mm512_and_si512(w, _mm512_loadu_si512(p1.add(i).cast()))));
+            a2 = _mm512_add_epi64(a2, _mm512_popcnt_epi64(_mm512_and_si512(w, _mm512_loadu_si512(p2.add(i).cast()))));
+            a3 = _mm512_add_epi64(a3, _mm512_popcnt_epi64(_mm512_and_si512(w, _mm512_loadu_si512(p3.add(i).cast()))));
+            i += 64;
+        }
+        let c0 = _mm512_reduce_add_epi64(a0) as u64;
+        let c1 = _mm512_reduce_add_epi64(a1) as u64;
+        let c2 = _mm512_reduce_add_epi64(a2) as u64;
+        let c3 = _mm512_reduce_add_epi64(a3) as u64;
+        let dot_u = (c0 + (c1 << 1) + (c2 << 2) + (c3 << 3)) as f32;
+        qp.y_step * (2.0 * dot_u - qp.sum_yq) + qp.y_min * (2.0 * popcnt1 as f32 - dm as f32)
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -550,6 +672,16 @@ pub fn dot_b2_delta_bitplanes(code1: &[u8], code2_mag: &[u8], qp: &QueryBitPlane
     if qp.n_bytes.is_multiple_of(16) {
         return unsafe { dot_b2_delta_neon(code1, code2_mag, qp) };
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS_VPOPCNT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512vpopcntdq")
+        });
+        if *HAS_VPOPCNT && qp.n_bytes.is_multiple_of(64) {
+            // SAFETY: avx512f + avx512vpopcntdq verified once above; `nb % 64 == 0`.
+            return unsafe { dot_b2_delta_avx512_vpopcnt(code1, code2_mag, qp) };
+        }
+    }
     let (mut p_c0, mut p_c1, mut p_c2, mut p_c3, mut p_cnt) = (0u32, 0u32, 0u32, 0u32, 0u32);
     let (mut n_c0, mut n_c1, mut n_c2, mut n_c3, mut n_cnt) = (0u32, 0u32, 0u32, 0u32, 0u32);
     for i in 0..qp.n_bytes {
@@ -570,6 +702,69 @@ pub fn dot_b2_delta_bitplanes(code1: &[u8], code2_mag: &[u8], qp: &QueryBitPlane
     let dp = (p_c0 + (p_c1 << 1) + (p_c2 << 2) + (p_c3 << 3)) as f32;
     let dn = (n_c0 + (n_c1 << 1) + (n_c2 << 2) + (n_c3 << 3)) as f32;
     qp.y_step * (dp - dn) + qp.y_min * (p_cnt as f32 - n_cnt as f32)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512vpopcntdq")]
+unsafe fn dot_b2_delta_avx512_vpopcnt(code1: &[u8], code2_mag: &[u8], qp: &QueryBitPlanes) -> f32 {
+    use core::arch::x86_64::*;
+    let nb = qp.n_bytes;
+    unsafe {
+        let cp = code1.as_ptr();
+        let mp = code2_mag.as_ptr();
+        let p0 = qp.planes[0].as_ptr();
+        let p1 = qp.planes[1].as_ptr();
+        let p2 = qp.planes[2].as_ptr();
+        let p3 = qp.planes[3].as_ptr();
+        let (mut pa0, mut pa1, mut pa2, mut pa3, mut pac) = (
+            _mm512_setzero_si512(),
+            _mm512_setzero_si512(),
+            _mm512_setzero_si512(),
+            _mm512_setzero_si512(),
+            _mm512_setzero_si512(),
+        );
+        let (mut na0, mut na1, mut na2, mut na3, mut nac) = (
+            _mm512_setzero_si512(),
+            _mm512_setzero_si512(),
+            _mm512_setzero_si512(),
+            _mm512_setzero_si512(),
+            _mm512_setzero_si512(),
+        );
+        let mut i = 0usize;
+        while i < nb {
+            let b1 = _mm512_loadu_si512(cp.add(i).cast());
+            let m = _mm512_loadu_si512(mp.add(i).cast());
+            let pos = _mm512_and_si512(b1, m);
+            let neg = _mm512_andnot_si512(b1, m);
+            let y0 = _mm512_loadu_si512(p0.add(i).cast());
+            let y1 = _mm512_loadu_si512(p1.add(i).cast());
+            let y2 = _mm512_loadu_si512(p2.add(i).cast());
+            let y3 = _mm512_loadu_si512(p3.add(i).cast());
+            pac = _mm512_add_epi64(pac, _mm512_popcnt_epi64(pos));
+            nac = _mm512_add_epi64(nac, _mm512_popcnt_epi64(neg));
+            pa0 = _mm512_add_epi64(pa0, _mm512_popcnt_epi64(_mm512_and_si512(pos, y0)));
+            pa1 = _mm512_add_epi64(pa1, _mm512_popcnt_epi64(_mm512_and_si512(pos, y1)));
+            pa2 = _mm512_add_epi64(pa2, _mm512_popcnt_epi64(_mm512_and_si512(pos, y2)));
+            pa3 = _mm512_add_epi64(pa3, _mm512_popcnt_epi64(_mm512_and_si512(pos, y3)));
+            na0 = _mm512_add_epi64(na0, _mm512_popcnt_epi64(_mm512_and_si512(neg, y0)));
+            na1 = _mm512_add_epi64(na1, _mm512_popcnt_epi64(_mm512_and_si512(neg, y1)));
+            na2 = _mm512_add_epi64(na2, _mm512_popcnt_epi64(_mm512_and_si512(neg, y2)));
+            na3 = _mm512_add_epi64(na3, _mm512_popcnt_epi64(_mm512_and_si512(neg, y3)));
+            i += 64;
+        }
+        let dp = (_mm512_reduce_add_epi64(pa0)
+            + (_mm512_reduce_add_epi64(pa1) << 1)
+            + (_mm512_reduce_add_epi64(pa2) << 2)
+            + (_mm512_reduce_add_epi64(pa3) << 3)) as f32;
+        let dn = (_mm512_reduce_add_epi64(na0)
+            + (_mm512_reduce_add_epi64(na1) << 1)
+            + (_mm512_reduce_add_epi64(na2) << 2)
+            + (_mm512_reduce_add_epi64(na3) << 3)) as f32;
+        let pc = _mm512_reduce_add_epi64(pac) as f32;
+        let nc = _mm512_reduce_add_epi64(nac) as f32;
+        qp.y_step * (dp - dn) + qp.y_min * (pc - nc)
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -803,6 +998,20 @@ impl RabitqHead {
                                         p1 = in(reg) pf_pq,
                                         options(nostack, readonly, preserves_flags)
                                     );
+                                }
+                            }
+                            #[cfg(target_arch = "x86_64")]
+                            if i + 2 < b {
+                                unsafe {
+                                    use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                                    let pf_c1 = idx.code1.as_ptr().add((i + 2) * nb).cast::<i8>();
+                                    let pf_pq = idx.p_q8.as_ptr().add((i + 2) * p_rb).cast::<i8>();
+                                    _mm_prefetch(pf_c1, _MM_HINT_T0);
+                                    _mm_prefetch(pf_c1.add(64), _MM_HINT_T0);
+                                    _mm_prefetch(pf_c1.add(128), _MM_HINT_T0);
+                                    _mm_prefetch(pf_c1.add(192), _MM_HINT_T0);
+                                    _mm_prefetch(pf_pq, _MM_HINT_T0);
+                                    _mm_prefetch(pf_pq.add(64), _MM_HINT_T0);
                                 }
                             }
                             let sp = dot_q8_0_q8_0(&idx.p_q8[i * p_rb..(i + 1) * p_rb], xpar_q8_ro, xpar_scales_ro, p_nb);
@@ -1489,5 +1698,85 @@ mod tests {
         }
         assert_eq!(rq.audit_miss, 0, "Split-RaBitQ had audit misses!");
         assert_eq!(rq.audit_ok, 16);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn split_rabitq_x86_avx512_matches_scalar() {
+        if !(std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vpopcntdq"))
+        {
+            return;
+        }
+        let dm = 2048usize;
+        let nb = dm / 8;
+        let y: Vec<f32> = (0..dm).map(|i| (((i * 37) % 199) as f32 / 99.5) - 1.0).collect();
+        let qp = QueryBitPlanes::pack(&y);
+        let c1: Vec<u8> = (0..nb).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+        let c2: Vec<u8> = (0..nb).map(|i| ((i * 131 + 41) & 0xFF) as u8).collect();
+        let pc1: u16 = c1.iter().map(|b| b.count_ones() as u16).sum();
+
+        let (mut s0, mut s1, mut s2, mut s3) = (0u32, 0u32, 0u32, 0u32);
+        for i in 0..nb {
+            let w = c1[i];
+            s0 += (w & qp.planes[0][i]).count_ones();
+            s1 += (w & qp.planes[1][i]).count_ones();
+            s2 += (w & qp.planes[2][i]).count_ones();
+            s3 += (w & qp.planes[3][i]).count_ones();
+        }
+        let dot_u = (s0 + (s1 << 1) + (s2 << 2) + (s3 << 3)) as f32;
+        let b1_ref = qp.y_step * (2.0 * dot_u - qp.sum_yq) + qp.y_min * (2.0 * pc1 as f32 - dm as f32);
+        let b1_got = unsafe { dot_b1_bitplanes_avx512_vpopcnt(&c1, pc1, &qp, dm) };
+        assert_eq!(b1_got, b1_ref, "avx512 vpopcnt b1 mismatch: {b1_got} vs {b1_ref}");
+
+        let (mut p0, mut p1, mut p2, mut p3, mut pc) = (0u32, 0u32, 0u32, 0u32, 0u32);
+        let (mut n0, mut n1, mut n2, mut n3, mut nc) = (0u32, 0u32, 0u32, 0u32, 0u32);
+        for i in 0..nb {
+            let m = c2[i];
+            let pos = c1[i] & m;
+            let neg = (!c1[i]) & m;
+            pc += pos.count_ones();
+            nc += neg.count_ones();
+            p0 += (pos & qp.planes[0][i]).count_ones();
+            p1 += (pos & qp.planes[1][i]).count_ones();
+            p2 += (pos & qp.planes[2][i]).count_ones();
+            p3 += (pos & qp.planes[3][i]).count_ones();
+            n0 += (neg & qp.planes[0][i]).count_ones();
+            n1 += (neg & qp.planes[1][i]).count_ones();
+            n2 += (neg & qp.planes[2][i]).count_ones();
+            n3 += (neg & qp.planes[3][i]).count_ones();
+        }
+        let dp = (p0 + (p1 << 1) + (p2 << 2) + (p3 << 3)) as f32;
+        let dn = (n0 + (n1 << 1) + (n2 << 2) + (n3 << 3)) as f32;
+        let b2_ref = qp.y_step * (dp - dn) + qp.y_min * (pc as f32 - nc as f32);
+        let b2_got = unsafe { dot_b2_delta_avx512_vpopcnt(&c1, &c2, &qp) };
+        assert_eq!(b2_got, b2_ref, "avx512 vpopcnt b2 delta mismatch: {b2_got} vs {b2_ref}");
+
+        let rank = 128usize;
+        let p_rb = (rank / 32) * 34;
+        let mut qa = vec![0u8; p_rb];
+        let mut qb = vec![0u8; p_rb];
+        let fa: Vec<f32> = (0..rank).map(|i| (((i * 29) % 101) as f32 / 50.0) - 1.0).collect();
+        let fb: Vec<f32> = (0..rank).map(|i| (((i * 43) % 89) as f32 / 44.5) - 1.0).collect();
+        quantize_row_q8_0(&fa, &mut qa);
+        quantize_row_q8_0(&fb, &mut qb);
+        let nb_r = rank / 32;
+        let bsc: Vec<f32> = (0..nb_r)
+            .map(|b| f16_bits_to_f32(u16::from_le_bytes([qb[b * 34], qb[b * 34 + 1]])))
+            .collect();
+        let mut q_ref = 0.0f32;
+        for blk in 0..nb_r {
+            let da = f16_bits_to_f32(u16::from_le_bytes([qa[blk * 34], qa[blk * 34 + 1]]));
+            let mut s = 0i32;
+            for i in 0..32 {
+                s += (qa[blk * 34 + 2 + i] as i8 as i32) * (qb[blk * 34 + 2 + i] as i8 as i32);
+            }
+            q_ref = (da * bsc[blk]).mul_add(s as f32, q_ref);
+        }
+        let q_512 = unsafe { dot_q8_0_q8_0_avx512(&qa, &qb, &bsc, nb_r) };
+        let q_256 = unsafe { dot_q8_0_q8_0_avx2(&qa, &qb, &bsc, nb_r) };
+        assert!((q_512 - q_ref).abs() < 1e-5, "avx512 q8_0 mismatch: {q_512} vs {q_ref}");
+        assert!((q_256 - q_ref).abs() < 1e-5, "avx2 q8_0 mismatch: {q_256} vs {q_ref}");
     }
 }

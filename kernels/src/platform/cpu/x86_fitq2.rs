@@ -322,6 +322,126 @@ pub unsafe fn fitq2_avx512vnni_range(
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn avx512_plain6_panel<const BM: usize>(
+    view: &Fitq2View<'_>,
+    plain6_tiles: &[u8],
+    a8: &Fitq2A8,
+    dst: &mut [f32],
+    y_stride: usize,
+    nt_begin: usize,
+    nt_end: usize,
+    m0: usize,
+) {
+    let k = view.cols_k;
+    let kt_total = k / 16;
+    let tiles_per_blk = a8.a8_block / 16;
+    let n_blk = a8.blocks_per_row;
+    let c2 = view.centre_x2;
+    let tiles_ptr = plain6_tiles.as_ptr();
+    let act_base = a8.q8_linear.as_ptr();
+    unsafe {
+        let v_half_unit = _mm512_set1_ps(0.5f32 * view.unit);
+        let sh_lo = _mm512_setr_epi32(0, 0, 0, 0, 4, 4, 4, 4, 0, 0, 0, 0, 4, 4, 4, 4);
+        let sh_hi = _mm512_setr_epi32(0, 0, 0, 0, 2, 2, 2, 2, 4, 4, 4, 4, 6, 6, 6, 6);
+        let mask_lo = _mm512_set1_epi32(0x0F0F_0F0Fu32 as i32);
+        let mask_hi = _mm512_set1_epi32(0x0303_0303u32 as i32);
+        for nt in nt_begin..nt_end {
+            let mut facc = [_mm512_setzero_ps(); BM];
+            let nt_base = tiles_ptr.add(nt * kt_total * 192);
+            for kb in 0..n_blk {
+                let mut acc = [[_mm512_setzero_si512(); 4]; BM];
+                let kt_base = kb * tiles_per_blk;
+                for sub in 0..tiles_per_blk {
+                    let kt = kt_base + sub;
+                    let tp = nt_base.add(kt * 192);
+                    if kt + 2 < kt_total {
+                        let pf = nt_base.add((kt + 2) * 192).cast::<i8>();
+                        _mm_prefetch(pf, _MM_HINT_T0);
+                        _mm_prefetch(pf.add(64), _MM_HINT_T0);
+                        _mm_prefetch(pf.add(128), _MM_HINT_T0);
+                    }
+                    let lo_a = _mm512_loadu_si512(tp.cast());
+                    let lo_b = _mm512_loadu_si512(tp.add(64).cast());
+                    let hi_all = _mm512_loadu_si512(tp.add(128).cast());
+                    let mut a_b = [_mm512_setzero_si512(); BM];
+                    for bm in 0..BM {
+                        let ap = act_base.add((m0 + bm) * k + kt * 16);
+                        a_b[bm] = _mm512_broadcast_i32x4(_mm_loadu_si128(ap.cast()));
+                    }
+                    macro_rules! step_quad {
+                        ($q:expr, $lo_src:expr, $lo_imm:expr, $hi_imm:expr) => {{
+                            let lo = _mm512_and_si512(
+                                _mm512_srlv_epi32(_mm512_shuffle_i64x2::<$lo_imm>($lo_src, $lo_src), sh_lo),
+                                mask_lo,
+                            );
+                            let hi = _mm512_and_si512(
+                                _mm512_srlv_epi32(_mm512_shuffle_i64x2::<$hi_imm>(hi_all, hi_all), sh_hi),
+                                mask_hi,
+                            );
+                            let w = _mm512_or_si512(lo, _mm512_slli_epi32::<4>(hi));
+                            for bm in 0..BM {
+                                acc[bm][$q] = _mm512_dpbusd_epi32(acc[bm][$q], w, a_b[bm]);
+                            }
+                        }};
+                    }
+                    step_quad!(0, lo_a, 0x50, 0x00);
+                    step_quad!(1, lo_a, 0xFA, 0x55);
+                    step_quad!(2, lo_b, 0x50, 0xAA);
+                    step_quad!(3, lo_b, 0xFA, 0xFF);
+                }
+                for bm in 0..BM {
+                    let raw16 = reduce_16_zmm(acc[bm][0], acc[bm][1], acc[bm][2], acc[bm][3]);
+                    let sa = a8.sum_a[(m0 + bm) * n_blk + kb];
+                    let sx = a8.sx[(m0 + bm) * n_blk + kb];
+                    let centered = _mm512_sub_epi32(_mm512_slli_epi32::<1>(raw16), _mm512_set1_epi32(c2 * sa));
+                    facc[bm] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(centered), _mm512_set1_ps(sx), facc[bm]);
+                }
+            }
+            let srow = _mm512_loadu_ps(view.srow_f32.as_ptr().add(nt * 16));
+            let scale = _mm512_mul_ps(v_half_unit, srow);
+            for bm in 0..BM {
+                let y_ptr = dst.as_mut_ptr().add((m0 + bm) * y_stride + nt * 16);
+                _mm512_storeu_ps(y_ptr, _mm512_mul_ps(facc[bm], scale));
+            }
+        }
+    }
+}
+
+/// Lossless 6-bit packed (`plain6`, 192 B/tile, 0-bit exact for codes `0..=11`) AVX-512 VNNI matmul.
+///
+/// # Safety
+/// Caller guarantees AVX-512 F/BW/VL/VNNI.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+pub unsafe fn fitq2_avx512vnni_plain6_range(
+    view: &Fitq2View<'_>,
+    plain6_tiles: &[u8],
+    a8: &Fitq2A8,
+    dst: &mut [f32],
+    y_stride: usize,
+    nt_begin: usize,
+    nt_end: usize,
+) {
+    let mut m0 = 0usize;
+    unsafe {
+        if a8.m == 1 {
+            avx512_plain6_panel::<1>(view, plain6_tiles, a8, dst, y_stride, nt_begin, nt_end, 0);
+        } else {
+            while m0 + 4 <= a8.m {
+                avx512_plain6_panel::<4>(view, plain6_tiles, a8, dst, y_stride, nt_begin, nt_end, m0);
+                m0 += 4;
+            }
+            match a8.m - m0 {
+                3 => avx512_plain6_panel::<3>(view, plain6_tiles, a8, dst, y_stride, nt_begin, nt_end, m0),
+                2 => avx512_plain6_panel::<2>(view, plain6_tiles, a8, dst, y_stride, nt_begin, nt_end, m0),
+                1 => avx512_plain6_panel::<1>(view, plain6_tiles, a8, dst, y_stride, nt_begin, nt_end, m0),
+                _ => {}
+            }
+        }
+    }
+    apply_output_epilogue(view, a8.m, dst, y_stride, nt_begin, nt_end);
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
 unsafe fn avx512_raw_mac_code<const CODE_IDX: usize>(view: &Fitq2View<'_>, a8: &Fitq2A8, out_s32: &mut [i32]) {
     let n = view.rows_n;
     let k = view.cols_k;

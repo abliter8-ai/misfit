@@ -5,6 +5,7 @@
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
+#include "rabitq_hip.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -83,6 +84,60 @@ __device__ __forceinline__ float wave32_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ float wave32_sum_all(float v) {
+    v += __shfl_xor(v, 16, 32);
+    v += __shfl_xor(v, 8, 32);
+    v += __shfl_xor(v, 4, 32);
+    v += __shfl_xor(v, 2, 32);
+    v += __shfl_xor(v, 1, 32);
+    return v;
+}
+
+__device__ __forceinline__ float wave32_max_all(float v) {
+    v = fmaxf(v, __shfl_xor(v, 16, 32));
+    v = fmaxf(v, __shfl_xor(v, 8, 32));
+    v = fmaxf(v, __shfl_xor(v, 4, 32));
+    v = fmaxf(v, __shfl_xor(v, 2, 32));
+    v = fmaxf(v, __shfl_xor(v, 1, 32));
+    return v;
+}
+
+__device__ __forceinline__ int32_t wave32_sum_i32_all(int32_t v) {
+    v += __shfl_xor(v, 16, 32);
+    v += __shfl_xor(v, 8, 32);
+    v += __shfl_xor(v, 4, 32);
+    v += __shfl_xor(v, 2, 32);
+    v += __shfl_xor(v, 1, 32);
+    return v;
+}
+
+// Pure Wave32 register orthonormal H_128 Walsh-Hadamard transform (32 lanes x 4 floats).
+// ZERO shared memory, ZERO __syncthreads().
+__device__ __forceinline__ void wht128_wave32_inplace(float (&v)[4], uint32_t lane) {
+    {
+        float a0 = v[0], b0 = v[1], a1 = v[2], b1 = v[3];
+        v[0] = a0 + b0; v[1] = a0 - b0;
+        v[2] = a1 + b1; v[3] = a1 - b1;
+    }
+    {
+        float a0 = v[0], b0 = v[2], a1 = v[1], b1 = v[3];
+        v[0] = a0 + b0; v[2] = a0 - b0;
+        v[1] = a1 + b1; v[3] = a1 - b1;
+    }
+    #pragma unroll
+    for (int s = 1; s < 32; s <<= 1) {
+        const bool hi = (lane & static_cast<uint32_t>(s)) != 0u;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float p = __shfl_xor(v[i], s, 32);
+            v[i] = hi ? (p - v[i]) : (v[i] + p);
+        }
+    }
+    constexpr float INV_SQRT128 = 0.08838834764831843f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] *= INV_SQRT128;
+}
+
 // grid = (1), block = (256)
 __global__ void __launch_bounds__(256) qwen_hip_rmsnorm_f32(
     const float* __restrict__ x,
@@ -138,90 +193,141 @@ __global__ void __launch_bounds__(256) qwen_hip_rmsnorm_add_f32(
     }
 }
 
-// grid = (cols_k / 128), block = (128)
+// Pure Wave32 A8 prep (1 warp = 128 elems, 4 warps/CTA). Zero LDS & zero barriers when rot_in == 128 or 1!
+// grid = ((cols_k/128 + 3) / 4), block = (128)
 __global__ void __launch_bounds__(128) qwen_hip_a8_prep_f32(
     const float* __restrict__ x,
     const uint32_t* __restrict__ suh,
     int8_t* __restrict__ q8_lin,
     float* __restrict__ sx_out,
     int32_t* __restrict__ sum_out,
+    int32_t n_blocks,
     int32_t rot_in,
     int32_t has_suh
 ) {
-    const int blk = static_cast<int>(blockIdx.x);
-    const uint32_t tid = threadIdx.x;
-    const int idx = blk * 128 + static_cast<int>(tid);
-    float v = x[idx];
-    if (has_suh != 0 && read_bit_dev(suh, idx)) {
-        v = -v;
+    const int wid = static_cast<int>(threadIdx.x >> 5);
+    const uint32_t lane = threadIdx.x & 31u;
+    const int blk = static_cast<int>(blockIdx.x) * 4 + wid;
+    if (blk >= n_blocks) return;
+    const int c0 = blk * 128 + static_cast<int>(lane) * 4;
+    const float4 xf = *reinterpret_cast<const float4*>(x + c0);
+    float v[4] = { xf.x, xf.y, xf.z, xf.w };
+    if (has_suh != 0) {
+        const uint32_t mask = (suh[c0 >> 5] >> static_cast<uint32_t>(c0 & 31)) & 0xFu;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if ((mask & (1u << i)) != 0u) v[i] = -v[i];
+        }
     }
-    __shared__ float sh[128];
-    sh[tid] = v;
-    if (rot_in > 1) {
-        hadamard_sh_128(sh, tid, rot_in);
-    } else {
-        __syncthreads();
+    if (rot_in == 128) {
+        wht128_wave32_inplace(v, lane);
+    } else if (rot_in > 1) {
+        // Fallback for non-128 power-of-two rotations via lane butterfly
+        for (int h = 1; h < rot_in; h <<= 1) {
+            if (h == 1) {
+                float a0 = v[0], b0 = v[1], a1 = v[2], b1 = v[3];
+                v[0] = a0 + b0; v[1] = a0 - b0; v[2] = a1 + b1; v[3] = a1 - b1;
+            } else if (h == 2) {
+                float a0 = v[0], b0 = v[2], a1 = v[1], b1 = v[3];
+                v[0] = a0 + b0; v[2] = a0 - b0; v[1] = a1 + b1; v[3] = a1 - b1;
+            } else {
+                const int s = h >> 2;
+                const bool hi = (lane & static_cast<uint32_t>(s)) != 0u;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float p = __shfl_xor(v[i], s, 32);
+                    v[i] = hi ? (p - v[i]) : (v[i] + p);
+                }
+            }
+        }
+        const float inv = rsqrtf(static_cast<float>(rot_in));
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] *= inv;
     }
-    const float val = sh[tid];
-
-    __shared__ float sh_max[128];
-    sh_max[tid] = fabsf(val);
-    __syncthreads();
-    for (uint32_t s = 64u; s > 0u; s >>= 1) {
-        if (tid < s) sh_max[tid] = fmaxf(sh_max[tid], sh_max[tid + s]);
-        __syncthreads();
-    }
-    const float mx = sh_max[0];
-    const float sx = mx / 127.0f;
+    float mx = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    mx = wave32_max_all(mx);
+    const float sx = mx * (1.0f / 127.0f);
     const float inv = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
-    int32_t q = static_cast<int32_t>(rintf(val * inv));
-    if (q < -127) q = -127;
-    if (q > 127) q = 127;
-    q8_lin[idx] = static_cast<int8_t>(q);
-
-    __shared__ int32_t sh_sum[128];
-    sh_sum[tid] = q;
-    __syncthreads();
-    for (uint32_t s = 64u; s > 0u; s >>= 1) {
-        if (tid < s) sh_sum[tid] += sh_sum[tid + s];
-        __syncthreads();
+    int8_t q[4];
+    int32_t sa = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int32_t qi = static_cast<int32_t>(rintf(v[i] * inv));
+        if (qi < -127) qi = -127;
+        if (qi > 127) qi = 127;
+        q[i] = static_cast<int8_t>(qi);
+        sa += qi;
     }
-    if (tid == 0u) {
+    sa = wave32_sum_i32_all(sa);
+    const uint32_t packed = static_cast<uint32_t>(static_cast<uint8_t>(q[0]))
+                          | (static_cast<uint32_t>(static_cast<uint8_t>(q[1])) << 8)
+                          | (static_cast<uint32_t>(static_cast<uint8_t>(q[2])) << 16)
+                          | (static_cast<uint32_t>(static_cast<uint8_t>(q[3])) << 24);
+    *reinterpret_cast<uint32_t*>(q8_lin + c0) = packed;
+    if (lane == 0u) {
         sx_out[blk] = sx;
-        sum_out[blk] = sh_sum[0];
+        sum_out[blk] = sa;
     }
 }
 
-// grid = (rows_n / 128), block = (128)
+// Pure Wave32 output epilogue (1 warp = 128 elems, 4 warps/CTA). Zero LDS & zero barriers!
+// grid = ((rows_n/128 + 3) / 4), block = (128)
 __global__ void __launch_bounds__(128) qwen_hip_epilogue_f32(
     float* __restrict__ y,
     float* __restrict__ residual,
     const uint32_t* __restrict__ svh,
     const uint32_t* __restrict__ svh_zero,
+    int32_t n_groups,
     int32_t rot_out,
     int32_t has_svh,
     int32_t has_zero,
     int32_t add_residual
 ) {
-    const uint32_t tid = threadIdx.x;
-    const int idx = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(tid);
-    __shared__ float sh[128];
-    sh[tid] = y[idx];
-    if (rot_out > 1) {
-        hadamard_sh_128(sh, tid, rot_out);
-    } else {
-        __syncthreads();
+    const int wid = static_cast<int>(threadIdx.x >> 5);
+    const uint32_t lane = threadIdx.x & 31u;
+    const int grp = static_cast<int>(blockIdx.x) * 4 + wid;
+    if (grp >= n_groups) return;
+    const int c0 = grp * 128 + static_cast<int>(lane) * 4;
+    const float4 yf = *reinterpret_cast<const float4*>(y + c0);
+    float v[4] = { yf.x, yf.y, yf.z, yf.w };
+    if (rot_out == 128) {
+        wht128_wave32_inplace(v, lane);
+    } else if (rot_out > 1) {
+        for (int h = 1; h < rot_out; h <<= 1) {
+            if (h == 1) {
+                float a0 = v[0], b0 = v[1], a1 = v[2], b1 = v[3];
+                v[0] = a0 + b0; v[1] = a0 - b0; v[2] = a1 + b1; v[3] = a1 - b1;
+            } else if (h == 2) {
+                float a0 = v[0], b0 = v[2], a1 = v[1], b1 = v[3];
+                v[0] = a0 + b0; v[2] = a0 - b0; v[1] = a1 + b1; v[3] = a1 - b1;
+            } else {
+                const int s = h >> 2;
+                const bool hi = (lane & static_cast<uint32_t>(s)) != 0u;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float p = __shfl_xor(v[i], s, 32);
+                    v[i] = hi ? (p - v[i]) : (v[i] + p);
+                }
+            }
+        }
+        const float inv = rsqrtf(static_cast<float>(rot_out));
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] *= inv;
     }
-    float v = sh[tid];
-    if (has_zero != 0 && read_bit_dev(svh_zero, idx)) {
-        v = 0.0f;
-    } else if (has_svh != 0 && read_bit_dev(svh, idx)) {
-        v = -v;
+    const uint32_t shift = static_cast<uint32_t>(c0 & 31);
+    const uint32_t zmask = (has_zero != 0) ? ((svh_zero[c0 >> 5] >> shift) & 0xFu) : 0u;
+    const uint32_t smask = (has_svh != 0) ? ((svh[c0 >> 5] >> shift) & 0xFu) : 0u;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if ((zmask & (1u << i)) != 0u) v[i] = 0.0f;
+        else if ((smask & (1u << i)) != 0u) v[i] = -v[i];
     }
     if (add_residual != 0) {
-        residual[idx] += v;
+        float4 rv = *reinterpret_cast<const float4*>(residual + c0);
+        rv.x += v[0]; rv.y += v[1]; rv.z += v[2]; rv.w += v[3];
+        *reinterpret_cast<float4*>(residual + c0) = rv;
     } else {
-        y[idx] = v;
+        *reinterpret_cast<float4*>(y + c0) = make_float4(v[0], v[1], v[2], v[3]);
     }
 }
 
@@ -459,8 +565,9 @@ __global__ void __launch_bounds__(256) qwen_hip_attn_prep_f32(
     }
 }
 
-// grid = (nh), block = (256)
-__global__ void __launch_bounds__(256) qwen_hip_attn_gqa_f32(
+// Zero-barrier Wave32 Flash-Decoding for short spans (1 wave/head, __half2 loads, 0 LDS, 0 __syncthreads).
+// grid = (nh), block = (32)
+__global__ void __launch_bounds__(32) qwen_hip_attn_gqa_f32(
     const float* __restrict__ q,
     const float* __restrict__ gate,
     const __half* __restrict__ kv_k,
@@ -475,50 +582,69 @@ __global__ void __launch_bounds__(256) qwen_hip_attn_gqa_f32(
     int32_t cap
 ) {
     const int h = static_cast<int>(blockIdx.x);
-    const int tid = static_cast<int>(threadIdx.x);
-    const int lane = tid & 31;
-    const int wid = tid >> 5;
+    const int lane = static_cast<int>(threadIdx.x);
     const int kvh = h / (nh / nkv);
     const float scale = rsqrtf(static_cast<float>(hd));
-    const float qi = (tid < hd) ? q[h * hd + tid] : 0.0f;
+    const int hd2 = hd >> 1;
+    const int n_it = hd2 >> 5; // hd=128 -> 2, hd=256 -> 4 (half2 per lane)
+    float q0[4] = {0.f, 0.f, 0.f, 0.f};
+    float q1[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc0[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc1[4] = {0.f, 0.f, 0.f, 0.f};
+    const float* qp = q + h * hd;
+    for (int j = 0; j < n_it; ++j) {
+        const int c = (j * 32 + lane) * 2;
+        q0[j] = qp[c] * scale;
+        q1[j] = qp[c + 1] * scale;
+    }
 
     float m_cur = -INFINITY;
     float l_cur = 0.0f;
-    float acc = 0.0f;
-    __shared__ float sh_w[8];
+    const size_t kv_base2 = static_cast<size_t>(kvh * cap) * static_cast<size_t>(hd2);
+    const __half2* kv_k2 = reinterpret_cast<const __half2*>(kv_k) + kv_base2;
+    const __half2* kv_v2 = reinterpret_cast<const __half2*>(kv_v) + kv_base2;
 
-    const size_t kv_base = static_cast<size_t>(kvh * cap) * static_cast<size_t>(hd);
     for (int pos = start_pos; pos <= pos_end; ++pos) {
-        const size_t at = kv_base + static_cast<size_t>(pos) * static_cast<size_t>(hd);
-        const float prod = (tid < hd) ? (qi * __half2float(kv_k[at + static_cast<size_t>(tid)])) : 0.0f;
-        const float wsum = wave32_sum(prod);
-        if (lane == 0) sh_w[wid] = wsum;
-        __syncthreads();
-        const float dot_qk = (sh_w[0] + sh_w[1]) + (sh_w[2] + sh_w[3])
-                           + (sh_w[4] + sh_w[5]) + (sh_w[6] + sh_w[7]);
-        const float score = dot_qk * scale;
+        const __half2* kp = kv_k2 + static_cast<size_t>(pos) * static_cast<size_t>(hd2);
+        const __half2* vp = kv_v2 + static_cast<size_t>(pos) * static_cast<size_t>(hd2);
+        float dot_qk = 0.0f;
+        for (int j = 0; j < n_it; ++j) {
+            const float2 kf = __half22float2(__ldg(kp + j * 32 + lane));
+            dot_qk = fmaf(q0[j], kf.x, dot_qk);
+            dot_qk = fmaf(q1[j], kf.y, dot_qk);
+        }
+        const float score = wave32_sum_all(dot_qk);
         const float m_new = fmaxf(m_cur, score);
         const float e_old = expf(m_cur - m_new);
         const float e_new = expf(score - m_new);
         l_cur = l_cur * e_old + e_new;
-        if (tid < hd) {
-            acc = acc * e_old + e_new * __half2float(kv_v[at + static_cast<size_t>(tid)]);
+        for (int j = 0; j < n_it; ++j) {
+            const float2 vf = __half22float2(__ldg(vp + j * 32 + lane));
+            acc0[j] = fmaf(acc0[j], e_old, e_new * vf.x);
+            acc1[j] = fmaf(acc1[j], e_old, e_new * vf.y);
         }
         m_cur = m_new;
     }
 
-    if (tid < hd) {
-        float out_v = acc / l_cur;
+    const float inv_l = 1.0f / l_cur;
+    for (int j = 0; j < n_it; ++j) {
+        const int c = (j * 32 + lane) * 2;
+        float o0 = acc0[j] * inv_l;
+        float o1 = acc1[j] * inv_l;
         if (gated != 0) {
-            const float gv = gate[h * hd + tid];
-            out_v *= 1.0f / (1.0f + expf(-gv));
+            const float g0 = gate[h * hd + c];
+            const float g1 = gate[h * hd + c + 1];
+            o0 *= 1.0f / (1.0f + expf(-g0));
+            o1 *= 1.0f / (1.0f + expf(-g1));
         }
-        att[h * hd + tid] = out_v;
+        att[h * hd + c] = o0;
+        att[h * hd + c + 1] = o1;
     }
 }
 
-// Flash-Decoding split-K pass 1: grid = (nh, n_splits), block = (256)
-__global__ void __launch_bounds__(256) qwen_hip_attn_gqa_split_f32(
+// Zero-barrier Wave32 Flash-Decoding split-K pass 1: 1 Wave32 per (h, sp), __half2 loads, 0 LDS, 0 __syncthreads!
+// grid = (nh, n_splits), block = (32)
+__global__ void __launch_bounds__(32) qwen_hip_attn_gqa_split_f32(
     const float* __restrict__ q,
     const __half* __restrict__ kv_k,
     const __half* __restrict__ kv_v,
@@ -535,61 +661,77 @@ __global__ void __launch_bounds__(256) qwen_hip_attn_gqa_split_f32(
 ) {
     const int h = static_cast<int>(blockIdx.x);
     const int sp = static_cast<int>(blockIdx.y);
-    const int tid = static_cast<int>(threadIdx.x);
-    const int lane = tid & 31;
-    const int wid = tid >> 5;
+    const int lane = static_cast<int>(threadIdx.x);
     const int total = pos_end + 1 - start_pos;
     const int chunk = (total + n_splits - 1) / n_splits;
     const int p0 = start_pos + sp * chunk;
     const int p1 = (pos_end + 1 < p0 + chunk) ? (pos_end + 1) : (p0 + chunk);
     const int slot = h * n_splits + sp;
+    const int hd2 = hd >> 1;
+    const int n_it = hd2 >> 5;
 
     if (p0 >= p1) {
-        if (tid == 0) {
+        if (lane == 0) {
             part_m[slot] = -INFINITY;
             part_l[slot] = 0.0f;
         }
-        if (tid < hd) {
-            part_o[static_cast<size_t>(slot) * static_cast<size_t>(hd) + static_cast<size_t>(tid)] = 0.0f;
+        float* po = part_o + static_cast<size_t>(slot) * static_cast<size_t>(hd);
+        for (int j = 0; j < n_it; ++j) {
+            const int c = (j * 32 + lane) * 2;
+            po[c] = 0.0f; po[c + 1] = 0.0f;
         }
         return;
     }
 
     const int kvh = h / (nh / nkv);
     const float scale = rsqrtf(static_cast<float>(hd));
-    const float qi = (tid < hd) ? q[h * hd + tid] : 0.0f;
+    float q0[4] = {0.f, 0.f, 0.f, 0.f};
+    float q1[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc0[4] = {0.f, 0.f, 0.f, 0.f};
+    float acc1[4] = {0.f, 0.f, 0.f, 0.f};
+    const float* qp = q + h * hd;
+    for (int j = 0; j < n_it; ++j) {
+        const int c = (j * 32 + lane) * 2;
+        q0[j] = qp[c] * scale;
+        q1[j] = qp[c + 1] * scale;
+    }
 
     float m_cur = -INFINITY;
     float l_cur = 0.0f;
-    float acc = 0.0f;
-    __shared__ float sh_w[8];
+    const size_t kv_base2 = static_cast<size_t>(kvh * cap) * static_cast<size_t>(hd2);
+    const __half2* kv_k2 = reinterpret_cast<const __half2*>(kv_k) + kv_base2;
+    const __half2* kv_v2 = reinterpret_cast<const __half2*>(kv_v) + kv_base2;
 
-    const size_t kv_base = static_cast<size_t>(kvh * cap) * static_cast<size_t>(hd);
     for (int pos = p0; pos < p1; ++pos) {
-        const size_t at = kv_base + static_cast<size_t>(pos) * static_cast<size_t>(hd);
-        const float prod = (tid < hd) ? (qi * __half2float(kv_k[at + static_cast<size_t>(tid)])) : 0.0f;
-        const float wsum = wave32_sum(prod);
-        if (lane == 0) sh_w[wid] = wsum;
-        __syncthreads();
-        const float dot_qk = (sh_w[0] + sh_w[1]) + (sh_w[2] + sh_w[3])
-                           + (sh_w[4] + sh_w[5]) + (sh_w[6] + sh_w[7]);
-        const float score = dot_qk * scale;
+        const __half2* kp = kv_k2 + static_cast<size_t>(pos) * static_cast<size_t>(hd2);
+        const __half2* vp = kv_v2 + static_cast<size_t>(pos) * static_cast<size_t>(hd2);
+        float dot_qk = 0.0f;
+        for (int j = 0; j < n_it; ++j) {
+            const float2 kf = __half22float2(__ldg(kp + j * 32 + lane));
+            dot_qk = fmaf(q0[j], kf.x, dot_qk);
+            dot_qk = fmaf(q1[j], kf.y, dot_qk);
+        }
+        const float score = wave32_sum_all(dot_qk);
         const float m_new = fmaxf(m_cur, score);
         const float e_old = expf(m_cur - m_new);
         const float e_new = expf(score - m_new);
         l_cur = l_cur * e_old + e_new;
-        if (tid < hd) {
-            acc = acc * e_old + e_new * __half2float(kv_v[at + static_cast<size_t>(tid)]);
+        for (int j = 0; j < n_it; ++j) {
+            const float2 vf = __half22float2(__ldg(vp + j * 32 + lane));
+            acc0[j] = fmaf(acc0[j], e_old, e_new * vf.x);
+            acc1[j] = fmaf(acc1[j], e_old, e_new * vf.y);
         }
         m_cur = m_new;
     }
 
-    if (tid == 0) {
+    if (lane == 0) {
         part_m[slot] = m_cur;
         part_l[slot] = l_cur;
     }
-    if (tid < hd) {
-        part_o[static_cast<size_t>(slot) * static_cast<size_t>(hd) + static_cast<size_t>(tid)] = acc;
+    float* po = part_o + static_cast<size_t>(slot) * static_cast<size_t>(hd);
+    for (int j = 0; j < n_it; ++j) {
+        const int c = (j * 32 + lane) * 2;
+        po[c] = acc0[j]; po[c + 1] = acc1[j];
     }
 }
 
@@ -865,6 +1007,12 @@ struct HipQwenGraphImpl {
     float* h_sn_swa = nullptr;
     float* h_logits = nullptr;
 
+    // Optional native Wave32 GPU Split-RaBitQ lm_head
+    rabitq_hip::RabitqHeadGpu rq{};
+    bool has_rq = false;
+    int32_t* d_full_tok = nullptr;
+    int32_t* h_full_tok = nullptr;
+
     void* alloc_dev(size_t bytes, char* err_buf, int err_cap) {
         if (bytes < 64) bytes = 64;
         void* p = nullptr;
@@ -898,6 +1046,10 @@ struct HipQwenGraphImpl {
         if (stream) {
             (void)hipStreamSynchronize(stream);
             (void)hipStreamDestroy(stream);
+        }
+        if (has_rq) {
+            rq.free_all();
+            has_rq = false;
         }
         for (void* p : owned_dev_ptrs) {
             if (p) (void)hipFree(p);
@@ -944,8 +1096,9 @@ static int launch_fitq2_proj(
     const bool has_suh = (mat.d_suh != nullptr);
     if (a8_cache.x_in != d_x_in || a8_cache.cols_k != mat.cols_k
         || a8_cache.rot_in != mat.rot_in || a8_cache.d_suh != mat.d_suh) {
-        qwen_hip_a8_prep_f32<<<dim3(mat.cols_k / 128, 1, 1), dim3(128, 1, 1), 0, g->stream>>>(
-            d_x_in, mat.d_suh, g->d_a8_lin, g->d_a8_sx, g->d_a8_sum, mat.rot_in, has_suh ? 1 : 0);
+        const int32_t n_blk = mat.cols_k / 128;
+        qwen_hip_a8_prep_f32<<<dim3((n_blk + 3) / 4, 1, 1), dim3(128, 1, 1), 0, g->stream>>>(
+            d_x_in, mat.d_suh, g->d_a8_lin, g->d_a8_sx, g->d_a8_sum, n_blk, mat.rot_in, has_suh ? 1 : 0);
         a8_cache.x_in = d_x_in;
         a8_cache.cols_k = mat.cols_k;
         a8_cache.rot_in = mat.rot_in;
@@ -960,9 +1113,10 @@ static int launch_fitq2_proj(
     const bool has_svh = (mat.d_svh != nullptr);
     const bool has_zero = (mat.d_svh_zero != nullptr);
     if (mat.rot_out > 1 || has_svh || has_zero || add_residual) {
-        qwen_hip_epilogue_f32<<<dim3(mat.rows_n / 128, 1, 1), dim3(128, 1, 1), 0, g->stream>>>(
+        const int32_t n_grp = mat.rows_n / 128;
+        qwen_hip_epilogue_f32<<<dim3((n_grp + 3) / 4, 1, 1), dim3(128, 1, 1), 0, g->stream>>>(
             d_y_out, d_residual, mat.d_svh, mat.d_svh_zero,
-            mat.rot_out, has_svh ? 1 : 0, has_zero ? 1 : 0, add_residual ? 1 : 0);
+            n_grp, mat.rot_out, has_svh ? 1 : 0, has_zero ? 1 : 0, add_residual ? 1 : 0);
     }
     return 0;
 }
@@ -1195,20 +1349,17 @@ void misfit_qwen_hip_sync_kv_bulk_to_cpu(
     (void)hipStreamSynchronize(g->stream);
 }
 
-int misfit_qwen_hip_step(
-    void* graph,
+static int run_qwen_hip_trunk_async(
+    HipQwenGraphImpl* g,
     const float* x_in,
     int32_t pos,
     const float* cs,
     const float* sn,
     const float* cs_swa,
     const float* sn_swa,
-    float* logits_out,
-    int32_t want_logits,
     char* err_buf,
     int err_cap
 ) {
-    auto* g = static_cast<HipQwenGraphImpl*>(graph);
     if (!g || !x_in) {
         set_err(err_buf, err_cap, "null argument to misfit_qwen_hip_step");
         return -1;
@@ -1286,15 +1437,15 @@ int misfit_qwen_hip_step(
                 c.hd, c.nh, layer_n_rot, gl.gated, pos, c.cap, c.eps);
 
             if (span > 256) {
-                const int32_t n_splits = (span >= 4096) ? 32 : 16;
-                qwen_hip_attn_gqa_split_f32<<<dim3(c.nh, n_splits), dim3(256), 0, g->stream>>>(
+                const int32_t n_splits = (span >= 1024) ? 32 : 16;
+                qwen_hip_attn_gqa_split_f32<<<dim3(c.nh, n_splits), dim3(32), 0, g->stream>>>(
                     g->d_q, gl.d_kv_k, gl.d_kv_v, g->d_attn_part_m, g->d_attn_part_l, g->d_attn_part_o,
                     c.hd, c.nh, c.nkv, pos, start_pos, c.cap, n_splits);
                 qwen_hip_attn_gqa_merge_f32<<<dim3(c.nh), dim3(256), 0, g->stream>>>(
                     g->d_gate, g->d_attn_part_m, g->d_attn_part_l, g->d_attn_part_o, g->d_att,
                     c.hd, gl.gated, n_splits);
             } else {
-                qwen_hip_attn_gqa_f32<<<dim3(c.nh), dim3(256), 0, g->stream>>>(
+                qwen_hip_attn_gqa_f32<<<dim3(c.nh), dim3(32), 0, g->stream>>>(
                     g->d_q, g->d_gate, gl.d_kv_k, gl.d_kv_v, g->d_att,
                     c.hd, c.nh, c.nkv, gl.gated, pos, start_pos, c.cap);
             }
@@ -1332,6 +1483,27 @@ int misfit_qwen_hip_step(
         }
     }
 
+    return 0;
+}
+
+int misfit_qwen_hip_step(
+    void* graph,
+    const float* x_in,
+    int32_t pos,
+    const float* cs,
+    const float* sn,
+    const float* cs_swa,
+    const float* sn_swa,
+    float* logits_out,
+    int32_t want_logits,
+    char* err_buf,
+    int err_cap
+) {
+    auto* g = static_cast<HipQwenGraphImpl*>(graph);
+    if (run_qwen_hip_trunk_async(g, x_in, pos, cs, sn, cs_swa, sn_swa, err_buf, err_cap) != 0) {
+        return -1;
+    }
+    const auto& c = g->cfg;
     if (want_logits != 0) {
         A8CacheState a8_cache{};
         qwen_hip_rmsnorm_f32<<<dim3(1), dim3(256), 0, g->stream>>>(g->d_x, g->d_out_norm, g->d_xn, c.dm, c.eps);
@@ -1348,6 +1520,223 @@ int misfit_qwen_hip_step(
     if (want_logits != 0 && logits_out != nullptr) {
         std::memcpy(logits_out, g->h_logits, static_cast<size_t>(c.vocab) * sizeof(float));
     }
+    return 0;
+}
+
+struct HipRabitqHeadDesc {
+    int32_t rows;
+    int32_t dm;
+    int32_t rank;
+    int32_t exact_mode;
+    float z_thresh;
+    const float* u;
+    const uint8_t* p_q8;
+    const float* e_pq;
+    const uint32_t* rot_s1;
+    const uint32_t* rot_s2;
+    const uint32_t* rot_perm;
+    const uint8_t* code1;
+    const uint16_t* popcnt1;
+    const float* scale1;
+    const float* sigma1;
+    const float* norm_perp;
+};
+
+static bool upload_rq_buf(void** dst, const void* src, size_t bytes, const char* what, char* err_buf, int err_cap) {
+    if (bytes < 16) bytes = 16;
+    if (!hip_ok(hipMalloc(dst, bytes), what, err_buf, err_cap)) return false;
+    if (src) {
+        if (!hip_ok(hipMemcpy(*dst, src, bytes, hipMemcpyHostToDevice), what, err_buf, err_cap)) return false;
+    } else {
+        (void)hipMemset(*dst, 0, bytes);
+    }
+    return true;
+}
+
+int misfit_qwen_hip_set_rabitq(
+    void* graph,
+    const HipRabitqHeadDesc* d,
+    char* err_buf,
+    int err_cap
+) {
+    auto* g = static_cast<HipQwenGraphImpl*>(graph);
+    if (!g || !d) {
+        set_err(err_buf, err_cap, "null argument to misfit_qwen_hip_set_rabitq");
+        return -1;
+    }
+    if (d->rows != g->cfg.vocab || d->dm != g->cfg.dm || (d->rows % 128) != 0
+        || (d->dm % 128) != 0 || (d->rank % 32) != 0 || d->rank <= 0) {
+        set_err(err_buf, err_cap, "incompatible Split-RaBitQ dimensions for HipQwenGraph");
+        return -1;
+    }
+    const size_t prep_smem = static_cast<size_t>(2 * d->dm + d->rank) * sizeof(float);
+    const size_t s1_smem = static_cast<size_t>(4 * (d->dm / 32) + d->rank) * sizeof(float);
+    if (prep_smem > 49152 || s1_smem > 49152) {
+        set_err(err_buf, err_cap, "Split-RaBitQ shared memory exceeds 48 KiB limit");
+        return -1;
+    }
+    if (g->has_rq) {
+        g->rq.free_all();
+        g->has_rq = false;
+    }
+    auto& rq = g->rq;
+    rq.rows = d->rows;
+    rq.n_grp = d->rows / rabitq_hip::RQ_GRP;
+    rq.dm = d->dm;
+    rq.rank = d->rank;
+    rq.n_bytes = d->dm / 8;
+    rq.n_words = d->dm / 32;
+    rq.p_rb = (d->rank / 32) * 34;
+    rq.exact_mode = d->exact_mode;
+    rq.z_thresh = d->z_thresh;
+
+    // Transpose code1 [rows, n_bytes] -> coalesced SoA [n_grp, n_words, 128] uint32_t once at load.
+    const size_t c1_words = static_cast<size_t>(rq.n_grp) * static_cast<size_t>(rq.n_words) * rabitq_hip::RQ_GRP;
+    std::vector<uint32_t> code1_soa(c1_words, 0u);
+    for (int grp = 0; grp < rq.n_grp; ++grp) {
+        for (int tid = 0; tid < rabitq_hip::RQ_GRP; ++tid) {
+            const int r = grp * rabitq_hip::RQ_GRP + tid;
+            const uint8_t* src_row = d->code1 + static_cast<size_t>(r) * static_cast<size_t>(rq.n_bytes);
+            for (int w = 0; w < rq.n_words; ++w) {
+                uint32_t word = 0u;
+                std::memcpy(&word, src_row + w * 4, 4);
+                code1_soa[(static_cast<size_t>(grp) * rq.n_words + w) * rabitq_hip::RQ_GRP + tid] = word;
+            }
+        }
+    }
+
+    const size_t rsz = static_cast<size_t>(rq.rows);
+    const size_t dsz = static_cast<size_t>(rq.dm);
+    const size_t ksz = static_cast<size_t>(rq.rank);
+    const size_t gsz = static_cast<size_t>(rq.n_grp);
+    bool ok = upload_rq_buf(reinterpret_cast<void**>(&rq.d_u), d->u, ksz * dsz * 4, "rq.d_u", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_p_q8), d->p_q8, rsz * rq.p_rb, "rq.d_p_q8", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_e_pq), d->e_pq, rsz * 4, "rq.d_e_pq", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_rot_s1), d->rot_s1, static_cast<size_t>(rq.n_words) * 4, "rq.d_rot_s1", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_rot_s2), d->rot_s2, static_cast<size_t>(rq.n_words) * 4, "rq.d_rot_s2", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_rot_perm), d->rot_perm, dsz * 4, "rq.d_rot_perm", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_code1_soa), code1_soa.data(), c1_words * 4, "rq.d_code1_soa", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_popcnt1), d->popcnt1, rsz * 2, "rq.d_popcnt1", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_scale1), d->scale1, rsz * 4, "rq.d_scale1", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_sigma1), d->sigma1, rsz * 4, "rq.d_sigma1", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_norm_perp), d->norm_perp, rsz * 4, "rq.d_norm_perp", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_q_xpar), nullptr, ksz * 4, "rq.d_q_xpar", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_q_scalars), nullptr, 32, "rq.d_q_scalars", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_q_planes), nullptr, static_cast<size_t>(4 * rq.n_words) * 4, "rq.d_q_planes", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_grp_est), nullptr, gsz * 4, "rq.d_grp_est", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_grp_ub), nullptr, gsz * 4, "rq.d_grp_ub", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_seed_grp), nullptr, rabitq_hip::RQ_SEEDS * 4, "rq.d_seed_grp", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_seed_val), nullptr, rabitq_hip::RQ_SEEDS * 4, "rq.d_seed_val", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_seed_tok), nullptr, rabitq_hip::RQ_SEEDS * 4, "rq.d_seed_tok", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_L_val), nullptr, 16, "rq.d_L_val", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_L_tok), nullptr, 16, "rq.d_L_tok", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_surv_grp), nullptr, rabitq_hip::RQ_MAX_SURV * 4, "rq.d_surv_grp", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_surv_cnt), nullptr, 16, "rq.d_surv_cnt", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_overflow), nullptr, 16, "rq.d_overflow", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_surv_val), nullptr, rabitq_hip::RQ_MAX_SURV * 4, "rq.d_surv_val", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_surv_tok), nullptr, rabitq_hip::RQ_MAX_SURV * 4, "rq.d_surv_tok", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_out_tok), nullptr, 16, "rq.d_out_tok", err_buf, err_cap)
+        && upload_rq_buf(reinterpret_cast<void**>(&rq.d_out_val), nullptr, 16, "rq.d_out_val", err_buf, err_cap)
+        && hip_ok(hipHostMalloc(reinterpret_cast<void**>(&rq.h_out_tok), 16, hipHostMallocDefault), "rq.h_out_tok", err_buf, err_cap)
+        && hip_ok(hipHostMalloc(reinterpret_cast<void**>(&rq.h_overflow), 16, hipHostMallocDefault), "rq.h_overflow", err_buf, err_cap);
+    if (!ok) {
+        rq.free_all();
+        return -1;
+    }
+    g->has_rq = true;
+    return 0;
+}
+
+int misfit_qwen_hip_step_argmax(
+    void* graph,
+    const float* x_in,
+    int32_t pos,
+    const float* cs,
+    const float* sn,
+    const float* cs_swa,
+    const float* sn_swa,
+    int32_t* out_tok,
+    char* err_buf,
+    int err_cap
+) {
+    auto* g = static_cast<HipQwenGraphImpl*>(graph);
+    if (!g || !x_in || !out_tok) {
+        set_err(err_buf, err_cap, "null argument to misfit_qwen_hip_step_argmax");
+        return -1;
+    }
+    if (!g->d_full_tok) {
+        g->d_full_tok = static_cast<int32_t*>(g->alloc_dev(16, err_buf, err_cap));
+        g->h_full_tok = reinterpret_cast<int32_t*>(g->alloc_host_f32(16, err_buf, err_cap));
+        if (!g->d_full_tok || !g->h_full_tok) return -1;
+    }
+    // 1. Run full transformer trunk asynchronously on device (single stream sync after head!)
+    if (run_qwen_hip_trunk_async(g, x_in, pos, cs, sn, cs_swa, sn_swa, err_buf, err_cap) != 0) {
+        return -1;
+    }
+    const auto& c = g->cfg;
+    qwen_hip_rmsnorm_f32<<<dim3(1), dim3(256), 0, g->stream>>>(g->d_x, g->d_out_norm, g->d_xn, c.dm, c.eps);
+
+    // 2. Fast GPU Wave32 Split-RaBitQ head (zero 1 MiB D2H logits copy, ~5x less DRAM than full plain8!)
+    if (g->has_rq) {
+        auto& rq = g->rq;
+        const size_t prep_smem = static_cast<size_t>(2 * rq.dm + rq.rank) * sizeof(float);
+        const size_t s1_smem = static_cast<size_t>(4 * rq.n_words + rq.rank) * sizeof(float);
+        rabitq_hip::rabitq_hip_prep_query_kernel<<<dim3(1), dim3(256), prep_smem, g->stream>>>(
+            g->d_xn, rq.d_u, rq.d_rot_s1, rq.d_rot_s2, rq.d_rot_perm,
+            rq.d_q_xpar, rq.d_q_scalars, rq.d_q_planes, rq.dm, rq.rank);
+        rabitq_hip::rabitq_hip_stage1_soa_kernel<<<dim3(rq.n_grp), dim3(rabitq_hip::RQ_GRP), s1_smem, g->stream>>>(
+            rq.d_code1_soa, rq.d_p_q8, rq.d_e_pq, rq.d_popcnt1, rq.d_scale1, rq.d_sigma1, rq.d_norm_perp,
+            rq.d_q_xpar, rq.d_q_scalars, rq.d_q_planes, rq.d_grp_est, rq.d_grp_ub,
+            rq.dm, rq.rank, rq.n_words, rq.p_rb, rq.z_thresh, rq.exact_mode);
+        rabitq_hip::rabitq_hip_select_seeds_kernel<<<dim3(1), dim3(256), 0, g->stream>>>(
+            rq.d_grp_est, rq.n_grp, rq.d_seed_grp);
+
+        const auto& lm = g->lm_head;
+        const int32_t n_blk = lm.cols_k / 128;
+        qwen_hip_a8_prep_f32<<<dim3((n_blk + 3) / 4), dim3(128), 0, g->stream>>>(
+            g->d_xn, lm.d_suh, g->d_a8_lin, g->d_a8_sx, g->d_a8_sum, n_blk, lm.rot_in, lm.d_suh ? 1 : 0);
+
+        if (misfit_fitq2_hip_eval_exact_groups_m1_on_stream(
+                g->stream, lm.slab_handle, lm.code_idx, lm.cols_k, lm.words_per_tile,
+                lm.centre_x2, lm.unit, lm.rot_out, 128,
+                rq.d_seed_grp, nullptr, rabitq_hip::RQ_SEEDS,
+                g->d_a8_lin, g->d_a8_sx, g->d_a8_sum, rq.d_seed_val, rq.d_seed_tok) != 0) {
+            set_err(err_buf, err_cap, "Split-RaBitQ seed eval failed");
+            return -1;
+        }
+        rabitq_hip::rabitq_hip_reduce_seeds_collect_surv_kernel<<<dim3(1), dim3(256), 0, g->stream>>>(
+            rq.d_seed_val, rq.d_seed_tok, rq.d_seed_grp, rq.d_grp_ub, rq.n_grp,
+            rq.d_L_val, rq.d_L_tok, rq.d_surv_grp, rq.d_surv_cnt, rq.d_overflow);
+        if (misfit_fitq2_hip_eval_exact_groups_m1_on_stream(
+                g->stream, lm.slab_handle, lm.code_idx, lm.cols_k, lm.words_per_tile,
+                lm.centre_x2, lm.unit, lm.rot_out, 128,
+                rq.d_surv_grp, rq.d_surv_cnt, rabitq_hip::RQ_MAX_SURV,
+                g->d_a8_lin, g->d_a8_sx, g->d_a8_sum, rq.d_surv_val, rq.d_surv_tok) != 0) {
+            set_err(err_buf, err_cap, "Split-RaBitQ survivor eval failed");
+            return -1;
+        }
+        rabitq_hip::rabitq_hip_final_reduce_kernel<<<dim3(1), dim3(32), 0, g->stream>>>(
+            rq.d_L_val, rq.d_L_tok, rq.d_surv_val, rq.d_surv_tok, rq.d_surv_cnt,
+            rq.d_out_tok, rq.d_out_val);
+        (void)hipMemcpyAsync(rq.h_out_tok, rq.d_out_tok, sizeof(int32_t), hipMemcpyDeviceToHost, g->stream);
+        (void)hipMemcpyAsync(rq.h_overflow, rq.d_overflow, sizeof(int32_t), hipMemcpyDeviceToHost, g->stream);
+        if (!hip_ok(hipGetLastError(), "qwen_hip_step_argmax rq launch", err_buf, err_cap)) return -1;
+        if (!hip_ok(hipStreamSynchronize(g->stream), "qwen_hip_step_argmax rq sync", err_buf, err_cap)) return -1;
+        if (*rq.h_overflow == 0) {
+            *out_tok = *rq.h_out_tok;
+            return 0;
+        }
+        // Rare overflow fallback: run full lm_head + GPU argmax on device (100% exact).
+    }
+
+    A8CacheState a8_cache{};
+    if (launch_fitq2_proj(g, g->lm_head, g->d_xn, g->d_logits, nullptr, false, a8_cache) != 0) return -1;
+    rabitq_hip::rabitq_hip_full_argmax_kernel<<<dim3(1), dim3(256), 0, g->stream>>>(
+        g->d_logits, c.vocab, g->d_full_tok);
+    (void)hipMemcpyAsync(g->h_full_tok, g->d_full_tok, sizeof(int32_t), hipMemcpyDeviceToHost, g->stream);
+    if (!hip_ok(hipGetLastError(), "qwen_hip_step_argmax full launch", err_buf, err_cap)) return -1;
+    if (!hip_ok(hipStreamSynchronize(g->stream), "qwen_hip_step_argmax full sync", err_buf, err_cap)) return -1;
+    *out_tok = *g->h_full_tok;
     return 0;
 }
 
