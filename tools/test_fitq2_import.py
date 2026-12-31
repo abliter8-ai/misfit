@@ -568,6 +568,183 @@ class Fitq2ImportTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 imp.import_lfm3(pack, root / "lfm3_fail.gguf", root / "lfm3_fail.json")
 
+    def test_exl3_mul1_embed_ring_round_trip(self) -> None:
+        # Pack deterministic K=8 rings for 3 rows x 2 groups (hidden_size=384, truncated tail check)
+        rng = np.random.default_rng(7)
+        rows, groups, k_bits = 3, 2, 8
+        dim = 256
+        w_per_g = 1 + (dim * k_bits) // 16
+        cb = imp._exl3_mul1_codebook()
+        self.assertEqual(cb.shape, (65536,))
+        self.assertTrue(np.isfinite(cb).all())
+
+        # Construct states directly from symbols (K=8 -> 2 symbols fill a 16-bit state)
+        syms = rng.integers(0, 256, size=(rows * groups, dim), dtype=np.int64)
+        scales_f16 = rng.uniform(0.01, 0.2, size=(rows * groups,)).astype(np.float16)
+        packed = np.zeros((rows * groups, w_per_g), dtype=np.int16)
+        packed[:, 0] = scales_f16.view(np.int16)
+        # K=8 means each symbol is 1 byte, packed little-endian into uint16 words
+        packed[:, 1:] = syms.astype(np.uint8).reshape(rows * groups, dim // 2, 2).view("<i2").reshape(rows * groups, -1)
+        signs = rng.choice(np.array([-1.0, 1.0], dtype=np.float32), size=(groups, dim)).astype(np.float16)
+
+        got = imp._decode_exl3_embed_chunk(packed.reshape(rows, groups * w_per_g), signs.astype(np.float32), cb, 384)
+        self.assertEqual(got.shape, (rows, 384))
+        self.assertTrue(np.isfinite(got).all())
+
+        # Independent reference for row 0, group 0
+        s0 = syms[0]
+        states0 = (s0 | (np.roll(s0, 1) << 8)) & 0xFFFF
+        ref0 = cb[states0] * float(scales_f16[0])
+        ref0 = imp._exl3_hadamard_256(ref0)[0] * signs[0].astype(np.float32)
+        np.testing.assert_allclose(got[0, :256], ref0, rtol=1e-6, atol=1e-6)
+
+    def test_exl3_fitq_gemma4_dense_import(self) -> None:
+        rng = np.random.default_rng(11)
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            pack = root / "gemma4_12b_syn"
+            pack.mkdir()
+            dm, ff, nv, nh = 256, 256, 16, 4
+            hd_swa, hd_full = 64, 128
+            kv_swa, kv_full = 2, 1
+            cfg = {
+                "model_type": "gemma4_unified",
+                "text_config": {
+                    "model_type": "gemma4_unified_text",
+                    "enable_moe_block": False,
+                    "num_hidden_layers": 2,
+                    "hidden_size": dm,
+                    "intermediate_size": ff,
+                    "num_attention_heads": nh,
+                    "num_key_value_heads": kv_swa,
+                    "num_global_key_value_heads": kv_full,
+                    "head_dim": hd_swa,
+                    "global_head_dim": hd_full,
+                    "layer_types": ["sliding_attention", "full_attention"],
+                    "sliding_window": 1024,
+                    "rms_norm_eps": 1e-6,
+                    "final_logit_softcapping": 30.0,
+                    "vocab_size": nv,
+                    "num_kv_shared_layers": 0,
+                    "hidden_size_per_layer_input": 0,
+                    "bos_token_id": 2,
+                    "eos_token_id": 1,
+                    "pad_token_id": 0,
+                    "rope_parameters": {
+                        "full_attention": {
+                            "rope_type": "proportional",
+                            "partial_rotary_factor": 0.25,
+                            "rope_theta": 1000000.0,
+                        },
+                        "sliding_attention": {
+                            "rope_type": "default",
+                            "rope_theta": 10000.0,
+                        },
+                    },
+                },
+            }
+            (pack / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            (pack / "quantization_config.json").write_text(json.dumps({"quant_method": "exl3", "codebook": "fitq"}), encoding="utf-8")
+            tok = {
+                "model": {
+                    "type": "BPE",
+                    "vocab": {"<pad>": 0, "<eos>": 1, "<bos>": 2, "<unk>": 3, "<mask>": 4, **{f"t{i}": i for i in range(5, nv)}},
+                    "merges": ["t5 t6"],
+                },
+                "added_tokens": [{"id": i, "content": s, "special": True} for i, s in ((0, "<pad>"), (1, "<eos>"), (2, "<bos>"), (3, "<unk>"), (4, "<mask>"))],
+            }
+            (pack / "tokenizer.json").write_text(json.dumps(tok), encoding="utf-8")
+
+            def make_fitq(tensors: dict[str, np.ndarray], pfx: str, n: int, k: int) -> None:
+                tensors[f"{pfx}.fitq"] = np.array(8, dtype=np.int32)  # PLAIN8 (128-aligned shapes)
+                tensors[f"{pfx}.trellis"] = rng.integers(0, 256, size=(n, k), dtype=np.uint8)
+                tensors[f"{pfx}.suh"] = rng.choice(np.array([-1.0, 1.0], dtype=np.float16), size=(k // 128, 128))
+                tensors[f"{pfx}.svh"] = rng.choice(np.array([-1.0, 1.0], dtype=np.float16), size=(n // 128, 128))
+                tensors[f"{pfx}.fitq_srow"] = np.full((n,), 0.01, dtype=np.float32)
+
+            tensors: dict[str, np.ndarray] = {}
+            tensors["model.language_model.embed_tokens.signs"] = rng.choice(np.array([-1.0, 1.0], dtype=np.float16), size=(1, 256))
+            emb_trel = rng.integers(-1000, 1000, size=(nv, 129), dtype=np.int16)
+            emb_trel[:, 0] = np.full((nv,), 0.05, dtype=np.float16).view(np.int16)
+            tensors["model.language_model.embed_tokens.trellis"] = emb_trel
+            tensors["model.language_model.norm.weight"] = np.ones((dm,), dtype=np.float32)
+            # Untied lm_head (128-aligned dims)
+            make_fitq(tensors, "lm_head", 128, dm)
+            # Vision tensor must be skipped cleanly
+            tensors["model.vision_embedder.patch_ln1.weight"] = np.ones((8,), dtype=np.float32)
+
+            for l, is_swa in ((0, True), (1, False)):
+                pfx = f"model.language_model.layers.{l}"
+                hd = hd_swa if is_swa else hd_full
+                nkv = kv_swa if is_swa else kv_full
+                tensors[f"{pfx}.input_layernorm.weight"] = np.ones((dm,), dtype=np.float32)
+                tensors[f"{pfx}.post_attention_layernorm.weight"] = np.ones((dm,), dtype=np.float32)
+                tensors[f"{pfx}.pre_feedforward_layernorm.weight"] = np.ones((dm,), dtype=np.float32)
+                tensors[f"{pfx}.post_feedforward_layernorm.weight"] = np.ones((dm,), dtype=np.float32)
+                tensors[f"{pfx}.layer_scalar"] = np.array([1.0], dtype=np.float32)
+                tensors[f"{pfx}.self_attn.q_norm.weight"] = np.ones((hd,), dtype=np.float32)
+                tensors[f"{pfx}.self_attn.k_norm.weight"] = np.ones((hd,), dtype=np.float32)
+                make_fitq(tensors, f"{pfx}.self_attn.q_proj", nh * hd, dm)
+                make_fitq(tensors, f"{pfx}.self_attn.k_proj", nkv * hd, dm)
+                if is_swa:
+                    make_fitq(tensors, f"{pfx}.self_attn.v_proj", nkv * hd, dm)
+                make_fitq(tensors, f"{pfx}.self_attn.o_proj", dm, nh * hd)
+                make_fitq(tensors, f"{pfx}.mlp.gate_proj", ff, dm)
+                make_fitq(tensors, f"{pfx}.mlp.up_proj", ff, dm)
+                make_fitq(tensors, f"{pfx}.mlp.down_proj", dm, ff)
+
+            write_safetensors(pack / "model.safetensors", tensors)
+            out_gguf = root / "gemma4_dense.gguf"
+            receipt_p = root / "receipt.json"
+            receipt = imp.import_exl3_fitq(pack, out_gguf, receipt_p)
+            self.assertEqual(receipt["arch"], "gemma4")
+            self.assertEqual(receipt["embed_source"], "exl3_mul1_trellis")
+            self.assertTrue(out_gguf.is_file())
+
+            # Inspect generated GGUF header metadata & tensor names
+            raw = out_gguf.read_bytes()
+            self.assertEqual(raw[:4], b"GGUF")
+            ver, nt, nkv_cnt = struct.unpack_from("<IQQ", raw, 4)
+            self.assertEqual(ver, 3)
+            self.assertGreater(nkv_cnt, 15)
+            off = 24
+            kvs: dict[str, object] = {}
+            def rstr() -> str:
+                nonlocal off
+                ln = struct.unpack_from("<Q", raw, off)[0]; off += 8
+                s = raw[off:off + ln].decode("utf-8"); off += ln
+                return s
+            def rval(t: int):
+                nonlocal off
+                if t == 7: v = bool(raw[off]); off += 1; return v
+                if t == 4: v = struct.unpack_from("<I", raw, off)[0]; off += 4; return v
+                if t == 5: v = struct.unpack_from("<i", raw, off)[0]; off += 4; return v
+                if t == 6: v = struct.unpack_from("<f", raw, off)[0]; off += 4; return v
+                if t == 8: return rstr()
+                if t == 9:
+                    et, ln = struct.unpack_from("<IQ", raw, off); off += 12
+                    return [rval(et) for _ in range(ln)]
+                raise AssertionError(f"unexpected type {t}")
+            for _ in range(nkv_cnt):
+                k = rstr(); t = struct.unpack_from("<I", raw, off)[0]; off += 4
+                kvs[k] = rval(t)
+            names = []
+            for _ in range(nt):
+                nm = rstr(); nd = struct.unpack_from("<I", raw, off)[0]; off += 4
+                off += 8 * nd + 4 + 8
+                names.append(nm)
+            self.assertEqual(kvs["general.architecture"], "gemma4")
+            self.assertEqual(kvs["gemma4.attention.sliding_window_pattern"], [True, False])
+            self.assertEqual(kvs["gemma4.attention.head_count_kv"], [2, 1])
+            self.assertEqual(kvs["tokenizer.ggml.model"], "gemma4")
+            self.assertIn("token_embd.weight", names)
+            self.assertIn("output.weight", names)
+            self.assertIn("rope_freqs.weight", names)
+            self.assertIn("blk.0.attn_v.weight", names)
+            self.assertNotIn("blk.1.attn_v.weight", names)
+            self.assertIn("blk.1.ffn_down.weight", names)
+            self.assertEqual(len([n for n in names if "vision" in n]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

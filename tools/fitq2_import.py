@@ -299,6 +299,10 @@ def kv_array(key: str, elem_type: int, vals: list[Any]) -> bytes:
         return hdr + np.asarray(vals, dtype="<i4").tobytes()
     if elem_type == GGUF_UINT32:
         return hdr + np.asarray(vals, dtype="<u4").tobytes()
+    if elem_type == GGUF_FLOAT32:
+        return hdr + np.asarray(vals, dtype="<f4").tobytes()
+    if elem_type == GGUF_BOOL:
+        return hdr + np.asarray([1 if v else 0 for v in vals], dtype=np.uint8).tobytes()
     raise ValueError(f"Unsupported GGUF array elem type {elem_type} for key {key!r}")
 
 
@@ -1100,6 +1104,7 @@ def import_exl3_fitq(
     mtp_overlay: pathlib.Path | None = None,
     skip_overlay_sha256: bool = False,
     allow_sparse_experts: bool = False,
+    embed_bf16: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     t0 = time.time()
     qcfg_path = ckpt_dir / "quantization_config.json"
@@ -1107,8 +1112,16 @@ def import_exl3_fitq(
         raise FileNotFoundError(f"Missing quantization_config.json in {ckpt_dir}")
     cfg_raw = json.loads((ckpt_dir / "config.json").read_text(encoding="utf-8"))
     tcfg = cfg_raw.get("text_config", cfg_raw)
+    if tcfg.get("model_type") in ("gemma4_unified_text", "gemma4_text", "gemma4"):
+        return import_exl3_fitq_gemma4(
+            ckpt_dir,
+            out_gguf,
+            receipt_path,
+            template_gguf=template_gguf,
+            embed_bf16=embed_bf16,
+        )
     if tcfg.get("model_type") not in ("nemochonk_text", "nemochonk"):
-        raise ValueError(f"exl3_fitq currently supports nemochonk, got model_type={tcfg.get('model_type')!r}")
+        raise ValueError(f"exl3_fitq supports nemochonk and dense gemma4, got model_type={tcfg.get('model_type')!r}")
 
     pool = ShardPool(ckpt_dir)
     overlay_sf: SafetensorsShard | None = None
@@ -1328,6 +1341,450 @@ def import_exl3_fitq(
     finally:
         if overlay_sf is not None:
             overlay_sf.close()
+        pool.close()
+
+
+# ── Format 1b: exl3_fitq dense Gemma 4 (12B Unified / 31B) ────────────────────
+#
+# Trellis-coded token embedding decoder (`_exl3_mul1_codebook`, `_exl3_unpack_rings`,
+# `_exl3_hadamard_256`, `_decode_exl3_embed_chunk`) ported to pure NumPy from:
+#   turboderp-org/exllamav3, exllamav3/modules/quant/exl3_lib/ngram_codec.py
+#   commit a7c9ade2940f58281d77a556699ccb3c1bfe8454
+#   MIT License, Copyright (c) 2025 Turboderp.
+
+_EXL3_EMB_GROUP_DIM = 256
+_EXL3_MUL1 = 0x83DCD12D
+
+_GEMMA4_FITQ_MAP = {
+    "self_attn.q_proj": "attn_q.weight",
+    "self_attn.k_proj": "attn_k.weight",
+    "self_attn.v_proj": "attn_v.weight",
+    "self_attn.o_proj": "attn_output.weight",
+    "mlp.gate_proj": "ffn_gate.weight",
+    "mlp.up_proj": "ffn_up.weight",
+    "mlp.down_proj": "ffn_down.weight",
+}
+
+_GEMMA4_NORM_MAP = {
+    "input_layernorm.weight": "attn_norm.weight",
+    "post_attention_layernorm.weight": "post_attention_norm.weight",
+    "pre_feedforward_layernorm.weight": "ffn_norm.weight",
+    "post_feedforward_layernorm.weight": "post_ffw_norm.weight",
+    "layer_scalar": "layer_output_scale.weight",
+    "self_attn.q_norm.weight": "attn_q_norm.weight",
+    "self_attn.k_norm.weight": "attn_k_norm.weight",
+}
+
+
+def _exl3_mul1_codebook() -> np.ndarray:
+    """All 65,536 decoded mul1 codebook entries (matches exllamav3 ngram_codec.mul1_codebook)."""
+    s = np.arange(65536, dtype=np.uint64)
+    prod = (s * np.uint64(_EXL3_MUL1)) & np.uint64(0xFFFFFFFF)
+    bsum = (prod & 255) + ((prod >> 8) & 255) + ((prod >> 16) & 255) + ((prod >> 24) & 255)
+    h = (np.uint64(1024) + bsum).astype(np.float32)
+    k_inv = np.uint16(0x1EEE).view(np.float16).astype(np.float32)
+    k_bias = np.uint16(0xC931).view(np.float16).astype(np.float32)
+    return (h * k_inv + k_bias).astype(np.float16).astype(np.float32)
+
+
+def _exl3_hadamard_256(x: np.ndarray) -> np.ndarray:
+    """Orthonormal Walsh-Hadamard transform over the last dim (size 256), butterfly order."""
+    n = _EXL3_EMB_GROUP_DIM
+    y = x.reshape(-1, n).astype(np.float32, copy=True)
+    h = 1
+    while h < n:
+        y = y.reshape(-1, n // (2 * h), 2, h)
+        a = y[:, :, 0, :]
+        b = y[:, :, 1, :]
+        y = np.stack((a + b, a - b), axis=2).reshape(-1, n)
+        h *= 2
+    y *= np.float32(n ** -0.5)
+    return y
+
+
+def _decode_exl3_embed_chunk(
+    packed_i16: np.ndarray,
+    signs_f32: np.ndarray,
+    codebook: np.ndarray,
+    hidden_size: int,
+) -> np.ndarray:
+    """Decode [rows, groups * (1 + 16*K)] int16 rings -> [rows, hidden_size] float32."""
+    rows, row_words = packed_i16.shape
+    groups = signs_f32.shape[0]
+    if signs_f32.shape[1] != _EXL3_EMB_GROUP_DIM:
+        raise ValueError(f"embed_tokens.signs expected width 256, got {signs_f32.shape}")
+    if row_words % groups != 0 or groups * _EXL3_EMB_GROUP_DIM < hidden_size:
+        raise ValueError(f"embed_tokens.trellis shape {packed_i16.shape} incompatible with groups={groups}, d={hidden_size}")
+    w_per_g = row_words // groups
+    if (w_per_g - 1) % 16 != 0:
+        raise ValueError(f"embed_tokens ring words {w_per_g} not 1 + 16*K")
+    k_bits = (w_per_g - 1) // 16
+    if k_bits <= 0 or k_bits > 16:
+        raise ValueError(f"embed_tokens invalid ring bit rate K={k_bits}")
+
+    rings = np.ascontiguousarray(packed_i16, dtype="<i2").reshape(rows * groups, w_per_g)
+    scales = rings[:, 0].view("<f2").astype(np.float32)
+    stream = rings[:, 1:].view("<u2").astype(np.int64)
+    words = w_per_g - 1
+    bit = np.arange(_EXL3_EMB_GROUP_DIM, dtype=np.int64) * k_bits
+    window = stream[:, bit >> 4] | (stream[:, ((bit >> 4) + 1) % words] << 16)
+    symbols = (window >> (bit & 15)) & ((1 << k_bits) - 1)
+    states = np.zeros_like(symbols)
+    for j in range((15 + k_bits) // k_bits):
+        states |= np.roll(symbols, j, axis=1) << (j * k_bits)
+    states &= 0xFFFF
+
+    out = codebook[states] * scales[:, None]
+    out = _exl3_hadamard_256(out).reshape(rows, groups, _EXL3_EMB_GROUP_DIM)
+    out *= signs_f32[None, :, :]
+    return out.reshape(rows, groups * _EXL3_EMB_GROUP_DIM)[:, :hidden_size]
+
+
+def _build_gemma4_arch_kvs(tcfg: dict[str, Any]) -> list[bytes]:
+    n_layer = int(tcfg["num_hidden_layers"])
+    layer_types = tcfg.get("layer_types")
+    if not isinstance(layer_types, list) or len(layer_types) != n_layer:
+        raise ValueError(f"gemma4: expected layer_types list of len {n_layer}, got {type(layer_types)}")
+    swa_flags = [lt == "sliding_attention" for lt in layer_types]
+    if not all(lt in ("sliding_attention", "full_attention") for lt in layer_types):
+        raise ValueError(f"gemma4: unexpected layer_types entries: {sorted(set(layer_types))}")
+    n_kv_swa = int(tcfg["num_key_value_heads"])
+    n_kv_full = int(tcfg.get("num_global_key_value_heads", n_kv_swa))
+    kv_arr = [n_kv_swa if is_swa else n_kv_full for is_swa in swa_flags]
+    hd_swa = int(tcfg["head_dim"])
+    hd_full = int(tcfg.get("global_head_dim", hd_swa))
+    rp = tcfg.get("rope_parameters", {})
+    full_theta = float(rp.get("full_attention", {}).get("rope_theta", tcfg.get("rope_theta", 1000000.0)))
+    swa_theta = float(rp.get("sliding_attention", {}).get("rope_theta", 10000.0))
+    return [
+        kv_bytes("general.architecture", GGUF_STRING, "gemma4"),
+        kv_bytes("gemma4.block_count", GGUF_UINT32, n_layer),
+        kv_bytes("gemma4.context_length", GGUF_UINT32, int(tcfg.get("max_position_embeddings", 262144))),
+        kv_bytes("gemma4.embedding_length", GGUF_UINT32, int(tcfg["hidden_size"])),
+        kv_bytes("gemma4.feed_forward_length", GGUF_UINT32, int(tcfg["intermediate_size"])),
+        kv_bytes("gemma4.attention.head_count", GGUF_UINT32, int(tcfg["num_attention_heads"])),
+        kv_array("gemma4.attention.head_count_kv", GGUF_INT32, kv_arr),
+        kv_bytes("gemma4.rope.freq_base", GGUF_FLOAT32, full_theta),
+        kv_bytes("gemma4.rope.freq_base_swa", GGUF_FLOAT32, swa_theta),
+        kv_bytes("gemma4.attention.layer_norm_rms_epsilon", GGUF_FLOAT32, float(tcfg["rms_norm_eps"])),
+        kv_bytes("gemma4.attention.key_length", GGUF_UINT32, hd_full),
+        kv_bytes("gemma4.attention.value_length", GGUF_UINT32, hd_full),
+        kv_bytes("gemma4.attention.key_length_swa", GGUF_UINT32, hd_swa),
+        kv_bytes("gemma4.attention.value_length_swa", GGUF_UINT32, hd_swa),
+        kv_bytes("gemma4.rope.dimension_count", GGUF_UINT32, hd_full),
+        kv_bytes("gemma4.rope.dimension_count_swa", GGUF_UINT32, hd_swa),
+        kv_bytes("gemma4.final_logit_softcapping", GGUF_FLOAT32, float(tcfg.get("final_logit_softcapping", 0.0))),
+        kv_bytes("gemma4.attention.sliding_window", GGUF_UINT32, int(tcfg["sliding_window"])),
+        kv_bytes("gemma4.attention.shared_kv_layers", GGUF_UINT32, int(tcfg.get("num_kv_shared_layers", 0))),
+        kv_bytes(
+            "gemma4.embedding_length_per_layer_input",
+            GGUF_UINT32,
+            int(tcfg.get("hidden_size_per_layer_input", 0)),
+        ),
+        kv_array("gemma4.attention.sliding_window_pattern", GGUF_BOOL, swa_flags),
+    ]
+
+
+def _build_gemma4_tokenizer_kvs(ckpt_dir: pathlib.Path, tcfg: dict[str, Any]) -> list[bytes]:
+    tok_json = json.loads((ckpt_dir / "tokenizer.json").read_text(encoding="utf-8"))
+    vocab_size = int(tcfg["vocab_size"])
+    vocab: dict[str, int] = tok_json["model"]["vocab"]
+    added = {int(t["id"]): t for t in tok_json.get("added_tokens", [])}
+    unk_id = int(tcfg.get("unk_token_id", vocab.get("<unk>", 3)))
+    tokens = [""] * vocab_size
+    token_types = [1] * vocab_size
+    scores = [0.0] * vocab_size
+    byte_re = re.compile(r"^<0x[0-9A-Fa-f]{2}>$")
+    for s, idx in vocab.items():
+        if 0 <= idx < vocab_size:
+            tokens[idx] = s
+            if byte_re.match(s):
+                token_types[idx] = 6
+    if 0 <= unk_id < vocab_size:
+        token_types[unk_id] = 2
+    for idx, info in added.items():
+        if 0 <= idx < vocab_size:
+            tokens[idx] = info["content"]
+            if idx != unk_id:
+                token_types[idx] = 3 if info.get("special", False) else 4
+    merges = [" ".join(m) if isinstance(m, list) else str(m) for m in tok_json["model"].get("merges", [])]
+    kvs = [
+        kv_bytes("tokenizer.ggml.model", GGUF_STRING, "gemma4"),
+        kv_array("tokenizer.ggml.tokens", GGUF_STRING, tokens),
+        kv_array("tokenizer.ggml.scores", GGUF_FLOAT32, scores),
+        kv_array("tokenizer.ggml.token_type", GGUF_INT32, token_types),
+        kv_array("tokenizer.ggml.merges", GGUF_STRING, merges),
+        kv_bytes("tokenizer.ggml.bos_token_id", GGUF_UINT32, int(tcfg.get("bos_token_id", 2))),
+        kv_bytes("tokenizer.ggml.eos_token_id", GGUF_UINT32, int(tcfg.get("eos_token_id", 1))),
+        kv_bytes("tokenizer.ggml.unknown_token_id", GGUF_UINT32, unk_id),
+        kv_bytes("tokenizer.ggml.padding_token_id", GGUF_UINT32, int(tcfg.get("pad_token_id", 0))),
+        kv_bytes("tokenizer.ggml.mask_token_id", GGUF_UINT32, int(vocab.get("<mask>", 4))),
+        kv_bytes("tokenizer.ggml.add_space_prefix", GGUF_BOOL, False),
+        kv_bytes("tokenizer.ggml.add_bos_token", GGUF_BOOL, True),
+    ]
+    tmpl = ckpt_dir / "chat_template.jinja"
+    if tmpl.is_file():
+        kvs.append(kv_bytes("tokenizer.chat_template", GGUF_STRING, tmpl.read_text(encoding="utf-8")))
+    return kvs
+
+
+def import_exl3_fitq_gemma4(
+    ckpt_dir: pathlib.Path,
+    out_gguf: pathlib.Path,
+    receipt_path: pathlib.Path,
+    *,
+    template_gguf: pathlib.Path | None = None,
+    embed_bf16: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Stream-import dense Gemma 4 exl3_fitq safetensors (12B Unified / 31B) into a compact FTQ2 GGUF."""
+    t0 = time.time()
+    cfg_raw = json.loads((ckpt_dir / "config.json").read_text(encoding="utf-8"))
+    tcfg = cfg_raw.get("text_config", cfg_raw)
+    if bool(tcfg.get("enable_moe_block", False)):
+        raise ValueError("gemma4 exl3_fitq importer currently supports dense checkpoints (enable_moe_block=false)")
+    if int(tcfg.get("num_kv_shared_layers", 0)) != 0 or int(tcfg.get("hidden_size_per_layer_input", 0)) != 0:
+        raise ValueError("gemma4 shared KV layers / per-layer embeddings (E2B, E4B) are not supported")
+
+    n_layer = int(tcfg["num_hidden_layers"])
+    d_model = int(tcfg["hidden_size"])
+    n_vocab = int(tcfg["vocab_size"])
+    if d_model % 32 != 0:
+        raise ValueError(f"gemma4 hidden_size {d_model} must be divisible by 32")
+
+    pool = ShardPool(ckpt_dir)
+    emb_override_sf: SafetensorsShard | None = None
+    try:
+        wm = pool.weight_map
+        text_keys = {k for k in wm if k.startswith(("model.language_model.", "model.layers.", "lm_head."))}
+        fitq_prefixes = sorted(k[:-5] for k in text_keys if k.endswith(".fitq"))
+        if not fitq_prefixes:
+            raise ValueError(f"No FITQ tensors (*.fitq) found under text scope in {ckpt_dir}")
+
+        plans: list[StreamingTensorPlan] = []
+        hist: dict[str, int] = {}
+        consumed_keys: set[str] = set()
+
+        def strip_lm_prefix(k: str) -> str:
+            if k.startswith("model.language_model."):
+                return k[len("model.language_model."):]
+            if k.startswith("model."):
+                return k[len("model."):]
+            return k
+
+        # 1. FITQ2 linear layers + optional separate lm_head
+        for p in fitq_prefixes:
+            cid, n, k, words, has_zero = _inspect_exl3_fitq_meta(pool, p)
+            hist[str(cid)] = hist.get(str(cid), 0) + 1
+            for sfx in ("fitq", "trellis", "suh", "svh", "fitq_srow"):
+                consumed_keys.add(f"{p}.{sfx}")
+            if p == "lm_head":
+                dst_name = "output.weight"
+            else:
+                rel = strip_lm_prefix(p)
+                m = re.match(r"^layers\.(\d+)\.(.+)$", rel)
+                if not m:
+                    raise ValueError(f"Unexpected gemma4 FITQ tensor prefix: {p!r}")
+                li, sub = int(m.group(1)), m.group(2)
+                if sub not in _GEMMA4_FITQ_MAP:
+                    raise ValueError(f"Unexpected gemma4 FITQ projection {sub!r} at layer {li}")
+                dst_name = f"blk.{li}.{_GEMMA4_FITQ_MAP[sub]}"
+            sz = ftq2_slab_size(n, k, words, True, True, has_zero)
+            ggml_ty, env_len = pick_envelope(n, k, sz)
+
+            def make_dense_prod(pfx: str = p, el: int = env_len) -> Callable[[], bytes]:
+                def prod() -> bytes:
+                    blob, _c, _n, _k = _pack_exl3_fitq_blob(pool, pfx, flags=0)
+                    return blob + b"\x00" * (el - len(blob))
+                return prod
+
+            plans.append(StreamingTensorPlan(dst_name, [n, k], ggml_ty, env_len, make_dense_prod()))
+
+        # 2. Token embeddings (optional BF16 override, plain embed_tokens.weight, or EXL3 trellis+signs)
+        emb_source = "none"
+        emb_nbytes = (n_vocab * d_model // 32) * 34
+        if embed_bf16 is not None:
+            emb_override_sf = SafetensorsShard(embed_bf16)
+            cand_keys = [k for k in emb_override_sf.keys() if "embed" in k or k == "weight"]
+            if not cand_keys:
+                raise ValueError(f"No embedding tensor found in override {embed_bf16}")
+            ekey = cand_keys[0]
+            dt, sh, _, _ = emb_override_sf.meta(ekey)
+            if sh != [n_vocab, d_model] or dt not in ("BF16", "F16", "F32"):
+                raise ValueError(f"Override embedding {ekey}: expected [{n_vocab}, {d_model}] BF16/F16/F32, got {dt} {sh}")
+            emb_source = f"override:{embed_bf16.name}"
+
+            def produce_emb_override(sf: SafetensorsShard = emb_override_sf, kname: str = ekey, edt: str = dt) -> bytes:
+                raw = sf.array(kname)
+                out = bytearray()
+                for r0 in range(0, n_vocab, 2048):
+                    sl = raw[r0:r0 + 2048]
+                    if edt == "BF16":
+                        chunk = (sl.astype(np.uint32) << 16).view(np.float32)
+                    else:
+                        chunk = sl.astype(np.float32)
+                    out.extend(quantize_q8_0(chunk))
+                return bytes(out)
+
+            plans.append(StreamingTensorPlan("token_embd.weight", [n_vocab, d_model], GGML_TYPE_Q8_0, emb_nbytes, produce_emb_override))
+            for k in list(text_keys):
+                if strip_lm_prefix(k) in ("embed_tokens.weight", "embed_tokens.trellis", "embed_tokens.signs"):
+                    consumed_keys.add(k)
+        else:
+            trel_key = next((k for k in text_keys if strip_lm_prefix(k) == "embed_tokens.trellis"), None)
+            signs_key = next((k for k in text_keys if strip_lm_prefix(k) == "embed_tokens.signs"), None)
+            plain_key = next((k for k in text_keys if strip_lm_prefix(k) == "embed_tokens.weight"), None)
+            if trel_key is not None and signs_key is not None:
+                tdt, tsh = pool.meta(trel_key)
+                sdt, ssh = pool.meta(signs_key)
+                if tdt != "I16" or tsh[0] != n_vocab:
+                    raise ValueError(f"{trel_key}: expected I16 [{n_vocab}, *], got {tdt} {tsh}")
+                if sdt not in ("F16", "BF16", "F32") or len(ssh) != 2 or ssh[1] != _EXL3_EMB_GROUP_DIM:
+                    raise ValueError(f"{signs_key}: expected [groups, 256], got {sdt} {ssh}")
+                consumed_keys.add(trel_key)
+                consumed_keys.add(signs_key)
+                emb_source = "exl3_mul1_trellis"
+
+                def produce_emb_trellis(tk: str = trel_key, sk: str = signs_key) -> bytes:
+                    cb = _exl3_mul1_codebook()
+                    signs = np.asarray(pool.array_f32(sk), dtype=np.float32)
+                    trel = pool.array(tk)
+                    try:
+                        out = bytearray()
+                        for r0 in range(0, n_vocab, 2048):
+                            chunk = _decode_exl3_embed_chunk(trel[r0:r0 + 2048], signs, cb, d_model)
+                            if not np.isfinite(chunk).all():
+                                raise ValueError(f"{tk}: non-finite decoded embedding values at rows {r0}..{r0 + 2048}")
+                            out.extend(quantize_q8_0(chunk))
+                        return bytes(out)
+                    finally:
+                        del trel
+
+                plans.append(StreamingTensorPlan("token_embd.weight", [n_vocab, d_model], GGML_TYPE_Q8_0, emb_nbytes, produce_emb_trellis))
+            elif plain_key is not None:
+                dt, sh = pool.meta(plain_key)
+                if sh != [n_vocab, d_model] or dt not in ("BF16", "F16", "F32"):
+                    raise ValueError(f"{plain_key}: expected [{n_vocab}, {d_model}] BF16/F16/F32, got {dt} {sh}")
+                consumed_keys.add(plain_key)
+                emb_source = f"plain_{dt}"
+
+                def produce_emb_plain(pk: str = plain_key, pdt: str = dt) -> bytes:
+                    raw = pool.array(pk)
+                    out = bytearray()
+                    for r0 in range(0, n_vocab, 2048):
+                        sl = raw[r0:r0 + 2048]
+                        chunk = (sl.astype(np.uint32) << 16).view(np.float32) if pdt == "BF16" else sl.astype(np.float32)
+                        out.extend(quantize_q8_0(chunk))
+                    return bytes(out)
+
+                plans.append(StreamingTensorPlan("token_embd.weight", [n_vocab, d_model], GGML_TYPE_Q8_0, emb_nbytes, produce_emb_plain))
+            else:
+                raise ValueError(f"Missing embed_tokens in {ckpt_dir} (expected trellis+signs, weight, or --embed-bf16)")
+
+        # 3. Remaining plain text tensors (norms, layer_scalar, optional plain lm_head.weight)
+        for k in sorted(text_keys - consumed_keys):
+            rel = strip_lm_prefix(k)
+            if rel == "norm.weight":
+                dst_name = "output_norm.weight"
+            elif rel == "lm_head.weight":
+                dst_name = "output.weight"
+            else:
+                m = re.match(r"^layers\.(\d+)\.(.+)$", rel)
+                if not m:
+                    raise ValueError(f"Unexpected gemma4 text tensor: {k!r}")
+                li, sub = int(m.group(1)), m.group(2)
+                if sub not in _GEMMA4_NORM_MAP:
+                    raise ValueError(f"Unexpected gemma4 layer tensor {sub!r} at layer {li}")
+                dst_name = f"blk.{li}.{_GEMMA4_NORM_MAP[sub]}"
+            dt, sh = pool.meta(k)
+            if dst_name == "output.weight":
+                if sh != [n_vocab, d_model] or dt not in ("BF16", "F16", "F32"):
+                    raise ValueError(f"{k}: expected [{n_vocab}, {d_model}], got {dt} {sh}")
+                nbytes = (n_vocab * d_model // 32) * 34
+
+                def produce_head_plain(hk: str = k, hdt: str = dt) -> bytes:
+                    raw = pool.array(hk)
+                    out = bytearray()
+                    for r0 in range(0, n_vocab, 2048):
+                        sl = raw[r0:r0 + 2048]
+                        chunk = (sl.astype(np.uint32) << 16).view(np.float32) if hdt == "BF16" else sl.astype(np.float32)
+                        out.extend(quantize_q8_0(chunk))
+                    return bytes(out)
+
+                plans.append(StreamingTensorPlan(dst_name, sh, GGML_TYPE_Q8_0, nbytes, produce_head_plain))
+            else:
+                out_sh = [int(x) for x in sh] or [1]
+                nbytes = math.prod(out_sh) * 4
+
+                def produce_f32(sk: str = k, sz_n: int = math.prod(out_sh)) -> bytes:
+                    a = np.asarray(pool.array_f32(sk), dtype=np.float32).reshape(sz_n)
+                    if not np.isfinite(a).all():
+                        raise ValueError(f"{sk}: non-finite values")
+                    return np.ascontiguousarray(a, dtype="<f4").tobytes()
+
+                plans.append(StreamingTensorPlan(dst_name, out_sh, GGML_TYPE_F32, nbytes, produce_f32))
+
+        # 4. Proportional RoPE frequency tensor for full-attention layers
+        full_rp = tcfg.get("rope_parameters", {}).get("full_attention", {})
+        if full_rp.get("rope_type") == "proportional":
+            hd_full = int(tcfg.get("global_head_dim", tcfg["head_dim"]))
+            half = hd_full // 2
+            factor = float(full_rp["partial_rotary_factor"])
+            n_rot_pairs = int(round(half * factor))
+            rf = np.full(half, 1.0e30, dtype=np.float32)
+            rf[:n_rot_pairs] = np.float32(1.0)
+            rf_bytes = rf.astype("<f4").tobytes()
+            plans.append(StreamingTensorPlan("rope_freqs.weight", [half], GGML_TYPE_F32, len(rf_bytes), lambda b=rf_bytes: b))
+
+        # Validate every layer has required dense FFN weights
+        present = {p.name for p in plans}
+        for li in range(n_layer):
+            for req in ("attn_norm.weight", "attn_q.weight", "attn_k.weight", "attn_output.weight",
+                        "attn_q_norm.weight", "attn_k_norm.weight", "post_attention_norm.weight",
+                        "ffn_norm.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
+                        "post_ffw_norm.weight"):
+                full_name = f"blk.{li}.{req}"
+                if full_name not in present:
+                    raise ValueError(f"gemma4: missing required tensor {full_name}")
+
+        kv_entries = [
+            kv_bytes("general.alignment", GGUF_UINT32, PAGE_ALIGN),
+            kv_bytes("general.name", GGUF_STRING, out_gguf.name),
+            kv_bytes("snap.fitq2.version", GGUF_UINT32, 2),
+            kv_bytes("snap.fitq2.swizzle", GGUF_STRING, "oryon_nt_kt_v1"),
+            kv_bytes("snap.fitq2.dense_native", GGUF_UINT32, 1),
+            kv_bytes("snap.fitq2.code_histogram", GGUF_STRING, json.dumps(hist, separators=(",", ":"))),
+        ]
+        if template_gguf is not None:
+            tmpl_kvs, _tmpl_layout = read_template_meta(template_gguf, include_mtp=False)
+            kv_entries.extend(tmpl_kvs)
+        else:
+            kv_entries.extend(_build_gemma4_arch_kvs(tcfg))
+            kv_entries.extend(_build_gemma4_tokenizer_kvs(ckpt_dir, tcfg))
+
+        out_bytes, out_sha256 = write_gguf_streaming(out_gguf, kv_entries, plans, alignment=PAGE_ALIGN)
+        receipt = {
+            "format": "misfit-fitq2-import/1",
+            "source_format": "exl3_fitq",
+            "arch": "gemma4",
+            "model_type": tcfg.get("model_type"),
+            "embed_source": emb_source,
+            "native_dense": True,
+            "out_gguf": str(out_gguf.name),
+            "out_gguf_bytes": out_bytes,
+            "out_gguf_sha256": out_sha256,
+            "n_tensors": len(plans),
+            "fitq_tensors": len(fitq_prefixes),
+            "code_histogram": hist,
+            "elapsed_s": round(time.time() - t0, 2),
+            "attributions": [
+                "exl3_mul1_trellis decoder ported from turboderp-org/exllamav3 (MIT License, commit a7c9ade2940f58281d77a556699ccb3c1bfe8454)"
+            ] if emb_source == "exl3_mul1_trellis" else [],
+        }
+        receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        return receipt
+    finally:
+        if emb_override_sf is not None:
+            emb_override_sf.close()
         pool.close()
 
 
@@ -1999,6 +2456,7 @@ def main() -> int:
     ap.add_argument("--template-gguf", type=pathlib.Path, default=None, help="Optional GGUF template for verbatim metadata/tokenizer")
     ap.add_argument("--mtp-overlay", type=pathlib.Path, default=None, help="Optional BF16 s125 MTP overlay safetensors")
     ap.add_argument("--no-mtp", action="store_true", help="Exclude native blk.40 MTP tensors")
+    ap.add_argument("--embed-bf16", type=pathlib.Path, default=None, help="Optional BF16 embedding override safetensors (e.g. Gemma 4 FLARE fitq2-embedding-bf16.safetensors)")
     ap.add_argument("--skip-overlay-sha256", action="store_true")
     ap.add_argument("--allow-sparse-experts", action="store_true", help="Allow incomplete experts (tests only)")
     args = ap.parse_args()
@@ -2022,6 +2480,7 @@ def main() -> int:
             mtp_overlay=args.mtp_overlay,
             skip_overlay_sha256=args.skip_overlay_sha256,
             allow_sparse_experts=args.allow_sparse_experts,
+            embed_bf16=args.embed_bf16,
         )
     else:
         cfg_p = args.pack_dir / "config.json"

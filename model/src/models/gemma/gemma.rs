@@ -158,6 +158,15 @@ impl GemmaHp {
     }
 }
 
+struct GemmaMoe {
+    pre_ffw_2: Vec<f32>,
+    post_ffw_1: Vec<f32>,
+    post_ffw_2: Vec<f32>,
+    gate_inp_scale: Vec<f32>,
+    /// the routed experts (GELU, with their output scales)
+    moe: MoeLayer,
+}
+
 struct GLayer {
     swa: bool,
     attn_norm: Vec<f32>,
@@ -169,12 +178,8 @@ struct GLayer {
     ffn_norm: Vec<f32>,
     post_ffw: Vec<f32>,
     layer_scale: f32,
-    pre_ffw_2: Vec<f32>,
-    post_ffw_1: Vec<f32>,
-    post_ffw_2: Vec<f32>,
-    gate_inp_scale: Vec<f32>,
-    /// the routed experts (GELU, with their output scales)
-    moe: MoeLayer,
+    /// Present on MoE Gemma 4 layers (e.g. 26B-A4B); None on dense layers (e.g. 12B, 31B).
+    moe: Option<GemmaMoe>,
     kv: KvCache,
 }
 
@@ -192,9 +197,11 @@ pub struct Gemma {
     rope_freqs: Option<Vec<f32>>,
     out_norm: Vec<f32>,
     pub n_ctx: u32,
-    /// The tied head as the CPU's output product reads it, requantised: TORC_HEAD=q4_0 (the default) or q8_0, both
-    /// lighter to read than the file's Q6_K. None means the file's own head (TORC_HEAD=file, or the whole-NPU tier,
-    /// which has a head of its own)
+    /// whether the file carries its own `output.weight` (otherwise tied to `token_embd.weight`)
+    has_output: bool,
+    /// The output head as the CPU's output product reads it, requantised: TORC_HEAD=q4_0 (the default) or q8_0, both
+    /// lighter to read than Q6_K/Q8_0. None means the file's own head (TORC_HEAD=file, TY_FITQ2, or the whole-NPU
+    /// tier, which has a head of its own)
     head: Option<(u32, Vec<u8>)>,
     /// TORC_NPU=pure: the whole model runs on the NPU (npu_gemma.rs); forward does the embedding here and runs the rest
     /// there
@@ -300,17 +307,28 @@ impl Gemma {
                 .blocks
                 .iter()
                 .find(|b| b.layer == l && b.kind == BlockKind::Moe && b.experts.is_some())
-                .and_then(|b| b.experts)
-                .ok_or_else(|| format::Error(format!("layer {l}: no routed experts")))?;
+                .and_then(|b| b.experts);
             let f = |s: &str| -> Result<Vec<f32>> { w.layer(l, s)?.f32s() };
             let swa = h.swa_layers[l as usize];
             let k = if swa { &h.swa } else { &h.full };
-            let mut moe = MoeLayer::load(&w, l, group)?;
-            moe.gelu = true;
-            moe.expert_scale = Some(f("ffn_down_exps.scale")?);
-            if moe.shared.is_some() || moe.shexp_gate.is_some() {
-                return err(format!("layer {l}: gemma4 with a shared expert?"));
-            }
+            let moe = match group {
+                Some(group) => {
+                    let mut m = MoeLayer::load(&w, l, group)?;
+                    m.gelu = true;
+                    m.expert_scale = Some(f("ffn_down_exps.scale")?);
+                    if m.shared.is_some() || m.shexp_gate.is_some() {
+                        return err(format!("layer {l}: gemma4 with a shared expert?"));
+                    }
+                    Some(GemmaMoe {
+                        pre_ffw_2: f("pre_ffw_norm_2.weight")?,
+                        post_ffw_1: f("post_ffw_norm_1.weight")?,
+                        post_ffw_2: f("post_ffw_norm_2.weight")?,
+                        gate_inp_scale: f("ffn_gate_inp.scale")?,
+                        moe: m,
+                    })
+                }
+                None => None,
+            };
             for s in ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"] {
                 w.layer(l, s)?;
             }
@@ -329,10 +347,6 @@ impl Gemma {
                 ffn_norm: f("ffn_norm.weight")?,
                 post_ffw: f("post_ffw_norm.weight")?,
                 layer_scale,
-                pre_ffw_2: f("pre_ffw_norm_2.weight")?,
-                post_ffw_1: f("post_ffw_norm_1.weight")?,
-                post_ffw_2: f("post_ffw_norm_2.weight")?,
-                gate_inp_scale: f("ffn_gate_inp.scale")?,
                 moe,
                 kv: KvCache::with(k.n_head_kv, k.head_dim, n_ctx as usize, true),
             });
@@ -351,18 +365,38 @@ impl Gemma {
             }
             None => None,
         };
-        // TORC_NPU=1: the dense products of big prompt blocks go on the NPU (npu.rs) - attention's q, k, v and output,
-        // and the dense branch's gate, up and down; the routed experts and everything else stay on the CPU
-        crate::npu::load(&w, h.n_layer as u32, &layers.iter().map(|ly| ly.moe.group).collect::<Vec<_>>());
-        // its feed-forwards run there with GEGLU: the whole dense branch, beside the experts (forward), and the hot
-        // experts
-        if crate::npu::up() {
-            eprintln!("npu: GEGLU feed-forwards {}", if crate::npu::set_geglu() { "on" } else { "not available" });
+        let all_moe = layers.iter().all(|ly| ly.moe.is_some());
+        if !all_moe && pure_npu() {
+            return err("gemma4: TORC_NPU=pure (whole-NPU tier) does not support dense models yet");
+        }
+        // TORC_NPU=1: on MoE Gemma 4, the dense products of big prompt blocks go on the NPU (npu.rs) - attention's
+        // q, k, v and output, and the dense branch's gate, up and down; the routed experts and everything else stay
+        // on the CPU. Dense Gemma 4 stays on CPU until dense NPU graphs are added.
+        if all_moe {
+            let moe_groups: Vec<u32> = layers.iter().filter_map(|ly| ly.moe.as_ref().map(|m| m.moe.group)).collect();
+            crate::npu::load(&w, h.n_layer as u32, &moe_groups);
+            // its feed-forwards run there with GEGLU: the whole dense branch, beside the experts (forward), and the
+            // hot experts
+            if crate::npu::up() {
+                eprintln!("npu: GEGLU feed-forwards {}", if crate::npu::set_geglu() { "on" } else { "not available" });
+            }
         }
         let out_norm = w.need("output_norm.weight")?.f32s()?;
-        if w.tensor("output.weight").is_some() {
-            return err("gemma4 with its own output head: not expected (tied embeddings)");
-        }
+        let emb = w.need("token_embd.weight")?;
+        let has_output = w.tensor("output.weight").is_some();
+        let head_t = if has_output {
+            let o = w.need("output.weight")?;
+            if o.shape() != emb.shape() {
+                return err(format!(
+                    "gemma4: output.weight shape {:?} does not match token_embd.weight {:?}",
+                    o.shape(),
+                    emb.shape()
+                ));
+            }
+            o
+        } else {
+            emb
+        };
         // attention scale 1.0, since the learned q and k norms already set the size of the scores; the sliding-window
         // layers get an engine of their own
         let eng_full =
@@ -373,15 +407,15 @@ impl Gemma {
         let pure = if pure_npu() { Some(crate::npu_gemma::GemmaNpu::load(&w, &h, n_ctx as usize)?) } else { None };
         #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(windows, target_os = "linux")))]
         crate::npu::PURE.store(pure.is_some(), std::sync::atomic::Ordering::Relaxed);
-        // Q4_0 by default: fewer bytes a token than the file's Q6_K
+        // Q4_0 by default: fewer bytes a token than Q6_K/Q8_0. Native FTQ2 heads stay as-is (no dequant/requant).
         let head = match crate::switches::get("TORC_HEAD").as_deref() {
             Some("file") => None,
             _ if pure_npu() => None,
+            _ if head_t.t.ty == kernels::TY_FITQ2 => None,
             v => {
                 let ty = if v == Some("q8_0") { 8 } else { 2 };
-                let e = w.need("token_embd.weight")?;
-                let (cols, rows) = e.shape();
-                let q = requant(e.t.ty, e.data, cols, rows, ty);
+                let (cols, rows) = head_t.shape();
+                let q = requant(head_t.t.ty, head_t.data, cols, rows, ty);
                 // the Q4_0 head is repacked too (repack.rs; a second copy)
                 #[cfg(target_arch = "aarch64")]
                 if ty == 2 && crate::repack::on() && rows % 4 == 0 && crate::switches::on("TORC_Q4X4_HEAD") {
@@ -391,6 +425,7 @@ impl Gemma {
             }
         };
         Ok(Gemma {
+            has_output,
             head,
             h,
             w,
@@ -418,9 +453,12 @@ impl Gemma {
         &self.layers[l].kv
     }
 
-    /// The number of experts per layer (for the expert-use profile, see npu::write_profile).
+    /// The number of experts per layer (0 for dense models; for the expert-use profile, see npu::write_profile).
     pub fn n_expert(&self) -> u32 {
-        self.layers.first().map_or(0, |ly| self.w.layer_experts(ly.moe.group).n_expert)
+        self.layers
+            .iter()
+            .find_map(|ly| ly.moe.as_ref())
+            .map_or(0, |m| self.w.layer_experts(m.moe.group).n_expert)
     }
 
     pub fn n_vocab(&self) -> Result<usize> {
@@ -638,128 +676,149 @@ impl Gemma {
                 });
             }
             lap.lap(5);
-            // 2. the two branches of the feed-forward
+            // 2. the feed-forward (dense-only on 12B/31B; dense + routed MoE on 26B-A4B)
             norm_quant(&mut xn, xq.view_mut(), &x, &ly.ffn_norm);
             lap.lap(1);
             let resid = x.clone();
-            // the dense GELU feed-forward, on the ffn_norm input quantised above
             let mut dall = vec![0.0f32; n * dm];
             let (g, u, d) = (
                 self.w.layer(lw, "ffn_gate.weight")?,
                 self.w.layer(lw, "ffn_up.weight")?,
                 self.w.layer(lw, "ffn_down.weight")?,
             );
-            // with the NPU's GEGLU (a big block, and no expert cache), the whole branch goes into the experts' graph
-            // there (moe_tokens_side) and runs while the CPU does the other experts, so its input is kept for it
-            let side_ids = if npu_on(NPU_FFN) && crate::npu::geglu() && self.w.cache.is_none() {
-                crate::npu::ffn_ids(&[Mat::of(&g), Mat::of(&u), Mat::of(&d)], n)
-            } else {
-                None
-            };
-            let xd = if side_ids.is_some() { xn.clone() } else { Vec::new() };
-            let mut dense_out = vec![0.0f32; n * dm];
-            if side_ids.is_none() {
-                let ff = g.shape().1;
-                let (mut gb, mut ub) = (vec![0.0f32; n * ff], vec![0.0f32; n * ff]);
-                // on the NPU (a big block, TORC_NPU=1): gate and up run there, GELU here in f32, and down there
-                let npu = npu_on(NPU_FFN)
-                    && crate::npu::apply(&mut [(Mat::of(&g), &mut gb[..]), (Mat::of(&u), &mut ub[..])], &xn, n)
-                    && {
-                        let hp = SyncPtr::new(&mut gb);
-                        each(n, &|t| {
-                            // SAFETY: item t owns token t's row of gb
-                            let hr = unsafe { hp.slice(t * ff, ff) };
-                            for (i, v) in hr.iter_mut().enumerate() {
-                                *v = crate::act::glu(true, *v, ub[t * ff + i]);
-                            }
-                        });
-                        crate::npu::apply(&mut [(Mat::of(&d), &mut dall[..])], &gb, n)
-                    };
-                if !npu {
-                    let job = EJob { mats: [Mat::of(&g), Mat::of(&u), Mat::of(&d)], toks: (0..n).collect(), g0: 0 };
-                    run_ejobs(false, true, &[job], xq.view(), nb, dm, &mut dall);
-                }
-                let (bp, w) = (SyncPtr::new(&mut dense_out), &ly.post_ffw_1);
-                each(n, &|t| {
-                    // SAFETY: item t owns token t's row of dense_out
-                    rms_norm(unsafe { bp.slice(t * dm, dm) }, &dall[t * dm..(t + 1) * dm], w, eps);
-                });
-            }
-            lap.lap(6);
-            // the experts' input: the residual through pre_ffw_norm_2, quantised (and kept in f32 for the NPU's hot
-            // experts when the dense branch runs there)
-            let mut xe = if side_ids.is_some() { vec![0.0f32; n * dm] } else { Vec::new() };
-            {
-                let (np, qp, ep) =
-                    (SyncPtr::new(&mut xn), crate::pool::Q8Ptr::new(xq.view_mut()), SyncPtr::new(&mut xe));
-                let (w, resid, keep) = (&ly.pre_ffw_2, &resid, side_ids.is_some());
-                each(n, &|t| {
-                    // SAFETY: item t owns token t's rows of xn, xq and xe
-                    let (xt, qt) = unsafe { (np.slice(t * dm, dm), qp.slice(t * nb, nb)) };
-                    rms_norm(xt, &resid[t * dm..(t + 1) * dm], w, eps);
-                    kops::q8k_quantize(xt, qt);
-                    if keep {
-                        // SAFETY: as above, token t's row of xe
-                        unsafe { ep.slice(t * dm, dm) }.copy_from_slice(xt);
-                    }
-                });
-            }
-            // the router's input, made separately from the same residual
-            let mut route = vec![0.0f32; n * dm];
-            {
-                let rp = SyncPtr::new(&mut route);
-                let (gscale, resid) = (&ly.gate_inp_scale, &resid);
-                each(n, &|t| {
-                    // SAFETY: item t owns token t's row of route
-                    router_input(unsafe { rp.slice(t * dm, dm) }, &resid[t * dm..(t + 1) * dm], gscale, eps);
-                });
-            }
-            x.fill(0.0);
-            lap.lap(7);
-            if let Some(ids) = side_ids {
-                let side = NpuSide {
-                    xe: &xe,
-                    ffn: Some(crate::npu::Ffn { ids, x: xd.as_ptr(), n, y: dall.as_mut_ptr() }),
-                    done: std::cell::Cell::new(false),
+            if let Some(gm) = &ly.moe {
+                // with the NPU's GEGLU (a big block, and no expert cache), the whole branch goes into the experts'
+                // graph there (moe_tokens_side) and runs while the CPU does the other experts, so its input is kept
+                // for it
+                let side_ids = if npu_on(NPU_FFN) && crate::npu::geglu() && self.w.cache.is_none() {
+                    crate::npu::ffn_ids(&[Mat::of(&g), Mat::of(&u), Mat::of(&d)], n)
+                } else {
+                    None
                 };
-                moe_tokens_side(&self.w, &ly.moe, &route, xq.view(), &mut x, n, &side)?;
-                if !side.done.get() {
-                    // not started there: the CPU's path, from its input quantised again
-                    let mut xqd = Q8::new(n * nb);
-                    let qp = crate::pool::Q8Ptr::new(xqd.view_mut());
-                    // SAFETY: item t owns token t's blocks of xqd
-                    each(n, &|t| kops::q8k_quantize(&xd[t * dm..(t + 1) * dm], unsafe { qp.slice(t * nb, nb) }));
-                    let job = EJob { mats: [Mat::of(&g), Mat::of(&u), Mat::of(&d)], toks: (0..n).collect(), g0: 0 };
-                    run_ejobs(false, true, &[job], xqd.view(), nb, dm, &mut dall);
+                let xd = if side_ids.is_some() { xn.clone() } else { Vec::new() };
+                let mut dense_out = vec![0.0f32; n * dm];
+                if side_ids.is_none() {
+                    let ff = g.shape().1;
+                    let (mut gb, mut ub) = (vec![0.0f32; n * ff], vec![0.0f32; n * ff]);
+                    // on the NPU (a big block, TORC_NPU=1): gate and up run there, GELU here in f32, and down there
+                    let npu = npu_on(NPU_FFN)
+                        && crate::npu::apply(&mut [(Mat::of(&g), &mut gb[..]), (Mat::of(&u), &mut ub[..])], &xn, n)
+                        && {
+                            let hp = SyncPtr::new(&mut gb);
+                            each(n, &|t| {
+                                // SAFETY: item t owns token t's row of gb
+                                let hr = unsafe { hp.slice(t * ff, ff) };
+                                for (i, v) in hr.iter_mut().enumerate() {
+                                    *v = crate::act::glu(true, *v, ub[t * ff + i]);
+                                }
+                            });
+                            crate::npu::apply(&mut [(Mat::of(&d), &mut dall[..])], &gb, n)
+                        };
+                    if !npu {
+                        let job = EJob { mats: [Mat::of(&g), Mat::of(&u), Mat::of(&d)], toks: (0..n).collect(), g0: 0 };
+                        run_ejobs(false, true, &[job], xq.view(), nb, dm, &mut dall);
+                    }
+                    let (bp, w) = (SyncPtr::new(&mut dense_out), &gm.post_ffw_1);
+                    each(n, &|t| {
+                        // SAFETY: item t owns token t's row of dense_out
+                        rms_norm(unsafe { bp.slice(t * dm, dm) }, &dall[t * dm..(t + 1) * dm], w, eps);
+                    });
                 }
-                let (bp, w) = (SyncPtr::new(&mut dense_out), &ly.post_ffw_1);
-                each(n, &|t| {
-                    // SAFETY: item t owns token t's row of dense_out
-                    rms_norm(unsafe { bp.slice(t * dm, dm) }, &dall[t * dm..(t + 1) * dm], w, eps);
-                });
+                lap.lap(6);
+                // the experts' input: the residual through pre_ffw_norm_2, quantised (and kept in f32 for the NPU's
+                // hot experts when the dense branch runs there)
+                let mut xe = if side_ids.is_some() { vec![0.0f32; n * dm] } else { Vec::new() };
+                {
+                    let (np, qp, ep) =
+                        (SyncPtr::new(&mut xn), crate::pool::Q8Ptr::new(xq.view_mut()), SyncPtr::new(&mut xe));
+                    let (w, resid, keep) = (&gm.pre_ffw_2, &resid, side_ids.is_some());
+                    each(n, &|t| {
+                        // SAFETY: item t owns token t's rows of xn, xq and xe
+                        let (xt, qt) = unsafe { (np.slice(t * dm, dm), qp.slice(t * nb, nb)) };
+                        rms_norm(xt, &resid[t * dm..(t + 1) * dm], w, eps);
+                        kops::q8k_quantize(xt, qt);
+                        if keep {
+                            // SAFETY: as above, token t's row of xe
+                            unsafe { ep.slice(t * dm, dm) }.copy_from_slice(xt);
+                        }
+                    });
+                }
+                // the router's input, made separately from the same residual
+                let mut route = vec![0.0f32; n * dm];
+                {
+                    let rp = SyncPtr::new(&mut route);
+                    let (gscale, resid) = (&gm.gate_inp_scale, &resid);
+                    each(n, &|t| {
+                        // SAFETY: item t owns token t's row of route
+                        router_input(unsafe { rp.slice(t * dm, dm) }, &resid[t * dm..(t + 1) * dm], gscale, eps);
+                    });
+                }
+                x.fill(0.0);
+                lap.lap(7);
+                if let Some(ids) = side_ids {
+                    let side = NpuSide {
+                        xe: &xe,
+                        ffn: Some(crate::npu::Ffn { ids, x: xd.as_ptr(), n, y: dall.as_mut_ptr() }),
+                        done: std::cell::Cell::new(false),
+                    };
+                    moe_tokens_side(&self.w, &gm.moe, &route, xq.view(), &mut x, n, &side)?;
+                    if !side.done.get() {
+                        // not started there: the CPU's path, from its input quantised again
+                        let mut xqd = Q8::new(n * nb);
+                        let qp = crate::pool::Q8Ptr::new(xqd.view_mut());
+                        // SAFETY: item t owns token t's blocks of xqd
+                        each(n, &|t| kops::q8k_quantize(&xd[t * dm..(t + 1) * dm], unsafe { qp.slice(t * nb, nb) }));
+                        let job = EJob { mats: [Mat::of(&g), Mat::of(&u), Mat::of(&d)], toks: (0..n).collect(), g0: 0 };
+                        run_ejobs(false, true, &[job], xqd.view(), nb, dm, &mut dall);
+                    }
+                    let (bp, w) = (SyncPtr::new(&mut dense_out), &gm.post_ffw_1);
+                    each(n, &|t| {
+                        // SAFETY: item t owns token t's row of dense_out
+                        rms_norm(unsafe { bp.slice(t * dm, dm) }, &dall[t * dm..(t + 1) * dm], w, eps);
+                    });
+                } else {
+                    moe_tokens(&self.w, &gm.moe, &route, xq.view(), &mut x, n)?;
+                }
+                {
+                    let xp = SyncPtr::new(&mut x);
+                    let (w2, wf, os, dense_out, resid) =
+                        (&gm.post_ffw_2, &ly.post_ffw, ly.layer_scale, &dense_out, &resid);
+                    each(n, &|t| {
+                        // SAFETY: item t owns token t's row of x
+                        let xt = unsafe { xp.slice(t * dm, dm) };
+                        rms_norm_inplace(xt, w2, eps);
+                        let b = &dense_out[t * dm..(t + 1) * dm];
+                        for i in 0..dm {
+                            xt[i] += b[i];
+                        }
+                        // the sandwich: the FFN's output is normed, the residual added, and the layer's scale applied
+                        rms_norm_inplace(xt, wf, eps);
+                        let r = &resid[t * dm..(t + 1) * dm];
+                        for i in 0..dm {
+                            xt[i] = (r[i] + xt[i]) * os;
+                        }
+                    });
+                }
+                lap.lap(8);
             } else {
-                moe_tokens(&self.w, &ly.moe, &route, xq.view(), &mut x, n)?;
-            }
-            {
+                // Dense Gemma 4 layer (12B / 31B): GeGLU FFN -> post_ffw_norm -> residual add -> layer_output_scale.
+                // Matches llama.cpp src/models/gemma4.cpp (MIT).
+                let job = EJob { mats: [Mat::of(&g), Mat::of(&u), Mat::of(&d)], toks: (0..n).collect(), g0: 0 };
+                run_ejobs(false, true, &[job], xq.view(), nb, dm, &mut dall);
+                lap.lap(6);
                 let xp = SyncPtr::new(&mut x);
-                let (w2, wf, os, dense_out, resid) = (&ly.post_ffw_2, &ly.post_ffw, ly.layer_scale, &dense_out, &resid);
+                let (wf, os, dall, resid) = (&ly.post_ffw, ly.layer_scale, &dall, &resid);
                 each(n, &|t| {
                     // SAFETY: item t owns token t's row of x
                     let xt = unsafe { xp.slice(t * dm, dm) };
-                    rms_norm_inplace(xt, w2, eps);
-                    let b = &dense_out[t * dm..(t + 1) * dm];
-                    for i in 0..dm {
-                        xt[i] += b[i];
-                    }
-                    // the sandwich: the FFN's output is normed, the residual added, and the layer's scale applied
-                    rms_norm_inplace(xt, wf, eps);
+                    rms_norm(xt, &dall[t * dm..(t + 1) * dm], wf, eps);
                     let r = &resid[t * dm..(t + 1) * dm];
                     for i in 0..dm {
                         xt[i] = (r[i] + xt[i]) * os;
                     }
                 });
+                lap.lap(8);
             }
-            lap.lap(8);
             if trace {
                 crate::ops::trace_state(l, &x[(n - 1) * dm..n * dm]);
             }
@@ -777,9 +836,10 @@ impl Gemma {
         if logits.len() < m * nv {
             return err("logits buffer too small");
         }
+        let head_t = if self.has_output { self.w.need("output.weight")? } else { emb };
         let hm = match &self.head {
             Some((ty, d)) => Mat { ty: *ty, rows: nv, cols: dm, data: d },
-            None => Mat::of(&emb),
+            None => Mat::of(&head_t),
         };
         apply_group_multi(&mut [(hm, &mut logits[..m * nv])], xqo.view(), m);
         if h.softcap > 0.0 && self.cap_logits {
@@ -864,4 +924,291 @@ pub fn requant(from: u32, data: &[u8], cols: usize, rows: usize, to: u32) -> Vec
         }
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use format::{Directory, Tensor, write};
+
+    /// Write a tiny 2-layer dense Gemma 4 `.torc` file (layer 0 = sliding window with attn_v, layer 1 = full attention
+    /// with k_eq_v + proportional rope_freqs, untied output.weight, non-unit layer_output_scale, logit softcap).
+    fn write_dense_fixture(path: &str) -> (usize, usize, usize, usize, usize, f32, Vec<f32>, Vec<Vec<f32>>) {
+        let dm = 256usize;
+        let ff = 256usize;
+        let nv = 16usize;
+        let n_head = 4usize;
+        let (kv_swa, hd_swa) = (2usize, 64usize);
+        let (kv_full, hd_full) = (1usize, 64usize);
+        let softcap = 30.0f32;
+        let eps = 1e-6f32;
+
+        let mut meta = Vec::new();
+        let mut n_kv = 0u64;
+        let mut push_kv = |key: &str, vtype: u32, payload: &[u8]| {
+            meta.extend_from_slice(&(key.len() as u64).to_le_bytes());
+            meta.extend_from_slice(key.as_bytes());
+            meta.extend_from_slice(&vtype.to_le_bytes());
+            meta.extend_from_slice(payload);
+            n_kv += 1;
+        };
+        let mut p = ("gemma4".len() as u64).to_le_bytes().to_vec();
+        p.extend_from_slice(b"gemma4");
+        push_kv("general.architecture", 8, &p);
+        for (k, v) in [
+            ("gemma4.block_count", 2u32),
+            ("gemma4.embedding_length", dm as u32),
+            ("gemma4.attention.head_count", n_head as u32),
+            ("gemma4.attention.key_length", hd_full as u32),
+            ("gemma4.attention.key_length_swa", hd_swa as u32),
+            ("gemma4.rope.dimension_count", hd_full as u32),
+            ("gemma4.rope.dimension_count_swa", hd_swa as u32),
+            ("gemma4.attention.sliding_window", 1024),
+        ] {
+            push_kv(k, 4, &v.to_le_bytes());
+        }
+        for (k, v) in [
+            ("gemma4.rope.freq_base", 1000000.0f32),
+            ("gemma4.rope.freq_base_swa", 10000.0f32),
+            ("gemma4.attention.layer_norm_rms_epsilon", eps),
+            ("gemma4.final_logit_softcapping", softcap),
+        ] {
+            push_kv(k, 6, &v.to_le_bytes());
+        }
+        let mut pat = 7u32.to_le_bytes().to_vec();
+        pat.extend_from_slice(&2u64.to_le_bytes());
+        pat.extend_from_slice(&[1u8, 0u8]);
+        push_kv("gemma4.attention.sliding_window_pattern", 9, &pat);
+        let mut kvs = 5u32.to_le_bytes().to_vec();
+        kvs.extend_from_slice(&2u64.to_le_bytes());
+        kvs.extend_from_slice(&(kv_swa as i32).to_le_bytes());
+        kvs.extend_from_slice(&(kv_full as i32).to_le_bytes());
+        push_kv("gemma4.attention.head_count_kv", 9, &kvs);
+        let mut metadata = n_kv.to_le_bytes().to_vec();
+        metadata.extend_from_slice(&meta);
+
+        // Deterministic pseudo-random f32 generator in [-scale, scale]
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut rng = |scale: f32| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * scale
+        };
+
+        let mut tensors = Vec::new();
+        let mut data: Vec<Vec<f32>> = Vec::new();
+        let mut add = |name: &str, dims: [u64; 4], nd: u32, vals: Vec<f32>| {
+            tensors.push(Tensor {
+                name: name.into(),
+                ty: 0,
+                n_dims: nd,
+                dims,
+                bytes: (vals.len() * 4) as u64,
+                ..Default::default()
+            });
+            data.push(vals);
+        };
+        let mut mat = |n: usize, s: f32| (0..n).map(|_| rng(s)).collect::<Vec<f32>>();
+        let norm_v = |n: usize| (0..n).map(|i| 0.8 + 0.4 * ((i % 7) as f32 / 6.0)).collect::<Vec<f32>>();
+
+        let rf: Vec<f32> = (0..hd_full / 2).map(|i| if i < hd_full / 8 { 1.0 } else { 1.0e30 }).collect();
+        add("rope_freqs.weight", [rf.len() as u64, 1, 1, 1], 1, rf.clone());
+        add("token_embd.weight", [dm as u64, nv as u64, 1, 1], 2, mat(nv * dm, 0.25));
+        add("output.weight", [dm as u64, nv as u64, 1, 1], 2, mat(nv * dm, 0.25));
+        add("output_norm.weight", [dm as u64, 1, 1, 1], 1, norm_v(dm));
+
+        for l in 0..2usize {
+            let (nkv, hd, has_v, lscale) = if l == 0 { (kv_swa, hd_swa, true, 0.75f32) } else { (kv_full, hd_full, false, 1.25f32) };
+            let (qd, kvd) = (n_head * hd, nkv * hd);
+            add(&format!("blk.{l}.attn_norm.weight"), [dm as u64, 1, 1, 1], 1, norm_v(dm));
+            add(&format!("blk.{l}.attn_q.weight"), [dm as u64, qd as u64, 1, 1], 2, mat(qd * dm, 0.08));
+            add(&format!("blk.{l}.attn_k.weight"), [dm as u64, kvd as u64, 1, 1], 2, mat(kvd * dm, 0.08));
+            if has_v {
+                add(&format!("blk.{l}.attn_v.weight"), [dm as u64, kvd as u64, 1, 1], 2, mat(kvd * dm, 0.08));
+            }
+            add(&format!("blk.{l}.attn_output.weight"), [qd as u64, dm as u64, 1, 1], 2, mat(dm * qd, 0.08));
+            add(&format!("blk.{l}.attn_q_norm.weight"), [hd as u64, 1, 1, 1], 1, norm_v(hd));
+            add(&format!("blk.{l}.attn_k_norm.weight"), [hd as u64, 1, 1, 1], 1, norm_v(hd));
+            add(&format!("blk.{l}.post_attention_norm.weight"), [dm as u64, 1, 1, 1], 1, norm_v(dm));
+            add(&format!("blk.{l}.ffn_norm.weight"), [dm as u64, 1, 1, 1], 1, norm_v(dm));
+            add(&format!("blk.{l}.ffn_gate.weight"), [dm as u64, ff as u64, 1, 1], 2, mat(ff * dm, 0.08));
+            add(&format!("blk.{l}.ffn_up.weight"), [dm as u64, ff as u64, 1, 1], 2, mat(ff * dm, 0.08));
+            add(&format!("blk.{l}.ffn_down.weight"), [ff as u64, dm as u64, 1, 1], 2, mat(dm * ff, 0.08));
+            add(&format!("blk.{l}.post_ffw_norm.weight"), [dm as u64, 1, 1, 1], 1, norm_v(dm));
+            add(&format!("blk.{l}.layer_output_scale.weight"), [1, 1, 1, 1], 1, vec![lscale]);
+        }
+
+        let dir = Directory { metadata, source: None, tensors, experts: vec![] };
+        let pl = write::plan(dir, "gemma4").unwrap();
+        let bytes: Vec<Vec<u8>> = data
+            .iter()
+            .map(|v| v.iter().flat_map(|x| x.to_le_bytes()).collect())
+            .collect();
+        write::write(
+            path,
+            pl,
+            |i, at, buf| {
+                buf.copy_from_slice(&bytes[i][at as usize..at as usize + buf.len()]);
+                Ok(())
+            },
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        (dm, ff, nv, n_head, hd_swa, softcap, rf, data)
+    }
+
+    fn ref_dense_forward(
+        tokens: &[u32],
+        dm: usize,
+        ff: usize,
+        nv: usize,
+        n_head: usize,
+        softcap: f32,
+        rf: &[f32],
+        w: &Weights,
+    ) -> Vec<f32> {
+        let eps = 1e-6f32;
+        let matvec = |mat: &[f32], x: &[f32], rows: usize, cols: usize| -> Vec<f32> {
+            (0..rows).map(|r| mat[r * cols..(r + 1) * cols].iter().zip(x).map(|(a, b)| a * b).sum()).collect()
+        };
+        let get = |name: &str| w.need(name).unwrap().f32s().unwrap();
+        let emb = get("token_embd.weight");
+        let head = get("output.weight");
+        let out_norm = get("output_norm.weight");
+        let s = (dm as f32).sqrt();
+        let mut xs: Vec<Vec<f32>> = tokens
+            .iter()
+            .map(|&t| emb[t as usize * dm..(t as usize + 1) * dm].iter().map(|v| v * s).collect())
+            .collect();
+        for l in 0..2usize {
+            let (swa, nkv, hd, base, slow) = if l == 0 {
+                (true, 2usize, 64usize, 10000.0f32, None)
+            } else {
+                (false, 1usize, 64usize, 1000000.0f32, Some(rf))
+            };
+            let an = get(&format!("blk.{l}.attn_norm.weight"));
+            let wq = get(&format!("blk.{l}.attn_q.weight"));
+            let wk = get(&format!("blk.{l}.attn_k.weight"));
+            let wv = (!swa).then(|| ()).map(|_| None).unwrap_or_else(|| Some(get(&format!("blk.{l}.attn_v.weight"))));
+            let wo = get(&format!("blk.{l}.attn_output.weight"));
+            let qn = get(&format!("blk.{l}.attn_q_norm.weight"));
+            let kn = get(&format!("blk.{l}.attn_k_norm.weight"));
+            let pan = get(&format!("blk.{l}.post_attention_norm.weight"));
+            let fn_w = get(&format!("blk.{l}.ffn_norm.weight"));
+            let fg = get(&format!("blk.{l}.ffn_gate.weight"));
+            let fu = get(&format!("blk.{l}.ffn_up.weight"));
+            let fd = get(&format!("blk.{l}.ffn_down.weight"));
+            let pfn = get(&format!("blk.{l}.post_ffw_norm.weight"));
+            let ls = get(&format!("blk.{l}.layer_output_scale.weight"))[0];
+            let (mut ks, mut vs, mut qs) = (Vec::new(), Vec::new(), Vec::new());
+            for (t, x) in xs.iter().enumerate() {
+                let mut xn = vec![0.0f32; dm];
+                rms_norm(&mut xn, x, &an, eps);
+                let mut q = matvec(&wq, &xn, n_head * hd, dm);
+                let mut k = matvec(&wk, &xn, nkv * hd, dm);
+                let mut v = match &wv {
+                    Some(wv) => matvec(wv, &xn, nkv * hd, dm),
+                    None => k.clone(),
+                };
+                let (mut c, mut sn) = (vec![0.0f32; hd / 2], vec![0.0f32; hd / 2]);
+                fill_rope(t as u32, hd, base, slow, &mut c, &mut sn);
+                for hh in 0..n_head {
+                    let sl = &mut q[hh * hd..(hh + 1) * hd];
+                    rms_norm_inplace(sl, &qn, eps);
+                    rope_neox(sl, hd, &c, &sn);
+                }
+                for hh in 0..nkv {
+                    let kl = &mut k[hh * hd..(hh + 1) * hd];
+                    rms_norm_inplace(kl, &kn, eps);
+                    rope_neox(kl, hd, &c, &sn);
+                    norm_plain(&mut v[hh * hd..(hh + 1) * hd], eps);
+                }
+                qs.push(q);
+                ks.push(k);
+                vs.push(v);
+            }
+            for t in 0..tokens.len() {
+                let mut att = vec![0.0f32; n_head * hd];
+                let ratio = n_head / nkv;
+                for hh in 0..n_head {
+                    let g = hh / ratio;
+                    let qh = &qs[t][hh * hd..(hh + 1) * hd];
+                    let scores: Vec<f32> = (0..=t)
+                        .map(|j| qh.iter().zip(&ks[j][g * hd..(g + 1) * hd]).map(|(a, b)| a * b).sum())
+                        .collect();
+                    let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let ex: Vec<f32> = scores.iter().map(|&v| (v - mx).exp()).collect();
+                    let inv = 1.0 / ex.iter().sum::<f32>();
+                    for (j, &e) in ex.iter().enumerate() {
+                        let wj = e * inv;
+                        for d in 0..hd {
+                            att[hh * hd + d] += wj * vs[j][g * hd + d];
+                        }
+                    }
+                }
+                let mut ao = matvec(&wo, &att, dm, n_head * hd);
+                rms_norm_inplace(&mut ao, &pan, eps);
+                let resid: Vec<f32> = xs[t].iter().zip(&ao).map(|(a, b)| a + b).collect();
+                let mut xn = vec![0.0f32; dm];
+                rms_norm(&mut xn, &resid, &fn_w, eps);
+                let gv = matvec(&fg, &xn, ff, dm);
+                let uv = matvec(&fu, &xn, ff, dm);
+                let hv: Vec<f32> = gv.iter().zip(&uv).map(|(&g, &u)| crate::act::glu(true, g, u)).collect();
+                let mut ffo = matvec(&fd, &hv, dm, ff);
+                rms_norm_inplace(&mut ffo, &pfn, eps);
+                for i in 0..dm {
+                    xs[t][i] = (resid[i] + ffo[i]) * ls;
+                }
+            }
+        }
+        let mut h_last = vec![0.0f32; dm];
+        rms_norm(&mut h_last, xs.last().unwrap(), &out_norm, eps);
+        let mut lg = matvec(&head, &h_last, nv, dm);
+        for v in &mut lg {
+            *v = softcap * (*v / softcap).tanh();
+        }
+        lg
+    }
+
+    #[test]
+    fn dense_gemma4_matches_f32_reference_and_untied_head() {
+        let _pool_lock = crate::pool::one_caller();
+        let tmp = std::env::temp_dir().join(format!("misfit-gemma4-dense-{}.torc", std::process::id()));
+        let path = tmp.to_str().unwrap();
+        let (dm, ff, nv, n_head, _hd, softcap, rf, _raw) = write_dense_fixture(path);
+
+        let toks = [1u32, 5, 11];
+        let mut m = Gemma::load(path, 32).expect("dense gemma4 loads");
+        assert!(m.has_output);
+        assert_eq!(m.n_expert(), 0);
+        // Check against the file's own untied head (set head=None to isolate graph parity from Q4_0 head requant)
+        m.head = None;
+
+        let mut lg_block = vec![0.0f32; nv];
+        m.forward(&toks, 0, &mut lg_block, false).expect("block forward");
+
+        // Decode step-by-step from pos 0..3 and verify KV-cache / pos0 > 0 matches block prefill
+        let mut m_step = Gemma::load(path, 32).expect("dense gemma4 loads");
+        m_step.head = None;
+        let mut lg_step = vec![0.0f32; nv];
+        for (p, &tk) in toks.iter().enumerate() {
+            m_step.forward(&[tk], p as u32, &mut lg_step, false).expect("step forward");
+        }
+
+        let lg_ref = ref_dense_forward(&toks, dm, ff, nv, n_head, softcap, &rf, &m.w);
+        let max_diff_block = lg_block.iter().zip(&lg_ref).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_diff_step = lg_block.iter().zip(&lg_step).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let dot: f64 = lg_block.iter().zip(&lg_ref).map(|(&a, &b)| a as f64 * b as f64).sum();
+        let nb_r: f64 = lg_block.iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>().sqrt();
+        let nr_r: f64 = lg_ref.iter().map(|&b| (b as f64) * (b as f64)).sum::<f64>().sqrt();
+        let cos = dot / (nb_r * nr_r);
+        let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        let _ = std::fs::remove_file(&tmp);
+        eprintln!("dense gemma4 parity: max_diff_block={max_diff_block:.6} max_diff_step={max_diff_step:.6} cos={cos:.6} argmax=({}, {}, {})", argmax(&lg_block), argmax(&lg_step), argmax(&lg_ref));
+        assert_eq!(argmax(&lg_block), argmax(&lg_ref), "argmax block vs ref");
+        assert_eq!(argmax(&lg_block), argmax(&lg_step), "argmax block vs step");
+        assert!(cos > 0.9998, "cosine similarity too low: {cos}");
+        assert!(max_diff_block < 0.15, "dense forward vs f32 ref max_diff={max_diff_block}");
+        assert!(max_diff_step < 1e-4, "block vs step max_diff={max_diff_step}");
+    }
 }

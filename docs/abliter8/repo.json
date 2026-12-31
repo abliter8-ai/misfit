@@ -13,7 +13,7 @@
     "alt": "MISFIT. It wasn’t supposed to fit. More intelligence. Less silicon."
   },
   "purpose": "Run large language models locally. Inspect a GGUF or FITQ2 safetensors checkpoint, convert its weights and serve the model through the desktop app or HTTP API.",
-  "limitations": "Nano 95B and Qwen4 35B Snapdragon figures are pre-rename measurements. Inkling 2 Mini Snapdragon speed, parity, Split-RaBitQ and multi-slot runs are post-rename with the frozen 4×10 quality suite pending. Compact dense Gemma 4 12B on M4 awaits dense graph support. Upstream ToRc v0.1.19 custom Jinja chat templates (TORC_CHAT_TEMPLATE) are deferred to avoid adding minijinja dependencies.",
+  "limitations": "Nano 95B and Qwen4 35B Snapdragon figures are pre-rename measurements. Inkling 2 Mini Snapdragon speed, parity, Split-RaBitQ and multi-slot runs are post-rename with the frozen 4×10 quality suite pending. Dense Gemma 4 12B loads and serves on CPU (CR-652); Metal/HIP acceleration, BASALT packs, and direct 16 GB M4 mini qualification remain pending. Upstream ToRc v0.1.19 custom Jinja chat templates (TORC_CHAT_TEMPLATE) are deferred to avoid adding minijinja dependencies.",
   "support": [
     {
       "system": "Strix Halo, 128 GB (Radeon 8060S gfx1151, ROCm HIP)",
@@ -27,7 +27,7 @@
     },
     {
       "system": "Apple Silicon (M1 Max 64 GB & M4 mini 16 GB, macOS Metal)",
-      "status": "Single-CB Metal FITQ2 + Flash-Decoding + LFM3-1.7B qualified (CR-646, CR-647). Qwen3.5-2B 4.5 bpw: 58.0–61.2 decode tokens/s on M1 Max Metal (plain8, 38.0 at 16K), 42.4 on M4 mini Metal (packed, 0 swap). LFM3-1.7B 4.5 bpw: 69.3 M1 Max / 46.3 M4 mini Metal. Nano 95B 1.90 bpw on M1 Max: ~11.3 decode, 0.88 s warm disk-mark TTFT (43.6×). Dense Gemma 4 12B on M4 awaits dense graph support.",
+      "status": "Single-CB Metal FITQ2 + Flash-Decoding + LFM3-1.7B qualified (CR-646, CR-647). Qwen3.5-2B 4.5 bpw: 58.0–61.2 decode tokens/s on M1 Max Metal (plain8, 38.0 at 16K), 42.4 on M4 mini Metal (packed, 0 swap). LFM3-1.7B 4.5 bpw: 69.3 M1 Max / 46.3 M4 mini Metal. Nano 95B 1.90 bpw on M1 Max: ~11.3 decode, 0.88 s warm disk-mark TTFT (43.6×). Dense Gemma 4 12B FITQ2 2.5 bpw (4.90 GiB .torc, 5.24 GiB RSS) loads and serves on M1 Max CPU (CR-652); Metal acceleration and direct M4 mini runs pending.",
       "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/CR-647-misfit-apple-silicon-metal-graph-lfm3-and-catalogue.md"
     },
     {
