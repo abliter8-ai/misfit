@@ -904,20 +904,24 @@ __global__ void __launch_bounds__(W * 32, 1) gemma_fa_i8_kb32_kernel(
             const int key = chunk / CH16;
             const int c = chunk - key * CH16;
             const bool ok = key < valid;
-            const int cell = k0 + (ok ? key : 0);
+            const int raw_cell = k0 + (ok ? key : 0);
+            const int cell = (raw_cell >= n_ctx) ? (raw_cell % n_ctx) : raw_cell;
             const int dst = key * HD + ((c ^ (key & 7)) << 4);
             cp16(k_s + dst, kg + size_t(cell) * size_t(HD) + c * 16, ok);
             cp16(v_s + dst, vg + size_t(cell) * size_t(HD) + c * 16, ok);
         }
         if (tid < BC) {
-            vs_s[tid] = (tid < valid) ? __ldg(&vsg[k0 + tid]) : 0.0f;
+            const int raw_v = k0 + tid;
+            const int cell_v = (raw_v >= n_ctx) ? (raw_v % n_ctx) : raw_v;
+            vs_s[tid] = (tid < valid) ? __ldg(&vsg[cell_v]) : 0.0f;
         }
         const int sc_tot = BC * NB;
         for (int i = tid; i < sc_tot; i += Threads) {
             const int key = i / NB;
             const int b = i - key * NB;
             const bool ok = key < valid;
-            const int cell = k0 + (ok ? key : 0);
+            const int raw_cell = k0 + (ok ? key : 0);
+            const int cell = (raw_cell >= n_ctx) ? (raw_cell % n_ctx) : raw_cell;
             ks_s[i] = ok ? __ldg(&ksg[size_t(cell) * size_t(NB) + size_t(b)]) : __float2half(0.0f);
         }
         asm volatile("cp.async.commit_group;\n" ::: "memory");

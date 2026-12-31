@@ -50,6 +50,7 @@ struct Fitq2MatGpu {
 struct LayerGpu {
     int swa = 1;
     int has_v = 1;
+    int kv_cap = 0;
     int qk_share_suh = 0;
     int qv_share_suh = 0;
     int gu_share_suh = 0;
@@ -180,6 +181,7 @@ struct GemmaCuda {
     size_t w_s8_bytes = 0;
     int max_n_lt = 0;
     int lt_geglu_smem_set = 0;
+    int lt_prep_smem_max = 48 * 1024;
 
     // Single stream + captured CUDA Graphs for m == 1 decode
     cudaStream_t stream = nullptr;
@@ -1448,7 +1450,8 @@ __global__ void gemma_qkv_prep_kv_q8_kb32_kernel(
         const int g = hidx - n_head;
         const float* kh = k + (size_t(ti) * size_t(n_kv) + size_t(g)) * size_t(hd);
         const float* vh = (v_opt != nullptr ? v_opt : k) + (size_t(ti) * size_t(n_kv) + size_t(g)) * size_t(hd);
-        const size_t slot = size_t(g) * size_t(n_ctx) + size_t(pos);
+        const int pslot = (pos >= n_ctx) ? (pos % n_ctx) : pos;
+        const size_t slot = size_t(g) * size_t(n_ctx) + size_t(pslot);
         const int n_blk = hd >> 5;
         int8_t* kc = k_cache + slot * size_t(hd);
         int8_t* vc = v_cache + slot * size_t(hd);
@@ -1561,9 +1564,10 @@ __global__ void gemma_flash_decode_split_q8_kb32_kernel(
     float m_run = -1e30f;
     float l_run = 0.0f;
     for (int p = ps; p < pe; ++p) {
-        const char4* kp4 = kg4 + size_t(p) * size_t(HD4);
-        const char4* vp4 = vg4 + size_t(p) * size_t(HD4);
-        const __half* ksp = ks_g + size_t(p) * size_t(NB);
+        const int ps_i = (p >= n_ctx) ? (p % n_ctx) : p;
+        const char4* kp4 = kg4 + size_t(ps_i) * size_t(HD4);
+        const char4* vp4 = vg4 + size_t(ps_i) * size_t(HD4);
+        const __half* ksp = ks_g + size_t(ps_i) * size_t(NB);
         float part_dot = 0.0f;
         #pragma unroll
         for (int e = 0; e < N_IT; ++e) {
@@ -1578,7 +1582,7 @@ __global__ void gemma_flash_decode_split_q8_kb32_kernel(
         const float m_new = fmaxf(m_run, score);
         const float alpha = __expf(m_run - m_new);
         const float w = __expf(score - m_new);
-        const float wv = w * __ldg(&vs_g[p]);
+        const float wv = w * __ldg(&vs_g[ps_i]);
         l_run = l_run * alpha + w;
         m_run = m_new;
         #pragma unroll
@@ -1654,7 +1658,8 @@ __global__ void gemma_qkv_prep_kv_q8_b32_kernel(
         const int g = hidx - n_head;
         const float* kh = k + (size_t(ti) * size_t(n_kv) + size_t(g)) * size_t(hd);
         const float* vh = (v_opt != nullptr ? v_opt : k) + (size_t(ti) * size_t(n_kv) + size_t(g)) * size_t(hd);
-        const size_t slot = size_t(g) * size_t(n_ctx) + size_t(pos);
+        const int pslot = (pos >= n_ctx) ? (pos % n_ctx) : pos;
+        const size_t slot = size_t(g) * size_t(n_ctx) + size_t(pslot);
         const int n_blk = hd >> 5;
         int8_t* kc = k_cache + slot * size_t(hd);
         int8_t* vc = v_cache + slot * size_t(hd);
@@ -3337,9 +3342,10 @@ void launch_rmsnorm_prep_m(const GemmaCuda& g, const float* x, const float* w, f
         gemma_rmsnorm_prep_a8_reg_kernel<<<m, 1024, 0, g.stream>>>(
             x, w, xn_out, mat.d_suh_bits, g.d_a8, g.d_sx, g.d_sum_a, nb, g.d_model, g.eps, mat.rot_in);
     } else {
-        gemma_rmsnorm_kernel<<<m, 256, 0, g.stream>>>(x, w, xn_out, g.d_model, g.eps);
+        float* tmp_xn = xn_out ? xn_out : g.d_xn;
+        gemma_rmsnorm_kernel<<<m, 256, 0, g.stream>>>(x, w, tmp_xn, g.d_model, g.eps);
         fitq2_prep_a8_h128_kernel<<<dim3((nb + 3) >> 2, m, 1), 128, 0, g.stream>>>(
-            xn_out, mat.d_suh_bits, g.d_a8, g.d_sx, g.d_sum_a, g.d_model, mat.rot_in, nb);
+            tmp_xn, mat.d_suh_bits, g.d_a8, g.d_sx, g.d_sum_a, g.d_model, mat.rot_in, nb);
     }
 }
 
@@ -3447,7 +3453,8 @@ __global__ void gemma_qkv_prep_kv_batch_kernel(
         const int g = hidx - n_head;
         const float* kh = k + (size_t(ti) * size_t(n_kv) + size_t(g)) * size_t(hd);
         const float* vh = (v_opt != nullptr ? v_opt : k) + (size_t(ti) * size_t(n_kv) + size_t(g)) * size_t(hd);
-        const size_t slot = size_t(g) * size_t(n_ctx) + size_t(pos);
+        const int pslot = (pos >= n_ctx) ? (pos % n_ctx) : pos;
+        const size_t slot = size_t(g) * size_t(n_ctx) + size_t(pslot);
         float ssk = 0.0f, ssv = 0.0f;
         for (int i = tid; i < hd; i += blockDim.x) {
             const float vk = kh[i], vv = vh[i];
@@ -3639,8 +3646,9 @@ __global__ void gemma_flash_decode_split_batch_kernel(
         #pragma unroll
         for (int e = 0; e < N_IT; ++e) { q_reg[e] = qh4[lane + e * 32]; o_reg[e] = make_float4(0.f, 0.f, 0.f, 0.f); }
         for (int p = ps; p < pe; ++p) {
-            const char4* kp4 = kg4 + size_t(p) * size_t(HD4);
-            const char4* vp4 = vg4 + size_t(p) * size_t(HD4);
+            const int ps_i = (p >= n_ctx) ? (p % n_ctx) : p;
+            const char4* kp4 = kg4 + size_t(ps_i) * size_t(HD4);
+            const char4* vp4 = vg4 + size_t(ps_i) * size_t(HD4);
             float part_dot = 0.f;
             #pragma unroll
             for (int e = 0; e < N_IT; ++e) {
@@ -3649,20 +3657,20 @@ __global__ void gemma_flash_decode_split_batch_kernel(
                                 fmaf(q_reg[e].y, float(kc.y),
                                 fmaf(q_reg[e].z, float(kc.z), q_reg[e].w * float(kc.w))));
                 if constexpr (MODE == 1 || MODE == 2) {
-                    part_dot = fmaf(d, __half2float(__ldg(&ksb_g[size_t(p) * size_t(NB) + e * 4 + blk_lane])), part_dot);
+                    part_dot = fmaf(d, __half2float(__ldg(&ksb_g[size_t(ps_i) * size_t(NB) + e * 4 + blk_lane])), part_dot);
                 } else {
                     part_dot += d;
                 }
             }
-            const float score = (MODE == 3) ? (warp_sum_f32(part_dot) * __ldg(&ksf_g[p])) : warp_sum_f32(part_dot);
+            const float score = (MODE == 3) ? (warp_sum_f32(part_dot) * __ldg(&ksf_g[ps_i])) : warp_sum_f32(part_dot);
             const float m_new = fmaxf(m_run, score);
             const float alpha = __expf(m_run - m_new), w = __expf(score - m_new);
             l_run = l_run * alpha + w; m_run = m_new;
-            const float wvf = (MODE == 2 || MODE == 3) ? (w * __ldg(&vsf_g[p])) : w;
+            const float wvf = (MODE == 2 || MODE == 3) ? (w * __ldg(&vsf_g[ps_i])) : w;
             #pragma unroll
             for (int e = 0; e < N_IT; ++e) {
                 const char4 vc = __ldg(&vp4[lane + e * 32]);
-                const float wv = (MODE == 1) ? (w * __half2float(__ldg(&vsb_g[size_t(p) * size_t(NB) + e * 4 + blk_lane]))) : wvf;
+                const float wv = (MODE == 1) ? (w * __half2float(__ldg(&vsb_g[size_t(ps_i) * size_t(NB) + e * 4 + blk_lane]))) : wvf;
                 o_reg[e].x = fmaf(wv, float(vc.x), o_reg[e].x * alpha);
                 o_reg[e].y = fmaf(wv, float(vc.y), o_reg[e].y * alpha);
                 o_reg[e].z = fmaf(wv, float(vc.z), o_reg[e].z * alpha);
@@ -3870,15 +3878,15 @@ void emit_forward_ops(GemmaCuda& g, const uint32_t* d_tokens, int m, int logit_m
                         ly.swa ? g.d_inv_freq_swa : g.d_inv_freq_full,
                         ly.d_k_ptrs_f16, ly.d_v_ptrs_f16, ly.d_k_ptrs_q8, ly.d_v_ptrs_q8,
                         ly.d_ks_ptrs_b32, ly.d_vs_ptrs_b32, ly.d_ks_ptrs_f32, ly.d_vs_ptrs_f32,
-                        g.d_slot_arr, g.d_pos_arr, g.n_head, nkv, hd, n_rot, g.n_ctx, g.eps);
+                        g.d_slot_arr, g.d_pos_arr, g.n_head, nkv, hd, n_rot, ly.kv_cap, g.eps);
                     if (hd == 256) gemma_flash_decode_split_batch_kernel<256, 2><<<sg, 32, 0, g.stream>>>(
                         g.d_q, ly.d_k_ptrs_f16, ly.d_v_ptrs_f16, ly.d_k_ptrs_q8, ly.d_v_ptrs_q8,
                         ly.d_ks_ptrs_b32, ly.d_vs_ptrs_b32, ly.d_ks_ptrs_f32, ly.d_vs_ptrs_f32,
-                        g.d_attn_part, g.d_slot_arr, g.d_pos_arr, g.n_head, nkv, g.max_hd, g.n_ctx, window);
+                        g.d_attn_part, g.d_slot_arr, g.d_pos_arr, g.n_head, nkv, g.max_hd, ly.kv_cap, window);
                     else gemma_flash_decode_split_batch_kernel<512, 2><<<sg, 32, 0, g.stream>>>(
                         g.d_q, ly.d_k_ptrs_f16, ly.d_v_ptrs_f16, ly.d_k_ptrs_q8, ly.d_v_ptrs_q8,
                         ly.d_ks_ptrs_b32, ly.d_vs_ptrs_b32, ly.d_ks_ptrs_f32, ly.d_vs_ptrs_f32,
-                        g.d_attn_part, g.d_slot_arr, g.d_pos_arr, g.n_head, nkv, g.max_hd, g.n_ctx, window);
+                        g.d_attn_part, g.d_slot_arr, g.d_pos_arr, g.n_head, nkv, g.max_hd, ly.kv_cap, window);
                 } else if (g.q8_b32 == 1) {
                     gemma_qkv_prep_kv_batch_kernel<1><<<pg, 128, qsm, g.stream>>>(
                         g.d_q, g.d_k, ly.has_v ? g.d_v : nullptr, ly.d_q_norm, ly.d_k_norm,
@@ -3915,16 +3923,16 @@ void emit_forward_ops(GemmaCuda& g, const uint32_t* d_tokens, int m, int logit_m
                     g.d_q, g.d_k, ly.has_v ? g.d_v : nullptr, ly.d_q_norm, ly.d_k_norm,
                     ly.swa ? g.d_inv_freq_swa : g.d_inv_freq_full,
                     ly.d_k_cache_q8, ly.d_v_cache_q8, ly.d_k_scale_b32, ly.d_v_scale,
-                    g.d_pos_in, g.n_head, nkv, hd, n_rot, g.n_ctx, g.eps);
+                    g.d_pos_in, g.n_head, nkv, hd, n_rot, ly.kv_cap, g.eps);
                 mark(3); acc(2, 3, t_qkvp);
                 if (hd == 256) {
                     gemma_flash_decode_split_q8_kb32_kernel<256><<<dim3(g.n_head, FA_SPLITS, m), 32, 0, g.stream>>>(
                         g.d_q, ly.d_k_cache_q8, ly.d_v_cache_q8, ly.d_k_scale_b32, ly.d_v_scale,
-                        g.d_attn_part, g.d_pos_in, g.n_head, nkv, g.max_hd, g.n_ctx, window);
+                        g.d_attn_part, g.d_pos_in, g.n_head, nkv, g.max_hd, ly.kv_cap, window);
                 } else {
                     gemma_flash_decode_split_q8_kb32_kernel<512><<<dim3(g.n_head, FA_SPLITS, m), 32, 0, g.stream>>>(
                         g.d_q, ly.d_k_cache_q8, ly.d_v_cache_q8, ly.d_k_scale_b32, ly.d_v_scale,
-                        g.d_attn_part, g.d_pos_in, g.n_head, nkv, g.max_hd, g.n_ctx, window);
+                        g.d_attn_part, g.d_pos_in, g.n_head, nkv, g.max_hd, ly.kv_cap, window);
                 }
             } else if (g.use_q8_kv && g.q8_b32 == 1) {
                 gemma_qkv_prep_kv_q8_b32_kernel<<<dim3(g.n_head + nkv, m, 1), 128, size_t(hd) * sizeof(float), g.stream>>>(
@@ -4076,10 +4084,15 @@ void emit_forward_ops(GemmaCuda& g, const uint32_t* d_tokens, int m, int logit_m
         mark(2); acc(1, 2, t_head);
     } else {
         const bool use_lt = g.lt_ctx.available && g.d_w_s8 != nullptr && g.d_c32_a != nullptr && m >= 64 &&
-                            g.d_model <= 12288 && g.max_qd <= 12288 && g.n_ff <= 24576;
+                            g.d_model <= 12288 && g.max_qd <= 16384 && g.n_ff <= 24576;
         auto lt_prep_a8 = [&](const float* d_in, const Fitq2MatGpu& mat) {
-            const size_t sm = size_t(mat.cols_k) * sizeof(float);
-            fitq2_prefill_cu::fitq2_prep_a8_row_h128_kernel<<<m, 256, sm, g.stream>>>(
+            const int sm = mat.cols_k * int(sizeof(float));
+            if (sm > g.lt_prep_smem_max) {
+                cudaFuncSetAttribute(fitq2_prefill_cu::fitq2_prep_a8_row_h128_kernel,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
+                g.lt_prep_smem_max = sm;
+            }
+            fitq2_prefill_cu::fitq2_prep_a8_row_h128_kernel<<<m, 256, size_t(sm), g.stream>>>(
                 d_in, mat.d_suh_bits, g.d_a8, g.d_sx_row, g.d_sa_row, mat.cols_k, mat.rot_in);
         };
         auto lt_mat_c32 = [&](const Fitq2MatGpu& mat, int32_t* d_c32) {
@@ -4173,24 +4186,24 @@ void emit_forward_ops(GemmaCuda& g, const uint32_t* d_tokens, int m, int logit_m
                     g.d_q, g.d_k, ly.has_v ? g.d_v : nullptr, ly.d_q_norm, ly.d_k_norm,
                     ly.swa ? g.d_inv_freq_swa : g.d_inv_freq_full,
                     ly.d_k_cache_q8, ly.d_v_cache_q8, ly.d_k_scale_b32, ly.d_v_scale,
-                    g.d_pos_in, g.n_head, nkv, hd, n_rot, g.n_ctx, g.eps);
+                    g.d_pos_in, g.n_head, nkv, hd, n_rot, ly.kv_cap, g.eps);
                 mark(3); acc(2, 3, t_qkvp);
                 if (m <= 8) {
                     if (hd == 256) {
                         gemma_flash_decode_split_q8_kb32_kernel<256><<<dim3(g.n_head, FA_SPLITS, m), 32, 0, g.stream>>>(
                             g.d_q, ly.d_k_cache_q8, ly.d_v_cache_q8, ly.d_k_scale_b32, ly.d_v_scale,
-                            g.d_attn_part, g.d_pos_in, g.n_head, nkv, g.max_hd, g.n_ctx, window);
+                            g.d_attn_part, g.d_pos_in, g.n_head, nkv, g.max_hd, ly.kv_cap, window);
                     } else {
                         gemma_flash_decode_split_q8_kb32_kernel<512><<<dim3(g.n_head, FA_SPLITS, m), 32, 0, g.stream>>>(
                             g.d_q, ly.d_k_cache_q8, ly.d_v_cache_q8, ly.d_k_scale_b32, ly.d_v_scale,
-                            g.d_attn_part, g.d_pos_in, g.n_head, nkv, g.max_hd, g.n_ctx, window);
+                            g.d_attn_part, g.d_pos_in, g.n_head, nkv, g.max_hd, ly.kv_cap, window);
                     }
                     gemma_flash_decode_combine_kernel<<<dim3(g.n_head, m, 1), 128, 0, g.stream>>>(
                         g.d_attn_part, g.d_att, hd, g.max_hd);
                 } else {
                     gemma_fa_i8::launch_fa_i8_kb32(
                         g.d_q, ly.d_k_cache_q8, ly.d_v_cache_q8, ly.d_k_scale_b32, ly.d_v_scale,
-                        g.d_att, g.d_pos_in, g.n_head, nkv, hd, g.n_ctx, window, m, g.stream);
+                        g.d_att, g.d_pos_in, g.n_head, nkv, hd, ly.kv_cap, window, m, g.stream);
                 }
             } else if (g.use_q8_kv && g.q8_b32 == 1) {
                 gemma_qkv_prep_kv_q8_b32_kernel<<<dim3(g.n_head + nkv, m, 1), 128, size_t(hd) * sizeof(float), g.stream>>>(
@@ -4735,8 +4748,12 @@ int misfit_gemma_cuda_add_layer(
     if (!upload_fitq2_mat(ly.wu, *wu, err_buf, err_cap, 0)) return -1;
     if (!upload_fitq2_mat(ly.wd, *wd, err_buf, err_cap, (rp && wd->rows_n <= 4096 && wd->cols_k >= 4096) ? 1 : 0)) return -1;
 
-    const size_t kv_elems = size_t(nkv) * size_t(g->n_ctx) * size_t(hd);
-    const size_t kv_rows = size_t(nkv) * size_t(g->n_ctx);
+    const int kv_cap = (g->use_q8_kv && g->q8_b32 == 2 && swa && g->window > 0 && g->n_ctx > (g->window + g->max_m))
+        ? (g->window + g->max_m)
+        : g->n_ctx;
+    ly.kv_cap = kv_cap;
+    const size_t kv_elems = size_t(nkv) * size_t(kv_cap) * size_t(hd);
+    const size_t kv_rows = size_t(nkv) * size_t(kv_cap);
     cudaError_t e;
     if (g->use_q8_kv) {
         e = cudaMalloc(&ly.d_k_cache_q8, kv_elems * sizeof(int8_t));
@@ -5033,11 +5050,11 @@ static void emit_draft_step(GemmaCuda& g, bool with_p) {
             if (hd == 256) {
                 gemma_flash_decode_split_q8_kb32_kernel<256><<<dim3(dr.n_head, FA_SPLITS, 1), 32, 0, g.stream>>>(
                     dr.d_q, tly.d_k_cache_q8, tly.d_v_cache_q8, tly.d_k_scale_b32, tly.d_v_scale,
-                    g.d_attn_part, dr.d_pos_m1, dr.n_head, nkv, g.max_hd, g.n_ctx, window);
+                    g.d_attn_part, dr.d_pos_m1, dr.n_head, nkv, g.max_hd, tly.kv_cap, window);
             } else {
                 gemma_flash_decode_split_q8_kb32_kernel<512><<<dim3(dr.n_head, FA_SPLITS, 1), 32, 0, g.stream>>>(
                     dr.d_q, tly.d_k_cache_q8, tly.d_v_cache_q8, tly.d_k_scale_b32, tly.d_v_scale,
-                    g.d_attn_part, dr.d_pos_m1, dr.n_head, nkv, g.max_hd, g.n_ctx, window);
+                    g.d_attn_part, dr.d_pos_m1, dr.n_head, nkv, g.max_hd, tly.kv_cap, window);
             }
         } else if (g.q8_b32 == 1) {
             if (hd == 256) {
@@ -5437,8 +5454,8 @@ int misfit_gemma_cuda_alloc_slots(void* handle, int32_t n_slots, char* err_buf, 
     for (auto& ly : g->layers) {
         const int hd = ly.swa ? g->hd_swa : g->hd_full;
         const int nkv = ly.swa ? g->kv_swa : g->kv_full;
-        const size_t kv_elems = size_t(nkv) * size_t(g->n_ctx) * size_t(hd);
-        const size_t kv_rows = size_t(nkv) * size_t(g->n_ctx);
+        const size_t kv_elems = size_t(nkv) * size_t(ly.kv_cap) * size_t(hd);
+        const size_t kv_rows = size_t(nkv) * size_t(ly.kv_cap);
         const size_t sc_elems = kv_rows * size_t(hd >> 5);
         ly.slot_kv.resize(n_slots);
         ly.slot_kv[0] = { ly.d_k_cache, ly.d_v_cache, ly.d_k_cache_q8, ly.d_v_cache_q8,
