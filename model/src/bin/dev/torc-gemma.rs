@@ -102,20 +102,44 @@ pub fn main() {
         let mut ids = vec![2u32];
         ids.extend(tok.encode(&format!("<|turn>user\n{q}<turn|>\n<|turn>model\n"), true).unwrap());
         let mut last = vec![0.0f32; nv];
+        let t_pp = Instant::now();
         m.forward(&ids, 0, &mut last, false).unwrap();
+        let pp_s = t_pp.elapsed().as_secs_f64();
         let g: usize = opt("gen=").and_then(|v| v.parse().ok()).unwrap_or(64);
         let mut out = Vec::new();
         let mut p = ids.len();
+        let mut n_gen = 0usize;
+        let t_tg = Instant::now();
+        let mut t = argmax(&last) as u32;
         for _ in 0..g {
-            let t = argmax(&last) as u32;
+            n_gen += 1;
             out.extend(tok.decode(t));
             if tok.decode(t) == b"<turn|>" {
                 break;
             }
-            m.forward(&[t], p as u32, &mut last, false).unwrap();
+            t = if let Some(res) = m.forward_argmax(t, p as u32) {
+                res.unwrap()
+            } else {
+                m.forward(&[t], p as u32, &mut last, false).unwrap();
+                argmax(&last) as u32
+            };
             p += 1;
         }
-        println!("prompt {} tokens; answer: {}", ids.len(), String::from_utf8_lossy(&out));
+        let tg_s = t_tg.elapsed().as_secs_f64();
+        if let Some((surv, ov)) = m.cuda_rabitq_stats() {
+            if surv > 0 || ov > 0 {
+                eprintln!("rabitq last step: surv_groups={surv} overflow={ov}");
+            }
+        }
+        println!(
+            "prompt {} tokens ({:.1} tok/s); gen {} tokens ({:.1} tok/s, {:.2} ms/tok); answer: {}",
+            ids.len(),
+            ids.len() as f64 / pp_s.max(1e-9),
+            n_gen,
+            (n_gen.saturating_sub(1)) as f64 / tg_s.max(1e-9),
+            tg_s * 1000.0 / (n_gen.saturating_sub(1).max(1)) as f64,
+            String::from_utf8_lossy(&out)
+        );
         return;
     }
     let n = tokens.len();

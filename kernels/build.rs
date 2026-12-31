@@ -12,6 +12,8 @@ fn main() {
     println!("cargo:rerun-if-changed=src/platform/metal/fitq2_metal.mm");
     println!("cargo:rerun-if-changed=src/platform/metal/fitq2_metal.metal");
     println!("cargo:rerun-if-changed=src/platform/cuda/fitq2_cuda.cu");
+    println!("cargo:rerun-if-changed=src/platform/cuda/gemma_cuda.cu");
+    println!("cargo:rerun-if-changed=src/platform/cuda/fitq2_decode.cuh");
     println!("cargo:rustc-check-cfg=cfg(npu_guard)");
     println!("cargo:rustc-check-cfg=cfg(fitq2_hip)");
     println!("cargo:rustc-check-cfg=cfg(fitq2_metal)");
@@ -90,24 +92,31 @@ fn build_cuda() {
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set"));
     let obj_path = out_dir.join("fitq2_cuda.o");
+    let gemma_obj_path = out_dir.join("gemma_cuda.o");
     let lib_path = out_dir.join("libtorc_fitq2_cuda.a");
 
-    let mut cmd = Command::new(&nvcc);
-    cmd.args(["-O3", "--std=c++17", "-Xcompiler", "-fPIC"]);
-    for a in arch.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).filter(|s| !s.is_empty()) {
-        let sm = a.strip_prefix("sm_").unwrap_or(a);
-        cmd.arg("-gencode").arg(format!("arch=compute_{sm},code=sm_{sm}"));
-    }
-    cmd.args(["-c", "src/platform/cuda/fitq2_cuda.cu", "-o"]).arg(&obj_path);
-    let status = cmd.status().expect("failed to invoke nvcc");
-    if !status.success() {
-        panic!("nvcc failed to compile src/platform/cuda/fitq2_cuda.cu (status: {status})");
+    for (src, obj) in [
+        ("src/platform/cuda/fitq2_cuda.cu", &obj_path),
+        ("src/platform/cuda/gemma_cuda.cu", &gemma_obj_path),
+    ] {
+        let mut cmd = Command::new(&nvcc);
+        cmd.args(["-O3", "--std=c++17", "-Isrc/platform/cuda", "-Xcompiler", "-fPIC"]);
+        for a in arch.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).filter(|s| !s.is_empty()) {
+            let sm = a.strip_prefix("sm_").unwrap_or(a);
+            cmd.arg("-gencode").arg(format!("arch=compute_{sm},code=sm_{sm}"));
+        }
+        cmd.args(["-c", src, "-o"]).arg(obj);
+        let status = cmd.status().expect("failed to invoke nvcc");
+        if !status.success() {
+            panic!("nvcc failed to compile {src} (status: {status})");
+        }
     }
 
     let ar_status = Command::new("ar")
         .args(["rcs"])
         .arg(&lib_path)
         .arg(&obj_path)
+        .arg(&gemma_obj_path)
         .status()
         .expect("failed to invoke ar");
     if !ar_status.success() {

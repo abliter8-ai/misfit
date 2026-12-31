@@ -1,6 +1,9 @@
 //! cuda - Safe Rust wrapper over the native NVIDIA CUDA FITQ 2.0 backend (`fitq2_cuda.cu`).
 //! Compiled when `--features cuda` is enabled (`cfg(fitq2_cuda)`).
 
+pub mod gemma_mod;
+pub use gemma_mod::{GemmaCuda, GemmaCudaConfig};
+
 use crate::fitq2::{Fitq2A8, Fitq2View, apply_deltanet_reorder, apply_output_epilogue};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};

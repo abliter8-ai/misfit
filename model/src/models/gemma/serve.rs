@@ -250,47 +250,61 @@ impl Serve for Engine {
             let nb = block.len();
             let t1 = std::time::Instant::now();
             t_draft += (t1 - t0).as_secs_f64();
-            if last.len() < nb * self.nv {
-                last.resize(nb * self.nv, 0.0);
-            }
-            self.m.forward(&block, pos as u32, &mut last, nb > 1)?;
-            let t_pass = t1.elapsed().as_secs_f64();
-            if nb > 1 {
-                t_ver += t1.elapsed().as_secs_f64();
-            } else {
+            let pick = if nb == 1
+                && sp.temp <= 0.0
+                && !sp.penalised()
+                && let Some(res) = self.m.forward_argmax(t, pos as u32)
+            {
+                let p = res?;
                 t_one += t1.elapsed().as_secs_f64();
                 n_one += 1;
-            }
-            // the drafts the target agrees with, then its own pick after them: one pick a position, in order, so the
-            // reply is the same tokens as without drafts
-            let mut j = 0;
-            let pick = loop {
-                let p = self.pick(&mut sp, &last[j * self.nv..(j + 1) * self.nv], &mut capped);
-                if j + 1 == nb || p != block[j + 1] {
-                    break p;
+                p
+            } else {
+                if last.len() < nb * self.nv {
+                    last.resize(nb * self.nv, 0.0);
                 }
-                j += 1;
+                self.m.forward(&block, pos as u32, &mut last, nb > 1)?;
+                let t_pass = t1.elapsed().as_secs_f64();
+                if nb > 1 {
+                    t_ver += t_pass;
+                } else {
+                    t_one += t_pass;
+                    n_one += 1;
+                }
+                let mut j_in = 0;
+                let pk = loop {
+                    let p = self.pick(&mut sp, &last[j_in * self.nv..(j_in + 1) * self.nv], &mut capped);
+                    if j_in + 1 == nb || p != block[j_in + 1] {
+                        break p;
+                    }
+                    j_in += 1;
+                };
+                if self.draft.is_some() {
+                    self.pl.record(&surv, j_in, nb, t_pass);
+                }
+                probs_total += probs.len();
+                for (i, &p) in probs.iter().enumerate().take(j_in + 1) {
+                    self.dlog.push((p, i < j_in));
+                }
+                self.seen.extend_from_slice(&block[..j_in + 1]);
+                pos += j_in + 1;
+                queue.extend(&block[1..j_in + 1]);
+                t = pk;
+                queue.push_back(t);
+                if self.draft.is_some() {
+                    let dm = self.m.h.d_model;
+                    h = self.m.hid[j_in * dm..(j_in + 1) * dm].to_vec();
+                }
+                if nb > 1 {
+                    rounds += 1;
+                    acc += j_in;
+                }
+                continue;
             };
-            if self.draft.is_some() {
-                // the pass's forward time (t(n)), including passes with zero drafts, and which drafts were taken
-                self.pl.record(&surv, j, nb, t_pass);
-            }
-            probs_total += probs.len();
-            // a draft is only judged when every draft before it was taken
-            for (i, &p) in probs.iter().enumerate().take(j + 1) {
-                self.dlog.push((p, i < j));
-            }
-            self.seen.extend_from_slice(&block[..j + 1]);
-            pos += j + 1;
-            queue.extend(&block[1..j + 1]);
+            self.seen.push(block[0]);
+            pos += 1;
             t = pick;
             queue.push_back(t);
-            let dm = self.m.h.d_model;
-            h = self.m.hid[j * dm..(j + 1) * dm].to_vec();
-            if nb > 1 {
-                rounds += 1;
-                acc += j;
-            }
         }
         let reply_s = tg.elapsed().as_secs_f64();
         if rounds > 0 {

@@ -207,6 +207,10 @@ pub struct Gemma {
     /// there
     #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(windows, target_os = "linux")))]
     pure: Option<crate::npu_gemma::GemmaNpu>,
+    /// Full-GPU-resident dense Gemma 4 CUDA runtime (gemma_cuda.cu): eliminates all per-layer CPU<->GPU round trips
+    /// and captures m==1 decode into a single CUDA Graph.
+    #[cfg(feature = "cuda")]
+    cuda_full: Option<kernels::cuda::GemmaCuda>,
     /// the last forward pass's hidden states after the final norm, one row (d_model) per row of logits: the drafter's h
     /// (gemma_mtp.rs)
     pub hid: Vec<f32>,
@@ -383,6 +387,8 @@ impl Gemma {
         }
         let out_norm = w.need("output_norm.weight")?.f32s()?;
         let emb = w.need("token_embd.weight")?;
+        #[cfg(feature = "cuda")]
+        let (emb_ty, emb_data, emb_vocab) = (emb.t.ty, emb.data, emb.shape().1);
         let has_output = w.tensor("output.weight").is_some();
         let head_t = if has_output {
             let o = w.need("output.weight")?;
@@ -424,6 +430,153 @@ impl Gemma {
                 Some((ty, q))
             }
         };
+        #[cfg(feature = "cuda")]
+        let cuda_full = {
+            let want_cuda = !all_moe
+                && kernels::fitq2::active_backend() == kernels::fitq2::Fitq2Backend::Cuda
+                && !crate::switches::is("MISFIT_CUDA_FULL_GRAPH", "0")
+                && emb_ty == 8 // Q8_0 embeddings
+                && head_t.t.ty == kernels::TY_FITQ2;
+            if want_cuda {
+                let use_graphs = !crate::switches::is("MISFIT_CUDA_GRAPH", "0");
+                let max_m = crate::switches::num::<usize>("MISFIT_CUDA_MAX_M").unwrap_or(512).max(1);
+                let l0_g = w.layer(0, "ffn_gate.weight")?;
+                let n_ff = l0_g.shape().1;
+                let head_v = kernels::fitq2::Fitq2View::parse(head_t.data);
+                let all_fitq2 = head_v.is_some()
+                    && (0..h.n_layer as u32).all(|l| {
+                        let ok = |s: &str| w.layer(l, s).is_ok_and(|t| t.t.ty == kernels::TY_FITQ2);
+                        ok("attn_q.weight")
+                            && ok("attn_k.weight")
+                            && (!layers[l as usize].has_v || ok("attn_v.weight"))
+                            && ok("attn_output.weight")
+                            && ok("ffn_gate.weight")
+                            && ok("ffn_up.weight")
+                            && ok("ffn_down.weight")
+                    });
+                if all_fitq2 {
+                    let t_up = std::time::Instant::now();
+                    let cfg = kernels::cuda::GemmaCudaConfig {
+                        n_layer: h.n_layer,
+                        d_model: h.d_model,
+                        n_ff,
+                        n_head: h.n_head,
+                        n_vocab: emb_vocab,
+                        n_ctx: n_ctx as usize,
+                        window: h.window as usize,
+                        eps: h.eps,
+                        softcap: h.softcap,
+                        kv_full: h.full.n_head_kv,
+                        hd_full: h.full.head_dim,
+                        n_rot_full: h.full.n_rot,
+                        base_full: h.full.base,
+                        kv_swa: h.swa.n_head_kv,
+                        hd_swa: h.swa.head_dim,
+                        n_rot_swa: h.swa.n_rot,
+                        base_swa: h.swa.base,
+                        max_m,
+                        use_graphs,
+                        embd_q8: emb_data,
+                        rope_freqs: rope_freqs.as_deref(),
+                        out_norm: &out_norm,
+                        head: head_v.as_ref().unwrap(),
+                    };
+                    match kernels::cuda::GemmaCuda::create(&cfg) {
+                        Ok(mut gc) => {
+                            let mut ok = true;
+                            for l in 0..h.n_layer {
+                                let lw = l as u32;
+                                let ly = &layers[l];
+                                let pv = |s: &str| {
+                                    w.layer(lw, s).ok().and_then(|t| kernels::fitq2::Fitq2View::parse(t.data))
+                                };
+                                let (Some(wq), Some(wk), Some(wo), Some(wg), Some(wu), Some(wd)) = (
+                                    pv("attn_q.weight"),
+                                    pv("attn_k.weight"),
+                                    pv("attn_output.weight"),
+                                    pv("ffn_gate.weight"),
+                                    pv("ffn_up.weight"),
+                                    pv("ffn_down.weight"),
+                                ) else {
+                                    ok = false;
+                                    break;
+                                };
+                                let wv = if ly.has_v { pv("attn_v.weight") } else { None };
+                                if let Err(e) = gc.add_layer(
+                                    l,
+                                    ly.swa,
+                                    ly.layer_scale,
+                                    &ly.attn_norm,
+                                    &ly.q_norm,
+                                    &ly.k_norm,
+                                    &ly.post_attn,
+                                    &ly.ffn_norm,
+                                    &ly.post_ffw,
+                                    &wq,
+                                    &wk,
+                                    wv.as_ref(),
+                                    &wo,
+                                    &wg,
+                                    &wu,
+                                    &wd,
+                                ) {
+                                    eprintln!("gemma-cuda: upload layer {l} failed ({e}), falling back to matmul path");
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                if crate::switches::on("MISFIT_CUDA_RABITQ")
+                                    && let Some(rq_head) = crate::rabitq_head::RabitqHead::from_env_mat(Mat::of(&head_t))
+                                        .or_else(|| {
+                                            let rank = crate::switches::num::<usize>("MISFIT_LM_HEAD_RABITQ_RANK").unwrap_or(64);
+                                            let z = crate::switches::num::<f32>("MISFIT_LM_HEAD_RABITQ_Z").unwrap_or(8.5);
+                                            let exact = crate::switches::on("MISFIT_LM_HEAD_RABITQ_EXACT") || z <= 0.0;
+                                            let basis = crate::switches::get("MISFIT_LM_HEAD_RABITQ_BASIS");
+                                            crate::rabitq_head::RabitqHeadIndex::build(Mat::of(&head_t), rank, basis.as_deref())
+                                                .map(|idx| crate::rabitq_head::RabitqHead {
+                                                    idx, z_thresh: z, exact_mode: exact, k0: 256, max_check: 2048,
+                                                    audit: false, use_neon: false, calls: 0, s1_surv_sum: 0,
+                                                    s2_surv_sum: 0, exact_eval_sum: 0, fallbacks: 0, audit_ok: 0,
+                                                    audit_miss: 0, audit_top10_hit: 0, max_miss_diff: 0.0,
+                                                    sum_perp_ratio: 0.0, sum_est_abs_err: 0.0, est_err_cnt: 0,
+                                                })
+                                        })
+                                {
+                                    let idx = &rq_head.idx;
+                                    if let Err(e) = gc.set_rabitq(
+                                        idx.rows, idx.dm, idx.rank, rq_head.z_thresh, rq_head.exact_mode,
+                                        &idx.u, &idx.p_q8, &idx.e_pq, &idx.rot_s1, &idx.rot_s2, &idx.rot_perm,
+                                        &idx.code1, &idx.popcnt1, &idx.scale1, &idx.sigma1, &idx.norm_perp,
+                                    ) {
+                                        eprintln!("gemma-cuda: Split-RaBitQ init skipped ({e})");
+                                    }
+                                }
+                                eprintln!(
+                                    "gemma-cuda: full-GPU-resident {} layers uploaded in {:.2} s (graphs={}, max_m={}, ctx={})",
+                                    h.n_layer,
+                                    t_up.elapsed().as_secs_f64(),
+                                    use_graphs,
+                                    max_m,
+                                    n_ctx,
+                                );
+                                Some(gc)
+                            } else {
+                                None
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("gemma-cuda: init failed ({e}), falling back to matmul path");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
         Ok(Gemma {
             has_output,
             head,
@@ -437,6 +590,8 @@ impl Gemma {
             n_ctx,
             #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(windows, target_os = "linux")))]
             pure,
+            #[cfg(feature = "cuda")]
+            cuda_full,
             hid: Vec::new(),
             cap_logits: true,
             mirror_kv: false,
@@ -497,11 +652,50 @@ impl Gemma {
         Ok(())
     }
 
+    /// Fast GPU-resident greedy decode step (returns argmax token ID directly; transfers 4 bytes instead of
+    /// 1 MiB logits). Returns `None` when the full-GPU CUDA path is inactive.
+    pub fn forward_argmax(&mut self, token: u32, pos0: u32) -> Option<Result<u32>> {
+        #[cfg(feature = "cuda")]
+        if let Some(gc) = self.cuda_full.as_mut()
+            && (pos0 as usize) < self.n_ctx as usize
+        {
+            return Some(gc.forward_argmax(token, pos0).map_err(format::Error));
+        }
+        let _ = (token, pos0);
+        None
+    }
+
+    /// Last CUDA Split-RaBitQ `(surviving_groups, overflow_flag)` telemetry.
+    pub fn cuda_rabitq_stats(&self) -> Option<(i32, i32)> {
+        #[cfg(feature = "cuda")]
+        if let Some(gc) = self.cuda_full.as_ref() {
+            return Some(gc.rabitq_last_stats());
+        }
+        None
+    }
+
     /// n tokens at positions pos0.. (n >= 1): writes the logits of the last one (or of all n when `all` is set, n x
     /// n_vocab) into logits.
     pub fn forward(&mut self, tokens: &[u32], pos0: u32, logits: &mut [f32], all: bool) -> Result<()> {
         let h = self.h.clone();
         let n = tokens.len();
+        #[cfg(feature = "cuda")]
+        if !all && let Some(gc) = self.cuda_full.as_mut() {
+            if n > 0 && pos0 as usize + n <= self.n_ctx as usize {
+                let nv = gc.n_vocab;
+                if logits.len() < nv {
+                    return err("logits buffer too small");
+                }
+                let mut off = 0usize;
+                while off < n {
+                    let take = (n - off).min(gc.max_m);
+                    gc.forward(&tokens[off..off + take], pos0 + off as u32, self.cap_logits, &mut logits[..nv])
+                        .map_err(format::Error)?;
+                    off += take;
+                }
+                return Ok(());
+            }
+        }
         // a reply step (a token or a few drafts): the decode width (pool::Width); a prompt block keeps every thread
         let _w = (n <= 16).then(crate::pool::Width::decode);
         let mut lap = crate::Laps::start(&PROF);

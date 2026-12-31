@@ -51,19 +51,26 @@ fn normalize(raw: HashMap<String, String>) -> HashMap<String, String> {
     out
 }
 
+fn key(name: &str) -> std::borrow::Cow<'_, str> {
+    match name.strip_prefix("MISFIT_") {
+        Some(suffix) => std::borrow::Cow::Owned(format!("TORC_{suffix}")),
+        None => std::borrow::Cow::Borrowed(name),
+    }
+}
+
 /// A switch's value, when it is set.
 pub fn get(name: &str) -> Option<String> {
-    all().read().unwrap().get(name).cloned()
+    all().read().unwrap().get(key(name).as_ref()).cloned()
 }
 
 /// Whether the switch is set, to anything.
 pub fn given(name: &str) -> bool {
-    all().read().unwrap().contains_key(name)
+    all().read().unwrap().contains_key(key(name).as_ref())
 }
 
 /// Whether the switch is set to exactly `value`.
 pub fn is(name: &str, value: &str) -> bool {
-    all().read().unwrap().get(name).is_some_and(|v| v == value)
+    all().read().unwrap().get(key(name).as_ref()).is_some_and(|v| v == value)
 }
 
 /// Whether the switch is set to 1.
@@ -73,7 +80,7 @@ pub fn on(name: &str) -> bool {
 
 /// The switch as a number, when it is set and reads as one.
 pub fn num<T: FromStr>(name: &str) -> Option<T> {
-    all().read().unwrap().get(name).and_then(|v| v.parse().ok())
+    all().read().unwrap().get(key(name).as_ref()).and_then(|v| v.parse().ok())
 }
 
 /// num, saying so on stderr (once a switch) when the switch is set but does not read as a number. Such a value counts
