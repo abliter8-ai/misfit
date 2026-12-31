@@ -683,6 +683,53 @@ unsafe extern "C" {
         err_buf: *mut c_char,
         err_cap: i32,
     ) -> i32;
+    fn misfit_qwen_metal_attach_rabitq(graph: *mut c_void, desc: *const MetalRabitqDesc) -> i32;
+    fn misfit_qwen_metal_rabitq_stats(graph: *mut c_void, out: *mut MetalRabitqStats, reset: i32) -> i32;
+}
+
+#[repr(C)]
+pub struct MetalRabitqDesc {
+    pub rows: i32,
+    pub dm: i32,
+    pub rank: i32,
+    pub k0: i32,
+    pub max_check: i32,
+    pub exact_mode: i32,
+    pub audit: i32,
+    pub z_thresh: f32,
+    pub u: *const f32,
+    pub p_q8: *const u8,
+    pub p_q8_bytes: usize,
+    pub e_pq: *const f32,
+    pub rot_s1: *const u32,
+    pub rot_s1_words: usize,
+    pub rot_s2: *const u32,
+    pub rot_s2_words: usize,
+    pub rot_perm: *const u32,
+    pub code1: *const u8,
+    pub code1_bytes: usize,
+    pub code2_mag: *const u8,
+    pub code2_bytes: usize,
+    pub scale1: *const f32,
+    pub sigma1: *const f32,
+    pub scale2: *const f32,
+    pub sigma2: *const f32,
+    pub norm_perp: *const f32,
+    pub w_norm: *const f32,
+}
+
+#[repr(C)]
+#[derive(Default, Debug, Clone, Copy)]
+pub struct MetalRabitqStats {
+    pub calls: u64,
+    pub s1_surv_sum: u64,
+    pub s2_surv_sum: u64,
+    pub seed_groups_sum: u64,
+    pub surv_groups_sum: u64,
+    pub fallbacks: u64,
+    pub audit_ok: u64,
+    pub audit_miss: u64,
+    pub max_miss_diff: f32,
 }
 
 pub struct MetalQwenGraph {
@@ -716,6 +763,16 @@ impl MetalQwenGraph {
 
     pub fn clear_state(&mut self) {
         unsafe { misfit_qwen_metal_clear_state(self.raw) };
+    }
+
+    pub fn attach_rabitq(&mut self, desc: &MetalRabitqDesc) -> bool {
+        unsafe { misfit_qwen_metal_attach_rabitq(self.raw, desc) == 0 }
+    }
+
+    pub fn rabitq_stats(&self, reset: bool) -> Option<MetalRabitqStats> {
+        let mut out = MetalRabitqStats::default();
+        let rc = unsafe { misfit_qwen_metal_rabitq_stats(self.raw, &mut out, if reset { 1 } else { 0 }) };
+        if rc == 0 { Some(out) } else { None }
     }
 
     pub fn sync_rec_to_gpu(&mut self, l: usize, conv: &[f32], ssm: &[u16]) {

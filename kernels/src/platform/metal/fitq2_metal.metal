@@ -2448,3 +2448,940 @@ kernel void fitq2_epilogue_batch_f32(
     }
     y[off] = v;
 }
+
+// ============================================================================
+// Native Metal Subspace-Deflated Split-RaBitQ (Control B -> C, IP-652)
+// Independently implemented under MIT/Apache-2.0 over MISFIT's RabitqHeadIndex.
+// ============================================================================
+
+struct RabitqParams {
+    int32_t rows;
+    int32_t dm;
+    int32_t rank;
+    int32_t k0;
+    int32_t max_check;
+    int32_t max_groups;
+    int32_t gr;            // physical FITQ2 output group size: max(rot_out, 16)
+    int32_t n_total_groups;
+    int32_t n_bit_words;
+    int32_t n_s1_tgs;
+    int32_t tgs_per_group; // expanded vec4: max(gr/32, 1); packed: gr/16
+    int32_t exact_mode;
+    float   z_thresh;
+};
+
+struct RabitqCtrl {
+    atomic_uint s1_cnt;
+    atomic_uint s2_cnt;
+    atomic_uint n_seed_groups;
+    atomic_uint n_surv_groups;
+    atomic_uint fallback;
+    uint32_t    best_id;
+    float       best_val;
+    uint32_t    s1_collected;
+};
+
+struct IndirectArgs {
+    uint32_t x;
+    uint32_t y;
+    uint32_t z;
+};
+
+// Stage 0: Project xn -> (x_par, x_perp), apply orthogonal rotation -> y_rot + 4-bit bit-planes,
+// and reset Split-RaBitQ per-token control & bitsets.
+// grid = (1, 1, 1), threadgroup = (256, 1, 1)
+kernel void rabitq_prep_query_f32(
+    device const float*    xn              [[buffer(0)]],
+    device const float*    u_mat           [[buffer(1)]],
+    device const uint32_t* rot_s1          [[buffer(2)]],
+    device const uint32_t* rot_s2          [[buffer(3)]],
+    device const uint32_t* rot_perm        [[buffer(4)]],
+    device float*          x_par           [[buffer(5)]],
+    device float*          y_rot           [[buffer(6)]],
+    device uint32_t*       qp_planes       [[buffer(7)]], // 4 * (dm/32) u32s
+    device float*          qmeta           [[buffer(8)]], // [nx_par, nx_perp, err_act, sum_y_rot, y_min, y_step, sum_yq]
+    device RabitqCtrl*     ctrl            [[buffer(9)]],
+    device uint32_t*       seed_group_bits [[buffer(10)]],
+    device uint32_t*       surv_group_bits [[buffer(11)]],
+    constant RabitqParams& p               [[buffer(12)]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    const int dm = p.dm;
+    const int rank = p.rank;
+    threadgroup float sh_v[4096];
+    threadgroup float sh_par[256];
+    threadgroup float sh_red[8];
+    threadgroup float sh_red2[8];
+
+    // Zero bitsets and reset control
+    for (int w = int(tid); w < p.n_bit_words; w += 256) {
+        seed_group_bits[w] = 0u;
+        surv_group_bits[w] = 0u;
+    }
+    if (tid == 0u) {
+        atomic_store_explicit(&ctrl->s1_cnt, 0u, memory_order_relaxed);
+        atomic_store_explicit(&ctrl->s2_cnt, 0u, memory_order_relaxed);
+        atomic_store_explicit(&ctrl->n_seed_groups, 0u, memory_order_relaxed);
+        atomic_store_explicit(&ctrl->n_surv_groups, 0u, memory_order_relaxed);
+        atomic_store_explicit(&ctrl->fallback, 0u, memory_order_relaxed);
+        ctrl->best_id = 0xFFFFFFFFu;
+        ctrl->best_val = -INFINITY;
+        ctrl->s1_collected = 0u;
+    }
+
+    // Load xn and compute ||xn||^2
+    float nx2 = 0.0f;
+    bool ok_fin = true;
+    for (int i = int(tid); i < dm; i += 256) {
+        float v = xn[i];
+        if (!isfinite(v)) ok_fin = false;
+        sh_v[i] = v;
+        nx2 = fma(v, v, nx2);
+    }
+    nx2 = simd_sum(nx2);
+    if (lane == 0u) sh_red[simd_gid] = nx2;
+    if (!ok_fin) atomic_store_explicit(&ctrl->fallback, 1u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total_nx2 = 0.0f;
+    for (int s = 0; s < 8; ++s) total_nx2 += sh_red[s];
+
+    // x_par[r] = dot(U[r, :], xn) using float4 vector loads
+    float np2 = 0.0f;
+    const int dm4 = dm >> 2;
+    threadgroup const float4* sh_v4 = reinterpret_cast<threadgroup const float4*>(sh_v);
+    for (int r = int(tid); r < rank; r += 256) {
+        device const float4* ur4 = reinterpret_cast<device const float4*>(u_mat + size_t(r) * size_t(dm));
+        float acc = 0.0f;
+        for (int j = 0; j < dm4; ++j) {
+            acc += dot(ur4[j], sh_v4[j]);
+        }
+        sh_par[r] = acc;
+        x_par[r] = acc;
+        np2 = fma(acc, acc, np2);
+    }
+    np2 = simd_sum(np2);
+    if (lane == 0u) sh_red[simd_gid] = np2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total_np2 = 0.0f;
+    for (int s = 0; s < 8; ++s) total_np2 += sh_red[s];
+
+    // x_perp[j] = xn[j] - sum_r x_par[r] * U[r, j], plus s1 sign flip
+    float nperp2 = 0.0f;
+    for (int j = int(tid); j < dm; j += 256) {
+        float v = sh_v[j];
+        for (int r = 0; r < rank; ++r) {
+            v = fma(-sh_par[r], u_mat[size_t(r) * size_t(dm) + size_t(j)], v);
+        }
+        nperp2 = fma(v, v, nperp2);
+        if (((rot_s1[j >> 5] >> (j & 31)) & 1u) != 0u) {
+            v = -v;
+        }
+        sh_v[j] = v;
+    }
+    nperp2 = simd_sum(nperp2);
+    if (lane == 0u) sh_red[simd_gid] = nperp2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total_nperp2 = 0.0f;
+    for (int s = 0; s < 8; ++s) total_nperp2 += sh_red[s];
+
+    // Orthogonal WHT rotation
+    const bool is_pow2 = ((dm & (dm - 1)) == 0);
+    if (is_pow2) {
+        for (int h = 1; h < dm; h <<= 1) {
+            const int step = h << 1;
+            const int n_pairs = dm >> 1;
+            for (int p_idx = int(tid); p_idx < n_pairs; p_idx += 256) {
+                const int blk = p_idx / h;
+                const int off = p_idx - blk * h;
+                const int i0 = blk * step + off;
+                const int i1 = i0 + h;
+                float a = sh_v[i0];
+                float b = sh_v[i1];
+                sh_v[i0] = a + b;
+                sh_v[i1] = a - b;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const float inv_s = rsqrt(float(dm));
+        for (int j = int(tid); j < dm; j += 256) {
+            sh_v[j] *= inv_s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        const float inv16 = 0.0625f;
+        const int n_pairs = dm >> 1;
+        for (int h = 1; h < 256; h <<= 1) {
+            const int step = h << 1;
+            for (int p_idx = int(tid); p_idx < n_pairs; p_idx += 256) {
+                const int blk = p_idx / h;
+                const int off = p_idx - blk * h;
+                const int i0 = blk * step + off;
+                const int i1 = i0 + h;
+                float a = sh_v[i0];
+                float b = sh_v[i1];
+                sh_v[i0] = a + b;
+                sh_v[i1] = a - b;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (int j = int(tid); j < dm; j += 256) {
+            y_rot[j] = sh_v[j] * inv16;
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+        for (int j = int(tid); j < dm; j += 256) {
+            float v = y_rot[rot_perm[j]];
+            if (((rot_s2[j >> 5] >> (j & 31)) & 1u) != 0u) v = -v;
+            sh_v[j] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int h = 1; h < 256; h <<= 1) {
+            const int step = h << 1;
+            for (int p_idx = int(tid); p_idx < n_pairs; p_idx += 256) {
+                const int blk = p_idx / h;
+                const int off = p_idx - blk * h;
+                const int i0 = blk * step + off;
+                const int i1 = i0 + h;
+                float a = sh_v[i0];
+                float b = sh_v[i1];
+                sh_v[i0] = a + b;
+                sh_v[i1] = a - b;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (int j = int(tid); j < dm; j += 256) {
+            sh_v[j] *= inv16;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Write y_rot and compute min/max/sum for 4-bit query bit-planes
+    float ymin = INFINITY, ymax = -INFINITY, sum_y = 0.0f;
+    for (int j = int(tid); j < dm; j += 256) {
+        float v = sh_v[j];
+        y_rot[j] = v;
+        ymin = min(ymin, v);
+        ymax = max(ymax, v);
+        sum_y += v;
+    }
+    ymin = simd_min(ymin);
+    ymax = simd_max(ymax);
+    if (lane == 0u) { sh_red[simd_gid] = ymin; sh_red2[simd_gid] = ymax; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float g_min = sh_red[0], g_max = sh_red2[0];
+    for (int s = 1; s < 8; ++s) { g_min = min(g_min, sh_red[s]); g_max = max(g_max, sh_red2[s]); }
+    float y_step = (g_max > g_min) ? ((g_max - g_min) / 15.0f) : 0.0f;
+    float inv_step = (y_step > 0.0f) ? (1.0f / y_step) : 0.0f;
+
+    // Pack 4 bit-planes: qp_planes[plane * n_words + w]
+    const int n_words = dm >> 5;
+    uint32_t sum_yq_loc = 0u;
+    for (int w = int(tid); w < n_words; w += 256) {
+        uint32_t b0 = 0u, b1 = 0u, b2 = 0u, b3 = 0u;
+        const int base = w * 32;
+        for (int b = 0; b < 32; ++b) {
+            int q = int(rint((sh_v[base + b] - g_min) * inv_step));
+            q = clamp(q, 0, 15);
+            sum_yq_loc += uint32_t(q);
+            uint32_t mask = 1u << uint32_t(b);
+            if (q & 1) b0 |= mask;
+            if (q & 2) b1 |= mask;
+            if (q & 4) b2 |= mask;
+            if (q & 8) b3 |= mask;
+        }
+        qp_planes[0 * n_words + w] = b0;
+        qp_planes[1 * n_words + w] = b1;
+        qp_planes[2 * n_words + w] = b2;
+        qp_planes[3 * n_words + w] = b3;
+    }
+    float syq = float(simd_sum(sum_yq_loc));
+    sum_y = simd_sum(sum_y);
+    if (lane == 0u) { sh_red[simd_gid] = sum_y; sh_red2[simd_gid] = syq; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot_sum_y = 0.0f, tot_syq = 0.0f;
+        for (int s = 0; s < 8; ++s) { tot_sum_y += sh_red[s]; tot_syq += sh_red2[s]; }
+        float nx_par = sqrt(total_np2);
+        float nx_perp = sqrt(total_nperp2);
+        float err_act = 0.006f * sqrt(total_nx2) + 0.006f * nx_par;
+        qmeta[0] = nx_par;
+        qmeta[1] = nx_perp;
+        qmeta[2] = err_act;
+        qmeta[3] = tot_sum_y;
+        qmeta[4] = g_min;
+        qmeta[5] = y_step;
+        qmeta[6] = tot_syq;
+    }
+}
+
+// Stage 1: High-occupancy (3 KB TG mem!) 8-threads/row scan of aligned char4 p_qs + 1-bit code1 via 4-bit popcount!
+// Processes 128 rows per TG (4 passes of 32 rows), writing s_par, d1, ub1 and TG top-2 seeds.
+// grid = (ceil(rows / 128), 1, 1), threadgroup = (256, 1, 1)
+kernel void rabitq_stage1_screen_f32(
+    device const char4*    p_qs        [[buffer(0)]], // [rows, rank/4] aligned char4
+    device const uint32_t* code1       [[buffer(1)]],
+    device const float*    scale1      [[buffer(2)]],
+    device const float*    sigma1      [[buffer(3)]],
+    device const float*    e_pq        [[buffer(4)]],
+    device const float*    norm_perp   [[buffer(5)]],
+    device const float*    w_norm      [[buffer(6)]],
+    device const float*    x_par       [[buffer(7)]],
+    device const uint32_t* qp_planes   [[buffer(8)]],
+    device const float*    qmeta       [[buffer(9)]],
+    device float*          out_spar    [[buffer(10)]],
+    device float*          out_d1      [[buffer(11)]],
+    device float*          out_ub1     [[buffer(12)]],
+    device float*          tg_top_val  [[buffer(13)]],
+    device uint32_t*       tg_top_idx  [[buffer(14)]],
+    constant RabitqParams& p           [[buffer(15)]],
+    device const half*     p_ds        [[buffer(16)]], // [rows, rank/32] aligned half scales
+    uint tgid     [[threadgroup_position_in_grid]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    const int dm = p.dm;
+    const int rank = p.rank;
+    const int rank4 = rank >> 2; // rank / 4 char4s per row (32 for rank=128)
+    const int p_nb = rank >> 5;  // rank / 32 blocks per row (4 for rank=128)
+    const int n_words = dm >> 5; // dm / 32 u32s per row (64 for dm=2048)
+
+    // Tiny 3 KB threadgroup memory -> maximum GPU occupancy!
+    threadgroup float    sh_xpar[256];
+    threadgroup uint32_t sh_qp[4][128];
+
+    for (int r = int(tid); r < rank; r += 256) {
+        sh_xpar[r] = x_par[r];
+    }
+    const int total_qp = 4 * n_words;
+    for (int i = int(tid); i < total_qp; i += 256) {
+        int pl = i / n_words;
+        int w  = i - pl * n_words;
+        sh_qp[pl][w] = qp_planes[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup const float4* sh_xpar4 = reinterpret_cast<threadgroup const float4*>(sh_xpar);
+    const float nx_par  = qmeta[0];
+    const float nx_perp = qmeta[1];
+    const float err_act = qmeta[2];
+    const float y_min   = qmeta[4];
+    const float y_step  = qmeta[5];
+    const float sum_yq  = qmeta[6];
+
+    const int row_in_pass = int(tid >> 3); // 0..31
+    const int t_in_row = int(tid & 7u);    // 0..7
+
+    float best1_v = -INFINITY, best2_v = -INFINITY;
+    uint32_t best1_i = 0xFFFFFFFFu, best2_i = 0xFFFFFFFFu;
+
+    const int row_base = int(tgid) * 128;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int row = row_base + pass * 32 + row_in_pass;
+        if (row < p.rows) {
+            // 1) Subspace dot product s_par: ALL 8 threads active with coalesced char4 loads!
+            float sp_acc = 0.0f;
+            device const char4* q4 = p_qs + size_t(row) * size_t(rank4);
+            device const half*  ds = p_ds + size_t(row) * size_t(p_nb);
+            for (int k4 = t_in_row; k4 < rank4; k4 += 8) {
+                float d = float(ds[k4 >> 3]); // 8 char4s per 32-elem Q8_0 block
+                sp_acc = fma(d, dot(float4(q4[k4]), sh_xpar4[k4]), sp_acc);
+            }
+
+            // 2) 1-bit code1 dot product via 4-bit hardware popcount (5 insts / 32 dims!)
+            uint32_t pc = 0u, c0 = 0u, c1_cnt = 0u, c2_cnt = 0u, c3_cnt = 0u;
+            device const uint32_t* c1 = code1 + size_t(row) * size_t(n_words);
+            for (int w = t_in_row; w < n_words; w += 8) {
+                uint32_t b = c1[w];
+                pc     += popcount(b);
+                c0     += popcount(b & sh_qp[0][w]);
+                c1_cnt += popcount(b & sh_qp[1][w]);
+                c2_cnt += popcount(b & sh_qp[2][w]);
+                c3_cnt += popcount(b & sh_qp[3][w]);
+            }
+            uint32_t dot_u_loc = c0 + (c1_cnt << 1) + (c2_cnt << 2) + (c3_cnt << 3);
+
+            // Reduce across the 8 threads owning this row
+            sp_acc += simd_shuffle_xor(sp_acc, 4);
+            sp_acc += simd_shuffle_xor(sp_acc, 2);
+            sp_acc += simd_shuffle_xor(sp_acc, 1);
+            dot_u_loc += simd_shuffle_xor(dot_u_loc, 4);
+            dot_u_loc += simd_shuffle_xor(dot_u_loc, 2);
+            dot_u_loc += simd_shuffle_xor(dot_u_loc, 1);
+            pc += simd_shuffle_xor(pc, 4);
+            pc += simd_shuffle_xor(pc, 2);
+            pc += simd_shuffle_xor(pc, 1);
+
+            if (t_in_row == 0) {
+                float d1_acc = y_step * (2.0f * float(dot_u_loc) - sum_yq)
+                             + y_min * (2.0f * float(pc) - float(dm));
+                float est = fma(d1_acc, scale1[row], sp_acc);
+                float err_term = fma(e_pq[row], nx_par, w_norm[row] * err_act);
+                float ub = (p.exact_mode != 0)
+                    ? (sp_acc + fma(norm_perp[row], nx_perp, err_term) + 1e-3f)
+                    : (est + fma(p.z_thresh * sigma1[row], nx_perp, err_term));
+                out_spar[row] = sp_acc;
+                out_d1[row] = d1_acc;
+                out_ub1[row] = ub;
+
+                uint32_t ur = uint32_t(row);
+                if (est > best1_v || (est == best1_v && ur < best1_i)) {
+                    best2_v = best1_v; best2_i = best1_i;
+                    best1_v = est; best1_i = ur;
+                } else if (est > best2_v || (est == best2_v && ur < best2_i)) {
+                    best2_v = est; best2_i = ur;
+                }
+            }
+        }
+    }
+
+    // Reduce top-2 across the 32 row-leader threads in this TG
+    threadgroup float    sh_b1v[32], sh_b2v[32];
+    threadgroup uint32_t sh_b1i[32], sh_b2i[32];
+    if (t_in_row == 0) {
+        sh_b1v[row_in_pass] = best1_v; sh_b1i[row_in_pass] = best1_i;
+        sh_b2v[row_in_pass] = best2_v; sh_b2i[row_in_pass] = best2_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float g1v = -INFINITY, g2v = -INFINITY;
+        uint32_t g1i = 0xFFFFFFFFu, g2i = 0xFFFFFFFFu;
+        for (int s = 0; s < 32; ++s) {
+            float v1 = sh_b1v[s]; uint32_t i1 = sh_b1i[s];
+            if (i1 != 0xFFFFFFFFu) {
+                if (v1 > g1v || (v1 == g1v && i1 < g1i)) {
+                    g2v = g1v; g2i = g1i; g1v = v1; g1i = i1;
+                } else if (v1 > g2v || (v1 == g2v && i1 < g2i)) {
+                    g2v = v1; g2i = i1;
+                }
+            }
+            float v2 = sh_b2v[s]; uint32_t i2 = sh_b2i[s];
+            if (i2 != 0xFFFFFFFFu) {
+                if (v2 > g1v || (v2 == g1v && i2 < g1i)) {
+                    g2v = g1v; g2i = g1i; g1v = v2; g1i = i2;
+                } else if (v2 > g2v || (v2 == g2v && i2 < g2i)) {
+                    g2v = v2; g2i = i2;
+                }
+            }
+        }
+        tg_top_val[tgid * 2u + 0u] = g1v;
+        tg_top_idx[tgid * 2u + 0u] = g1i;
+        tg_top_val[tgid * 2u + 1u] = g2v;
+        tg_top_idx[tgid * 2u + 1u] = g2i;
+    }
+}
+
+// Select top-K0 seeds from tg_top_val/idx in parallel across 256 threads, deduplicate groups, write indirect args.
+// grid = (1, 1, 1), threadgroup = (256, 1, 1)
+kernel void rabitq_select_seeds_f32(
+    device const float*    tg_top_val      [[buffer(0)]],
+    device const uint32_t* tg_top_idx      [[buffer(1)]],
+    device uint32_t*       seed_group_bits [[buffer(2)]],
+    device uint32_t*       seed_groups     [[buffer(3)]],
+    device IndirectArgs*   ind_mm          [[buffer(4)]],
+    device IndirectArgs*   ind_epi         [[buffer(5)]],
+    device RabitqCtrl*     ctrl            [[buffer(6)]],
+    constant RabitqParams& p               [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const int k0 = min(p.k0, 64);
+    const int n_cand = p.n_s1_tgs * 2;
+    // Each of 256 threads finds its own top-2 from strided slice (only ~15 elems/thread!)
+    float b1v = -INFINITY, b2v = -INFINITY;
+    uint32_t b1i = 0xFFFFFFFFu, b2i = 0xFFFFFFFFu;
+    for (int c = int(tid); c < n_cand; c += 256) {
+        uint32_t id = tg_top_idx[c];
+        if (id == 0xFFFFFFFFu) continue;
+        float v = tg_top_val[c];
+        if (v > b1v || (v == b1v && id < b1i)) {
+            b2v = b1v; b2i = b1i; b1v = v; b1i = id;
+        } else if (v > b2v || (v == b2v && id < b2i)) {
+            b2v = v; b2i = id;
+        }
+    }
+    threadgroup float    sh_v[512];
+    threadgroup uint32_t sh_i[512];
+    sh_v[tid * 2u + 0u] = b1v; sh_i[tid * 2u + 0u] = b1i;
+    sh_v[tid * 2u + 1u] = b2v; sh_i[tid * 2u + 1u] = b2i;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid != 0u) return;
+
+    float top_v[64];
+    uint32_t top_i[64];
+    for (int k = 0; k < k0; ++k) {
+        top_v[k] = -INFINITY;
+        top_i[k] = 0xFFFFFFFFu;
+    }
+    int min_pos = 0;
+    float min_v = -INFINITY;
+    for (int c = 0; c < 512; ++c) {
+        uint32_t id = sh_i[c];
+        if (id == 0xFFFFFFFFu) continue;
+        float v = sh_v[c];
+        if (v > min_v || (v == min_v && id < top_i[min_pos])) {
+            top_v[min_pos] = v;
+            top_i[min_pos] = id;
+            min_pos = 0;
+            min_v = top_v[0];
+            for (int k = 1; k < k0; ++k) {
+                if (top_v[k] < min_v || (top_v[k] == min_v && top_i[k] > top_i[min_pos])) {
+                    min_v = top_v[k];
+                    min_pos = k;
+                }
+            }
+        }
+    }
+    uint32_t ng = 0u;
+    for (int k = 0; k < k0; ++k) {
+        if (top_i[k] == 0xFFFFFFFFu) continue;
+        uint32_t g = top_i[k] / uint32_t(p.gr);
+        uint32_t w = g >> 5;
+        uint32_t mask = 1u << (g & 31u);
+        if ((seed_group_bits[w] & mask) == 0u) {
+            seed_group_bits[w] |= mask;
+            seed_groups[ng++] = g;
+        }
+    }
+    atomic_store_explicit(&ctrl->n_seed_groups, ng, memory_order_relaxed);
+    ind_mm[0] = IndirectArgs{ ng * uint32_t(p.tgs_per_group), 1u, 1u };
+    ind_epi[0] = IndirectArgs{ ng, 1u, 1u };
+}
+
+// Sparse-group expanded M=1 vec4 matmul: exact same arithmetic as fitq2_matmul_expanded_m1_vec4,
+// restricted to active groups in group_list[0..ng].
+// Indirect grid = (ng * tgs_per_group, 1, 1), threadgroup = (128, 1, 1)
+kernel void rabitq_eval_groups_exp_m1_vec4(
+    device const uint32_t* expanded    [[buffer(0)]],
+    device const float*    srow        [[buffer(1)]],
+    device const float*    x_f32       [[buffer(2)]],
+    device const float*    sx          [[buffer(3)]],
+    device const int32_t*  sum_a       [[buffer(4)]],
+    device const uint32_t* group_list  [[buffer(5)]],
+    device float*          group_tmp   [[buffer(6)]],
+    constant Fitq2Params&  p           [[buffer(7)]],
+    constant RabitqParams& rp          [[buffer(8)]],
+    uint tgid     [[threadgroup_position_in_grid]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    const int tpg = rp.tgs_per_group;
+    const int g_slot = int(tgid) / tpg;
+    const int sub = int(tgid) - g_slot * tpg;
+    const int g = int(group_list[g_slot]);
+
+    const int local_row = sub * 32 + int(simd_gid) * 8 + int(lane >> 2);
+    if (local_row >= rp.gr) return;
+    const int row = g * rp.gr + local_row;
+    if (row >= p.nt_end * 16) return;
+
+    const int k_u32 = p.cols_k >> 2;
+    const int n_blocks = p.cols_k >> 7; // a8_block == 128
+    const int t4 = int(lane & 3u);
+
+    device const uint32_t* w_row = expanded + size_t(row) * size_t(k_u32);
+    device const float4*   x4    = reinterpret_cast<device const float4*>(x_f32);
+
+    float tot = 0.0f;
+    for (int blk = 0; blk < n_blocks; ++blk) {
+        const int b32 = blk * 32;
+        float acc = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            int idx = b32 + s * 4 + t4;
+            uint32_t wv = w_row[idx];
+            float4 wf = float4(float(wv & 0xFFu),
+                               float((wv >> 8) & 0xFFu),
+                               float((wv >> 16) & 0xFFu),
+                               float((wv >> 24) & 0xFFu));
+            acc += dot(wf, x4[idx]);
+        }
+        acc += simd_shuffle_xor(acc, 2);
+        acc += simd_shuffle_xor(acc, 1);
+        if (t4 == 0) {
+            float raw_blk = 2.0f * acc - float(p.centre_x2 * sum_a[blk]);
+            tot = fma(raw_blk, sx[blk], tot);
+        }
+    }
+    if (t4 == 0) {
+        group_tmp[size_t(g_slot) * size_t(rp.gr) + size_t(local_row)] = tot * (0.5f * p.unit * srow[row]);
+    }
+}
+
+// Sparse-group packed M=1 matmul: exact same arithmetic as fitq2_matmul_packed_m1,
+// restricted to active groups in group_list[0..ng].
+// Indirect grid = (ng * (gr / 16), 1, 1), threadgroup = (128, 1, 1)
+kernel void rabitq_eval_groups_pk_m1(
+    device const uint32_t* tiles      [[buffer(0)]],
+    device const float*    srow       [[buffer(1)]],
+    device const float*    x_f32      [[buffer(2)]],
+    device const float*    sx         [[buffer(3)]],
+    device const int32_t*  sum_a      [[buffer(4)]],
+    device const uint32_t* group_list [[buffer(5)]],
+    device float*          group_tmp  [[buffer(6)]],
+    constant Fitq2Params&  p          [[buffer(7)]],
+    constant RabitqParams& rp         [[buffer(8)]],
+    uint tgid     [[threadgroup_position_in_grid]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    const int tpg = rp.gr >> 4;
+    const int g_slot = int(tgid) / tpg;
+    const int sub = int(tgid) - g_slot * tpg;
+    const int g = int(group_list[g_slot]);
+    const int nt = g * tpg + sub;
+    if (nt >= p.nt_end) return;
+
+    const int kt_total = p.cols_k >> 4;
+    const int n_blocks = p.cols_k >> 7;
+    const int r_in_tile = int(tid >> 3); // 0..15
+    const int sub_kt = int(tid & 7u);    // 0..7 (each handles 1 of 8 16-elem tiles per 128-K block)
+    const int row = nt * 16 + r_in_tile;
+
+    device const uint32_t* tile_base = tiles + size_t(nt) * size_t(kt_total) * size_t(p.words_per_tile);
+    device const float4*   x4 = reinterpret_cast<device const float4*>(x_f32);
+    float tot = 0.0f;
+    for (int blk = 0; blk < n_blocks; ++blk) {
+        const int kt = blk * 8 + sub_kt;
+        device const uint32_t* tp = tile_base + size_t(kt) * size_t(p.words_per_tile);
+        uint32_t q[4];
+        decode_row_u32(p.code_idx, tp, r_in_tile, q);
+        const int k4 = kt * 4;
+        float acc = 0.0f;
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            uint32_t wv = q[u];
+            float4 wf = float4(float(wv & 0xFFu),
+                               float((wv >> 8) & 0xFFu),
+                               float((wv >> 16) & 0xFFu),
+                               float((wv >> 24) & 0xFFu));
+            acc += dot(wf, x4[k4 + u]);
+        }
+        acc += simd_shuffle_xor(acc, 4);
+        acc += simd_shuffle_xor(acc, 2);
+        acc += simd_shuffle_xor(acc, 1);
+        if (sub_kt == 0) {
+            float raw_blk = 2.0f * acc - float(p.centre_x2 * sum_a[blk]);
+            tot = fma(raw_blk, sx[blk], tot);
+        }
+    }
+    if (sub_kt == 0) {
+        group_tmp[size_t(g_slot) * size_t(rp.gr) + size_t(sub * 16 + r_in_tile)] = tot * (0.5f * p.unit * srow[row]);
+    }
+}
+
+// Epilogue + per-group argmax for active Split-RaBitQ groups.
+// Indirect grid = (ng, 1, 1), threadgroup = (128, 1, 1)
+kernel void rabitq_epilogue_groups_f32(
+    device const uint32_t* group_list     [[buffer(0)]],
+    device float*          group_tmp      [[buffer(1)]],
+    device const uint32_t* svh            [[buffer(2)]],
+    device const uint32_t* svh_zero       [[buffer(3)]],
+    device float*          group_best_val [[buffer(4)]],
+    device uint32_t*       group_best_idx [[buffer(5)]],
+    device RabitqCtrl*     ctrl           [[buffer(6)]],
+    constant EpilogueParams& ep           [[buffer(7)]],
+    constant RabitqParams&   rp           [[buffer(8)]],
+    uint tgid     [[threadgroup_position_in_grid]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    const int g_slot = int(tgid);
+    const int g = int(group_list[g_slot]);
+    const int gr = rp.gr;
+    const int global_row = g * gr + int(tid);
+
+    threadgroup float sh[128];
+    float v = (int(tid) < gr) ? group_tmp[size_t(g_slot) * size_t(gr) + size_t(tid)] : -INFINITY;
+    sh[tid] = v;
+    if (ep.rot_out > 1) {
+        hadamard_tg_128(sh, tid, ep.rot_out);
+        v = sh[tid];
+    }
+    if (int(tid) < gr && global_row < rp.rows) {
+        if (ep.has_zero != 0 && read_bit_dev(svh_zero, global_row)) {
+            v = 0.0f;
+        } else if (ep.has_svh != 0 && read_bit_dev(svh, global_row)) {
+            v = -v;
+        }
+        if (!isfinite(v)) {
+            atomic_store_explicit(&ctrl->fallback, 1u, memory_order_relaxed);
+            v = -INFINITY;
+        }
+    } else {
+        v = -INFINITY;
+    }
+
+    uint32_t bi = (int(tid) < gr && global_row < rp.rows && isfinite(v)) ? uint32_t(global_row) : 0xFFFFFFFFu;
+    float bv = v;
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = simd_shuffle_xor(bv, off);
+        uint32_t oi = simd_shuffle_xor(bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov; bi = oi;
+        }
+    }
+    threadgroup float sh_v[4];
+    threadgroup uint32_t sh_i[4];
+    if (lane == 0u) {
+        sh_v[simd_gid] = bv;
+        sh_i[simd_gid] = bi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float fv = sh_v[0];
+        uint32_t fi = sh_i[0];
+        for (int s = 1; s < 4; ++s) {
+            if (sh_v[s] > fv || (sh_v[s] == fv && sh_i[s] < fi)) {
+                fv = sh_v[s]; fi = sh_i[s];
+            }
+        }
+        group_best_val[g_slot] = fv;
+        group_best_idx[g_slot] = fi;
+    }
+}
+
+// Merge group_best_val/idx[0..ng] into ctrl->best_val/best_id (deterministic lowest-ID tie rule).
+// grid = (1, 1, 1), threadgroup = (256, 1, 1)
+kernel void rabitq_reduce_best_f32(
+    device const float*    group_best_val [[buffer(0)]],
+    device const uint32_t* group_best_idx [[buffer(1)]],
+    device RabitqCtrl*     ctrl           [[buffer(2)]],
+    constant int32_t&      is_surv        [[buffer(3)]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    const uint32_t ng = (is_surv != 0)
+        ? atomic_load_explicit(&ctrl->n_surv_groups, memory_order_relaxed)
+        : atomic_load_explicit(&ctrl->n_seed_groups, memory_order_relaxed);
+    float bv = -INFINITY;
+    uint32_t bi = 0xFFFFFFFFu;
+    for (uint32_t i = tid; i < ng; i += 256u) {
+        float v = group_best_val[i];
+        uint32_t id = group_best_idx[i];
+        if (v > bv || (v == bv && id < bi)) {
+            bv = v; bi = id;
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = simd_shuffle_xor(bv, off);
+        uint32_t oi = simd_shuffle_xor(bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov; bi = oi;
+        }
+    }
+    threadgroup float sh_v[8];
+    threadgroup uint32_t sh_i[8];
+    if (lane == 0u) {
+        sh_v[simd_gid] = bv;
+        sh_i[simd_gid] = bi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float fv = ctrl->best_val;
+        uint32_t fi = ctrl->best_id;
+        for (int s = 0; s < 8; ++s) {
+            if (sh_v[s] > fv || (sh_v[s] == fv && sh_i[s] < fi)) {
+                fv = sh_v[s]; fi = sh_i[s];
+            }
+        }
+        ctrl->best_val = fv;
+        ctrl->best_id = fi;
+    }
+}
+
+// Stage 2a: Compact Stage-1 survivor row IDs (ub1 > L) into s1_rows[] without warp divergence.
+// grid = (ceil(rows / 256), 1, 1), threadgroup = (256, 1, 1)
+kernel void rabitq_s1_collect_f32(
+    device const float*    ub1_buf         [[buffer(0)]],
+    device const uint32_t* seed_group_bits [[buffer(1)]],
+    device uint32_t*       s1_rows         [[buffer(2)]],
+    device atomic_uint*    surv_group_bits [[buffer(3)]],
+    device RabitqCtrl*     ctrl            [[buffer(4)]],
+    constant RabitqParams& p               [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    const int row = int(gid);
+    if (row >= p.rows) return;
+    const float L = ctrl->best_val;
+    if (!isfinite(L)) {
+        if (row == 0) atomic_store_explicit(&ctrl->fallback, 1u, memory_order_relaxed);
+        return;
+    }
+    if (ub1_buf[row] <= L) return;
+    const uint32_t g = uint32_t(row) / uint32_t(p.gr);
+    if ((seed_group_bits[g >> 5] & (1u << (g & 31u))) != 0u) return;
+
+    uint32_t idx = atomic_fetch_add_explicit(&ctrl->s1_cnt, 1u, memory_order_relaxed);
+    if (p.exact_mode != 0) {
+        atomic_fetch_add_explicit(&ctrl->s2_cnt, 1u, memory_order_relaxed);
+        atomic_fetch_or_explicit(&surv_group_bits[g >> 5], 1u << (g & 31u), memory_order_relaxed);
+    } else if (idx < uint32_t(p.max_check * 8)) {
+        s1_rows[idx] = uint32_t(row);
+    }
+}
+
+// Prepare indirect dispatch for Stage 2b (only over compacted s1_rows[]).
+// grid = (1, 1, 1), threadgroup = (1, 1, 1)
+kernel void rabitq_prep_s2_ind_f32(
+    device RabitqCtrl*     ctrl   [[buffer(0)]],
+    device IndirectArgs*   ind_s2 [[buffer(1)]],
+    constant RabitqParams& p      [[buffer(2)]]
+) {
+    uint32_t s1 = atomic_load_explicit(&ctrl->s1_cnt, memory_order_relaxed);
+    if (p.exact_mode != 0 || s1 == 0u || !isfinite(ctrl->best_val)) {
+        ctrl->s1_collected = 0u;
+        ind_s2[0] = IndirectArgs{ 0u, 1u, 1u };
+        return;
+    }
+    if (s1 > uint32_t(p.max_check * 8)) {
+        atomic_store_explicit(&ctrl->fallback, 1u, memory_order_relaxed);
+        ctrl->s1_collected = 0u;
+        ind_s2[0] = IndirectArgs{ 0u, 1u, 1u };
+        return;
+    }
+    ctrl->s1_collected = s1;
+    // 32 rows per TG (8 threads per row, 256 threads/TG)
+    ind_s2[0] = IndirectArgs{ (s1 + 31u) / 32u, 1u, 1u };
+}
+
+// Stage 2b: Zero-divergence 8-threads/row 4-bit popcount 2nd-bit refinement on compacted s1_rows[].
+// Indirect grid = (ceil(s1_collected / 32), 1, 1), threadgroup = (256, 1, 1)
+kernel void rabitq_stage2_filter_f32(
+    device const uint32_t* s1_rows         [[buffer(0)]],
+    device const float*    s_par           [[buffer(1)]],
+    device const float*    d1_buf          [[buffer(2)]],
+    device const uint32_t* code1           [[buffer(3)]],
+    device const uint32_t* code2_mag       [[buffer(4)]],
+    device const float*    scale2          [[buffer(5)]],
+    device const float*    sigma2          [[buffer(6)]],
+    device const float*    e_pq            [[buffer(7)]],
+    device const float*    w_norm          [[buffer(8)]],
+    device const uint32_t* qp_planes       [[buffer(9)]],
+    device const float*    qmeta           [[buffer(10)]],
+    device atomic_uint*    surv_group_bits [[buffer(11)]],
+    device RabitqCtrl*     ctrl            [[buffer(12)]],
+    constant RabitqParams& p               [[buffer(13)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]
+) {
+    const int n_words = p.dm >> 5;
+    threadgroup uint32_t sh_qp[4][128];
+    const int total_qp = 4 * n_words;
+    for (int i = int(tid); i < total_qp; i += 256) {
+        int pl = i / n_words;
+        int w  = i - pl * n_words;
+        sh_qp[pl][w] = qp_planes[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint32_t s_idx = tgid * 32u + (tid >> 3);
+    if (s_idx >= ctrl->s1_collected) return;
+    const int t_in_row = int(tid & 7u);
+    const int row = int(s1_rows[s_idx]);
+
+    uint32_t p_cnt = 0u, n_cnt = 0u;
+    uint32_t p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
+    uint32_t n0 = 0u, n1 = 0u, n2 = 0u, n3 = 0u;
+    device const uint32_t* c1 = code1 + size_t(row) * size_t(n_words);
+    device const uint32_t* c2 = code2_mag + size_t(row) * size_t(n_words);
+    for (int w = t_in_row; w < n_words; w += 8) {
+        uint32_t m = c2[w];
+        uint32_t b1 = c1[w];
+        uint32_t pos = b1 & m;
+        uint32_t neg = (~b1) & m;
+        p_cnt += popcount(pos);
+        n_cnt += popcount(neg);
+        p0 += popcount(pos & sh_qp[0][w]);
+        p1 += popcount(pos & sh_qp[1][w]);
+        p2 += popcount(pos & sh_qp[2][w]);
+        p3 += popcount(pos & sh_qp[3][w]);
+        n0 += popcount(neg & sh_qp[0][w]);
+        n1 += popcount(neg & sh_qp[1][w]);
+        n2 += popcount(neg & sh_qp[2][w]);
+        n3 += popcount(neg & sh_qp[3][w]);
+    }
+    int32_t dot_diff = int32_t(p0 + (p1 << 1) + (p2 << 2) + (p3 << 3))
+                     - int32_t(n0 + (n1 << 1) + (n2 << 2) + (n3 << 3));
+    int32_t cnt_diff = int32_t(p_cnt) - int32_t(n_cnt);
+    dot_diff += simd_shuffle_xor(dot_diff, 4);
+    dot_diff += simd_shuffle_xor(dot_diff, 2);
+    dot_diff += simd_shuffle_xor(dot_diff, 1);
+    cnt_diff += simd_shuffle_xor(cnt_diff, 4);
+    cnt_diff += simd_shuffle_xor(cnt_diff, 2);
+    cnt_diff += simd_shuffle_xor(cnt_diff, 1);
+
+    if (t_in_row == 0) {
+        float y_min  = qmeta[4];
+        float y_step = qmeta[5];
+        float delta = y_step * float(dot_diff) + y_min * float(cnt_diff);
+        float d2 = fma(2.0f, delta, d1_buf[row]);
+        float est2 = fma(d2, scale2[row], s_par[row]);
+        float nx_par  = qmeta[0];
+        float nx_perp = qmeta[1];
+        float err_act = qmeta[2];
+        float ub2 = est2 + fma(p.z_thresh * sigma2[row], nx_perp, fma(e_pq[row], nx_par, w_norm[row] * err_act));
+        if (ub2 > ctrl->best_val) {
+            atomic_fetch_add_explicit(&ctrl->s2_cnt, 1u, memory_order_relaxed);
+            uint32_t g = uint32_t(row) / uint32_t(p.gr);
+            atomic_fetch_or_explicit(&surv_group_bits[g >> 5], 1u << (g & 31u), memory_order_relaxed);
+        }
+    }
+}
+
+// Compact surviving group bitset in parallel across 256 threads into surv_groups[0..ng].
+// grid = (1, 1, 1), threadgroup = (256, 1, 1)
+kernel void rabitq_compact_surv_f32(
+    device const uint32_t* surv_group_bits [[buffer(0)]],
+    device uint32_t*       surv_groups     [[buffer(1)]],
+    device IndirectArgs*   ind_mm          [[buffer(2)]],
+    device IndirectArgs*   ind_epi         [[buffer(3)]],
+    device RabitqCtrl*     ctrl            [[buffer(4)]],
+    constant RabitqParams& p               [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint32_t s2 = atomic_load_explicit(&ctrl->s2_cnt, memory_order_relaxed);
+    const uint32_t fb = atomic_load_explicit(&ctrl->fallback, memory_order_relaxed);
+    const bool bad = (fb != 0u || s2 > uint32_t(p.max_check) || !isfinite(ctrl->best_val));
+    if (bad) {
+        if (tid == 0u) {
+            atomic_store_explicit(&ctrl->fallback, 1u, memory_order_relaxed);
+            atomic_store_explicit(&ctrl->n_surv_groups, 0u, memory_order_relaxed);
+            ind_mm[0] = IndirectArgs{ 0u, 1u, 1u };
+            ind_epi[0] = IndirectArgs{ 0u, 1u, 1u };
+        }
+        return;
+    }
+    for (int w = int(tid); w < p.n_bit_words; w += 256) {
+        uint32_t bits = surv_group_bits[w];
+        while (bits != 0u) {
+            uint32_t b = ctz(bits);
+            uint32_t g = uint32_t(w) * 32u + b;
+            if (int(g) < p.n_total_groups) {
+                uint32_t slot = atomic_fetch_add_explicit(&ctrl->n_surv_groups, 1u, memory_order_relaxed);
+                if (int(slot) < p.max_groups) {
+                    surv_groups[slot] = g;
+                } else {
+                    atomic_store_explicit(&ctrl->fallback, 1u, memory_order_relaxed);
+                }
+            }
+            bits &= (bits - 1u);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    if (tid == 0u) {
+        if (atomic_load_explicit(&ctrl->fallback, memory_order_relaxed) != 0u) {
+            atomic_store_explicit(&ctrl->n_surv_groups, 0u, memory_order_relaxed);
+            ind_mm[0] = IndirectArgs{ 0u, 1u, 1u };
+            ind_epi[0] = IndirectArgs{ 0u, 1u, 1u };
+        } else {
+            uint32_t ng = atomic_load_explicit(&ctrl->n_surv_groups, memory_order_relaxed);
+            ind_mm[0] = IndirectArgs{ ng * uint32_t(p.tgs_per_group), 1u, 1u };
+            ind_epi[0] = IndirectArgs{ ng, 1u, 1u };
+        }
+    }
+}

@@ -516,6 +516,29 @@ impl Model {
     }
 
     pub fn lm_head_2s_summary_and_reset(&mut self) -> Option<String> {
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        if let Some(g) = self.metal_graph.as_ref()
+            && let Some(st) = g.rabitq_stats(true)
+            && st.calls > 0
+        {
+            let c = st.calls as f64;
+            let audit_s = if st.audit_ok + st.audit_miss > 0 {
+                format!(" audit={}/{} miss={} max_diff={:.4}", st.audit_ok, st.audit_ok + st.audit_miss, st.audit_miss, st.max_miss_diff)
+            } else {
+                String::new()
+            };
+            return Some(format!(
+                "metal-rabitq: calls={} s1_avg={:.1} s2_avg={:.1} seed_grp={:.1} surv_grp={:.1} fb={}({:.1}%){}",
+                st.calls,
+                st.s1_surv_sum as f64 / c,
+                st.s2_surv_sum as f64 / c,
+                st.seed_groups_sum as f64 / c,
+                st.surv_groups_sum as f64 / c,
+                st.fallbacks,
+                100.0 * st.fallbacks as f64 / c,
+                audit_s
+            ));
+        }
         self.rabitq_head
             .as_mut()
             .and_then(crate::rabitq_head::RabitqHead::summary_and_reset)
@@ -4209,13 +4232,46 @@ impl Model {
             n_rot_swa: if self.h.rope_theta_swa > 0.0 { self.h.n_rot_swa as i32 } else { 0 },
         };
         match MetalQwenGraph::create(&cfg, &layer_descs) {
-            Ok(g) => {
+            Ok(mut g) => {
                 eprintln!(
                     "metal-graph: GPU-resident single-CB {} decode active ({} layers, expanded={})",
                     if is_short { "LFM3" } else { "Qwen3.5" },
                     self.layers.len(),
                     use_expanded
                 );
+                if let Some(rq) = self.rabitq_head.as_ref() {
+                    let idx = &rq.idx;
+                    let desc = kernels::metal::MetalRabitqDesc {
+                        rows: idx.rows as i32,
+                        dm: idx.dm as i32,
+                        rank: idx.rank as i32,
+                        k0: rq.k0 as i32,
+                        max_check: rq.max_check as i32,
+                        exact_mode: if rq.exact_mode { 1 } else { 0 },
+                        audit: if rq.audit { 1 } else { 0 },
+                        z_thresh: rq.z_thresh,
+                        u: idx.u.as_ptr(),
+                        p_q8: idx.p_q8.as_ptr(),
+                        p_q8_bytes: idx.p_q8.len(),
+                        e_pq: idx.e_pq.as_ptr(),
+                        rot_s1: idx.rot_s1.as_ptr(),
+                        rot_s1_words: idx.rot_s1.len(),
+                        rot_s2: idx.rot_s2.as_ptr(),
+                        rot_s2_words: idx.rot_s2.len(),
+                        rot_perm: idx.rot_perm.as_ptr(),
+                        code1: idx.code1.as_ptr(),
+                        code1_bytes: idx.code1.len(),
+                        code2_mag: idx.code2_mag.as_ptr(),
+                        code2_bytes: idx.code2_mag.len(),
+                        scale1: idx.scale1.as_ptr(),
+                        sigma1: idx.sigma1.as_ptr(),
+                        scale2: idx.scale2.as_ptr(),
+                        sigma2: idx.sigma2.as_ptr(),
+                        norm_perp: idx.norm_perp.as_ptr(),
+                        w_norm: idx.w_norm.as_ptr(),
+                    };
+                    let _ = g.attach_rabitq(&desc);
+                }
                 Some(g)
             }
             Err(e) => {

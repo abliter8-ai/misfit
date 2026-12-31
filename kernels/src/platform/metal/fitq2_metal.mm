@@ -100,6 +100,17 @@ struct MetalState {
     id<MTLComputePipelineState> p_argmax_s1 = nil;
     id<MTLComputePipelineState> p_argmax_s2 = nil;
     id<MTLComputePipelineState> p_epilogue_batch = nil;
+    id<MTLComputePipelineState> p_rq_prep = nil;
+    id<MTLComputePipelineState> p_rq_s1 = nil;
+    id<MTLComputePipelineState> p_rq_seeds = nil;
+    id<MTLComputePipelineState> p_rq_eval_exp = nil;
+    id<MTLComputePipelineState> p_rq_eval_pk = nil;
+    id<MTLComputePipelineState> p_rq_epi = nil;
+    id<MTLComputePipelineState> p_rq_reduce = nil;
+    id<MTLComputePipelineState> p_rq_s1_collect = nil;
+    id<MTLComputePipelineState> p_rq_prep_s2 = nil;
+    id<MTLComputePipelineState> p_rq_s2 = nil;
+    id<MTLComputePipelineState> p_rq_compact = nil;
 
     // Zero-copy registered mmap regions (whole .torc files in 1-2 MTLBuffers!)
     std::vector<MetalRegion> regions;
@@ -235,7 +246,18 @@ bool ensure_init_locked(MetalState& st, char* err_buf, int err_cap) {
             !make_pipe("q6k_gemv_m1_f32", st.p_q6k_gemv_m1) ||
             !make_pipe("qwen_argmax_stage1_f32", st.p_argmax_s1) ||
             !make_pipe("qwen_argmax_stage2_f32", st.p_argmax_s2) ||
-            !make_pipe("fitq2_epilogue_batch_f32", st.p_epilogue_batch)) {
+            !make_pipe("fitq2_epilogue_batch_f32", st.p_epilogue_batch) ||
+            !make_pipe("rabitq_prep_query_f32", st.p_rq_prep) ||
+            !make_pipe("rabitq_stage1_screen_f32", st.p_rq_s1) ||
+            !make_pipe("rabitq_select_seeds_f32", st.p_rq_seeds) ||
+            !make_pipe("rabitq_eval_groups_exp_m1_vec4", st.p_rq_eval_exp) ||
+            !make_pipe("rabitq_eval_groups_pk_m1", st.p_rq_eval_pk) ||
+            !make_pipe("rabitq_epilogue_groups_f32", st.p_rq_epi) ||
+            !make_pipe("rabitq_reduce_best_f32", st.p_rq_reduce) ||
+            !make_pipe("rabitq_s1_collect_f32", st.p_rq_s1_collect) ||
+            !make_pipe("rabitq_prep_s2_ind_f32", st.p_rq_prep_s2) ||
+            !make_pipe("rabitq_stage2_filter_f32", st.p_rq_s2) ||
+            !make_pipe("rabitq_compact_surv_f32", st.p_rq_compact)) {
             return false;
         }
         uint32_t zero_w = 0;
@@ -1116,12 +1138,141 @@ struct GpuLayer {
     id<MTLBuffer> kv_v = nil;
 };
 
+struct MetalRabitqDesc {
+    int32_t         rows;
+    int32_t         dm;
+    int32_t         rank;
+    int32_t         k0;
+    int32_t         max_check;
+    int32_t         exact_mode;
+    int32_t         audit;
+    float           z_thresh;
+    const float*    u;
+    const uint8_t*  p_q8;
+    size_t          p_q8_bytes;
+    const float*    e_pq;
+    const uint32_t* rot_s1;
+    size_t          rot_s1_words;
+    const uint32_t* rot_s2;
+    size_t          rot_s2_words;
+    const uint32_t* rot_perm;
+    const uint8_t*  code1;
+    size_t          code1_bytes;
+    const uint8_t*  code2_mag;
+    size_t          code2_bytes;
+    const float*    scale1;
+    const float*    sigma1;
+    const float*    scale2;
+    const float*    sigma2;
+    const float*    norm_perp;
+    const float*    w_norm;
+};
+
+struct MetalRabitqStats {
+    uint64_t calls;
+    uint64_t s1_surv_sum;
+    uint64_t s2_surv_sum;
+    uint64_t seed_groups_sum;
+    uint64_t surv_groups_sum;
+    uint64_t fallbacks;
+    uint64_t audit_ok;
+    uint64_t audit_miss;
+    float    max_miss_diff;
+};
+
+struct RabitqParams {
+    int32_t rows;
+    int32_t dm;
+    int32_t rank;
+    int32_t k0;
+    int32_t max_check;
+    int32_t max_groups;
+    int32_t gr;
+    int32_t n_total_groups;
+    int32_t n_bit_words;
+    int32_t n_s1_tgs;
+    int32_t tgs_per_group;
+    int32_t exact_mode;
+    float   z_thresh;
+};
+
+struct RabitqCtrlHost {
+    uint32_t s1_cnt;
+    uint32_t s2_cnt;
+    uint32_t n_seed_groups;
+    uint32_t n_surv_groups;
+    uint32_t fallback;
+    uint32_t best_id;
+    float    best_val;
+    uint32_t pad;
+};
+
+struct MetalRabitqState {
+    RabitqParams params{};
+    bool audit = false;
+    size_t s1_bytes = 0;
+
+    // Immutable index buffers
+    id<MTLBuffer> u = nil;
+    id<MTLBuffer> p_qs = nil; // [rows, rank] aligned int8 (char4)
+    id<MTLBuffer> p_ds = nil; // [rows, rank/32] aligned half scales
+    id<MTLBuffer> e_pq = nil;
+    id<MTLBuffer> rot_s1 = nil;
+    id<MTLBuffer> rot_s2 = nil;
+    id<MTLBuffer> rot_perm = nil;
+    id<MTLBuffer> code1 = nil;
+    id<MTLBuffer> code2_mag = nil;
+    id<MTLBuffer> scale1 = nil;
+    id<MTLBuffer> sigma1 = nil;
+    id<MTLBuffer> scale2 = nil;
+    id<MTLBuffer> sigma2 = nil;
+    id<MTLBuffer> norm_perp = nil;
+    id<MTLBuffer> w_norm = nil;
+
+    // Persistent scratch buffers
+    id<MTLBuffer> x_par = nil;
+    id<MTLBuffer> y_rot = nil;
+    id<MTLBuffer> qp_planes = nil;
+    id<MTLBuffer> qmeta = nil;
+    id<MTLBuffer> ctrl = nil;
+    id<MTLBuffer> s_par = nil;
+    id<MTLBuffer> d1 = nil;
+    id<MTLBuffer> ub1 = nil;
+    id<MTLBuffer> s1_rows = nil;
+    id<MTLBuffer> ind_s2 = nil;
+    id<MTLBuffer> tg_top_val = nil;
+    id<MTLBuffer> tg_top_idx = nil;
+    id<MTLBuffer> seed_group_bits = nil;
+    id<MTLBuffer> surv_group_bits = nil;
+    id<MTLBuffer> seed_groups = nil;
+    id<MTLBuffer> surv_groups = nil;
+    id<MTLBuffer> ind_mm_seed = nil;
+    id<MTLBuffer> ind_epi_seed = nil;
+    id<MTLBuffer> ind_mm_surv = nil;
+    id<MTLBuffer> ind_epi_surv = nil;
+    id<MTLBuffer> group_tmp = nil;
+    id<MTLBuffer> group_best_val = nil;
+    id<MTLBuffer> group_best_idx = nil;
+
+    // Telemetry
+    uint64_t calls = 0;
+    uint64_t s1_surv_sum = 0;
+    uint64_t s2_surv_sum = 0;
+    uint64_t seed_groups_sum = 0;
+    uint64_t surv_groups_sum = 0;
+    uint64_t fallbacks = 0;
+    uint64_t audit_ok = 0;
+    uint64_t audit_miss = 0;
+    float    max_miss_diff = 0.0f;
+};
+
 struct MetalQwenGraph {
     MetalQwenConfig cfg{};
     id<MTLBuffer> dummy = nil;
     id<MTLBuffer> out_norm = nil;
     GpuMat lm_head;
     std::vector<GpuLayer> layers;
+    std::unique_ptr<MetalRabitqState> rabitq;
 
     // Shared scratch buffers (all persistent across tokens)
     id<MTLBuffer> x_buf = nil;
@@ -1928,10 +2079,200 @@ int misfit_qwen_metal_step(
         }
 
         uint64_t head_bytes = 0;
+        const bool use_rabitq = (output_mode == 2 && g->rabitq != nullptr && g->lm_head.code_idx >= 0);
         const bool run_head = (output_mode == 1 || output_mode == 2);
-        if (run_head) {
+        if (use_rabitq) {
+            auto& rq = *g->rabitq;
             const uint64_t b0 = bytes;
-            encode_rmsnorm_a8(enc, st, g, g->x_buf, g->out_norm, g->xn_buf, g->lm_head, c.dm, c.eps, false, a8c, disp);
+            // Final norm + A8 prep for lm_head (write_xn=true so xn_buf holds exact unrotated out_norm(x)!)
+            encode_rmsnorm_a8(enc, st, g, g->x_buf, g->out_norm, g->xn_buf, g->lm_head, c.dm, c.eps, true, a8c, disp);
+            mem_barrier(enc);
+
+            // Stage 0: Query projection + orthogonal rotation + 4-bit bit-planes + reset ctrl
+            [enc setComputePipelineState:st.p_rq_prep];
+            [enc setBuffer:g->xn_buf offset:0 atIndex:0];
+            [enc setBuffer:rq.u offset:0 atIndex:1];
+            [enc setBuffer:rq.rot_s1 offset:0 atIndex:2];
+            [enc setBuffer:rq.rot_s2 offset:0 atIndex:3];
+            [enc setBuffer:rq.rot_perm offset:0 atIndex:4];
+            [enc setBuffer:rq.x_par offset:0 atIndex:5];
+            [enc setBuffer:rq.y_rot offset:0 atIndex:6];
+            [enc setBuffer:rq.qp_planes offset:0 atIndex:7];
+            [enc setBuffer:rq.qmeta offset:0 atIndex:8];
+            [enc setBuffer:rq.ctrl offset:0 atIndex:9];
+            [enc setBuffer:rq.seed_group_bits offset:0 atIndex:10];
+            [enc setBuffer:rq.surv_group_bits offset:0 atIndex:11];
+            [enc setBytes:&rq.params length:sizeof(rq.params) atIndex:12];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            disp += 1;
+            mem_barrier(enc);
+
+            // Stage 1: High-occupancy 4-bit popcount full-vocab coarse screen (aligned char4 p_qs + 1-bit code1)
+            [enc setComputePipelineState:st.p_rq_s1];
+            [enc setBuffer:rq.p_qs offset:0 atIndex:0];
+            [enc setBuffer:rq.code1 offset:0 atIndex:1];
+            [enc setBuffer:rq.scale1 offset:0 atIndex:2];
+            [enc setBuffer:rq.sigma1 offset:0 atIndex:3];
+            [enc setBuffer:rq.e_pq offset:0 atIndex:4];
+            [enc setBuffer:rq.norm_perp offset:0 atIndex:5];
+            [enc setBuffer:rq.w_norm offset:0 atIndex:6];
+            [enc setBuffer:rq.x_par offset:0 atIndex:7];
+            [enc setBuffer:rq.qp_planes offset:0 atIndex:8];
+            [enc setBuffer:rq.qmeta offset:0 atIndex:9];
+            [enc setBuffer:rq.s_par offset:0 atIndex:10];
+            [enc setBuffer:rq.d1 offset:0 atIndex:11];
+            [enc setBuffer:rq.ub1 offset:0 atIndex:12];
+            [enc setBuffer:rq.tg_top_val offset:0 atIndex:13];
+            [enc setBuffer:rq.tg_top_idx offset:0 atIndex:14];
+            [enc setBytes:&rq.params length:sizeof(rq.params) atIndex:15];
+            [enc setBuffer:rq.p_ds offset:0 atIndex:16];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(rq.params.n_s1_tgs), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            disp += 1;
+            bytes += rq.s1_bytes;
+            mem_barrier(enc);
+
+            // Select top-K0 unique groups + indirect dispatch args
+            [enc setComputePipelineState:st.p_rq_seeds];
+            [enc setBuffer:rq.tg_top_val offset:0 atIndex:0];
+            [enc setBuffer:rq.tg_top_idx offset:0 atIndex:1];
+            [enc setBuffer:rq.seed_group_bits offset:0 atIndex:2];
+            [enc setBuffer:rq.seed_groups offset:0 atIndex:3];
+            [enc setBuffer:rq.ind_mm_seed offset:0 atIndex:4];
+            [enc setBuffer:rq.ind_epi_seed offset:0 atIndex:5];
+            [enc setBuffer:rq.ctrl offset:0 atIndex:6];
+            [enc setBytes:&rq.params length:sizeof(rq.params) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            disp += 1;
+            mem_barrier(enc);
+
+            Fitq2Params fp{};
+            fp.code_idx = g->lm_head.code_idx;
+            fp.rows_n = g->lm_head.rows_n;
+            fp.cols_k = g->lm_head.cols_k;
+            fp.words_per_tile = g->lm_head.words_per_tile;
+            fp.centre_x2 = g->lm_head.centre_x2;
+            fp.unit = g->lm_head.unit;
+            fp.m = 1;
+            fp.a8_block = 128;
+            fp.y_stride = g->lm_head.rows_n;
+            fp.nt_begin = 0;
+            fp.nt_end = g->lm_head.rows_n / 16;
+
+            EpilogueParams ep{};
+            ep.rows_n = g->lm_head.rows_n;
+            ep.rot_out = g->lm_head.rot_out;
+            ep.has_svh = g->lm_head.has_svh ? 1 : 0;
+            ep.has_zero = g->lm_head.has_zero ? 1 : 0;
+            ep.add_residual = 0;
+
+            auto encode_sparse_groups = [&](id<MTLBuffer> glist, id<MTLBuffer> ind_mm, id<MTLBuffer> ind_epi, int32_t is_surv) {
+                const bool head_exp = use_exp && (g->lm_head.slab->expanded != nil);
+                [enc setComputePipelineState:(head_exp ? st.p_rq_eval_exp : st.p_rq_eval_pk)];
+                [enc setBuffer:(head_exp ? g->lm_head.slab->expanded : g->lm_head.slab->tiles)
+                        offset:(head_exp ? 0 : g->lm_head.slab->tiles_offset) atIndex:0];
+                [enc setBuffer:g->lm_head.slab->srow offset:g->lm_head.slab->srow_offset atIndex:1];
+                [enc setBuffer:g->a8_f32 offset:0 atIndex:2];
+                [enc setBuffer:g->a8_sx offset:0 atIndex:3];
+                [enc setBuffer:g->a8_sum offset:0 atIndex:4];
+                [enc setBuffer:glist offset:0 atIndex:5];
+                [enc setBuffer:rq.group_tmp offset:0 atIndex:6];
+                [enc setBytes:&fp length:sizeof(fp) atIndex:7];
+                [enc setBytes:&rq.params length:sizeof(rq.params) atIndex:8];
+                [enc dispatchThreadgroupsWithIndirectBuffer:ind_mm indirectBufferOffset:0
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                disp += 1;
+                mem_barrier(enc);
+
+                [enc setComputePipelineState:st.p_rq_epi];
+                [enc setBuffer:glist offset:0 atIndex:0];
+                [enc setBuffer:rq.group_tmp offset:0 atIndex:1];
+                [enc setBuffer:g->lm_head.svh offset:0 atIndex:2];
+                [enc setBuffer:g->lm_head.svh_zero offset:0 atIndex:3];
+                [enc setBuffer:rq.group_best_val offset:0 atIndex:4];
+                [enc setBuffer:rq.group_best_idx offset:0 atIndex:5];
+                [enc setBuffer:rq.ctrl offset:0 atIndex:6];
+                [enc setBytes:&ep length:sizeof(ep) atIndex:7];
+                [enc setBytes:&rq.params length:sizeof(rq.params) atIndex:8];
+                [enc dispatchThreadgroupsWithIndirectBuffer:ind_epi indirectBufferOffset:0
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                disp += 1;
+                mem_barrier(enc);
+
+                [enc setComputePipelineState:st.p_rq_reduce];
+                [enc setBuffer:rq.group_best_val offset:0 atIndex:0];
+                [enc setBuffer:rq.group_best_idx offset:0 atIndex:1];
+                [enc setBuffer:rq.ctrl offset:0 atIndex:2];
+                [enc setBytes:&is_surv length:sizeof(is_surv) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                disp += 1;
+                mem_barrier(enc);
+            };
+
+            // Evaluate seed groups -> establishes exact lower bound L in ctrl->best_val
+            encode_sparse_groups(rq.seed_groups, rq.ind_mm_seed, rq.ind_epi_seed, 0);
+
+            // Stage 2a: Compact Stage-1 survivors (ub1 > L) into s1_rows[]
+            [enc setComputePipelineState:st.p_rq_s1_collect];
+            [enc setBuffer:rq.ub1 offset:0 atIndex:0];
+            [enc setBuffer:rq.seed_group_bits offset:0 atIndex:1];
+            [enc setBuffer:rq.s1_rows offset:0 atIndex:2];
+            [enc setBuffer:rq.surv_group_bits offset:0 atIndex:3];
+            [enc setBuffer:rq.ctrl offset:0 atIndex:4];
+            [enc setBytes:&rq.params length:sizeof(rq.params) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((rq.params.rows + 255) / 256), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            disp += 1;
+            mem_barrier(enc);
+
+            // Prepare indirect dispatch for Stage 2b
+            [enc setComputePipelineState:st.p_rq_prep_s2];
+            [enc setBuffer:rq.ctrl offset:0 atIndex:0];
+            [enc setBuffer:rq.ind_s2 offset:0 atIndex:1];
+            [enc setBytes:&rq.params length:sizeof(rq.params) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            disp += 1;
+            mem_barrier(enc);
+
+            // Stage 2b: Zero-divergence 4-bit popcount 2nd-bit refinement ONLY on compacted s1_rows[]
+            [enc setComputePipelineState:st.p_rq_s2];
+            [enc setBuffer:rq.s1_rows offset:0 atIndex:0];
+            [enc setBuffer:rq.s_par offset:0 atIndex:1];
+            [enc setBuffer:rq.d1 offset:0 atIndex:2];
+            [enc setBuffer:rq.code1 offset:0 atIndex:3];
+            [enc setBuffer:rq.code2_mag offset:0 atIndex:4];
+            [enc setBuffer:rq.scale2 offset:0 atIndex:5];
+            [enc setBuffer:rq.sigma2 offset:0 atIndex:6];
+            [enc setBuffer:rq.e_pq offset:0 atIndex:7];
+            [enc setBuffer:rq.w_norm offset:0 atIndex:8];
+            [enc setBuffer:rq.qp_planes offset:0 atIndex:9];
+            [enc setBuffer:rq.qmeta offset:0 atIndex:10];
+            [enc setBuffer:rq.surv_group_bits offset:0 atIndex:11];
+            [enc setBuffer:rq.ctrl offset:0 atIndex:12];
+            [enc setBytes:&rq.params length:sizeof(rq.params) atIndex:13];
+            [enc dispatchThreadgroupsWithIndirectBuffer:rq.ind_s2 indirectBufferOffset:0
+                                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            disp += 1;
+            mem_barrier(enc);
+
+            // Compact surviving groups -> indirect dispatch args (or fallback=1)
+            [enc setComputePipelineState:st.p_rq_compact];
+            [enc setBuffer:rq.surv_group_bits offset:0 atIndex:0];
+            [enc setBuffer:rq.surv_groups offset:0 atIndex:1];
+            [enc setBuffer:rq.ind_mm_surv offset:0 atIndex:2];
+            [enc setBuffer:rq.ind_epi_surv offset:0 atIndex:3];
+            [enc setBuffer:rq.ctrl offset:0 atIndex:4];
+            [enc setBytes:&rq.params length:sizeof(rq.params) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            disp += 1;
+            mem_barrier(enc);
+
+            // Rescore surviving groups & merge into ctrl->best_val/best_id
+            encode_sparse_groups(rq.surv_groups, rq.ind_mm_surv, rq.ind_epi_surv, 1);
+            head_bytes = bytes - b0;
+        } else if (run_head) {
+            const uint64_t b0 = bytes;
+            encode_rmsnorm_a8(enc, st, g, g->x_buf, g->out_norm, g->xn_buf, g->lm_head, c.dm, c.eps, true, a8c, disp);
             mem_barrier(enc);
             encode_fitq2_proj(enc, st, g, g->lm_head, g->xn_buf, g->logits_buf, nil, false, use_exp, a8c, disp, bytes);
             head_bytes = bytes - b0;
@@ -1972,10 +2313,93 @@ int misfit_qwen_metal_step(
             set_err(err_buf, err_cap, msg.c_str());
             return -1;
         }
+        // Optional Metal hidden-state dump for activation-PCA calibration (MISFIT_RABITQ_DUMP_X)
+        if (run_head) {
+            static const char* dump_path = []() -> const char* {
+                const char* p = std::getenv("MISFIT_RABITQ_DUMP_X");
+                if (!p || !p[0]) p = std::getenv("TORC_RABITQ_DUMP_X");
+                return (p && p[0]) ? p : nullptr;
+            }();
+            static std::atomic<uint64_t> dump_rows{0};
+            if (dump_path != nullptr && dump_rows.fetch_add(1, std::memory_order_relaxed) < 4096) {
+                if (FILE* f = std::fopen(dump_path, "ab")) {
+                    std::fwrite(g->xn_buf.contents, sizeof(float), static_cast<size_t>(c.dm), f);
+                    std::fclose(f);
+                }
+            }
+        }
         uint32_t winner_id = 0;
         float winner_score = 0.0f;
         if (output_mode == 1 && logits_out != nullptr) {
             std::memcpy(logits_out, g->logits_buf.contents, static_cast<size_t>(c.vocab) * sizeof(float));
+        } else if (use_rabitq) {
+            auto& rq = *g->rabitq;
+            const auto* rc = static_cast<const RabitqCtrlHost*>(rq.ctrl.contents);
+            rq.calls += 1;
+            rq.s1_surv_sum += rc->s1_cnt;
+            rq.s2_surv_sum += rc->s2_cnt;
+            rq.seed_groups_sum += rc->n_seed_groups;
+            rq.surv_groups_sum += rc->n_surv_groups;
+            winner_id = rc->best_id;
+            winner_score = rc->best_val;
+            const bool need_full = (rc->fallback != 0u) || (winner_id == 0xFFFFFFFFu) || rq.audit;
+            if (rc->fallback != 0u || winner_id == 0xFFFFFFFFu) {
+                rq.fallbacks += 1;
+            }
+            if (need_full) {
+                // Run ordinary full Metal head on the already-computed xn_buf / a8_f32!
+                id<MTLCommandBuffer> cb2 = [st.queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc2 = metal_serial_enc()
+                    ? [cb2 computeCommandEncoder]
+                    : [cb2 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                uint64_t fb_disp = 0, fb_bytes = 0;
+                A8Cache a8c2;
+                a8c2.x = g->xn_buf;
+                a8c2.cols_k = g->lm_head.cols_k;
+                a8c2.rot_in = g->lm_head.rot_in;
+                a8c2.suh_hash = g->lm_head.suh_hash;
+                encode_fitq2_proj(enc2, st, g, g->lm_head, g->xn_buf, g->logits_buf, nil, false, use_exp, a8c2, fb_disp, fb_bytes);
+                mem_barrier(enc2);
+                const int32_t n_groups = (c.vocab + 1023) / 1024;
+                ArgmaxParams ap1{c.vocab};
+                [enc2 setComputePipelineState:st.p_argmax_s1];
+                [enc2 setBuffer:g->logits_buf offset:0 atIndex:0];
+                [enc2 setBuffer:g->argmax_part_val offset:0 atIndex:1];
+                [enc2 setBuffer:g->argmax_part_idx offset:0 atIndex:2];
+                [enc2 setBytes:&ap1 length:sizeof(ap1) atIndex:3];
+                [enc2 dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_groups), 1, 1)
+                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                mem_barrier(enc2);
+                ArgmaxParams ap2{n_groups};
+                [enc2 setComputePipelineState:st.p_argmax_s2];
+                [enc2 setBuffer:g->argmax_part_val offset:0 atIndex:0];
+                [enc2 setBuffer:g->argmax_part_idx offset:0 atIndex:1];
+                [enc2 setBuffer:g->argmax_out offset:0 atIndex:2];
+                [enc2 setBytes:&ap2 length:sizeof(ap2) atIndex:3];
+                [enc2 dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc2 endEncoding];
+                [cb2 commit];
+                [cb2 waitUntilCompleted];
+                const auto* ao = static_cast<const ArgmaxOut*>(g->argmax_out.contents);
+                if (rq.audit && rc->fallback == 0u && winner_id != 0xFFFFFFFFu) {
+                    if (winner_id == ao->best_id) {
+                        rq.audit_ok += 1;
+                    } else {
+                        rq.audit_miss += 1;
+                        float diff = std::fabs(ao->best_score - winner_score);
+                        if (diff > rq.max_miss_diff) rq.max_miss_diff = diff;
+                    }
+                }
+                if (rc->fallback != 0u || winner_id == 0xFFFFFFFFu) {
+                    winner_id = ao->best_id;
+                    winner_score = ao->best_score;
+                    bytes += fb_bytes;
+                    head_bytes += fb_bytes;
+                }
+            }
+            if (out_argmax_id) *out_argmax_id = winner_id;
+            if (out_argmax_score) *out_argmax_score = winner_score;
         } else if (output_mode == 2) {
             const auto* ao = static_cast<const ArgmaxOut*>(g->argmax_out.contents);
             winner_id = ao->best_id;
@@ -1994,7 +2418,7 @@ int misfit_qwen_metal_step(
                 double n = static_cast<double>(prof_steps);
                 double g_ms = prof_gpu_ms / n;
                 double gbps = (static_cast<double>(bytes) / 1e9) / (g_ms / 1e3);
-                const char* mstr = (output_mode == 2) ? "argmax" : ((output_mode == 1) ? "logits" : "none");
+                const char* mstr = use_rabitq ? "rabitq" : ((output_mode == 2) ? "argmax" : ((output_mode == 1) ? "logits" : "none"));
                 std::fprintf(stderr,
                     "metal-prof (n=%llu, mode=%s, head_ran=%d, head_MB=%.1f, winner=%u): disp=%llu bytes=%.1fMB | encode=%.2fms wait=%.2fms gpu=%.2fms copy=%.2fms | %.1f GB/s\n",
                     prof_steps, mstr, run_head ? 1 : 0, static_cast<double>(head_bytes) / 1e6, winner_id,
@@ -2007,6 +2431,122 @@ int misfit_qwen_metal_step(
         st.bytes_read.fetch_add(bytes, std::memory_order_relaxed);
         return 0;
     }
+}
+
+extern "C" int32_t misfit_qwen_metal_attach_rabitq(void* graph_handle, const MetalRabitqDesc* desc) {
+    if (!graph_handle || !desc) return -1;
+    @autoreleasepool {
+        auto& st = state();
+        auto* g = static_cast<MetalQwenGraph*>(graph_handle);
+        if (desc->dm > 4096 || desc->rank > 256 || desc->rows <= 0 || g->lm_head.code_idx < 0) {
+            return -1;
+        }
+        auto rq = std::make_unique<MetalRabitqState>();
+        const int32_t gr = std::max<int32_t>(g->lm_head.rot_out, 16);
+        const int32_t n_total_groups = (desc->rows + gr - 1) / gr;
+        const int32_t n_bit_words = (n_total_groups + 31) / 32;
+        const int32_t n_s1_tgs = (desc->rows + 127) / 128;
+        const bool head_exp = (g->cfg.use_expanded != 0) && (g->lm_head.slab->expanded != nil);
+        const int32_t tgs_per_group = head_exp ? std::max<int32_t>(gr / 32, 1) : (gr / 16);
+        const int32_t max_groups = std::min<int32_t>(n_total_groups, std::max<int32_t>(desc->max_check, 64));
+
+        rq->params = RabitqParams{
+            desc->rows, desc->dm, desc->rank, desc->k0, desc->max_check, max_groups,
+            gr, n_total_groups, n_bit_words, n_s1_tgs, tgs_per_group,
+            desc->exact_mode, desc->z_thresh
+        };
+        rq->audit = (desc->audit != 0);
+        rq->s1_bytes = desc->p_q8_bytes + desc->code1_bytes + static_cast<size_t>(desc->rows) * 20;
+
+        rq->u = upload_bytes(st.dev, desc->u, static_cast<size_t>(desc->rank) * static_cast<size_t>(desc->dm) * sizeof(float));
+        // Repack unaligned 34-byte Q8_0 blocks into 4-byte-aligned char4 quants + half scales once at load
+        {
+            const size_t nrows = static_cast<size_t>(desc->rows);
+            const size_t p_nb = static_cast<size_t>(desc->rank / 32);
+            const size_t p_rb = p_nb * 34;
+            rq->p_qs = [st.dev newBufferWithLength:(nrows * static_cast<size_t>(desc->rank)) options:MTLResourceStorageModeShared];
+            rq->p_ds = [st.dev newBufferWithLength:(nrows * p_nb * sizeof(uint16_t)) options:MTLResourceStorageModeShared];
+            uint8_t* qs_dst = static_cast<uint8_t*>(rq->p_qs.contents);
+            uint16_t* ds_dst = static_cast<uint16_t*>(rq->p_ds.contents);
+            for (size_t r = 0; r < nrows; ++r) {
+                const uint8_t* src_r = desc->p_q8 + r * p_rb;
+                uint8_t* q_r = qs_dst + r * static_cast<size_t>(desc->rank);
+                uint16_t* d_r = ds_dst + r * p_nb;
+                for (size_t b = 0; b < p_nb; ++b) {
+                    const uint8_t* blk = src_r + b * 34;
+                    d_r[b] = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+                    std::memcpy(q_r + b * 32, blk + 2, 32);
+                }
+            }
+        }
+        rq->e_pq = upload_bytes(st.dev, desc->e_pq, static_cast<size_t>(desc->rows) * sizeof(float));
+        rq->rot_s1 = upload_bytes(st.dev, desc->rot_s1, desc->rot_s1_words * sizeof(uint32_t));
+        rq->rot_s2 = upload_bytes(st.dev, desc->rot_s2, std::max<size_t>(desc->rot_s2_words, 1) * sizeof(uint32_t));
+        rq->rot_perm = upload_bytes(st.dev, desc->rot_perm, static_cast<size_t>(desc->dm) * sizeof(uint32_t));
+        rq->code1 = upload_bytes(st.dev, desc->code1, desc->code1_bytes);
+        rq->code2_mag = upload_bytes(st.dev, desc->code2_mag, desc->code2_bytes);
+        rq->scale1 = upload_bytes(st.dev, desc->scale1, static_cast<size_t>(desc->rows) * sizeof(float));
+        rq->sigma1 = upload_bytes(st.dev, desc->sigma1, static_cast<size_t>(desc->rows) * sizeof(float));
+        rq->scale2 = upload_bytes(st.dev, desc->scale2, static_cast<size_t>(desc->rows) * sizeof(float));
+        rq->sigma2 = upload_bytes(st.dev, desc->sigma2, static_cast<size_t>(desc->rows) * sizeof(float));
+        rq->norm_perp = upload_bytes(st.dev, desc->norm_perp, static_cast<size_t>(desc->rows) * sizeof(float));
+        rq->w_norm = upload_bytes(st.dev, desc->w_norm, static_cast<size_t>(desc->rows) * sizeof(float));
+
+        auto alloc_b = [&](size_t bytes_n) {
+            return [st.dev newBufferWithLength:std::max<size_t>(bytes_n, 16) options:MTLResourceStorageModeShared];
+        };
+        rq->x_par = alloc_b(static_cast<size_t>(desc->rank) * sizeof(float));
+        rq->y_rot = alloc_b(static_cast<size_t>(desc->dm) * sizeof(float));
+        rq->qp_planes = alloc_b(4 * static_cast<size_t>(desc->dm / 32) * sizeof(uint32_t));
+        rq->qmeta = alloc_b(8 * sizeof(float));
+        rq->ctrl = alloc_b(sizeof(RabitqCtrlHost));
+        rq->s_par = alloc_b(static_cast<size_t>(desc->rows) * sizeof(float));
+        rq->d1 = alloc_b(static_cast<size_t>(desc->rows) * sizeof(float));
+        rq->ub1 = alloc_b(static_cast<size_t>(desc->rows) * sizeof(float));
+        rq->s1_rows = alloc_b(static_cast<size_t>(desc->max_check * 8) * sizeof(uint32_t));
+        rq->ind_s2 = alloc_b(16);
+        rq->tg_top_val = alloc_b(static_cast<size_t>(n_s1_tgs) * 2 * sizeof(float));
+        rq->tg_top_idx = alloc_b(static_cast<size_t>(n_s1_tgs) * 2 * sizeof(uint32_t));
+        rq->seed_group_bits = alloc_b(static_cast<size_t>(n_bit_words) * sizeof(uint32_t));
+        rq->surv_group_bits = alloc_b(static_cast<size_t>(n_bit_words) * sizeof(uint32_t));
+        rq->seed_groups = alloc_b(64 * sizeof(uint32_t));
+        rq->surv_groups = alloc_b(static_cast<size_t>(max_groups) * sizeof(uint32_t));
+        rq->ind_mm_seed = alloc_b(16);
+        rq->ind_epi_seed = alloc_b(16);
+        rq->ind_mm_surv = alloc_b(16);
+        rq->ind_epi_surv = alloc_b(16);
+        rq->group_tmp = alloc_b(static_cast<size_t>(max_groups) * static_cast<size_t>(gr) * sizeof(float));
+        rq->group_best_val = alloc_b(static_cast<size_t>(max_groups) * sizeof(float));
+        rq->group_best_idx = alloc_b(static_cast<size_t>(max_groups) * sizeof(uint32_t));
+
+        g->rabitq = std::move(rq);
+        std::fprintf(stderr,
+            "metal-rabitq: attached native GPU Split-RaBitQ (R=%d dm=%d rows=%d gr=%d k0=%d z=%.2f exact=%d audit=%d s1=%.1fMB)\n",
+            desc->rank, desc->dm, desc->rows, gr, desc->k0, desc->z_thresh, desc->exact_mode, desc->audit,
+            static_cast<double>(g->rabitq->s1_bytes) / 1e6);
+        return 0;
+    }
+}
+
+extern "C" int32_t misfit_qwen_metal_rabitq_stats(void* graph_handle, MetalRabitqStats* out, int32_t reset) {
+    if (!graph_handle || !out) return -1;
+    auto* g = static_cast<MetalQwenGraph*>(graph_handle);
+    if (!g->rabitq) return -1;
+    auto& rq = *g->rabitq;
+    out->calls = rq.calls;
+    out->s1_surv_sum = rq.s1_surv_sum;
+    out->s2_surv_sum = rq.s2_surv_sum;
+    out->seed_groups_sum = rq.seed_groups_sum;
+    out->surv_groups_sum = rq.surv_groups_sum;
+    out->fallbacks = rq.fallbacks;
+    out->audit_ok = rq.audit_ok;
+    out->audit_miss = rq.audit_miss;
+    out->max_miss_diff = rq.max_miss_diff;
+    if (reset) {
+        rq.calls = rq.s1_surv_sum = rq.s2_surv_sum = rq.seed_groups_sum = rq.surv_groups_sum = rq.fallbacks = rq.audit_ok = rq.audit_miss = 0;
+        rq.max_miss_diff = 0.0f;
+    }
+    return 0;
 }
 
 struct MetalMoeMatRef {
