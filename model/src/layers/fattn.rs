@@ -153,25 +153,39 @@ impl Extras<'_> {
     }
 }
 
-/// Dedicated single-pass Inkling ARM64 i8mm/dotprod attention kernel (`MISFIT_INK_ATTN_FAST=0` disables).
+/// Dedicated single-pass Inkling ARM64 i8mm/dotprod attention kernel level (`MISFIT_INK_ATTN_FAST`).
+/// `0`: disabled; `1` (default): exact 16-bit Q register-zipped `smmla`+`usmmla` + base-2 `exp2_quartic4`;
+/// `2` (opt-in fast): 8-bit Q `smmla` + base-2 `exp2_cubic4` + sparse `pack_v8_sparse` + `usmmla` V pass.
+#[cfg(target_arch = "aarch64")]
+fn ink_attn_fast_level() -> u8 {
+    static LVL: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
+        if !(std::arch::is_aarch64_feature_detected!("dotprod") && std::arch::is_aarch64_feature_detected!("i8mm")) {
+            return 0;
+        }
+        match crate::switches::get("TORC_INK_ATTN_FAST").as_deref() {
+            Some("0") => 0,
+            Some("2") => 2,
+            _ => 1,
+        }
+    });
+    *LVL
+}
+
 #[cfg(target_arch = "aarch64")]
 fn ink_attn_fast_on() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        !crate::switches::is("TORC_INK_ATTN_FAST", "0")
-            && std::arch::is_aarch64_feature_detected!("dotprod")
-            && std::arch::is_aarch64_feature_detected!("i8mm")
-    });
-    *ON
+    ink_attn_fast_level() > 0
 }
 
 /// Dedicated single-pass Inkling ARM64 i8mm/dotprod kernel for one KV head `kvh` across `NS = n * 3` slots
 /// (`NS = 3` for M=1 decode, `NS = 12` for DFlash2 K=3 verification).
-/// Reads each K and V row ONCE for all `NS` slots with 16-bit exact query dot products (`256*SDOT + USDOT`),
-/// online softmax with relative bias (`Extras::add_biases`), sliding-window ring wrap-around, and per-token sinks.
+/// - `Q8 = false` (`MISFIT_INK_ATTN_FAST=1`, default): 16-bit exact Q via register-zipped `256*smmla + usmmla`,
+///   NEON `exp2_quartic4` (`3.49e-6` max rel err), and exact FP32 V pass (`max_err < 2e-4` vs f64).
+/// - `Q8 = true` (`MISFIT_INK_ATTN_FAST=2`, opt-in): 8-bit Q via register-zipped `smmla`, NEON `exp2_cubic4`
+///   (`9.97e-5` max rel err), `-18.0`-nat (`-26`-bit) sparse block skip, and single-pass `pack_v8_sparse` + `usmmla`.
 #[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "dotprod,i8mm")]
-unsafe fn inkling_i8_kvh<const NS: usize>(
+unsafe fn inkling_i8_kvh<const NS: usize, const Q8: bool>(
     kv: &KvCache,
     q: &[f32],
     qd: usize,
@@ -188,11 +202,11 @@ unsafe fn inkling_i8_kvh<const NS: usize>(
     use core::arch::asm;
 
     #[inline]
-    #[target_feature(enable = "dotprod")]
-    unsafe fn sdot(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+    #[target_feature(enable = "i8mm")]
+    unsafe fn mm8(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
         unsafe {
             asm!(
-                "sdot {acc:v}.4s, {a:v}.16b, {b:v}.16b",
+                "smmla {acc:v}.4s, {a:v}.16b, {b:v}.16b",
                 acc = inout(vreg) acc,
                 a = in(vreg) a,
                 b = in(vreg) b,
@@ -204,44 +218,149 @@ unsafe fn inkling_i8_kvh<const NS: usize>(
 
     #[inline]
     #[target_feature(enable = "i8mm")]
-    unsafe fn usdot(mut acc: int32x4_t, u: uint8x16_t, s: int8x16_t) -> int32x4_t {
+    unsafe fn mm8u(mut acc: int32x4_t, a: uint8x16_t, b: int8x16_t) -> int32x4_t {
         unsafe {
             asm!(
-                "usdot {acc:v}.4s, {u:v}.16b, {s:v}.16b",
+                "usmmla {acc:v}.4s, {u:v}.16b, {b:v}.16b",
                 acc = inout(vreg) acc,
-                u = in(vreg) u,
-                s = in(vreg) s,
+                u = in(vreg) a,
+                b = in(vreg) b,
                 options(pure, nomem, nostack)
             );
         }
         acc
     }
 
-    const HD: usize = 128;
-    const BLK: usize = 128;
-    debug_assert_eq!(NS, n * 3);
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn exp2_quartic4(d: float32x4_t) -> float32x4_t {
+        let dc = vmaxq_f32(d, vdupq_n_f32(-126.0));
+        let k = vrndmq_f32(dc);
+        let f = vsubq_f32(dc, k);
+        let mut p = vdupq_n_f32(0.01367031);
+        p = vfmaq_f32(vdupq_n_f32(0.05174500), p, f);
+        p = vfmaq_f32(vdupq_n_f32(0.24160436), p, f);
+        p = vfmaq_f32(vdupq_n_f32(0.69297292), p, f);
+        p = vfmaq_f32(vdupq_n_f32(1.00000349), p, f);
+        let ki = vaddq_s32(vcvtq_s32_f32(k), vdupq_n_s32(127));
+        vmulq_f32(p, vreinterpretq_f32_s32(vshlq_n_s32(ki, 23)))
+    }
 
-    let mut q_hi = [[0i8; HD]; NS];
-    let mut q_lo = [[0u8; HD]; NS];
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn exp2_cubic4(d: float32x4_t) -> float32x4_t {
+        let dc = vmaxq_f32(d, vdupq_n_f32(-126.0));
+        let k = vrndmq_f32(dc);
+        let f = vsubq_f32(dc, k);
+        let mut p = vdupq_n_f32(0.07896726);
+        p = vfmaq_f32(vdupq_n_f32(0.22469316), p, f);
+        p = vfmaq_f32(vdupq_n_f32(0.69632477), p, f);
+        p = vfmaq_f32(vdupq_n_f32(0.99990029), p, f);
+        let ki = vaddq_s32(vcvtq_s32_f32(k), vdupq_n_s32(127));
+        vmulq_f32(p, vreinterpretq_f32_s32(vshlq_n_s32(ki, 23)))
+    }
+
+    const HD: usize = 128;
+    const D8: usize = HD / 8;
+    const D16: usize = HD / 16;
+    const BLK: usize = 128;
+    const NT8_MAX: usize = BLK / 8;
+    debug_assert_eq!(NS, n * 3);
+    let np_s = NS.div_ceil(2); // 2 for NS=3, 3 for 6, 5 for 9, 6 for 12
+
+    // Quantize & pack queries in `arm::pack8` order (`2` rows x `8` dims interleaved per 16B).
+    let mut q_hi_p = [0i8; 6 * HD * 2];
+    let mut q_lo_p = [0u8; 6 * HD * 2];
     let mut q_step = [0.0f32; NS];
-    let mut q16 = [0i16; HD];
-    for s in 0..NS {
-        let (j, g) = (s / 3, s % 3);
-        let h = kvh * 3 + g;
-        let qrow = &q[j * qd + h * HD..j * qd + (h + 1) * HD];
-        let step = fast::quantize(qrow, &mut q16);
-        q_step[s] = step * scale;
-        for c in 0..HD {
-            q_hi[s][c] = (q16[c] >> 8) as i8;
-            q_lo[s][c] = q16[c] as u8;
+    if Q8 {
+        let mut q8 = [[0i8; HD]; 12];
+        for s in 0..NS {
+            let (j, g) = (s / 3, s % 3);
+            let h = kvh * 3 + g;
+            let qrow = &q[j * qd + h * HD..j * qd + (h + 1) * HD];
+            q_step[s] = fast::quantize_i8(qrow, &mut q8[s]) * scale;
+        }
+        if NS < 2 * np_s {
+            q8[NS] = q8[NS - 1];
+        }
+        // SAFETY: `q8` holds `2 * np_s` rows; `q_hi_p` holds up to `6 * 256` bytes.
+        unsafe {
+            for p in 0..np_s {
+                let s0 = q8[2 * p].as_ptr();
+                let s1 = q8[2 * p + 1].as_ptr();
+                let mut d = 0usize;
+                while d < HD {
+                    let a = vreinterpretq_s64_s8(vld1q_s8(s0.add(d)));
+                    let b = vreinterpretq_s64_s8(vld1q_s8(s1.add(d)));
+                    let dst = q_hi_p.as_mut_ptr().add((p * D8 + d / 8) * 16).cast::<i64>();
+                    vst2q_s64(dst, int64x2x2_t(a, b));
+                    d += 16;
+                }
+            }
+        }
+    } else {
+        let mut q16 = [0i16; HD];
+        let mut hi = [[0i8; HD]; 12];
+        let mut lo = [[0u8; HD]; 12];
+        for s in 0..NS {
+            let (j, g) = (s / 3, s % 3);
+            let h = kvh * 3 + g;
+            let qrow = &q[j * qd + h * HD..j * qd + (h + 1) * HD];
+            q_step[s] = fast::quantize(qrow, &mut q16) * scale;
+            for c in 0..HD {
+                hi[s][c] = (q16[c] >> 8) as i8;
+                lo[s][c] = q16[c] as u8;
+            }
+        }
+        if NS < 2 * np_s {
+            hi[NS] = hi[NS - 1];
+            lo[NS] = lo[NS - 1];
+        }
+        // SAFETY: `hi`/`lo` hold `2 * np_s` rows; `q_hi_p`/`q_lo_p` hold up to `6 * 256` bytes.
+        unsafe {
+            for p in 0..np_s {
+                let h0 = hi[2 * p].as_ptr();
+                let h1 = hi[2 * p + 1].as_ptr();
+                let l0 = lo[2 * p].as_ptr();
+                let l1 = lo[2 * p + 1].as_ptr();
+                let mut d = 0usize;
+                while d < HD {
+                    let ah = vreinterpretq_s64_s8(vld1q_s8(h0.add(d)));
+                    let bh = vreinterpretq_s64_s8(vld1q_s8(h1.add(d)));
+                    let dh = q_hi_p.as_mut_ptr().add((p * D8 + d / 8) * 16).cast::<i64>();
+                    vst2q_s64(dh, int64x2x2_t(ah, bh));
+                    let al = vreinterpretq_s64_u8(vld1q_u8(l0.add(d)));
+                    let bl = vreinterpretq_s64_u8(vld1q_u8(l1.add(d)));
+                    let dl = q_lo_p.as_mut_ptr().add((p * D8 + d / 8) * 16).cast::<i64>();
+                    vst2q_s64(dl, int64x2x2_t(al, bl));
+                    d += 16;
+                }
+            }
         }
     }
+
+    let vq_step: [float32x4_t; 6] = std::array::from_fn(|sp| {
+        if sp < np_s {
+            let a = q_step[2 * sp];
+            let b = if 2 * sp + 1 < NS { q_step[2 * sp + 1] } else { 0.0 };
+            let arr = [a, a, b, b];
+            // SAFETY: `arr` holds 4 f32s.
+            unsafe { vld1q_f32(arr.as_ptr()) }
+        } else {
+            vdupq_n_f32(0.0)
+        }
+    });
 
     let mut m_cur = [f32::NEG_INFINITY; NS];
     let mut l_cur = [0.0f32; NS];
     let mut acc = [[0.0f32; HD]; NS];
-    let mut sc = [[0.0f32; BLK]; NS];
+    let mut sc = [[0.0f32; BLK]; 12];
     let mut active = [false; NS];
+    let mut wp = [0u8; 6 * NT8_MAX * 16];
+    let mut vp_uninit = std::mem::MaybeUninit::<[i8; (HD / 2) * NT8_MAX * 16]>::uninit();
+    let vp_ptr = vp_uninit.as_mut_ptr().cast::<i8>();
+    let vlog2e = vdupq_n_f32(std::f32::consts::LOG2_E);
+    let vzero = vdupq_n_f32(0.0);
 
     let t_lo = if window > 0 && pos0 + 1 > window { pos0 + 1 - window } else { 0 };
     let t_hi = pos0 + n;
@@ -249,6 +368,8 @@ unsafe fn inkling_i8_kvh<const NS: usize>(
     let v_all = kv.v_bytes().as_ptr();
     let ks_all = kv.k_scale.as_ptr();
     let vs_all = kv.v_scales().as_ptr();
+    let qhp = q_hi_p.as_ptr();
+    let qlp = q_lo_p.as_ptr();
 
     let mut t_blk = t_lo;
     while t_blk < t_hi {
@@ -257,53 +378,122 @@ unsafe fn inkling_i8_kvh<const NS: usize>(
         let len = BLK.min(t_hi - t_blk).min(max_contig);
         let base = kvh * kv.cap + phys0;
 
-        // 1. Score pass: stream K once for all NS slots (16-bit exact query dot via 256*SDOT + USDOT).
+        // 1. Score pass: stream K once, register-zip 2 consecutive K rows -> smmla (and usmmla if !Q8).
+        // Zero `vaddvq_s32` horizontal reductions and zero `kp8` buffer.
         // SAFETY: `base + len <= (kvh + 1) * kv.cap`, `HD == 128`, `len <= BLK`.
         unsafe {
-            for i in 0..len {
-                let kp = k_all.add((base + i) * HD);
-                if i + 2 < len {
-                    let pf = k_all.add((base + i + 2) * HD);
+            let even_len = (len / 2) * 2;
+            let mut i = 0usize;
+            while i < even_len {
+                let kp0 = k_all.add((base + i) * HD);
+                let kp1 = k_all.add((base + i + 1) * HD);
+                if i + 4 < len {
+                    let pf = k_all.add((base + i + 4) * HD);
                     asm!("prfm pldl1keep, [{p}]", "prfm pldl1keep, [{p}, #64]", p = in(reg) pf, options(nostack, readonly, preserves_flags));
                 }
-                let ks = *ks_all.add(base + i);
-                let k0 = vld1q_s8(kp);
-                let k1 = vld1q_s8(kp.add(16));
-                let k2 = vld1q_s8(kp.add(32));
-                let k3 = vld1q_s8(kp.add(48));
-                let k4 = vld1q_s8(kp.add(64));
-                let k5 = vld1q_s8(kp.add(80));
-                let k6 = vld1q_s8(kp.add(96));
-                let k7 = vld1q_s8(kp.add(112));
-                for s in 0..NS {
-                    let qhp = q_hi[s].as_ptr();
-                    let qlp = q_lo[s].as_ptr();
-                    let mut ahi = vdupq_n_s32(0);
-                    let mut alo = vdupq_n_s32(0);
-                    ahi = sdot(ahi, k0, vld1q_s8(qhp));
-                    alo = usdot(alo, vld1q_u8(qlp), k0);
-                    ahi = sdot(ahi, k1, vld1q_s8(qhp.add(16)));
-                    alo = usdot(alo, vld1q_u8(qlp.add(16)), k1);
-                    ahi = sdot(ahi, k2, vld1q_s8(qhp.add(32)));
-                    alo = usdot(alo, vld1q_u8(qlp.add(32)), k2);
-                    ahi = sdot(ahi, k3, vld1q_s8(qhp.add(48)));
-                    alo = usdot(alo, vld1q_u8(qlp.add(48)), k3);
-                    ahi = sdot(ahi, k4, vld1q_s8(qhp.add(64)));
-                    alo = usdot(alo, vld1q_u8(qlp.add(64)), k4);
-                    ahi = sdot(ahi, k5, vld1q_s8(qhp.add(80)));
-                    alo = usdot(alo, vld1q_u8(qlp.add(80)), k5);
-                    ahi = sdot(ahi, k6, vld1q_s8(qhp.add(96)));
-                    alo = usdot(alo, vld1q_u8(qlp.add(96)), k6);
-                    ahi = sdot(ahi, k7, vld1q_s8(qhp.add(112)));
-                    alo = usdot(alo, vld1q_u8(qlp.add(112)), k7);
-                    let sum = (vaddvq_s32(ahi) << 8) + vaddvq_s32(alo);
-                    sc[s][i] = (sum as f32 * q_step[s]) * ks;
+                let k2 = vld1_f32(ks_all.add(base + i));
+                let vk = vcombine_f32(k2, k2);
+                if Q8 {
+                    let mut ah = [vdupq_n_s32(0); 6];
+                    for c in 0..D16 {
+                        let k0 = vld1q_s8(kp0.add(c * 16));
+                        let k1 = vld1q_s8(kp1.add(c * 16));
+                        let b0 = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(k0), vreinterpretq_s64_s8(k1)));
+                        let b1 = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(k0), vreinterpretq_s64_s8(k1)));
+                        let d0 = 2 * c;
+                        for sp in 0..np_s {
+                            let ap = qhp.add((sp * D8 + d0) * 16);
+                            ah[sp] = mm8(ah[sp], vld1q_s8(ap), b0);
+                            ah[sp] = mm8(ah[sp], vld1q_s8(ap.add(16)), b1);
+                        }
+                    }
+                    for sp in 0..np_s {
+                        let r = vmulq_f32(vmulq_f32(vcvtq_f32_s32(ah[sp]), vq_step[sp]), vk);
+                        vst1_f32(sc[2 * sp].as_mut_ptr().add(i), vget_low_f32(r));
+                        vst1_f32(sc[2 * sp + 1].as_mut_ptr().add(i), vget_high_f32(r));
+                    }
+                } else {
+                    let mut ah = [vdupq_n_s32(0); 6];
+                    let mut al = [vdupq_n_s32(0); 6];
+                    for c in 0..D16 {
+                        let k0 = vld1q_s8(kp0.add(c * 16));
+                        let k1 = vld1q_s8(kp1.add(c * 16));
+                        let b0 = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(k0), vreinterpretq_s64_s8(k1)));
+                        let b1 = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(k0), vreinterpretq_s64_s8(k1)));
+                        let d0 = 2 * c;
+                        for sp in 0..np_s {
+                            let ahp = qhp.add((sp * D8 + d0) * 16);
+                            let alp = qlp.add((sp * D8 + d0) * 16);
+                            ah[sp] = mm8(ah[sp], vld1q_s8(ahp), b0);
+                            al[sp] = mm8u(al[sp], vld1q_u8(alp), b0);
+                            ah[sp] = mm8(ah[sp], vld1q_s8(ahp.add(16)), b1);
+                            al[sp] = mm8u(al[sp], vld1q_u8(alp.add(16)), b1);
+                        }
+                    }
+                    for sp in 0..np_s {
+                        let sum = vaddq_s32(vshlq_n_s32::<8>(ah[sp]), al[sp]);
+                        let r = vmulq_f32(vmulq_f32(vcvtq_f32_s32(sum), vq_step[sp]), vk);
+                        vst1_f32(sc[2 * sp].as_mut_ptr().add(i), vget_low_f32(r));
+                        vst1_f32(sc[2 * sp + 1].as_mut_ptr().add(i), vget_high_f32(r));
+                    }
+                }
+                i += 2;
+            }
+            if len % 2 == 1 {
+                let last_i = len - 1;
+                let kp0 = k_all.add((base + last_i) * HD);
+                let vk = vdupq_n_f32(*ks_all.add(base + last_i));
+                if Q8 {
+                    let mut ah = [vdupq_n_s32(0); 6];
+                    for c in 0..D16 {
+                        let k0 = vld1q_s8(kp0.add(c * 16));
+                        let b0 = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(k0), vreinterpretq_s64_s8(k0)));
+                        let b1 = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(k0), vreinterpretq_s64_s8(k0)));
+                        let d0 = 2 * c;
+                        for sp in 0..np_s {
+                            let ap = qhp.add((sp * D8 + d0) * 16);
+                            ah[sp] = mm8(ah[sp], vld1q_s8(ap), b0);
+                            ah[sp] = mm8(ah[sp], vld1q_s8(ap.add(16)), b1);
+                        }
+                    }
+                    for sp in 0..np_s {
+                        let r = vmulq_f32(vmulq_f32(vcvtq_f32_s32(ah[sp]), vq_step[sp]), vk);
+                        sc[2 * sp][last_i] = vgetq_lane_f32::<0>(r);
+                        sc[2 * sp + 1][last_i] = vgetq_lane_f32::<2>(r);
+                    }
+                } else {
+                    let mut ah = [vdupq_n_s32(0); 6];
+                    let mut al = [vdupq_n_s32(0); 6];
+                    for c in 0..D16 {
+                        let k0 = vld1q_s8(kp0.add(c * 16));
+                        let b0 = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(k0), vreinterpretq_s64_s8(k0)));
+                        let b1 = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(k0), vreinterpretq_s64_s8(k0)));
+                        let d0 = 2 * c;
+                        for sp in 0..np_s {
+                            let ahp = qhp.add((sp * D8 + d0) * 16);
+                            let alp = qlp.add((sp * D8 + d0) * 16);
+                            ah[sp] = mm8(ah[sp], vld1q_s8(ahp), b0);
+                            al[sp] = mm8u(al[sp], vld1q_u8(alp), b0);
+                            ah[sp] = mm8(ah[sp], vld1q_s8(ahp.add(16)), b1);
+                            al[sp] = mm8u(al[sp], vld1q_u8(alp.add(16)), b1);
+                        }
+                    }
+                    for sp in 0..np_s {
+                        let sum = vaddq_s32(vshlq_n_s32::<8>(ah[sp]), al[sp]);
+                        let r = vmulq_f32(vmulq_f32(vcvtq_f32_s32(sum), vq_step[sp]), vk);
+                        sc[2 * sp][last_i] = vgetq_lane_f32::<0>(r);
+                        sc[2 * sp + 1][last_i] = vgetq_lane_f32::<2>(r);
+                    }
                 }
             }
         }
 
-        // 2. Relative bias, causal/window mask, and online softmax rescale in L1.
+        // 2. Relative bias, causal/window mask, NEON base-2 online softmax rescale, and (Q8) saturating u8 quant.
+        let nt8 = len.div_ceil(8);
+        let mut nz = [0u8; NT8_MAX];
+        let mut scale_w = [0.0f32; 12];
         let mut any_active = false;
+        let mut any_nz_q8 = false;
         for s in 0..NS {
             let (j, g) = (s / 3, s % 3);
             let h = kvh * 3 + g;
@@ -312,23 +502,56 @@ unsafe fn inkling_i8_kvh<const NS: usize>(
             let from_s = if window > 0 && next_s > window { next_s - window } else { 0 };
             let fl = from_s.saturating_sub(t_blk).min(len);
             let tl = next_s.saturating_sub(t_blk).min(len);
+            let sp = s / 2;
+            let lane = s % 2;
             if fl >= tl {
                 active[s] = false;
+                if Q8 {
+                    scale_w[s] = 0.0;
+                    unsafe {
+                        for tg in 0..nt8 {
+                            vst1_u8(wp.as_mut_ptr().add((sp * nt8 + tg) * 16 + lane * 8), vdup_n_u8(0));
+                        }
+                    }
+                }
+                continue;
+            }
+            let row = &mut sc[s][..len];
+            ex.add_biases(nh, j, h, pos_s, t_blk, fl, tl, row);
+            // NEON vmax over `fl..tl`.
+            let m_blk = unsafe {
+                let rp = row.as_ptr();
+                let mut vmax = vdupq_n_f32(f32::NEG_INFINITY);
+                let mut k = fl;
+                while k + 4 <= tl {
+                    vmax = vmaxnmq_f32(vmax, vld1q_f32(rp.add(k)));
+                    k += 4;
+                }
+                let mut m = vmaxnmvq_f32(vmax);
+                while k < tl {
+                    let x = *rp.add(k);
+                    if x > m {
+                        m = x;
+                    }
+                    k += 1;
+                }
+                m
+            };
+            let m_new = m_cur[s].max(m_blk);
+            if Q8 && m_blk - m_new < -18.0 && l_cur[s] > 0.0 {
+                active[s] = false;
+                scale_w[s] = 0.0;
+                unsafe {
+                    for tg in 0..nt8 {
+                        vst1_u8(wp.as_mut_ptr().add((sp * nt8 + tg) * 16 + lane * 8), vdup_n_u8(0));
+                    }
+                }
                 continue;
             }
             active[s] = true;
             any_active = true;
-            let row = &mut sc[s][..len];
-            ex.add_biases(nh, j, h, pos_s, t_blk, fl, tl, row);
-            let mut m_blk = f32::NEG_INFINITY;
-            for &v in &row[fl..tl] {
-                if v > m_blk {
-                    m_blk = v;
-                }
-            }
-            let m_new = m_cur[s].max(m_blk);
             if m_new > m_cur[s] && l_cur[s] > 0.0 {
-                let r = expf(m_cur[s] - m_new);
+                let r = ((m_cur[s] - m_new) * std::f32::consts::LOG2_E).exp2();
                 l_cur[s] *= r;
                 // SAFETY: `acc[s]` has 128 f32 elements.
                 unsafe {
@@ -342,29 +565,132 @@ unsafe fn inkling_i8_kvh<const NS: usize>(
                 }
             }
             m_cur[s] = m_new;
-            row[..fl].fill(0.0);
-            let mut sum_w = 0.0f32;
-            for i in fl..tl {
-                let ew = expf(row[i] - m_new);
-                sum_w += ew;
-                // SAFETY: `base + i < kv.v_scales().len()`.
-                row[i] = ew * unsafe { *vs_all.add(base + i) };
+            if fl > 0 {
+                row[..fl].fill(0.0);
             }
-            row[tl..len].fill(0.0);
+            if tl < len {
+                row[tl..len].fill(0.0);
+            }
+            let (sum_w, wmax) = unsafe {
+                let rp = row.as_mut_ptr();
+                let vtop = vdupq_n_f32(m_new);
+                let mut vsum = vzero;
+                let mut vwmax = vzero;
+                let mut k = fl;
+                while k + 4 <= tl {
+                    let d = vmulq_f32(vsubq_f32(vld1q_f32(rp.add(k)), vtop), vlog2e);
+                    let ew = if Q8 { exp2_cubic4(d) } else { exp2_quartic4(d) };
+                    vsum = vaddq_f32(vsum, ew);
+                    let w = vmulq_f32(ew, vld1q_f32(vs_all.add(base + k)));
+                    if Q8 {
+                        vwmax = vmaxq_f32(vwmax, w);
+                    }
+                    vst1q_f32(rp.add(k), w);
+                    k += 4;
+                }
+                let mut sw = vaddvq_f32(vsum);
+                let mut wm = if Q8 { vmaxvq_f32(vwmax) } else { 0.0 };
+                while k < tl {
+                    let d = (*rp.add(k) - m_new) * std::f32::consts::LOG2_E;
+                    let ew = if d >= -126.0 { d.exp2() } else { 0.0 };
+                    sw += ew;
+                    let w = ew * *vs_all.add(base + k);
+                    if Q8 && w > wm {
+                        wm = w;
+                    }
+                    *rp.add(k) = w;
+                    k += 1;
+                }
+                (sw, wm)
+            };
             l_cur[s] += sum_w;
+            if Q8 {
+                let sc_w = unsafe {
+                    fast::arm::quant_w_u8_known_max(
+                        &sc[s][..len],
+                        len,
+                        nt8,
+                        sp,
+                        lane,
+                        wmax,
+                        &mut wp,
+                        &mut nz[..nt8],
+                    )
+                };
+                scale_w[s] = sc_w;
+                if sc_w > 0.0 {
+                    any_nz_q8 = true;
+                }
+            }
+        }
+        if Q8 && NS < 2 * np_s {
+            unsafe {
+                let sp = np_s - 1;
+                for tg in 0..nt8 {
+                    vst1_u8(wp.as_mut_ptr().add((sp * nt8 + tg) * 16 + 8), vdup_n_u8(0));
+                }
+            }
         }
 
-        // 3. Value pass: stream V in L1-hot 128-row block, keeping 12 NEON accumulators in registers
-        // (3 slots x 4 float32x4_t per 16-col strip -> zero stack load/store traffic inside `i in 0..len`).
-        if any_active {
+        // 3. Value pass.
+        if Q8 {
+            if any_nz_q8 {
+                // SAFETY: `base + len <= (kvh + 1) * kv.cap`, `HD == 128`, `nz` covers `nt8`.
+                unsafe {
+                    fast::arm::pack_v8_sparse(v_all.add(base * HD), len, HD, &nz[..nt8], vp_ptr);
+                    let hd2 = HD / 2;
+                    let mut p0 = 0usize;
+                    while p0 < np_s {
+                        // Process up to 4 slot-pairs (8 slots) at a time in registers (16 accumulators, 0 spills).
+                        let p_cnt = (np_s - p0).min(4);
+                        for grp in (0..hd2).step_by(4) {
+                            let mut ah = [[vdupq_n_s32(0); 4]; 4];
+                            for tg in 0..nt8 {
+                                if *nz.get_unchecked(tg) == 0 {
+                                    continue;
+                                }
+                                let a0 = vld1q_u8(wp.as_ptr().add((p0 * nt8 + tg) * 16));
+                                let a1 = if p_cnt > 1 { vld1q_u8(wp.as_ptr().add(((p0 + 1) * nt8 + tg) * 16)) } else { vdupq_n_u8(0) };
+                                let a2 = if p_cnt > 2 { vld1q_u8(wp.as_ptr().add(((p0 + 2) * nt8 + tg) * 16)) } else { vdupq_n_u8(0) };
+                                let a3 = if p_cnt > 3 { vld1q_u8(wp.as_ptr().add(((p0 + 3) * nt8 + tg) * 16)) } else { vdupq_n_u8(0) };
+                                for jj in 0..4 {
+                                    let bv = vld1q_s8(vp_ptr.add(((grp + jj) * nt8 + tg) * 16));
+                                    ah[0][jj] = mm8u(ah[0][jj], a0, bv);
+                                    if p_cnt > 1 { ah[1][jj] = mm8u(ah[1][jj], a1, bv); }
+                                    if p_cnt > 2 { ah[2][jj] = mm8u(ah[2][jj], a2, bv); }
+                                    if p_cnt > 3 { ah[3][jj] = mm8u(ah[3][jj], a3, bv); }
+                                }
+                            }
+                            for lp in 0..p_cnt {
+                                let s0 = 2 * (p0 + lp);
+                                let s1 = s0 + 1;
+                                let sc0 = scale_w[s0];
+                                let sc1 = if s1 < NS { scale_w[s1] } else { 0.0 };
+                                let d0 = 2 * grp;
+                                for jj in 0..4 {
+                                    let vf = vcvtq_f32_s32(ah[lp][jj]);
+                                    if sc0 > 0.0 {
+                                        let o0 = acc[s0].as_mut_ptr().add(d0 + 2 * jj);
+                                        vst1_f32(o0, vfma_n_f32(vld1_f32(o0), vget_low_f32(vf), sc0));
+                                    }
+                                    if s1 < NS && sc1 > 0.0 {
+                                        let o1 = acc[s1].as_mut_ptr().add(d0 + 2 * jj);
+                                        vst1_f32(o1, vfma_n_f32(vld1_f32(o1), vget_high_f32(vf), sc1));
+                                    }
+                                }
+                            }
+                        }
+                        p0 += p_cnt;
+                    }
+                }
+            }
+        } else if any_active {
+            // Exact FP32 V pass (12 NEON accumulators per 3 slots, zero stack load/store inside `i in 0..len`).
             // SAFETY: `base + len <= (kvh + 1) * kv.cap`, `HD == 128`, `NS == n * 3`.
             unsafe {
                 let mut s_base = 0usize;
                 while s_base + 3 <= NS {
-                    let a0 = active[s_base];
-                    let a1 = active[s_base + 1];
-                    let a2 = active[s_base + 2];
-                    if a0 || a1 || a2 {
+                    if active[s_base] || active[s_base + 1] || active[s_base + 2] {
                         let w0p = sc[s_base].as_ptr();
                         let w1p = sc[s_base + 1].as_ptr();
                         let w2p = sc[s_base + 2].as_ptr();
@@ -459,6 +785,624 @@ unsafe fn inkling_i8_kvh<const NS: usize>(
                 c += 4;
             }
         }
+    }
+}
+
+/// Zero-`Partials` single-pass FlashAttention prefill for Inkling (`G = 3`, `HD = 128`, `n >= 16`) with native
+/// relative bias (`Extras::add_biases`), per-token sinks, and sliding-window ring support.
+/// Pre-packs K and V once per `(kvh, 128-key logical tile)` across only the tiles visible to `[pos0, pos0 + n)`.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "dotprod,i8mm")]
+unsafe fn flash_prefill_inkling_tile<const Q8: bool>(
+    kp8_all: &[i8],
+    vp8_all: &[i8],
+    k_stride: usize,
+    v_stride: usize,
+    ks_all: &[f32],
+    vs_all: &[f32],
+    q_hi_all: &[i8],
+    q_lo_all: &[u8],
+    q_step_all: &[f32],
+    t_base: usize,
+    n_tiles: usize,
+    total_keys: usize,
+    j_lo: usize,
+    nt: usize,
+    pos0: usize,
+    kvh: usize,
+    nh: usize,
+    window: usize,
+    ex: &Extras,
+    out: &SyncPtr<f32>,
+    qd: usize,
+) {
+    use core::arch::aarch64::*;
+    use core::arch::asm;
+
+    #[inline]
+    #[target_feature(enable = "i8mm")]
+    unsafe fn mm8(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+        unsafe {
+            asm!(
+                "smmla {acc:v}.4s, {a:v}.16b, {b:v}.16b",
+                acc = inout(vreg) acc,
+                a = in(vreg) a,
+                b = in(vreg) b,
+                options(pure, nomem, nostack)
+            );
+        }
+        acc
+    }
+
+    #[inline]
+    #[target_feature(enable = "i8mm")]
+    unsafe fn mm8u(mut acc: int32x4_t, a: uint8x16_t, b: int8x16_t) -> int32x4_t {
+        unsafe {
+            asm!(
+                "usmmla {acc:v}.4s, {u:v}.16b, {b:v}.16b",
+                acc = inout(vreg) acc,
+                u = in(vreg) a,
+                b = in(vreg) b,
+                options(pure, nomem, nostack)
+            );
+        }
+        acc
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn exp2_quartic4(d: float32x4_t) -> float32x4_t {
+        let dc = vmaxq_f32(d, vdupq_n_f32(-126.0));
+        let k = vrndmq_f32(dc);
+        let f = vsubq_f32(dc, k);
+        let mut p = vdupq_n_f32(0.01367031);
+        p = vfmaq_f32(vdupq_n_f32(0.05174500), p, f);
+        p = vfmaq_f32(vdupq_n_f32(0.24160436), p, f);
+        p = vfmaq_f32(vdupq_n_f32(0.69297292), p, f);
+        p = vfmaq_f32(vdupq_n_f32(1.00000349), p, f);
+        let ki = vaddq_s32(vcvtq_s32_f32(k), vdupq_n_s32(127));
+        vmulq_f32(p, vreinterpretq_f32_s32(vshlq_n_s32(ki, 23)))
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn exp2_cubic4(d: float32x4_t) -> float32x4_t {
+        let dc = vmaxq_f32(d, vdupq_n_f32(-126.0));
+        let k = vrndmq_f32(dc);
+        let f = vsubq_f32(dc, k);
+        let mut p = vdupq_n_f32(0.07896726);
+        p = vfmaq_f32(vdupq_n_f32(0.22469316), p, f);
+        p = vfmaq_f32(vdupq_n_f32(0.69632477), p, f);
+        p = vfmaq_f32(vdupq_n_f32(0.99990029), p, f);
+        let ki = vaddq_s32(vcvtq_s32_f32(k), vdupq_n_s32(127));
+        vmulq_f32(p, vreinterpretq_f32_s32(vshlq_n_s32(ki, 23)))
+    }
+
+    const HD: usize = 128;
+    const D8: usize = HD / 8;
+    const TILE_K: usize = 128;
+    const NT8_MAX: usize = TILE_K / 8;
+    const Q_STRIDE: usize = 4 * D8 * 16; // pack8 pads n=4 to np=4 pairs -> 4 * 16 * 16 B = 1024 B (first 2 pairs used)
+    const BT: usize = 4;
+    debug_assert!(nt <= BT);
+
+    let first_pos = pos0 + j_lo;
+    let last_pos = pos0 + j_lo + nt - 1;
+    let vis_lo = if window > 0 && first_pos + 1 > window { first_pos + 1 - window } else { 0 };
+    let tk_lo = vis_lo.saturating_sub(t_base) / TILE_K;
+    let tk_hi = (last_pos.saturating_sub(t_base) / TILE_K).min(n_tiles - 1);
+
+    let mut m_cur = [[f32::NEG_INFINITY; 3]; BT];
+    let mut l_cur = [[0.0f32; 3]; BT];
+    let mut acc = [[[0.0f32; HD]; 3]; BT];
+    let mut sc = [[0.0f32; TILE_K]; 4];
+    let mut wp = [0u8; 2 * NT8_MAX * 16];
+    let mut nz = [0u8; NT8_MAX];
+    let vlog2e = vdupq_n_f32(std::f32::consts::LOG2_E);
+    let vzero = vdupq_n_f32(0.0);
+
+    // SAFETY: caller verified `dotprod + i8mm` and all slice bounds.
+    unsafe {
+        for tk in tk_lo..=tk_hi {
+            let t0 = t_base + tk * TILE_K;
+            let len = TILE_K.min(total_keys - t0);
+            let np = len.div_ceil(2).next_multiple_of(4);
+            let nt8 = len.div_ceil(8);
+            let kp = kp8_all.as_ptr().add(tk * k_stride);
+            let ks = ks_all.as_ptr().add(tk * TILE_K);
+            let vs = vs_all.as_ptr().add(tk * TILE_K);
+            let vp = vp8_all.as_ptr().add(tk * v_stride);
+
+            for jj in 0..nt {
+                let j_abs = j_lo + jj;
+                let pos_s = pos0 + j_abs;
+                let next_s = pos_s + 1;
+                let from_s = if window > 0 && next_s > window { next_s - window } else { 0 };
+                let fl = from_s.saturating_sub(t0).min(len);
+                let tl = next_s.saturating_sub(t0).min(len);
+                if fl >= tl {
+                    continue;
+                }
+                let qhp = q_hi_all.as_ptr().add(j_abs * Q_STRIDE);
+                let qlp = if Q8 { std::ptr::null() } else { q_lo_all.as_ptr().add(j_abs * Q_STRIDE) };
+                let qs_row = &q_step_all[j_abs * 3..j_abs * 3 + 3];
+                let vq0_arr = [qs_row[0], qs_row[0], qs_row[1], qs_row[1]];
+                let vq1_arr = [qs_row[2], qs_row[2], 0.0, 0.0];
+                let vq0 = vld1q_f32(vq0_arr.as_ptr());
+                let vq1 = vld1q_f32(vq1_arr.as_ptr());
+                let tl_np = tl.div_ceil(2).next_multiple_of(4).min(np);
+                let fl_grp = (fl / 2) & !3;
+
+                // 1. Score pass: 2 slot-pairs x 4 key-pairs = 8 accumulators (0 spills).
+                for grp in (fl_grp..tl_np).step_by(4) {
+                    if Q8 {
+                        let mut ah0 = [vdupq_n_s32(0); 4];
+                        let mut ah1 = [vdupq_n_s32(0); 4];
+                        for d in 0..D8 {
+                            let a0 = vld1q_s8(qhp.add(d * 16));
+                            let a1 = vld1q_s8(qhp.add((D8 + d) * 16));
+                            for k in 0..4 {
+                                let bk = vld1q_s8(kp.add(((grp + k) * D8 + d) * 16));
+                                ah0[k] = mm8(ah0[k], a0, bk);
+                                ah1[k] = mm8(ah1[k], a1, bk);
+                            }
+                        }
+                        for k in 0..4 {
+                            let p0 = 2 * (grp + k);
+                            if p0 >= tl {
+                                break;
+                            }
+                            if p0 + 1 < tl {
+                                let k2 = vld1_f32(ks.add(p0));
+                                let vk = vcombine_f32(k2, k2);
+                                let r0 = vmulq_f32(vmulq_f32(vcvtq_f32_s32(ah0[k]), vq0), vk);
+                                let r1 = vmulq_f32(vmulq_f32(vcvtq_f32_s32(ah1[k]), vq1), vk);
+                                vst1_f32(sc[0].as_mut_ptr().add(p0), vget_low_f32(r0));
+                                vst1_f32(sc[1].as_mut_ptr().add(p0), vget_high_f32(r0));
+                                vst1_f32(sc[2].as_mut_ptr().add(p0), vget_low_f32(r1));
+                            } else {
+                                let vk = vdupq_n_f32(*ks.add(p0));
+                                let r0 = vmulq_f32(vmulq_f32(vcvtq_f32_s32(ah0[k]), vq0), vk);
+                                let r1 = vmulq_f32(vmulq_f32(vcvtq_f32_s32(ah1[k]), vq1), vk);
+                                sc[0][p0] = vgetq_lane_f32::<0>(r0);
+                                sc[1][p0] = vgetq_lane_f32::<2>(r0);
+                                sc[2][p0] = vgetq_lane_f32::<0>(r1);
+                            }
+                        }
+                    } else {
+                        let mut ah0 = [vdupq_n_s32(0); 4];
+                        let mut ah1 = [vdupq_n_s32(0); 4];
+                        let mut al0 = [vdupq_n_s32(0); 4];
+                        let mut al1 = [vdupq_n_s32(0); 4];
+                        for d in 0..D8 {
+                            let a0h = vld1q_s8(qhp.add(d * 16));
+                            let a1h = vld1q_s8(qhp.add((D8 + d) * 16));
+                            let a0l = vld1q_u8(qlp.add(d * 16));
+                            let a1l = vld1q_u8(qlp.add((D8 + d) * 16));
+                            for k in 0..4 {
+                                let bk = vld1q_s8(kp.add(((grp + k) * D8 + d) * 16));
+                                ah0[k] = mm8(ah0[k], a0h, bk);
+                                ah1[k] = mm8(ah1[k], a1h, bk);
+                                al0[k] = mm8u(al0[k], a0l, bk);
+                                al1[k] = mm8u(al1[k], a1l, bk);
+                            }
+                        }
+                        for k in 0..4 {
+                            let p0 = 2 * (grp + k);
+                            if p0 >= tl {
+                                break;
+                            }
+                            let sum0 = vaddq_s32(vshlq_n_s32::<8>(ah0[k]), al0[k]);
+                            let sum1 = vaddq_s32(vshlq_n_s32::<8>(ah1[k]), al1[k]);
+                            if p0 + 1 < tl {
+                                let k2 = vld1_f32(ks.add(p0));
+                                let vk = vcombine_f32(k2, k2);
+                                let r0 = vmulq_f32(vmulq_f32(vcvtq_f32_s32(sum0), vq0), vk);
+                                let r1 = vmulq_f32(vmulq_f32(vcvtq_f32_s32(sum1), vq1), vk);
+                                vst1_f32(sc[0].as_mut_ptr().add(p0), vget_low_f32(r0));
+                                vst1_f32(sc[1].as_mut_ptr().add(p0), vget_high_f32(r0));
+                                vst1_f32(sc[2].as_mut_ptr().add(p0), vget_low_f32(r1));
+                            } else {
+                                let vk = vdupq_n_f32(*ks.add(p0));
+                                let r0 = vmulq_f32(vmulq_f32(vcvtq_f32_s32(sum0), vq0), vk);
+                                let r1 = vmulq_f32(vmulq_f32(vcvtq_f32_s32(sum1), vq1), vk);
+                                sc[0][p0] = vgetq_lane_f32::<0>(r0);
+                                sc[1][p0] = vgetq_lane_f32::<2>(r0);
+                                sc[2][p0] = vgetq_lane_f32::<0>(r1);
+                            }
+                        }
+                    }
+                }
+
+                // 2. Relative bias + NEON base-2 softmax + (Q8) saturating u8 quant.
+                let vis_nt8 = tl.div_ceil(8).min(nt8);
+                nz[..vis_nt8].fill(0);
+                let mut scale_w = [0.0f32; 3];
+                let mut any_nz_q8 = false;
+                for g in 0..3 {
+                    let h = kvh * 3 + g;
+                    let row = &mut sc[g][..tl];
+                    ex.add_biases(nh, j_abs, h, pos_s, t0, fl, tl, row);
+                    let rp = row.as_mut_ptr();
+                    let mut vmax = vdupq_n_f32(f32::NEG_INFINITY);
+                    let mut k = fl;
+                    while k + 4 <= tl {
+                        vmax = vmaxnmq_f32(vmax, vld1q_f32(rp.add(k)));
+                        k += 4;
+                    }
+                    let mut m_blk = vmaxnmvq_f32(vmax);
+                    while k < tl {
+                        let x = *rp.add(k);
+                        if x > m_blk {
+                            m_blk = x;
+                        }
+                        k += 1;
+                    }
+                    let old_m = m_cur[jj][g];
+                    let m_new = old_m.max(m_blk);
+                    let sp = g / 2;
+                    let lane = g % 2;
+                    if Q8 && m_blk - m_new < -18.0 && l_cur[jj][g] > 0.0 {
+                        scale_w[g] = 0.0;
+                        for tg in 0..vis_nt8 {
+                            vst1_u8(wp.as_mut_ptr().add((sp * vis_nt8 + tg) * 16 + lane * 8), vdup_n_u8(0));
+                        }
+                        continue;
+                    }
+                    if m_new > old_m && l_cur[jj][g] > 0.0 {
+                        let r = ((old_m - m_new) * std::f32::consts::LOG2_E).exp2();
+                        l_cur[jj][g] *= r;
+                        let vr = vdupq_n_f32(r);
+                        let ap = acc[jj][g].as_mut_ptr();
+                        let mut c = 0;
+                        while c < HD {
+                            vst1q_f32(ap.add(c), vmulq_f32(vld1q_f32(ap.add(c)), vr));
+                            c += 4;
+                        }
+                    }
+                    m_cur[jj][g] = m_new;
+                    if fl > 0 {
+                        row[..fl].fill(0.0);
+                    }
+                    let vtop = vdupq_n_f32(m_new);
+                    let mut vsum = vzero;
+                    let mut vwmax = vzero;
+                    let mut k = fl;
+                    while k + 4 <= tl {
+                        let d = vmulq_f32(vsubq_f32(vld1q_f32(rp.add(k)), vtop), vlog2e);
+                        let ew = if Q8 { exp2_cubic4(d) } else { exp2_quartic4(d) };
+                        vsum = vaddq_f32(vsum, ew);
+                        let w = vmulq_f32(ew, vld1q_f32(vs.add(k)));
+                        if Q8 {
+                            vwmax = vmaxq_f32(vwmax, w);
+                        }
+                        vst1q_f32(rp.add(k), w);
+                        k += 4;
+                    }
+                    let mut sum_w = vaddvq_f32(vsum);
+                    let mut wmax = if Q8 { vmaxvq_f32(vwmax) } else { 0.0 };
+                    while k < tl {
+                        let d = (*rp.add(k) - m_new) * std::f32::consts::LOG2_E;
+                        let ew = if d >= -126.0 { d.exp2() } else { 0.0 };
+                        sum_w += ew;
+                        let w = ew * *vs.add(k);
+                        if Q8 && w > wmax {
+                            wmax = w;
+                        }
+                        *rp.add(k) = w;
+                        k += 1;
+                    }
+                    l_cur[jj][g] += sum_w;
+                    if Q8 {
+                        let sc_w = fast::arm::quant_w_u8_known_max(
+                            &sc[g][..tl],
+                            tl,
+                            vis_nt8,
+                            sp,
+                            lane,
+                            wmax,
+                            &mut wp,
+                            &mut nz[..vis_nt8],
+                        );
+                        scale_w[g] = sc_w;
+                        if sc_w > 0.0 {
+                            any_nz_q8 = true;
+                        }
+                    }
+                }
+                if Q8 && any_nz_q8 {
+                    // Zero padded slot 3 once per active tile.
+                    for tg in 0..vis_nt8 {
+                        vst1_u8(wp.as_mut_ptr().add((vis_nt8 + tg) * 16 + 8), vdup_n_u8(0));
+                    }
+                    let hd2 = HD / 2;
+                    for grp in (0..hd2).step_by(4) {
+                        let mut ah0 = [vdupq_n_s32(0); 4];
+                        let mut ah1 = [vdupq_n_s32(0); 4];
+                        for tg in 0..vis_nt8 {
+                            if *nz.get_unchecked(tg) == 0 {
+                                continue;
+                            }
+                            let a0 = vld1q_u8(wp.as_ptr().add(tg * 16));
+                            let a1 = vld1q_u8(wp.as_ptr().add((vis_nt8 + tg) * 16));
+                            for k in 0..4 {
+                                let bv = vld1q_s8(vp.add(((grp + k) * nt8 + tg) * 16));
+                                ah0[k] = mm8u(ah0[k], a0, bv);
+                                ah1[k] = mm8u(ah1[k], a1, bv);
+                            }
+                        }
+                        let d0 = 2 * grp;
+                        for k in 0..4 {
+                            let vf0 = vcvtq_f32_s32(ah0[k]);
+                            let vf1 = vcvtq_f32_s32(ah1[k]);
+                            if scale_w[0] > 0.0 {
+                                let o0 = acc[jj][0].as_mut_ptr().add(d0 + 2 * k);
+                                vst1_f32(o0, vfma_n_f32(vld1_f32(o0), vget_low_f32(vf0), scale_w[0]));
+                            }
+                            if scale_w[1] > 0.0 {
+                                let o1 = acc[jj][1].as_mut_ptr().add(d0 + 2 * k);
+                                vst1_f32(o1, vfma_n_f32(vld1_f32(o1), vget_high_f32(vf0), scale_w[1]));
+                            }
+                            if scale_w[2] > 0.0 {
+                                let o2 = acc[jj][2].as_mut_ptr().add(d0 + 2 * k);
+                                vst1_f32(o2, vfma_n_f32(vld1_f32(o2), vget_low_f32(vf1), scale_w[2]));
+                            }
+                        }
+                    }
+                } else if !Q8 {
+                    // Exact FP32 V pass over unpacked `v_tile` (from `vp` would require transpose, so use `kv`
+                    // directly via tile-packed row-major `vp8_all`? Wait: for exact Q8=false, keep `pack_v8` unused
+                    // and stream `kp`? No — even cleaner: in `!Q8`, `vp8_all` holds raw `i8` V rows!).
+                    let v_raw = vp;
+                    let w0p = sc[0].as_ptr();
+                    let w1p = sc[1].as_ptr();
+                    let w2p = sc[2].as_ptr();
+                    let mut c = 0usize;
+                    while c < HD {
+                        let p0 = acc[jj][0].as_mut_ptr().add(c);
+                        let p1 = acc[jj][1].as_mut_ptr().add(c);
+                        let p2 = acc[jj][2].as_mut_ptr().add(c);
+                        let mut r00 = vld1q_f32(p0);
+                        let mut r01 = vld1q_f32(p0.add(4));
+                        let mut r02 = vld1q_f32(p0.add(8));
+                        let mut r03 = vld1q_f32(p0.add(12));
+                        let mut r10 = vld1q_f32(p1);
+                        let mut r11 = vld1q_f32(p1.add(4));
+                        let mut r12 = vld1q_f32(p1.add(8));
+                        let mut r13 = vld1q_f32(p1.add(12));
+                        let mut r20 = vld1q_f32(p2);
+                        let mut r21 = vld1q_f32(p2.add(4));
+                        let mut r22 = vld1q_f32(p2.add(8));
+                        let mut r23 = vld1q_f32(p2.add(12));
+                        for i in fl..tl {
+                            let vb = vld1q_s8(v_raw.add(i * HD + c));
+                            let lo16 = vmovl_s8(vget_low_s8(vb));
+                            let hi16 = vmovl_s8(vget_high_s8(vb));
+                            let vf0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16)));
+                            let vf1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16)));
+                            let vf2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16)));
+                            let vf3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16)));
+                            let vw0 = vdupq_n_f32(*w0p.add(i));
+                            let vw1 = vdupq_n_f32(*w1p.add(i));
+                            let vw2 = vdupq_n_f32(*w2p.add(i));
+                            r00 = vfmaq_f32(r00, vf0, vw0);
+                            r01 = vfmaq_f32(r01, vf1, vw0);
+                            r02 = vfmaq_f32(r02, vf2, vw0);
+                            r03 = vfmaq_f32(r03, vf3, vw0);
+                            r10 = vfmaq_f32(r10, vf0, vw1);
+                            r11 = vfmaq_f32(r11, vf1, vw1);
+                            r12 = vfmaq_f32(r12, vf2, vw1);
+                            r13 = vfmaq_f32(r13, vf3, vw1);
+                            r20 = vfmaq_f32(r20, vf0, vw2);
+                            r21 = vfmaq_f32(r21, vf1, vw2);
+                            r22 = vfmaq_f32(r22, vf2, vw2);
+                            r23 = vfmaq_f32(r23, vf3, vw2);
+                        }
+                        vst1q_f32(p0, r00);
+                        vst1q_f32(p0.add(4), r01);
+                        vst1q_f32(p0.add(8), r02);
+                        vst1q_f32(p0.add(12), r03);
+                        vst1q_f32(p1, r10);
+                        vst1q_f32(p1.add(4), r11);
+                        vst1q_f32(p1.add(8), r12);
+                        vst1q_f32(p1.add(12), r13);
+                        vst1q_f32(p2, r20);
+                        vst1q_f32(p2.add(4), r21);
+                        vst1q_f32(p2.add(8), r22);
+                        vst1q_f32(p2.add(12), r23);
+                        c += 16;
+                    }
+                }
+            }
+        }
+
+        // 3. Finalize with per-token sink and write to `out`.
+        for jj in 0..nt {
+            let j_abs = j_lo + jj;
+            for g in 0..3 {
+                let h = kvh * 3 + g;
+                let o = out.slice(j_abs * qd + h * HD, HD);
+                let sink = ex.sink[j_abs * nh + h];
+                let top = m_cur[jj][g].max(sink);
+                if m_cur[jj][g] == f32::NEG_INFINITY || top == f32::NEG_INFINITY {
+                    o.fill(0.0);
+                    continue;
+                }
+                let ea = expf(m_cur[jj][g] - top);
+                let total = ea.mul_add(l_cur[jj][g], expf(sink - top));
+                let vi = vdupq_n_f32(ea / total);
+                let ap = acc[jj][g].as_ptr();
+                let op = o.as_mut_ptr();
+                let mut c = 0;
+                while c < HD {
+                    vst1q_f32(op.add(c), vmulq_f32(vld1q_f32(ap.add(c)), vi));
+                    c += 4;
+                }
+            }
+        }
+    }
+}
+
+/// Zero-`Partials` single-pass FlashAttention prefill dispatch for Inkling (`G = 3`, `HD = 128`, `n >= 16`).
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_prefill_inkling_i8_impl(
+    kv: &KvCache,
+    q: &[f32],
+    qd: usize,
+    n: usize,
+    pos0: usize,
+    nkv: usize,
+    nh: usize,
+    scale: f32,
+    window: usize,
+    ex: &Extras,
+    q8_mode: bool,
+    out: &mut [f32],
+) {
+    const HD: usize = 128;
+    const D8: usize = HD / 8;
+    const TILE_K: usize = 128;
+    const Q_STRIDE: usize = 4 * D8 * 16; // pack8 pads n=4 to np=4 pairs -> 1024 B
+    const K_STRIDE: usize = (TILE_K / 2) * HD * 2; // 16384 B
+    const V_STRIDE: usize = (HD / 2) * (TILE_K / 8) * 16; // 16384 B (same size as raw 128x128 i8!)
+    const BT: usize = 4;
+
+    let total_keys = pos0 + n;
+    let t_base = if window > 0 && pos0 + 1 > window { pos0 + 1 - window } else { 0 };
+    let n_tiles = (total_keys - t_base).div_ceil(TILE_K);
+
+    let mut kp8_all = crate::scratch::buf::<i8>("fattn.ink_kp8", n_tiles * K_STRIDE);
+    let mut vp8_all = crate::scratch::buf::<i8>("fattn.ink_vp8", n_tiles * V_STRIDE);
+    let mut ks_all = crate::scratch::buf::<f32>("fattn.ink_ks", n_tiles * TILE_K);
+    let mut vs_all = crate::scratch::buf::<f32>("fattn.ink_vs", n_tiles * TILE_K);
+    let mut q_hi_all = crate::scratch::buf::<i8>("fattn.ink_qhi", n * Q_STRIDE);
+    let mut q_lo_all = crate::scratch::buf::<u8>("fattn.ink_qlo", if q8_mode { 0 } else { n * Q_STRIDE });
+    let mut q_step_all = crate::scratch::buf::<f32>("fattn.ink_qstep", n * 3);
+    let op = SyncPtr::new(out);
+    let n_jblk = n.div_ceil(BT);
+
+    for kvh in 0..nkv {
+        let base_kvh = kvh * kv.cap;
+        let kp_ptr = SyncPtr::new(&mut kp8_all);
+        let vp_ptr = SyncPtr::new(&mut vp8_all);
+        let ks_ptr = SyncPtr::new(&mut ks_all);
+        let vs_ptr = SyncPtr::new(&mut vs_all);
+        crate::pool::par_for(n_tiles, &|tk| {
+            let t0 = t_base + tk * TILE_K;
+            let len = TILE_K.min(total_keys - t0);
+            // SAFETY: each tile owns disjoint slices of `kp8_all`, `vp8_all`, `ks_all`, `vs_all`.
+            unsafe {
+                let kdst = kp_ptr.slice(tk * K_STRIDE, K_STRIDE);
+                let vdst = vp_ptr.slice(tk * V_STRIDE, V_STRIDE);
+                let ksd = ks_ptr.slice(tk * TILE_K, TILE_K);
+                let vsd = vs_ptr.slice(tk * TILE_K, TILE_K);
+                let p0 = kv.slot(t0);
+                let contiguous = !kv.ring || p0 + len <= kv.cap;
+                if contiguous {
+                    fast::arm::pack8(kv.k.as_ptr().add((base_kvh + p0) * HD), HD, len, HD, kdst);
+                    if q8_mode {
+                        fast::arm::pack_v8(kv.v_bytes().as_ptr().add((base_kvh + p0) * HD), len, HD, vdst);
+                    } else {
+                        std::ptr::copy_nonoverlapping(
+                            kv.v_bytes().as_ptr().add((base_kvh + p0) * HD),
+                            vdst.as_mut_ptr(),
+                            len * HD,
+                        );
+                    }
+                    ksd[..len].copy_from_slice(&kv.k_scale[base_kvh + p0..base_kvh + p0 + len]);
+                    vsd[..len].copy_from_slice(&kv.v_scales()[base_kvh + p0..base_kvh + p0 + len]);
+                } else {
+                    let mut tmp_k = [0i8; TILE_K * HD];
+                    let mut tmp_v = [0i8; TILE_K * HD];
+                    for i in 0..len {
+                        let slot = kv.slot(t0 + i);
+                        let src_k = kv.k.as_ptr().add((base_kvh + slot) * HD);
+                        let src_v = kv.v_bytes().as_ptr().add((base_kvh + slot) * HD);
+                        std::ptr::copy_nonoverlapping(src_k, tmp_k.as_mut_ptr().add(i * HD), HD);
+                        std::ptr::copy_nonoverlapping(src_v, tmp_v.as_mut_ptr().add(i * HD), HD);
+                        ksd[i] = kv.k_scale[base_kvh + slot];
+                        vsd[i] = kv.v_scales()[base_kvh + slot];
+                    }
+                    fast::arm::pack8(tmp_k.as_ptr(), HD, len, HD, kdst);
+                    if q8_mode {
+                        fast::arm::pack_v8(tmp_v.as_ptr(), len, HD, vdst);
+                    } else {
+                        std::ptr::copy_nonoverlapping(tmp_v.as_ptr(), vdst.as_mut_ptr(), len * HD);
+                    }
+                }
+            }
+        });
+
+        let qhi_ptr = SyncPtr::new(&mut q_hi_all);
+        let qlo_ptr = SyncPtr::new(&mut q_lo_all);
+        let qst_ptr = SyncPtr::new(&mut q_step_all);
+        crate::pool::par_for(n, &|j| {
+            if q8_mode {
+                let mut q8 = [[0i8; HD]; 4];
+                let mut steps = [0.0f32; 3];
+                for g in 0..3 {
+                    let h = kvh * 3 + g;
+                    steps[g] = fast::quantize_i8(&q[j * qd + h * HD..j * qd + (h + 1) * HD], &mut q8[g]) * scale;
+                }
+                q8[3] = q8[2];
+                // SAFETY: token `j` owns disjoint slices.
+                unsafe {
+                    fast::arm::pack8(q8.as_ptr().cast(), HD, 4, HD, qhi_ptr.slice(j * Q_STRIDE, Q_STRIDE));
+                    qst_ptr.slice(j * 3, 3).copy_from_slice(&steps);
+                }
+            } else {
+                let mut q16 = [0i16; HD];
+                let mut hi = [[0i8; HD]; 4];
+                let mut lo = [[0u8; HD]; 4];
+                let mut steps = [0.0f32; 3];
+                for g in 0..3 {
+                    let h = kvh * 3 + g;
+                    steps[g] = fast::quantize(&q[j * qd + h * HD..j * qd + (h + 1) * HD], &mut q16) * scale;
+                    for c in 0..HD {
+                        hi[g][c] = (q16[c] >> 8) as i8;
+                        lo[g][c] = q16[c] as u8;
+                    }
+                }
+                hi[3] = hi[2];
+                lo[3] = lo[2];
+                // SAFETY: token `j` owns disjoint slices.
+                unsafe {
+                    fast::arm::pack8(hi.as_ptr().cast(), HD, 4, HD, qhi_ptr.slice(j * Q_STRIDE, Q_STRIDE));
+                    let lo_dst = qlo_ptr.slice(j * Q_STRIDE, Q_STRIDE);
+                    let lo_i8 = std::slice::from_raw_parts_mut(lo_dst.as_mut_ptr().cast::<i8>(), lo_dst.len());
+                    fast::arm::pack8(lo.as_ptr().cast(), HD, 4, HD, lo_i8);
+                    qst_ptr.slice(j * 3, 3).copy_from_slice(&steps);
+                }
+            }
+        });
+
+        let kp_ref = &kp8_all[..];
+        let vp_ref = &vp8_all[..];
+        let ks_ref = &ks_all[..];
+        let vs_ref = &vs_all[..];
+        let qhi_ref = &q_hi_all[..];
+        let qlo_ref = &q_lo_all[..];
+        let qst_ref = &q_step_all[..];
+        crate::pool::par_for_dynamic(n_jblk, &|jb| {
+            let j_lo = jb * BT;
+            let nt = BT.min(n - j_lo);
+            // SAFETY: caller verified `dotprod + i8mm`; each `(kvh, j_lo..j_lo+nt)` owns disjoint rows of `out`.
+            unsafe {
+                if q8_mode {
+                    flash_prefill_inkling_tile::<true>(
+                        kp_ref, vp_ref, K_STRIDE, V_STRIDE, ks_ref, vs_ref, qhi_ref, qlo_ref, qst_ref, t_base,
+                        n_tiles, total_keys, j_lo, nt, pos0, kvh, nh, window, ex, &op, qd,
+                    );
+                } else {
+                    flash_prefill_inkling_tile::<false>(
+                        kp_ref, vp_ref, K_STRIDE, V_STRIDE, ks_ref, vs_ref, qhi_ref, qlo_ref, qst_ref, t_base,
+                        n_tiles, total_keys, j_lo, nt, pos0, kvh, nh, window, ex, &op, qd,
+                    );
+                }
+            }
+        });
     }
 }
 
@@ -783,7 +1727,7 @@ mod fast {
     }
 
     #[cfg(target_arch = "aarch64")]
-    mod arm {
+    pub(super) mod arm {
         use super::{HD_MAX, KvCache, PAGE, SyncPtr};
         use std::arch::aarch64::*;
         use std::arch::asm;
@@ -864,7 +1808,7 @@ mod fast {
         /// The CPU has FEAT_DotProd and FEAT_I8MM, and rows points at n rows `stride` apart, each with hd readable
         /// bytes. (n, hd and out's length are checked here.)
         #[target_feature(enable = "dotprod,i8mm")]
-        pub(super) unsafe fn pack8(rows: *const i8, stride: usize, n: usize, hd: usize, out: &mut [i8]) {
+        pub(crate) unsafe fn pack8(rows: *const i8, stride: usize, n: usize, hd: usize, out: &mut [i8]) {
             let np = n.div_ceil(2).next_multiple_of(4);
             assert!(n > 0 && hd.is_multiple_of(16) && out.len() >= np * hd * 2);
             // SAFETY: the reads are rows 0..n of `rows`, hd bytes each, 16 at a time (the caller's contract, hd a
@@ -1043,7 +1987,7 @@ mod fast {
         ///
         /// # Safety
         /// `v` points at `nt * hd` readable `i8`s; `hd` is a multiple of 8; `vp` holds at least `(hd/2).next_multiple_of(4) * nt.div_ceil(8) * 16` bytes.
-        pub(super) unsafe fn pack_v8(v: *const i8, nt: usize, hd: usize, vp: &mut [i8]) {
+        pub(crate) unsafe fn pack_v8(v: *const i8, nt: usize, hd: usize, vp: &mut [i8]) {
             let nt8 = nt.div_ceil(8);
             let hd2 = (hd / 2).next_multiple_of(4);
             debug_assert!(hd.is_multiple_of(8) && vp.len() >= hd2 * nt8 * 16);
@@ -1105,7 +2049,7 @@ mod fast {
         /// # Safety
         /// `v` covers `nt * hd`; `hd` is a multiple of 8; `nz.len() >= nt.div_ceil(8)`; `vp` points at at least
         /// `(hd / 2) * nt.div_ceil(8) * 16` writable `i8`s.
-        pub(super) unsafe fn pack_v8_sparse(v: *const i8, nt: usize, hd: usize, nz: &[u8], vp: *mut i8) {
+        pub(crate) unsafe fn pack_v8_sparse(v: *const i8, nt: usize, hd: usize, nz: &[u8], vp: *mut i8) {
             let nt8 = nt.div_ceil(8);
             debug_assert!(hd.is_multiple_of(8) && nz.len() >= nt8);
             // SAFETY: caller guarantees bounds.
@@ -1968,7 +2912,7 @@ mod fast {
         /// Saturating NEON `u8` quantization when `wmax` is already known from the fused softmax loop.
         /// Eliminates both the `wmax` scan and the `[0, 255]` clamp (`vcvtnq_u32_f32` + `vqmovn` saturate in HW).
         #[target_feature(enable = "neon")]
-        pub(super) unsafe fn quant_w_u8_known_max(
+        pub(crate) unsafe fn quant_w_u8_known_max(
             ws: &[f32],
             nt: usize,
             nt8: usize,
@@ -3064,6 +4008,25 @@ impl Fattn {
             }
             return;
         }
+        #[cfg(target_arch = "aarch64")]
+        if let Some(e) = ex
+            && sel.is_none()
+            && hd == 128
+            && group == 3
+            && n >= 16
+            && kv.k16.is_empty()
+            && kv.k32.is_empty()
+            && ink_attn_fast_on()
+        {
+            let q8_mode = ink_attn_fast_level() >= 2;
+            // SAFETY: ink_attn_fast_on verified dotprod + i8mm; bounds checked above.
+            unsafe {
+                run_prefill_inkling_i8_impl(
+                    kv, q, qd, n, pos0, nkv, self.n_head, self.scale, self.window, e, q8_mode, out,
+                );
+            }
+            return;
+        }
         // Flat single-pass split-T decode attention for GQA-8/16 on ARM64 i8mm (`MISFIT_ATTN_FAST=1|2`):
         // streams K directly via register-zipped `smmla` (zero page-pack or 256-page partials/combine barrier)
         // and sparse L1 `usmmla` value accumulation across `nkv * chunks` tasks.
@@ -3353,15 +4316,20 @@ impl Fattn {
         ex: &Extras,
     ) {
         let (nh, nkv, scale, window) = (self.n_head, self.n_head_kv, self.scale, self.window);
+        let q8 = ink_attn_fast_level() >= 2;
         let op = SyncPtr::new(out);
         crate::pool::par_for_token(nkv, &|kvh| {
             // SAFETY: caller verified dotprod + i8mm, `hd == 128`, `group == 3`, `1 <= n <= 4`.
             unsafe {
-                match n {
-                    1 => inkling_i8_kvh::<3>(kv, q, qd, 1, pos0, kvh, nh, scale, window, ex, &op),
-                    2 => inkling_i8_kvh::<6>(kv, q, qd, 2, pos0, kvh, nh, scale, window, ex, &op),
-                    3 => inkling_i8_kvh::<9>(kv, q, qd, 3, pos0, kvh, nh, scale, window, ex, &op),
-                    _ => inkling_i8_kvh::<12>(kv, q, qd, 4, pos0, kvh, nh, scale, window, ex, &op),
+                match (n, q8) {
+                    (1, false) => inkling_i8_kvh::<3, false>(kv, q, qd, 1, pos0, kvh, nh, scale, window, ex, &op),
+                    (2, false) => inkling_i8_kvh::<6, false>(kv, q, qd, 2, pos0, kvh, nh, scale, window, ex, &op),
+                    (3, false) => inkling_i8_kvh::<9, false>(kv, q, qd, 3, pos0, kvh, nh, scale, window, ex, &op),
+                    (_, false) => inkling_i8_kvh::<12, false>(kv, q, qd, 4, pos0, kvh, nh, scale, window, ex, &op),
+                    (1, true) => inkling_i8_kvh::<3, true>(kv, q, qd, 1, pos0, kvh, nh, scale, window, ex, &op),
+                    (2, true) => inkling_i8_kvh::<6, true>(kv, q, qd, 2, pos0, kvh, nh, scale, window, ex, &op),
+                    (3, true) => inkling_i8_kvh::<9, true>(kv, q, qd, 3, pos0, kvh, nh, scale, window, ex, &op),
+                    (_, true) => inkling_i8_kvh::<12, true>(kv, q, qd, 4, pos0, kvh, nh, scale, window, ex, &op),
                 }
             }
         });
@@ -7701,14 +8669,135 @@ mod tests {
                         }
                     }
                 }
+                let mut out_q8 = vec![0.0f32; n * qd];
+                unsafe {
+                    let op_q8 = SyncPtr::new(&mut out_q8);
+                    for kvh in 0..nkv {
+                        match n {
+                            1 => inkling_i8_kvh::<3, true>(&kv, &q, qd, 1, pos0 as usize, kvh, nh, scale, win, &ex, &op_q8),
+                            _ => inkling_i8_kvh::<12, true>(&kv, &q, qd, 4, pos0 as usize, kvh, nh, scale, win, &ex, &op_q8),
+                        }
+                    }
+                }
                 let mut max_err = 0.0f32;
-                for (a, b) in out_fast.iter().zip(&out_ref) {
+                let mut max_err_q8 = 0.0f32;
+                let mut denom = 0.0f32;
+                for ((a, c), b) in out_fast.iter().zip(&out_q8).zip(&out_ref) {
                     max_err = max_err.max((a - b).abs());
+                    max_err_q8 = max_err_q8.max((c - b).abs());
+                    denom = denom.max(b.abs());
                 }
                 assert!(
                     max_err < 2e-4,
                     "inkling_i8_fast win={win} n={n} max_err={max_err:.6e} exceeded 2e-4"
                 );
+                assert!(
+                    max_err_q8 / denom.max(1e-6) < 3.5e-2,
+                    "inkling_i8_fast_q8 win={win} n={n} rel={:.6e} exceeded 3.5e-2",
+                    max_err_q8 / denom.max(1e-6)
+                );
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn inkling_prefill_i8_matches_exact_full_and_ring() {
+        let _g = crate::pool::one_caller();
+        if !ink_attn_fast_on() {
+            return;
+        }
+        let (nh, nkv, hd, nr, ext) = (24usize, 8usize, 128usize, 16usize, 1024usize);
+        let qd = nh * hd;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut rng = 0xfeed_face_cafe_beefu64;
+        let mut next_f = || -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng & 0xFFFF) as f32 / 32768.0) - 1.0
+        };
+        let relb: Vec<f32> = (0..ext * nr).map(|_| next_f() * 0.25).collect();
+        for &win in &[0usize, 1024usize] {
+            let cap = if win > 0 { 1536 } else { 700 };
+            let mut kv = KvCache::with_fmt(nkv, hd, cap, crate::attn::KvFmt::I8);
+            kv.ring = win > 0;
+            let total_pos = if win > 0 { 1664 } else { 640 };
+            let mut krow = vec![0.0f32; hd];
+            let mut vrow = vec![0.0f32; hd];
+            for p in 0..total_pos {
+                for h in 0..nkv {
+                    for c in 0..hd {
+                        krow[c] = next_f();
+                        vrow[c] = next_f();
+                    }
+                    kv.put_row(h, p, hd, &krow, &vrow);
+                }
+            }
+            let n = 131usize;
+            let pos0 = total_pos - n;
+            let q: Vec<f32> = (0..n * qd).map(|_| next_f()).collect();
+            let rel: Vec<f32> = (0..n * nh * nr).map(|_| next_f() * 0.3).collect();
+            let sink: Vec<f32> = (0..n * nh).map(|_| next_f() * 2.0).collect();
+            let ex = Extras { rel: &rel, relb: &relb, nr, ext, sink: &sink };
+            for &q8 in &[false, true] {
+                let mut got = vec![0.0f32; n * qd];
+                unsafe {
+                    run_prefill_inkling_i8_impl(&kv, &q, qd, n, pos0, nkv, nh, scale, win, &ex, q8, &mut got);
+                }
+                let mut max_err = 0.0f32;
+                let mut denom = 0.0f32;
+                for j in (0..n).step_by(17) {
+                    let pos = pos0 + j;
+                    let from = if win > 0 && pos + 1 > win { pos + 1 - win } else { 0 };
+                    for h in (0..nh).step_by(3) {
+                        let kvh = h / 3;
+                        let qr = &q[j * qd + h * hd..j * qd + (h + 1) * hd];
+                        let mut scores = Vec::with_capacity(pos + 1 - from);
+                        let mut top = sink[j * nh + h] as f64;
+                        for t in from..=pos {
+                            let r = kvh * kv.cap + kv.slot(t);
+                            let mut dot = 0.0f64;
+                            for c in 0..hd {
+                                dot += (qr[c] as f64) * (kv.k[r * hd + c] as f64);
+                            }
+                            let mut sc = dot * (scale as f64) * (kv.k_scale[r] as f64);
+                            let d = pos - t;
+                            if d < ext {
+                                sc += ex.bias(nh, j, h, d) as f64;
+                            }
+                            if sc > top {
+                                top = sc;
+                            }
+                            scores.push(sc);
+                        }
+                        let mut den = ((sink[j * nh + h] as f64) - top).exp();
+                        let mut acc = vec![0.0f64; hd];
+                        for (idx, t) in (from..=pos).enumerate() {
+                            let r = kvh * kv.cap + kv.slot(t);
+                            let w = (scores[idx] - top).exp();
+                            den += w;
+                            let ws = w * (kv.v_scales()[r] as f64);
+                            for c in 0..hd {
+                                acc[c] += ws * (kv.v_bytes()[r * hd + c] as f64);
+                            }
+                        }
+                        for c in 0..hd {
+                            let rf = (acc[c] / den) as f32;
+                            max_err = max_err.max((got[j * qd + h * hd + c] - rf).abs());
+                            denom = denom.max(rf.abs());
+                        }
+                    }
+                }
+                if !q8 {
+                    assert!(max_err < 2e-4, "ink_prefill win={win} q8=false max_err={max_err:.6e}");
+                } else {
+                    assert!(
+                        max_err / denom.max(1e-6) < 3.5e-2,
+                        "ink_prefill win={win} q8=true rel={:.6e}",
+                        max_err / denom.max(1e-6)
+                    );
+                }
             }
         }
     }

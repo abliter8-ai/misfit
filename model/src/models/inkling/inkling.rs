@@ -772,7 +772,8 @@ fn sgemm_nt_tile(
     }
 }
 
-/// Parallel `C[m, n] = A[m, k] @ B[n, k]^T` split over 16-row token tiles.
+/// Parallel `C[m, n] = A[m, k] @ B[n, k]^T` split over 16-row token tiles (or over output columns when `m == 1`
+/// and `n >= 32`, keeping Inkling's 48-pass `128 × 2304` decode router across all 8 cores).
 fn sgemm_nt_f32(
     a: &[f32],
     lda: usize,
@@ -784,6 +785,18 @@ fn sgemm_nt_f32(
     n: usize,
     k: usize,
 ) {
+    if m == 1 && n >= 32 {
+        const NT: usize = 16;
+        let cp = SyncPtr::new(c);
+        crate::pool::par_for_token(n.div_ceil(NT), &|ti| {
+            let j0 = ti * NT;
+            let cols = (j0 + NT).min(n) - j0;
+            // SAFETY: each tile owns disjoint columns `j0..j0+cols` of row 0 of `c`.
+            let ct = unsafe { cp.slice(j0, cols) };
+            sgemm_nt_tile(a, lda, &b[j0 * ldb..], ldb, ct, cols, 1, cols, k);
+        });
+        return;
+    }
     const MT: usize = 16;
     let cp = SyncPtr::new(c);
     each(m.div_ceil(MT), &|ti| {
@@ -809,39 +822,259 @@ fn clip(x: &mut [f32], scale: Option<&[f32]>, limit: f32) {
     }
 }
 
+/// Single-pass sum-of-squares (f64) + dot products against 1 or 3 query vectors without materializing `st`.
+#[inline]
+fn sq_and_dots_1(row: &[f32], q0: &[f32]) -> (f64, f32) {
+    debug_assert_eq!(row.len(), q0.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        let n = row.len();
+        unsafe {
+            let (rp, qp0) = (row.as_ptr(), q0.as_ptr());
+            let mut sq0 = vdupq_n_f64(0.0);
+            let mut sq1 = vdupq_n_f64(0.0);
+            let mut d0 = vdupq_n_f32(0.0);
+            let mut p = 0;
+            while p + 4 <= n {
+                let rv = vld1q_f32(rp.add(p));
+                let lo = vcvt_f64_f32(vget_low_f32(rv));
+                let hi = vcvt_high_f64_f32(rv);
+                sq0 = vfmaq_f64(sq0, lo, lo);
+                sq1 = vfmaq_f64(sq1, hi, hi);
+                d0 = vfmaq_f32(d0, rv, vld1q_f32(qp0.add(p)));
+                p += 4;
+            }
+            let mut ss = vaddvq_f64(vaddq_f64(sq0, sq1));
+            let r0 = vpaddq_f32(vpaddq_f32(d0, d0), vpaddq_f32(d0, d0));
+            let mut s0 = vgetq_lane_f32::<0>(r0);
+            while p < n {
+                let v = *rp.add(p);
+                ss += (v as f64) * (v as f64);
+                s0 = v.mul_add(*qp0.add(p), s0);
+                p += 1;
+            }
+            return (ss, s0);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut ss = 0.0f64;
+        let mut s0 = 0.0f32;
+        for (&v, &q) in row.iter().zip(q0) {
+            ss += v as f64 * v as f64;
+            s0 = v.mul_add(q, s0);
+        }
+        (ss, s0)
+    }
+}
+
+#[inline]
+fn sq_and_dots_3(row: &[f32], q0: &[f32], q1: &[f32], q2: &[f32]) -> (f64, [f32; 3]) {
+    debug_assert_eq!(row.len(), q0.len());
+    debug_assert_eq!(row.len(), q1.len());
+    debug_assert_eq!(row.len(), q2.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        let n = row.len();
+        unsafe {
+            let (rp, qp0, qp1, qp2) = (row.as_ptr(), q0.as_ptr(), q1.as_ptr(), q2.as_ptr());
+            let mut sq0 = vdupq_n_f64(0.0);
+            let mut sq1 = vdupq_n_f64(0.0);
+            let mut d0 = vdupq_n_f32(0.0);
+            let mut d1 = vdupq_n_f32(0.0);
+            let mut d2 = vdupq_n_f32(0.0);
+            let mut p = 0;
+            while p + 4 <= n {
+                let rv = vld1q_f32(rp.add(p));
+                let lo = vcvt_f64_f32(vget_low_f32(rv));
+                let hi = vcvt_high_f64_f32(rv);
+                sq0 = vfmaq_f64(sq0, lo, lo);
+                sq1 = vfmaq_f64(sq1, hi, hi);
+                d0 = vfmaq_f32(d0, rv, vld1q_f32(qp0.add(p)));
+                d1 = vfmaq_f32(d1, rv, vld1q_f32(qp1.add(p)));
+                d2 = vfmaq_f32(d2, rv, vld1q_f32(qp2.add(p)));
+                p += 4;
+            }
+            let mut ss = vaddvq_f64(vaddq_f64(sq0, sq1));
+            let mut s0 = vgetq_lane_f32::<0>(vpaddq_f32(vpaddq_f32(d0, d0), vpaddq_f32(d0, d0)));
+            let mut s1 = vgetq_lane_f32::<0>(vpaddq_f32(vpaddq_f32(d1, d1), vpaddq_f32(d1, d1)));
+            let mut s2 = vgetq_lane_f32::<0>(vpaddq_f32(vpaddq_f32(d2, d2), vpaddq_f32(d2, d2)));
+            while p < n {
+                let v = *rp.add(p);
+                ss += (v as f64) * (v as f64);
+                s0 = v.mul_add(*qp0.add(p), s0);
+                s1 = v.mul_add(*qp1.add(p), s1);
+                s2 = v.mul_add(*qp2.add(p), s2);
+                p += 1;
+            }
+            return (ss, [s0, s1, s2]);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut ss = 0.0f64;
+        let (mut s0, mut s1, mut s2) = (0.0f32, 0.0f32, 0.0f32);
+        for (((&v, &a), &b), &c) in row.iter().zip(q0).zip(q1).zip(q2) {
+            ss += v as f64 * v as f64;
+            s0 = v.mul_add(a, s0);
+            s1 = v.mul_add(b, s1);
+            s2 = v.mul_add(c, s2);
+        }
+        (ss, [s0, s1, s2])
+    }
+}
+
 /// The mix over the depth: each token's earlier block outputs and its current stream, each over its root mean
 /// square, weighted by a softmax of their products with each of the `nq` queries (over the square root of the width).
-/// n x nq x dm.
+/// n x nq x dm. Computed directly over `blocks`/`cur` with zero normalized-copy (`st`) buffer.
 fn mix(blocks: &[Vec<f32>], cur: &[f32], query: &[f32], n: usize, dm: usize) -> Vec<f32> {
     let nq = query.len() / dm;
     let k = blocks.len() + 1;
     let mut out = vec![0.0f32; n * nq * dm];
     let op = SyncPtr::new(&mut out);
     let scale = 1.0 / (dm as f32).sqrt();
-    each(n, &|t| {
-        let mut st = crate::scratch::buf::<f32>("ink.mix_st", k * dm);
-        for (i, b) in blocks.iter().enumerate() {
-            rms(&mut st[i * dm..(i + 1) * dm], &b[t * dm..(t + 1) * dm], 1e-6);
-        }
-        rms(&mut st[(k - 1) * dm..k * dm], &cur[t * dm..(t + 1) * dm], 1e-6);
+    let inv_dm = 1.0 / dm as f64;
+    let row_of = |i: usize, t: usize| -> &[f32] {
+        let src = if i < blocks.len() { blocks[i].as_slice() } else { cur };
+        &src[t * dm..(t + 1) * dm]
+    };
+    let work = |t: usize| {
         // SAFETY: item t owns token t's rows of out
         let o = unsafe { op.slice(t * nq * dm, nq * dm) };
-        let mut s_stack = [0.0f32; 32];
-        let mut s_vec = Vec::new();
-        let s: &mut [f32] = if k <= 32 {
-            &mut s_stack[..k]
-        } else {
-            s_vec.resize(k, 0.0);
-            &mut s_vec[..]
-        };
+        if nq == 1 || nq == 3 {
+            let mut inv_stack = [0.0f32; 64];
+            let mut inv_vec = Vec::new();
+            let inv: &mut [f32] = if k <= 64 {
+                &mut inv_stack[..k]
+            } else {
+                inv_vec.resize(k, 0.0);
+                &mut inv_vec[..]
+            };
+            if nq == 1 {
+                let mut s_stack = [0.0f32; 64];
+                let mut s_vec = Vec::new();
+                let s: &mut [f32] = if k <= 64 {
+                    &mut s_stack[..k]
+                } else {
+                    s_vec.resize(k, 0.0);
+                    &mut s_vec[..]
+                };
+                let q0 = &query[..dm];
+                let mut mx = f32::NEG_INFINITY;
+                for i in 0..k {
+                    let (ss, d0) = sq_and_dots_1(row_of(i, t), q0);
+                    let r = 1.0f32 / ((ss * inv_dm) as f32 + 1e-6).sqrt();
+                    let v = (d0 * r) * scale;
+                    inv[i] = r;
+                    s[i] = v;
+                    if v > mx {
+                        mx = v;
+                    }
+                }
+                let mut sum = 0.0f32;
+                for si in s.iter_mut() {
+                    let e = crate::act::expf(*si - mx);
+                    *si = e;
+                    sum += e;
+                }
+                let inv_sum = 1.0 / sum;
+                let oj = &mut o[..dm];
+                for i in 0..k {
+                    let w = (s[i] * inv_sum) * inv[i];
+                    kops::axpy_f32(oj, w, row_of(i, t));
+                }
+            } else {
+                let mut s_stack = [0.0f32; 3 * 64];
+                let mut s_vec = Vec::new();
+                let s_all: &mut [f32] = if k <= 64 {
+                    &mut s_stack[..3 * k]
+                } else {
+                    s_vec.resize(3 * k, 0.0);
+                    &mut s_vec[..]
+                };
+                let (q0, q1, q2) = (&query[..dm], &query[dm..2 * dm], &query[2 * dm..3 * dm]);
+                let mut mx = [f32::NEG_INFINITY; 3];
+                for i in 0..k {
+                    let (ss, ds) = sq_and_dots_3(row_of(i, t), q0, q1, q2);
+                    let r = 1.0f32 / ((ss * inv_dm) as f32 + 1e-6).sqrt();
+                    inv[i] = r;
+                    for j in 0..3 {
+                        let v = (ds[j] * r) * scale;
+                        s_all[j * k + i] = v;
+                        if v > mx[j] {
+                            mx[j] = v;
+                        }
+                    }
+                }
+                for j in 0..3 {
+                    let s = &mut s_all[j * k..(j + 1) * k];
+                    let mut sum = 0.0f32;
+                    for si in s.iter_mut() {
+                        let e = crate::act::expf(*si - mx[j]);
+                        *si = e;
+                        sum += e;
+                    }
+                    let inv_sum = 1.0 / sum;
+                    for (si, &r) in s.iter_mut().zip(inv.iter()) {
+                        *si = (*si * inv_sum) * r;
+                    }
+                }
+                // Accumulate all 3 output mixes in a single sweep over `blocks`/`cur`
+                let (o0, rest) = o.split_at_mut(dm);
+                let (o1, o2) = rest.split_at_mut(dm);
+                for i in 0..k {
+                    let row = row_of(i, t);
+                    let (w0, w1, w2) = (s_all[i], s_all[k + i], s_all[2 * k + i]);
+                    #[cfg(target_arch = "aarch64")]
+                    unsafe {
+                        use core::arch::aarch64::*;
+                        let (vw0, vw1, vw2) = (vdupq_n_f32(w0), vdupq_n_f32(w1), vdupq_n_f32(w2));
+                        let (rp, p0, p1, p2) = (row.as_ptr(), o0.as_mut_ptr(), o1.as_mut_ptr(), o2.as_mut_ptr());
+                        let mut p = 0;
+                        while p + 4 <= dm {
+                            let rv = vld1q_f32(rp.add(p));
+                            vst1q_f32(p0.add(p), vfmaq_f32(vld1q_f32(p0.add(p)), vw0, rv));
+                            vst1q_f32(p1.add(p), vfmaq_f32(vld1q_f32(p1.add(p)), vw1, rv));
+                            vst1q_f32(p2.add(p), vfmaq_f32(vld1q_f32(p2.add(p)), vw2, rv));
+                            p += 4;
+                        }
+                        while p < dm {
+                            let rv = *rp.add(p);
+                            *p0.add(p) = w0.mul_add(rv, *p0.add(p));
+                            *p1.add(p) = w1.mul_add(rv, *p1.add(p));
+                            *p2.add(p) = w2.mul_add(rv, *p2.add(p));
+                            p += 1;
+                        }
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        kops::axpy_f32(o0, w0, row);
+                        kops::axpy_f32(o1, w1, row);
+                        kops::axpy_f32(o2, w2, row);
+                    }
+                }
+            }
+            return;
+        }
+        // Generic `nq` fallback (still avoids materializing `st`).
+        let mut inv = vec![0.0f32; k];
+        for i in 0..k {
+            let row = row_of(i, t);
+            let mut ss = 0.0f64;
+            for &v in row {
+                ss += v as f64 * v as f64;
+            }
+            inv[i] = 1.0f32 / ((ss * inv_dm) as f32 + 1e-6).sqrt();
+        }
+        let mut s = vec![0.0f32; k];
         for j in 0..nq {
             let q = &query[j * dm..(j + 1) * dm];
             let mut mx = f32::NEG_INFINITY;
-            for (i, si) in s.iter_mut().enumerate() {
-                let row = &st[i * dm..(i + 1) * dm];
-                let d = dot_f32_fast(row, q);
-                let v = d * scale;
-                *si = v;
+            for i in 0..k {
+                let v = (dot_f32_fast(row_of(i, t), q) * inv[i]) * scale;
+                s[i] = v;
                 if v > mx {
                     mx = v;
                 }
@@ -854,12 +1087,16 @@ fn mix(blocks: &[Vec<f32>], cur: &[f32], query: &[f32], n: usize, dm: usize) -> 
             }
             let inv_sum = 1.0 / sum;
             let oj = &mut o[j * dm..(j + 1) * dm];
-            for (i, &e) in s.iter().enumerate() {
-                let p = e * inv_sum;
-                kops::axpy_f32(oj, p, &st[i * dm..(i + 1) * dm]);
+            for i in 0..k {
+                kops::axpy_f32(oj, (s[i] * inv_sum) * inv[i], row_of(i, t));
             }
         }
-    });
+    };
+    if n == 1 {
+        work(0);
+    } else {
+        each(n, &work);
+    }
     out
 }
 
@@ -2236,12 +2473,21 @@ impl Ink {
             }
             let kt = &mut kk[t * kvd..(t + 1) * kvd];
             let vt = &mut vv[t * kvd..(t + 1) * kvd];
+            let mut vtmp = [0.0f32; 128];
+            let mut vtmp_vec = Vec::new();
             for g in 0..nkv {
                 clip(&mut kt[g * hd..(g + 1) * hd], None, h.qk_clip);
                 let vh = &mut vt[g * hd..(g + 1) * hd];
-                let mut tmp = crate::scratch::buf::<f32>("ink.vnorm_tmp", hd);
-                tmp.copy_from_slice(vh);
-                rms(vh, &tmp, h.eps);
+                if hd <= vtmp.len() {
+                    vtmp[..hd].copy_from_slice(vh);
+                    rms(vh, &vtmp[..hd], h.eps);
+                } else {
+                    if vtmp_vec.len() != hd {
+                        vtmp_vec.resize(hd, 0.0);
+                    }
+                    vtmp_vec.copy_from_slice(vh);
+                    rms(vh, &vtmp_vec, h.eps);
+                }
                 st.kc.put_row(g, pos, hd, &kt[g * hd..(g + 1) * hd], vh);
             }
             let ex = crate::fattn::Extras {
@@ -2253,7 +2499,11 @@ impl Ink {
             };
             f.run_block_ex(&st.kc, &q[t * qd..], qd, 1, positions[t], &mut att[t * qd..(t + 1) * qd], None, Some(&ex));
         }
-        {
+        if n == 1 {
+            for (a, g) in att[..qd].iter_mut().zip(&gate[..qd]) {
+                *a *= crate::act::sigmoid(*g);
+            }
+        } else {
             let gp = SyncPtr::new(&mut att);
             each(n, &|t| {
                 // SAFETY: item t owns token t's row of att
@@ -2330,55 +2580,60 @@ impl Ink {
         }
         let tp_rw = self.tp.as_ref().map(|t| (t.rank, t.world));
         let keep_exp = |e: usize| tp_rw.is_none_or(|(r, world)| e % world == r);
-        let mut users: Vec<Vec<usize>> = vec![Vec::new(); h.n_expert];
-        for (t, c) in choice.iter().enumerate() {
-            for &(e, _) in c {
-                users[e].push(t);
-            }
-        }
         let mut moe = vec![0.0f32; n * dm];
         let (ff, ffp) = (h.d_ff, h.d_ff_pad);
         let (beta, lb) = (h.situ_beta, h.situ_lb);
         if n == 1
             && let Some(ec) = self.exp_cache.get(l)
         {
-            let local_choice: Vec<(usize, f32)> = choice[0].iter().copied().filter(|&(e, _)| keep_exp(e)).collect();
-            if !local_choice.is_empty() {
-                let ids: Vec<u32> = local_choice.iter().map(|c| c.0 as u32).collect();
-                let k = ids.len();
+            let mut local_ids = [0usize; 32];
+            let mut local_wgt = [0.0f32; 32];
+            let mut k = 0usize;
+            for &(e, wgt) in &choice[0] {
+                if keep_exp(e) && k < local_ids.len() {
+                    local_ids[k] = e;
+                    local_wgt[k] = wgt;
+                    k += 1;
+                }
+            }
+            if k > 0 {
                 let xq = quant(&xn, 1, dm);
-                let mut gu = vec![0.0f32; 2 * k * ffp];
-                {
-                    let mut jobs: Vec<(Mat, &mut [f32])> = Vec::with_capacity(2 * k);
-                    for (i, part) in gu.chunks_mut(ffp).enumerate() {
-                        let tr = ec[ids[i / 2] as usize].as_ref().expect("local expert in exp_cache");
-                        let m = if i % 2 == 0 { tr.gate.as_mat() } else { tr.up.as_mat() };
-                        jobs.push((m, &mut part[..ff]));
+                let xqv = xq.view();
+                let mut y = crate::scratch::buf::<f32>("ink.moe_y", k * dm);
+                let yp = SyncPtr::new(&mut y);
+                let ids_ref = &local_ids[..k];
+                // Single-sweep 1-barrier MoE: each core runs one expert's gate, up, SITU, quant, and down in L1.
+                crate::pool::par_for_token(k, &|i| {
+                    let tr = ec[ids_ref[i]].as_ref().expect("local expert in exp_cache");
+                    let mut g = crate::scratch::buf::<f32>("ink.moe_g", ff);
+                    let mut u = crate::scratch::buf::<f32>("ink.moe_u", ff);
+                    let mut row = crate::scratch::buf::<f32>("ink.moe_row", ffp);
+                    if ff < ffp {
+                        row[ff..ffp].fill(0.0);
                     }
-                    crate::moe::apply_group(&mut jobs, xq.view());
-                }
-                let mut y = vec![0.0f32; k * dm];
-                {
-                    let yp = SyncPtr::new(&mut y);
-                    let gu_ref = &gu;
-                    each(k, &|i| {
-                        let (g, u) =
-                            (&gu_ref[2 * i * ffp..(2 * i + 1) * ffp], &gu_ref[(2 * i + 1) * ffp..(2 * i + 2) * ffp]);
-                        let mut row = vec![0.0f32; ffp];
-                        crate::act::situ_row(beta, lb, &g[..ff], &u[..ff], &mut row[..ff]);
-                        let mut hq = Q8::new(ffp / QK);
-                        kops::q8k_quantize(&row, hq.view_mut());
-                        let d = ec[ids[i] as usize].as_ref().expect("local expert in exp_cache").down.as_mat();
-                        // SAFETY: item i owns expert i's row of y
-                        let ys = unsafe { yp.slice(i * dm, dm) };
-                        crate::moe::dot_rows(d.ty, d.data, d.data.len() / d.rows, hq.view(), ys);
-                    });
-                }
-                for (i, &(_, wgt)) in local_choice.iter().enumerate() {
-                    kops::axpy_f32(&mut moe, wgt, &y[i * dm..(i + 1) * dm]);
+                    let gm = tr.gate.as_mat();
+                    let um = tr.up.as_mat();
+                    let dm_mat = tr.down.as_mat();
+                    crate::moe::dot_rows(gm.ty, gm.data, gm.data.len() / gm.rows, xqv, &mut g);
+                    crate::moe::dot_rows(um.ty, um.data, um.data.len() / um.rows, xqv, &mut u);
+                    crate::act::situ_row(beta, lb, &g, &u, &mut row[..ff]);
+                    let mut hq = Q8::new(ffp / QK);
+                    kops::q8k_quantize(&row, hq.view_mut());
+                    // SAFETY: item `i` owns expert `i`'s row of `y`.
+                    let ys = unsafe { yp.slice(i * dm, dm) };
+                    crate::moe::dot_rows(dm_mat.ty, dm_mat.data, dm_mat.data.len() / dm_mat.rows, hq.view(), ys);
+                });
+                for i in 0..k {
+                    kops::axpy_f32(&mut moe, local_wgt[i], &y[i * dm..(i + 1) * dm]);
                 }
             }
         } else {
+            let mut users: Vec<Vec<usize>> = vec![Vec::new(); h.n_expert];
+            for (t, c) in choice.iter().enumerate() {
+                for &(e, _) in c {
+                    users[e].push(t);
+                }
+            }
             let ids: Vec<u32> = (0..h.n_expert)
                 .filter(|&e| keep_exp(e) && !users[e].is_empty())
                 .map(|e| e as u32)
