@@ -665,6 +665,77 @@ impl Gemma {
         None
     }
 
+    /// Uploads a Gemma 4 assistant drafter (`gemma4-assistant`) onto the active full-GPU CUDA target.
+    #[cfg(feature = "cuda")]
+    pub fn cuda_attach_draft(&mut self, d: &crate::gemma_mtp::GemmaDraft) -> Result<()> {
+        let Some(gc) = self.cuda_full.as_mut() else {
+            return err("cuda_attach_draft: full-GPU CUDA target inactive");
+        };
+        let desc = |m: &crate::gemma_mtp::OwnMat| kernels::cuda::CudaDraftMatDesc {
+            data: m.data.as_ptr(),
+            bytes: m.data.len(),
+            ty: m.ty as i32,
+            rows: m.rows as i32,
+            cols: m.cols as i32,
+        };
+        let n_ff = d.layers.first().map_or(0, |l| l.ffn[0].rows);
+        gc.draft_init(
+            d.layers.len(), d.dm, d.dt, n_ff, d.n_head, d.nv, d.eps,
+            &desc(&d.pre), &desc(&d.post), &desc(&d.head), &d.out_norm,
+        ).map_err(format::Error)?;
+        for (l, ly) in d.layers.iter().enumerate() {
+            let hd = if ly.swa { self.h.swa.head_dim } else { self.h.full.head_dim };
+            let n_rot = if ly.swa { self.h.swa.n_rot } else { self.h.full.n_rot };
+            gc.draft_add_layer(
+                l, ly.swa, hd, n_rot, ly.layer_scale,
+                &ly.attn_norm, &ly.q_norm, &ly.post_attn, &ly.ffn_norm, &ly.post_ffw,
+                &desc(&ly.wq), &desc(&ly.wo), &desc(&ly.ffn[0]), &desc(&ly.ffn[1]), &desc(&ly.ffn[2]),
+            ).map_err(format::Error)?;
+        }
+        if let Some(vpath) = crate::switches::get("MISFIT_CUDA_DRAFT_VOCAB") {
+            let bytes = std::fs::read(&vpath)
+                .map_err(|e| format::Error(format!("MISFIT_CUDA_DRAFT_VOCAB={vpath}: {e}")))?;
+            if bytes.len() % 4 != 0 {
+                return err(format!("MISFIT_CUDA_DRAFT_VOCAB={vpath}: size not a multiple of 4"));
+            }
+            let mut ids: Vec<i32> = bytes
+                .chunks_exact(4)
+                .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .filter(|&id| id >= 0 && (id as usize) < d.nv)
+                .collect();
+            if let Some(top_v) = crate::switches::num::<usize>("MISFIT_CUDA_DRAFT_TOPV").filter(|&v| v > 0 && v < ids.len()) {
+                ids.truncate(top_v);
+            }
+            if !ids.is_empty() && ids.len() < d.nv {
+                gc.draft_set_vocab_map(&ids).map_err(format::Error)?;
+                eprintln!("gemma-cuda: assistant draft vocab map enabled ({}/{} from {vpath})", ids.len(), d.nv);
+            }
+        } else if let Some(top_v) = crate::switches::num::<usize>("MISFIT_CUDA_DRAFT_TOPV").filter(|&v| v > 0 && v < d.nv) {
+            let ids: Vec<i32> = (0..top_v as i32).collect();
+            gc.draft_set_vocab_map(&ids).map_err(format::Error)?;
+            eprintln!("gemma-cuda: assistant draft vocab filter enabled (top_v={top_v}/{})", d.nv);
+        }
+        Ok(())
+    }
+
+    /// Runs one GPU-resident speculative round (draft k tokens in VRAM + batched target verify + greedy accept).
+    pub fn cuda_spec_round(
+        &mut self,
+        tok0: u32,
+        pos0: u32,
+        n_draft: usize,
+        p_min: f32,
+    ) -> Option<Result<(Vec<u32>, u32, usize, f32, f32)>> {
+        #[cfg(feature = "cuda")]
+        if let Some(gc) = self.cuda_full.as_mut()
+            && (pos0 as usize) < self.n_ctx as usize
+        {
+            return Some(gc.spec_round(tok0, pos0, n_draft, p_min).map_err(format::Error));
+        }
+        let _ = (tok0, pos0, n_draft, p_min);
+        None
+    }
+
     /// Last CUDA Split-RaBitQ `(surviving_groups, overflow_flag)` telemetry.
     pub fn cuda_rabitq_stats(&self) -> Option<(i32, i32)> {
         #[cfg(feature = "cuda")]

@@ -56,6 +56,15 @@ impl CudaFitq2Desc {
     }
 }
 
+#[repr(C)]
+pub struct CudaDraftMatDesc {
+    pub data: *const u8,
+    pub bytes: usize,
+    pub ty: i32,
+    pub rows: i32,
+    pub cols: i32,
+}
+
 unsafe extern "C" {
     fn misfit_gemma_cuda_create(
         n_layer: i32,
@@ -151,6 +160,68 @@ unsafe extern "C" {
         tok_id: u32,
         pos0: i32,
         out_tok: *mut i32,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
+
+    fn misfit_gemma_cuda_draft_init(
+        handle: *mut c_void,
+        n_layer: i32,
+        dm: i32,
+        dt: i32,
+        n_ff: i32,
+        n_head: i32,
+        nv: i32,
+        eps: f32,
+        pre: *const CudaDraftMatDesc,
+        post: *const CudaDraftMatDesc,
+        head: *const CudaDraftMatDesc,
+        out_norm: *const f32,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
+
+    fn misfit_gemma_cuda_draft_add_layer(
+        handle: *mut c_void,
+        l: i32,
+        swa: i32,
+        hd: i32,
+        n_rot: i32,
+        layer_scale: f32,
+        attn_norm: *const f32,
+        q_norm: *const f32,
+        post_attn: *const f32,
+        ffn_norm: *const f32,
+        post_ffw: *const f32,
+        wq: *const CudaDraftMatDesc,
+        wo: *const CudaDraftMatDesc,
+        wg: *const CudaDraftMatDesc,
+        wu: *const CudaDraftMatDesc,
+        wd: *const CudaDraftMatDesc,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
+
+    fn misfit_gemma_cuda_draft_set_vocab_map(
+        handle: *mut c_void,
+        ids: *const i32,
+        len: i32,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
+
+    fn misfit_gemma_cuda_spec_round(
+        handle: *mut c_void,
+        tok0: u32,
+        pos0: i32,
+        n_draft_req: i32,
+        p_min: f32,
+        out_acc_toks: *mut u32,
+        out_n_acc: *mut i32,
+        out_next_tok: *mut u32,
+        out_n_drafted: *mut i32,
+        out_draft_ms: *mut f32,
+        out_verify_ms: *mut f32,
         err_buf: *mut c_char,
         err_cap: i32,
     ) -> i32;
@@ -407,5 +478,147 @@ impl GemmaCuda {
             return Err(err_str(&err_buf));
         }
         Ok(out as u32)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_init(
+        &mut self,
+        n_layer: usize,
+        dm: usize,
+        dt: usize,
+        n_ff: usize,
+        n_head: usize,
+        nv: usize,
+        eps: f32,
+        pre: &CudaDraftMatDesc,
+        post: &CudaDraftMatDesc,
+        head: &CudaDraftMatDesc,
+        out_norm: &[f32],
+    ) -> Result<(), String> {
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            misfit_gemma_cuda_draft_init(
+                self.handle,
+                n_layer as i32,
+                dm as i32,
+                dt as i32,
+                n_ff as i32,
+                n_head as i32,
+                nv as i32,
+                eps,
+                pre,
+                post,
+                head,
+                out_norm.as_ptr(),
+                err_buf.as_mut_ptr(),
+                err_buf.len() as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(err_str(&err_buf));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_add_layer(
+        &mut self,
+        l: usize,
+        swa: bool,
+        hd: usize,
+        n_rot: usize,
+        layer_scale: f32,
+        attn_norm: &[f32],
+        q_norm: &[f32],
+        post_attn: &[f32],
+        ffn_norm: &[f32],
+        post_ffw: &[f32],
+        wq: &CudaDraftMatDesc,
+        wo: &CudaDraftMatDesc,
+        wg: &CudaDraftMatDesc,
+        wu: &CudaDraftMatDesc,
+        wd: &CudaDraftMatDesc,
+    ) -> Result<(), String> {
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            misfit_gemma_cuda_draft_add_layer(
+                self.handle,
+                l as i32,
+                swa as i32,
+                hd as i32,
+                n_rot as i32,
+                layer_scale,
+                attn_norm.as_ptr(),
+                q_norm.as_ptr(),
+                post_attn.as_ptr(),
+                ffn_norm.as_ptr(),
+                post_ffw.as_ptr(),
+                wq,
+                wo,
+                wg,
+                wu,
+                wd,
+                err_buf.as_mut_ptr(),
+                err_buf.len() as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(err_str(&err_buf));
+        }
+        Ok(())
+    }
+
+    pub fn draft_set_vocab_map(&mut self, ids: &[i32]) -> Result<(), String> {
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            misfit_gemma_cuda_draft_set_vocab_map(
+                self.handle,
+                if ids.is_empty() { std::ptr::null() } else { ids.as_ptr() },
+                ids.len() as i32,
+                err_buf.as_mut_ptr(),
+                err_buf.len() as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(err_str(&err_buf));
+        }
+        Ok(())
+    }
+
+    pub fn spec_round(
+        &mut self,
+        tok0: u32,
+        pos0: u32,
+        n_draft: usize,
+        p_min: f32,
+    ) -> Result<(Vec<u32>, u32, usize, f32, f32), String> {
+        let mut acc = [0u32; 8];
+        let mut n_acc = 0i32;
+        let mut next_tok = 0u32;
+        let mut n_drafted = 0i32;
+        let mut draft_ms = 0f32;
+        let mut verify_ms = 0f32;
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            misfit_gemma_cuda_spec_round(
+                self.handle,
+                tok0,
+                pos0 as i32,
+                n_draft as i32,
+                p_min,
+                acc.as_mut_ptr(),
+                &mut n_acc,
+                &mut next_tok,
+                &mut n_drafted,
+                &mut draft_ms,
+                &mut verify_ms,
+                err_buf.as_mut_ptr(),
+                err_buf.len() as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(err_str(&err_buf));
+        }
+        Ok((acc[..n_acc as usize].to_vec(), next_tok, n_drafted as usize, draft_ms, verify_ms))
     }
 }

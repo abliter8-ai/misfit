@@ -138,6 +138,64 @@ __device__ __forceinline__ void trellis_v16_row(const uint32_t* __restrict__ w, 
     out[3] = (s >> 6) & 0x03030303u;
 }
 
+// Fast path for all KS_C == 8 split-v4 codebooks (fq2=6, fq3=8, fq4=10, fq5=12, fq6=14).
+// Since (t + 1) * 8 - 32 = 32*f + 8*i - 24 (mod 512), ALL 4 coarse words of row f depend ONLY on
+// two adjacent u32 words: w[(f-1)&15] and w[f] — cutting coarse global loads by 4x (8 -> 2 __ldg)!
+template <int F_BITS, int N_NIBBLES, uint32_t SC, uint32_t DELTA>
+__device__ __forceinline__ void split_v4_ksc8_row_fast(const uint32_t* __restrict__ w, int f, uint32_t (&out)[4]) {
+    const uint32_t wm1 = __ldg(&w[(f - 1) & 15]);
+    const uint32_t wf0 = __ldg(&w[f]);
+    const uint32_t xs[4] = {
+        __funnelshift_l(wf0, wm1, 8),
+        __funnelshift_l(wf0, wm1, 16),
+        __funnelshift_l(wf0, wm1, 24),
+        wf0
+    };
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t x = xs[i];
+        const uint32_t a = x * K0_MUL[i];
+        uint32_t c = a - 15u * ((a >> 4) & 0x0F0F0F0Fu);
+        if constexpr (N_NIBBLES == 3) {
+            c += (x * K1_MUL[i]) & 0x0F0F0F0Fu;
+        } else if constexpr (N_NIBBLES == 4) {
+            const uint32_t bw = x * K1_MUL[i];
+            c += bw - 15u * ((bw >> 4) & 0x0F0F0F0Fu);
+        }
+        if constexpr (F_BITS == 0) {
+            out[i] = (SC == 1u) ? c : (SC * c);
+        } else {
+            const int t = 4 * f + i;
+            uint32_t fv = 0u;
+            if constexpr (F_BITS == 1) {
+                const uint32_t wf = __ldg(&w[16 + (t >> 3)]);
+                fv = (wf >> uint32_t(t & 7)) & 0x01010101u;
+            } else if constexpr (F_BITS == 2) {
+                const uint32_t wf = __ldg(&w[16 + (t >> 2)]);
+                fv = (wf >> uint32_t(2 * (t & 3))) & 0x03030303u;
+            } else if constexpr (F_BITS == 3) {
+                const int g = t >> 3;
+                const int s = t & 7;
+                const uint32_t u0 = __ldg(&w[16 + 3 * g]);
+                const uint32_t u1 = __ldg(&w[16 + 3 * g + 1]);
+                const uint32_t u2 = __ldg(&w[16 + 3 * g + 2]);
+                if (s == 0) fv = u0 & 0x07070707u;
+                else if (s == 1) fv = (u0 >> 3) & 0x07070707u;
+                else if (s == 2) fv = u1 & 0x07070707u;
+                else if (s == 3) fv = (u1 >> 3) & 0x07070707u;
+                else if (s == 4) fv = u2 & 0x07070707u;
+                else if (s == 5) fv = (u2 >> 3) & 0x07070707u;
+                else if (s == 6) fv = ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u);
+                else fv = ((u1 >> 7) & 0x01010101u) | ((u2 >> 5) & 0x06060606u);
+            } else {
+                const uint32_t wf = __ldg(&w[16 + (t >> 1)]);
+                fv = (t & 1) ? ((wf >> 4) & 0x0F0F0F0Fu) : (wf & 0x0F0F0F0Fu);
+            }
+            out[i] = (SC == 1u) ? (c + DELTA * fv) : (SC * c + DELTA * fv);
+        }
+    }
+}
+
 // Compile-time specialized decoder (eliminates switch branch inside hot loops).
 template <int CODE_IDX>
 __device__ __forceinline__ void decode_row_u32_t(const uint32_t* __restrict__ tw, int f, uint32_t (&out)[4]) {
@@ -147,15 +205,15 @@ __device__ __forceinline__ void decode_row_u32_t(const uint32_t* __restrict__ tw
     else if constexpr (CODE_IDX == 3) trellis_v8_row<10, true>(tw, f, out);
     else if constexpr (CODE_IDX == 4) trellis_v8_row<12, true>(tw, f, out);
     else if constexpr (CODE_IDX == 5) split_v4_row<32, 7, 0, 2, 1u, 0u>(tw, f, out);
-    else if constexpr (CODE_IDX == 6) split_v4_row<32, 8, 0, 3, 1u, 0u>(tw, f, out);
+    else if constexpr (CODE_IDX == 6) split_v4_ksc8_row_fast<0, 3, 1u, 0u>(tw, f, out);
     else if constexpr (CODE_IDX == 7) split_v4_row<32, 10, 0, 3, 1u, 0u>(tw, f, out);
-    else if constexpr (CODE_IDX == 8) split_v4_row<32, 8, 1, 2, 1u, 8u>(tw, f, out);
+    else if constexpr (CODE_IDX == 8) split_v4_ksc8_row_fast<1, 2, 1u, 8u>(tw, f, out);
     else if constexpr (CODE_IDX == 9) split_v4_row<24, 6, 2, 2, 1u, 4u>(tw, f, out);
-    else if constexpr (CODE_IDX == 10) split_v4_row<32, 8, 2, 3, 1u, 4u>(tw, f, out);
+    else if constexpr (CODE_IDX == 10) split_v4_ksc8_row_fast<2, 3, 1u, 4u>(tw, f, out);
     else if constexpr (CODE_IDX == 11) split_v4_row<32, 10, 2, 3, 1u, 4u>(tw, f, out);
-    else if constexpr (CODE_IDX == 12) split_v4_row<32, 8, 3, 3, 4u, 7u>(tw, f, out);
+    else if constexpr (CODE_IDX == 12) split_v4_ksc8_row_fast<3, 3, 4u, 7u>(tw, f, out);
     else if constexpr (CODE_IDX == 13) split_v4_row<24, 6, 4, 3, 3u, 4u>(tw, f, out);
-    else if constexpr (CODE_IDX == 14) split_v4_row<32, 8, 4, 4, 3u, 4u>(tw, f, out);
+    else if constexpr (CODE_IDX == 14) split_v4_ksc8_row_fast<4, 4, 3u, 4u>(tw, f, out);
     else if constexpr (CODE_IDX == 15) {
         out[0] = __ldg(&tw[4 * f]);
         out[1] = __ldg(&tw[4 * f + 1]);

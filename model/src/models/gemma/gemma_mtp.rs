@@ -31,16 +31,20 @@ pub static PROF: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic:
 pub const PARTS: [&str; 5] = ["input", "attention", "ffn", "head", "softmax"];
 
 /// A matrix as the drafter runs it (requantised, or the file's bytes copied).
-struct OwnMat {
-    ty: u32,
-    rows: usize,
-    cols: usize,
-    data: Vec<u8>,
+pub(crate) struct OwnMat {
+    pub(crate) ty: u32,
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
+    pub(crate) data: Vec<u8>,
 }
 
 impl OwnMat {
     fn of(m: Mat, keep: bool) -> OwnMat {
-        let to = if keep { m.ty } else { 2 };
+        let to = if keep {
+            if m.ty == 30 { 8 } else { m.ty }
+        } else {
+            2
+        };
         let data = if to == m.ty { m.data.to_vec() } else { requant(m.ty, m.data, m.cols, m.rows, to) };
         OwnMat { ty: to, rows: m.rows, cols: m.cols, data }
     }
@@ -50,37 +54,42 @@ impl OwnMat {
     }
 }
 
-struct DLayer {
-    swa: bool,
-    wq: OwnMat,
-    wo: OwnMat,
+pub(crate) struct DLayer {
+    pub(crate) swa: bool,
+    pub(crate) wq: OwnMat,
+    pub(crate) wo: OwnMat,
     /// the feed-forward: gate, up and down
-    ffn: [OwnMat; 3],
-    attn_norm: Vec<f32>,
-    q_norm: Vec<f32>,
-    post_attn: Vec<f32>,
-    ffn_norm: Vec<f32>,
-    post_ffw: Vec<f32>,
-    layer_scale: f32,
+    pub(crate) ffn: [OwnMat; 3],
+    pub(crate) attn_norm: Vec<f32>,
+    pub(crate) q_norm: Vec<f32>,
+    pub(crate) post_attn: Vec<f32>,
+    pub(crate) ffn_norm: Vec<f32>,
+    pub(crate) post_ffw: Vec<f32>,
+    pub(crate) layer_scale: f32,
 }
 
 pub struct GemmaDraft {
-    pre: OwnMat,
-    post: OwnMat,
+    pub(crate) pre: OwnMat,
+    pub(crate) post: OwnMat,
     /// the drafter's width, and the target's
-    dm: usize,
-    dt: usize,
-    eps: f32,
-    layers: Vec<DLayer>,
-    rope_freqs: Option<Vec<f32>>,
-    out_norm: Vec<f32>,
-    head: OwnMat,
-    nv: usize,
+    pub(crate) dm: usize,
+    pub(crate) dt: usize,
+    pub(crate) n_head: usize,
+    pub(crate) eps: f32,
+    pub(crate) layers: Vec<DLayer>,
+    pub(crate) rope_freqs: Option<Vec<f32>>,
+    pub(crate) out_norm: Vec<f32>,
+    pub(crate) head: OwnMat,
+    pub(crate) nv: usize,
 }
 
 impl GemmaDraft {
     /// The drafter for target g, checked against it: its attention must fit the target's cache.
+    /// Supports both `.torc` and direct raw `.gguf` (`gemma4-12b-assistant-bf16.gguf`).
     pub fn load(path: &str, g: &Gemma) -> Result<GemmaDraft> {
+        if path.ends_with(".gguf") {
+            return Self::load_gguf(path, g);
+        }
         let w = Weights::load(path)?;
         let m = Meta::parse(&w.file.metadata)?;
         if m.str("general.architecture") != Some("gemma4-assistant") {
@@ -91,13 +100,20 @@ impl GemmaDraft {
         let dm = need("embedding_length")? as usize;
         let dt = need("embedding_length_out")? as usize;
         let n_head = need("attention.head_count")? as usize;
+        let h = &g.h;
         let pat: Vec<bool> = match m.get(&m.arch_key("attention.sliding_window_pattern")) {
             Some(Value::Array(_, v)) if v.len() >= n_layer => {
                 v[..n_layer].iter().map(|x| matches!(x, Value::Bool(true))).collect()
             }
-            _ => return err(format!("{path}: missing sliding_window_pattern")),
+            _ => {
+                let mut inferred = Vec::with_capacity(n_layer);
+                for l in 0..n_layer as u32 {
+                    let qn = w.layer(l, "attn_q_norm.weight")?;
+                    inferred.push(qn.shape().0 == h.swa.head_dim);
+                }
+                inferred
+            }
         };
-        let h = &g.h;
         let eps = m.arch_f32("attention.layer_norm_rms_epsilon").unwrap_or(h.eps);
         let fits = dt == h.d_model
             && n_head == h.n_head
@@ -151,7 +167,104 @@ impl GemmaDraft {
         }
         let head = OwnMat::of(Mat::of(&e), keep);
         let (pre, post) = (own("nextn.pre_projection.weight")?, own("nextn.post_projection.weight")?);
-        Ok(GemmaDraft { pre, post, dm, dt, eps, layers, rope_freqs, out_norm, head, nv })
+        Ok(GemmaDraft { pre, post, dm, dt, n_head, eps, layers, rope_freqs, out_norm, head, nv })
+    }
+
+    /// Direct `.gguf` loader for `gemma4-12b-assistant-bf16.gguf` (zero conversion step required).
+    fn load_gguf(path: &str, g: &Gemma) -> Result<GemmaDraft> {
+        use memmap2::Mmap;
+        let gg = format::gguf::Gguf::open(path)?;
+        let m = Meta::parse(&gg.metadata)?;
+        if m.str("general.architecture") != Some("gemma4-assistant") {
+            return err(format!("{path}: not a gemma4-assistant GGUF"));
+        }
+        let need = |k: &str| m.arch_u32(k).ok_or_else(|| format::Error(format!("{path}: missing {k}")));
+        let n_layer = need("block_count")? as usize;
+        let dm = need("embedding_length")? as usize;
+        let dt = need("embedding_length_out")? as usize;
+        let n_head = need("attention.head_count")? as usize;
+        let h = &g.h;
+        let eps = m.arch_f32("attention.layer_norm_rms_epsilon").unwrap_or(h.eps);
+        let fits = dt == h.d_model
+            && n_head == h.n_head
+            && need("attention.key_length")? as usize == h.full.head_dim
+            && need("attention.key_length_swa")? as usize == h.swa.head_dim
+            && need("rope.dimension_count")? as usize == h.full.n_rot
+            && need("rope.dimension_count_swa")? as usize == h.swa.n_rot
+            && m.arch_f32("rope.freq_base") == Some(h.full.base)
+            && m.arch_f32("rope.freq_base_swa") == Some(h.swa.base)
+            && h.n_layer >= 2
+            && h.swa_layers[h.n_layer - 2]
+            && !h.swa_layers[h.n_layer - 1]
+            && dm.is_multiple_of(QK);
+        if !fits {
+            return err(format!("{path}: not a drafter of this model"));
+        }
+        let f_handle = std::fs::File::open(path).map_err(|e| format::Error(format!("{path}: {e}")))?;
+        let map = unsafe { Mmap::map(&f_handle) }.map_err(|e| format::Error(format!("mmap {path}: {e}")))?;
+        let keep = crate::switches::get("TORC_DRAFT_HEAD").as_deref() == Some("q8_0");
+        let need_t = |name: &str| gg.tensor(name).ok_or_else(|| format::Error(format!("{path}: missing {name}")));
+        let bytes_of = |t: &format::gguf::GgufTensor| -> &[u8] {
+            &map[t.offset as usize..(t.offset + t.bytes) as usize]
+        };
+        let f32s = |name: &str| -> Result<Vec<f32>> {
+            let t = need_t(name)?;
+            let b = bytes_of(t);
+            Ok(match t.ty {
+                0 => b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
+                30 => b
+                    .chunks_exact(2)
+                    .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
+                    .collect(),
+                _ => return err(format!("{path}: {name} expected F32/BF16, got ty={}", t.ty)),
+            })
+        };
+        let own = |name: &str| -> Result<OwnMat> {
+            let t = need_t(name)?;
+            let cols = t.dims[0] as usize;
+            let rows = t.dims[1] as usize;
+            let raw = bytes_of(t);
+            Ok(OwnMat::of(Mat { ty: t.ty, rows, cols, data: raw }, keep))
+        };
+        let mut layers = Vec::with_capacity(n_layer);
+        for l in 0..n_layer {
+            let q_norm = f32s(&format!("blk.{l}.attn_q_norm.weight"))?;
+            let swa = q_norm.len() == h.swa.head_dim;
+            let layer_scale = gg
+                .tensor(&format!("blk.{l}.layer_output_scale.weight"))
+                .and_then(|t| f32s(&t.name).ok())
+                .and_then(|v| v.first().copied())
+                .unwrap_or(1.0);
+            layers.push(DLayer {
+                swa,
+                wq: own(&format!("blk.{l}.attn_q.weight"))?,
+                wo: own(&format!("blk.{l}.attn_output.weight"))?,
+                ffn: [
+                    own(&format!("blk.{l}.ffn_gate.weight"))?,
+                    own(&format!("blk.{l}.ffn_up.weight"))?,
+                    own(&format!("blk.{l}.ffn_down.weight"))?,
+                ],
+                attn_norm: f32s(&format!("blk.{l}.attn_norm.weight"))?,
+                q_norm,
+                post_attn: f32s(&format!("blk.{l}.post_attention_norm.weight"))?,
+                ffn_norm: f32s(&format!("blk.{l}.ffn_norm.weight"))?,
+                post_ffw: f32s(&format!("blk.{l}.post_ffw_norm.weight"))?,
+                layer_scale,
+            });
+        }
+        let rope_freqs = gg
+            .tensor("rope_freqs.weight")
+            .and_then(|t| f32s(&t.name).ok())
+            .filter(|v| v.len() == h.full.n_rot / 2);
+        let out_norm = f32s("output_norm.weight")?;
+        let head = own("token_embd.weight")?;
+        if head.cols != dm {
+            return err(format!("{path}: head width {}", head.cols));
+        }
+        let nv = head.rows;
+        let pre = own("nextn.pre_projection.weight")?;
+        let post = own("nextn.post_projection.weight")?;
+        Ok(GemmaDraft { pre, post, dm, dt, n_head, eps, layers, rope_freqs, out_norm, head, nv })
     }
 
     /// One draft: token `tok` with hidden state `hid` (of the target's width) at position pos (the target's cache holds

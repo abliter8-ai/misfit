@@ -2,7 +2,7 @@
 //! Compiled when `--features cuda` is enabled (`cfg(fitq2_cuda)`).
 
 pub mod gemma_mod;
-pub use gemma_mod::{GemmaCuda, GemmaCudaConfig};
+pub use gemma_mod::{CudaDraftMatDesc, GemmaCuda, GemmaCudaConfig};
 
 use crate::fitq2::{Fitq2A8, Fitq2View, apply_deltanet_reorder, apply_output_epilogue};
 use std::collections::{HashMap, VecDeque};

@@ -1,7 +1,11 @@
 //! torc-kld: ToRc scored against a llama.cpp KL-divergence base file (llama-perplexity --kl-divergence-base), by
 //! llama.cpp's own method, so ToRc's numbers sit in the same table as llama.cpp's quants.
 //!
-//!   torc-kld tokens <base.kld> <dir>          each chunk's tokens into <dir>/c<i>.int32 (n_ctx tokens each)
+//!   torc-kld tokens <base.kld> <dir> [--bos <id> | --model <model.torc> | --no-bos]
+//!                                             each chunk's tokens into <dir>/c<i>.int32 (n_ctx tokens each).
+//!                                             Replaces position 0 of every chunk with BOS to match llama.cpp's
+//!                                             perplexity.cpp (add_bos replaces tokens[chunk_start] during eval
+//!                                             while writing the original token IDs to the .kld file).
 //!   torc-kld score <base.kld> <dir> [chunks]  <dir>/d<i>.f32 (torc-run dump= of c<i>.int32) against the base
 //!
 //! The base holds, for every chunk of n_ctx tokens, the log-probabilities of positions n_ctx/2 .. n_ctx-2 (the second
@@ -109,21 +113,130 @@ fn pct(v: &mut [f64], q: f64) -> f64 {
     v[((v.len() - 1) as f64 * q).round() as usize]
 }
 
+/// Replaces position 0 of a chunk with `bos` (matching llama.cpp perplexity.cpp:
+/// `if (add_bos && j == 0) tokens[batch_start] = llama_vocab_bos(vocab);`).
+/// Never prepends — preserves `chunk.len()` and leaves tokens `1..` untouched.
+fn apply_chunk_bos(chunk: &[i32], bos: Option<i32>) -> Vec<i32> {
+    let mut out = chunk.to_vec();
+    if let (Some(b), Some(first)) = (bos, out.first_mut()) {
+        *first = b;
+    }
+    out
+}
+
+/// Automatically detects a leading BOS token in a multi-chunk `.kld` token stream when
+/// `--model` and `--bos` are omitted. llama-perplexity prepends BOS once at stream start
+/// (`c0[0]`) and writes raw mid-document token IDs at `c1[0]`, `c2[0]`, ...; a true BOS
+/// sentinel at `c0[0]` never recurs in `tokens[1..]` while later chunk starts differ.
+fn detect_chunk_bos(tokens: &[i32], n_ctx: usize, n_chunk: usize) -> Option<i32> {
+    if n_chunk <= 1 || n_ctx == 0 || tokens.len() < n_chunk * n_ctx {
+        return None;
+    }
+    let cand = tokens[0];
+    if cand < 0 || tokens[1..].contains(&cand) {
+        return None;
+    }
+    let any_diff = (1..n_chunk).any(|c| tokens[c * n_ctx] != cand);
+    any_diff.then_some(cand)
+}
+
+fn bos_from_torc(path: &str) -> Result<Option<i32>, String> {
+    let m = format::read::Model::open(path).map_err(|e| format!("{path}: {}", e.0))?;
+    let meta = format::meta::Meta::parse(&m.metadata).map_err(|e| format!("{path}: {}", e.0))?;
+    let tok_model = meta.str("tokenizer.ggml.model").unwrap_or("");
+    let pre = meta.str("tokenizer.ggml.pre").unwrap_or("");
+    let spm = tok_model == "llama" || tok_model == "gemma" || pre == "gemma" || pre == "gemma4";
+    let add_default = spm || pre == "lfm2" || pre == "minicpm5";
+    let add_bos = match meta.get("tokenizer.ggml.add_bos_token") {
+        Some(format::meta::Value::Bool(b)) => *b,
+        _ => add_default,
+    };
+    if !add_bos {
+        return Ok(None);
+    }
+    Ok(meta.u32("tokenizer.ggml.bos_token_id").map(|v| v as i32))
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum BosOpt {
+    Auto,
+    None,
+    Explicit(i32),
+    Model(String),
+}
+
+fn parse_bos_opt(args: &[String]) -> Result<BosOpt, String> {
+    let mut opt = BosOpt::Auto;
+    let mut i = 0;
+    while i < args.len() {
+        let s = args[i].as_str();
+        if s == "--no-bos" {
+            opt = BosOpt::None;
+        } else if s == "--bos" {
+            let v = args.get(i + 1).ok_or("--bos requires a token id")?;
+            opt = BosOpt::Explicit(v.parse::<i32>().map_err(|_| format!("invalid --bos id: {v}"))?);
+            i += 1;
+        } else if let Some(v) = s.strip_prefix("--bos=").or_else(|| s.strip_prefix("bos=")) {
+            opt = BosOpt::Explicit(v.parse::<i32>().map_err(|_| format!("invalid bos id: {v}"))?);
+        } else if s == "--model" {
+            let v = args.get(i + 1).ok_or("--model requires a .torc path")?;
+            opt = BosOpt::Model(v.clone());
+            i += 1;
+        } else if let Some(v) = s.strip_prefix("--model=").or_else(|| s.strip_prefix("model=")) {
+            opt = BosOpt::Model(v.to_string());
+        } else {
+            return Err(format!("unknown tokens option: {s}"));
+        }
+        i += 1;
+    }
+    Ok(opt)
+}
+
 pub fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 4 {
-        eprintln!("usage: misfit-kld tokens <base.kld> <dir> | misfit-kld score <base.kld> <dir> [chunks]");
+        eprintln!(
+            "usage: misfit-kld tokens <base.kld> <dir> [--bos <id> | --model <model.torc> | --no-bos] | misfit-kld score <base.kld> <dir> [chunks]"
+        );
         std::process::exit(2);
     }
     let (base, mut f) = open(&a[2]);
     let dir = std::path::Path::new(&a[3]);
     eprintln!("base: {} chunks of {} tokens, vocabulary {}", base.n_chunk, base.n_ctx, base.n_vocab);
     if a[1] == "tokens" {
+        let bos_opt = parse_bos_opt(&a[4..]).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        });
+        let (bos, src) = match bos_opt {
+            BosOpt::Explicit(id) => (Some(id), "explicit"),
+            BosOpt::None => (None, "disabled"),
+            BosOpt::Model(ref path) => match bos_from_torc(path) {
+                Ok(id) => (id, "model metadata"),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(2);
+                }
+            },
+            BosOpt::Auto => (detect_chunk_bos(&base.tokens, base.n_ctx, base.n_chunk), "auto-detected"),
+        };
         std::fs::create_dir_all(dir).expect("dir");
+        let mut replaced = 0usize;
         for c in 0..base.n_chunk {
-            let t = &base.tokens[c * base.n_ctx..(c + 1) * base.n_ctx];
+            let raw = &base.tokens[c * base.n_ctx..(c + 1) * base.n_ctx];
+            let t = apply_chunk_bos(raw, bos);
+            if t.first() != raw.first() {
+                replaced += 1;
+            }
             let b: Vec<u8> = t.iter().flat_map(|v| v.to_le_bytes()).collect();
             std::fs::write(dir.join(format!("c{c}.int32")), b).expect("write tokens");
+        }
+        match bos {
+            Some(id) => eprintln!(
+                "bos: {id} ({src}); replaced position 0 in {replaced}/{} chunks (preserving length {})",
+                base.n_chunk, base.n_ctx
+            ),
+            None => eprintln!("bos: none ({src}); wrote raw .kld tokens"),
         }
         return;
     }
@@ -167,10 +280,102 @@ pub fn main() {
     println!("Maximum KLD: {:.6}", klds.iter().cloned().fold(f64::MIN, f64::max));
     println!("99.9%   KLD: {:.6}", pct(&mut klds, 0.999));
     println!("99.0%   KLD: {:.6}", pct(&mut klds, 0.99));
+    println!("90.0%   KLD: {:.6}", pct(&mut klds, 0.90));
     println!("Median  KLD: {:.6}", pct(&mut klds, 0.5));
     println!("Mean    Δp: {:.3} ± {:.3} %", 100.0 * s.p_diff / n, 100.0 * sd(s.p_diff, s.p_diff2));
     println!("Maximum Δp: {:.3}%", 100.0 * s.max_p_diff);
     println!("RMS Δp    : {:.3} %", 100.0 * (s.p_diff2 / n).sqrt());
     println!("Same top p: {:.3} %", 100.0 * s.same_top as f64 / n);
     let _ = (s.nll2, s.nll_base2, s.nll_nll_base, s.p_diff4, pct(&mut pds, 0.5));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_base_row(log_probs: &[f32]) -> Vec<u16> {
+        let min_lp = log_probs.iter().cloned().fold(f32::INFINITY, f32::min).max(-16.0);
+        let max_lp = log_probs.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let scale = ((max_lp - min_lp) / 65535.0).max(1e-7);
+        let mut row = Vec::with_capacity(4 + log_probs.len());
+        let sb = scale.to_bits();
+        let mb = min_lp.to_bits();
+        row.push(sb as u16);
+        row.push((sb >> 16) as u16);
+        row.push(mb as u16);
+        row.push((mb >> 16) as u16);
+        for &lp in log_probs {
+            let q = ((lp - min_lp) / scale).round().clamp(0.0, 65535.0) as u16;
+            row.push(q);
+        }
+        row
+    }
+
+    #[test]
+    fn apply_chunk_bos_replaces_pos0_without_shifting() {
+        let raw = vec![691, 6984, 528, 236743];
+        let out = apply_chunk_bos(&raw, Some(2));
+        assert_eq!(out.len(), raw.len(), "must replace pos 0, never prepend");
+        assert_eq!(out, vec![2, 6984, 528, 236743]);
+        assert_eq!(apply_chunk_bos(&raw, None), raw);
+        assert_eq!(apply_chunk_bos(&[], Some(2)), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn detect_chunk_bos_matches_llama_perplexity_layout() {
+        // Chunk 0 starts with BOS=2 (unique across stream); chunks 1..2 start mid-text.
+        let tokens = vec![
+            2, 10, 20, 30,
+            691, 20, 40, 50,
+            66137, 30, 60, 70,
+        ];
+        assert_eq!(detect_chunk_bos(&tokens, 4, 3), Some(2));
+        // If chunk 0's first token recurs inside the text, it is not a unique BOS sentinel.
+        let recurring = vec![
+            10, 20, 30, 40,
+            691, 10, 50, 60,
+        ];
+        assert_eq!(detect_chunk_bos(&recurring, 4, 2), None);
+        // Single chunk cannot distinguish a BOS sentinel from text.
+        assert_eq!(detect_chunk_bos(&tokens[..4], 4, 1), None);
+    }
+
+    #[test]
+    fn parse_bos_options() {
+        assert_eq!(parse_bos_opt(&[]).unwrap(), BosOpt::Auto);
+        assert_eq!(parse_bos_opt(&["--no-bos".into()]).unwrap(), BosOpt::None);
+        assert_eq!(parse_bos_opt(&["--bos".into(), "2".into()]).unwrap(), BosOpt::Explicit(2));
+        assert_eq!(parse_bos_opt(&["bos=1".into()]).unwrap(), BosOpt::Explicit(1));
+        assert_eq!(parse_bos_opt(&["--model=m.torc".into()]).unwrap(), BosOpt::Model("m.torc".into()));
+    }
+
+    #[test]
+    fn score_stats_exact_kld_median_p90_and_top1() {
+        let base_logits = [2.0f32, 0.5, -1.0, -2.0];
+        let mx = base_logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let lse = mx + base_logits.iter().map(|&v| ((v - mx).exp()) as f64).sum::<f64>().ln() as f32;
+        let base_lp: Vec<f32> = base_logits.iter().map(|&v| v - lse).collect();
+        let brow = encode_base_row(&base_lp);
+
+        let mut s = Sums::default();
+        let mut klds = Vec::new();
+        // Identical logits -> ~0 KLD, same top-1
+        let (k0, _) = one(&base_logits, &brow, 0, &mut s);
+        klds.push(k0);
+        // Slightly perturbed logits -> small KLD, same top-1
+        let (k1, _) = one(&[1.8, 0.6, -0.9, -1.9], &brow, 0, &mut s);
+        klds.push(k1);
+        // Flipped top-1 -> larger KLD, same_top unchanged
+        let (k2, _) = one(&[-1.0, 2.5, 0.0, -2.0], &brow, 0, &mut s);
+        klds.push(k2);
+
+        assert!(k0 < 1e-4, "identical logits should have near-zero KLD, got {k0}");
+        assert!(k1 > k0 && k2 > k1);
+        assert_eq!(s.count, 3);
+        assert_eq!(s.same_top, 2);
+        let mean_kld = s.kld / 3.0;
+        assert!((mean_kld - (k0 + k1 + k2) / 3.0).abs() < 1e-12);
+        assert!((pct(&mut klds.clone(), 0.5) - k1).abs() < 1e-12);
+        assert!((pct(&mut klds, 0.9) - k2).abs() < 1e-12);
+    }
 }

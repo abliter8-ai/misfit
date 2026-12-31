@@ -32,6 +32,7 @@ struct Engine {
     channel: Option<(u32, u32)>,
     name: String,
     draft: Option<crate::gemma_mtp::GemmaDraft>,
+    cuda_draft: bool,
     n_draft: usize,
     /// TORC_DRAFT_P as a fixed threshold, or None for the planner
     p_min: Option<f32>,
@@ -208,6 +209,29 @@ impl Serve for Engine {
             }
             // t (the last token sent) is not in the cache yet: run it, with drafts after it when there is a drafter
             let left = max - n_out;
+            // GPU-resident speculative round (draft + batched verify + greedy match 100% in VRAM!)
+            if self.cuda_draft && sp.temp <= 0.0 && !sp.penalised() {
+                let want = self.n_draft.min(left).min(7);
+                let p_thr = self.p_min.unwrap_or(0.0);
+                if let Some(res) = self.m.cuda_spec_round(t, pos as u32, want, p_thr) {
+                    let (accepted, pk, nd, dms, vms) = res?;
+                    let j_acc = accepted.len();
+                    self.seen.push(t);
+                    self.seen.extend_from_slice(&accepted);
+                    pos += 1 + j_acc;
+                    for &at in &accepted {
+                        queue.push_back(at);
+                    }
+                    t = pk;
+                    queue.push_back(t);
+                    t_draft += dms as f64 * 1e-3;
+                    t_ver += vms as f64 * 1e-3;
+                    probs_total += nd;
+                    rounds += 1;
+                    acc += j_acc;
+                    continue;
+                }
+            }
             let mut block = vec![t];
             let mut probs = Vec::new();
             // the drafts' chance of surviving: the product of their confidences so far
@@ -380,7 +404,7 @@ impl Serve for Engine {
 /// name it is served under (the file's own when None).
 pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
     let t0 = std::time::Instant::now();
-    let m = crate::gemma::Gemma::load(path, ctx as u32).unwrap_or_else(|e| {
+    let mut m = crate::gemma::Gemma::load(path, ctx as u32).unwrap_or_else(|e| {
         eprintln!("{path}: {}", e.0);
         std::process::exit(1)
     });
@@ -401,6 +425,20 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
             std::process::exit(1)
         })
     });
+    #[cfg(feature = "cuda")]
+    let cuda_draft = if let Some(ref d) = draft {
+        match m.cuda_attach_draft(d) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("gemma-cuda: GPU assistant draft unavailable ({}); using CPU draft", e.0);
+                false
+            }
+        }
+    } else {
+        false
+    };
+    #[cfg(not(feature = "cuda"))]
+    let cuda_draft = false;
     let n_draft = crate::switches::num("TORC_DRAFT_N").unwrap_or(3);
     let p_min = match crate::switches::get("TORC_DRAFT_P").as_deref() {
         Some("plan") => None,
@@ -422,6 +460,7 @@ pub fn open(path: &str, ctx: usize, name: Option<String>) -> Box<dyn Serve> {
         channel,
         name,
         draft,
+        cuda_draft,
         n_draft,
         p_min,
         saved,
