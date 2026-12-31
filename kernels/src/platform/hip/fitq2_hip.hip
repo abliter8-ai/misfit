@@ -1870,6 +1870,156 @@ __global__ void __launch_bounds__(128) fitq2_wmma_a8_kernel(
     }
 }
 
+// Cooperative 8-wave double-buffered shared-weight Wave32 IU8 WMMA prefill kernel (0-bit exact vs scalar).
+// When kWaves == 8 and a8_block == 128, each double-buffered phase is exactly one kb block (8 x 16 = 128 K).
+// With kWaves=8, kCols=2, RM=2: 256 tokens x 32 output rows per CTA, 16 KiB LDS, 8x fewer weight decodes.
+template <int CODE_IDX, int kWaves, int kCols, int RM>
+__global__ void __launch_bounds__(kWaves * 32) fitq2_wmma_a8_shared_kernel(
+    const uint32_t* __restrict__ tiles,
+    const float* __restrict__ srow,
+    const int8_t* __restrict__ a8_linear,
+    const float* __restrict__ sx,
+    const int32_t* __restrict__ sum_a,
+    float* __restrict__ dst,
+    int m_cnt,
+    int cols_k,
+    int words_per_tile,
+    int centre_x2,
+    float unit,
+    int a8_block,
+    int nt_begin,
+    int nt_end,
+    int row_width) {
+    alignas(16) __shared__ uint4 s_w[2][kWaves][kCols][32];
+
+    const int wave = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int lane16 = lane & 15;
+    const int parity = (lane >> 4) & 1;
+
+    const int tn0_local = static_cast<int>(blockIdx.x) * kCols;
+    const int tn0 = nt_begin + tn0_local;
+    if (tn0 >= nt_end) return;
+
+    const int m0 = (static_cast<int>(blockIdx.y) * kWaves + wave) * (16 * RM);
+    const int kt_total = cols_k >> 4;
+    const int n_blk = cols_k / a8_block;
+
+    float facc[RM][kCols][8];
+    #pragma unroll
+    for (int rm = 0; rm < RM; ++rm) {
+        #pragma unroll
+        for (int j = 0; j < kCols; ++j) {
+            #pragma unroll
+            for (int z = 0; z < 8; ++z) facc[rm][j][z] = 0.0f;
+        }
+    }
+
+    auto decode_kb = [&](int kb_idx) {
+        const int kt = kb_idx * kWaves + wave;
+        if (kt < kt_total) {
+            #pragma unroll
+            for (int j = 0; j < kCols; ++j) {
+                const int tn = (tn0 + j < nt_end) ? (tn0 + j) : (nt_end - 1);
+                const uint32_t* tw = tiles
+                    + (static_cast<size_t>(tn) * static_cast<size_t>(kt_total) + static_cast<size_t>(kt))
+                        * static_cast<size_t>(words_per_tile);
+                uint32_t bw[4];
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+                decode_wmma_b_u8_halfwave<CODE_IDX>(tw, lane16, parity, bw);
+#else
+                decode_row_u32<CODE_IDX>(tw, lane16, bw);
+#endif
+                s_w[kb_idx & 1][wave][j][lane] = make_uint4(bw[0], bw[1], bw[2], bw[3]);
+            }
+        }
+    };
+
+    if (n_blk > 0) decode_kb(0);
+    for (int kb = 0; kb < n_blk; ++kb) {
+        __syncthreads();
+        if (kb + 1 < n_blk) decode_kb(kb + 1);
+        if (m0 < m_cnt) {
+            int32_t iacc[RM][kCols][8];
+            #pragma unroll
+            for (int rm = 0; rm < RM; ++rm) {
+                #pragma unroll
+                for (int j = 0; j < kCols; ++j) {
+                    #pragma unroll
+                    for (int z = 0; z < 8; ++z) iacc[rm][j][z] = 0;
+                }
+            }
+            #pragma unroll
+            for (int s = 0; s < kWaves; ++s) {
+                const int kt = kb * kWaves + s;
+                uint32_t bw[kCols][4];
+                #pragma unroll
+                for (int j = 0; j < kCols; ++j) {
+                    const uint4 v = s_w[kb & 1][s][j][lane];
+                    bw[j][0] = v.x;
+                    bw[j][1] = v.y;
+                    bw[j][2] = v.z;
+                    bw[j][3] = v.w;
+                }
+                #pragma unroll
+                for (int rm = 0; rm < RM; ++rm) {
+                    const int m_row = m0 + 16 * rm + lane16;
+                    uint32_t a_i8x16[4] = {0u, 0u, 0u, 0u};
+                    if (m_row < m_cnt) {
+                        load_u32x4_cached(
+                            a8_linear + static_cast<size_t>(m_row) * static_cast<size_t>(cols_k) + kt * 16,
+                            a_i8x16);
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < kCols; ++j) {
+                        wmma_i32_16x16x16_iu8(a_i8x16, bw[j], iacc[rm][j]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int rm = 0; rm < RM; ++rm) {
+                #pragma unroll
+                for (int z = 0; z < 8; ++z) {
+                    const int m_row = m0 + 16 * rm + 2 * z + parity;
+                    if (m_row < m_cnt) {
+                        const size_t b_idx =
+                            static_cast<size_t>(m_row) * static_cast<size_t>(n_blk) + static_cast<size_t>(kb);
+                        const float sx_v = sx[b_idx];
+                        const int32_t c_sa = centre_x2 * sum_a[b_idx];
+                        #pragma unroll
+                        for (int j = 0; j < kCols; ++j) {
+                            const int32_t centered = 2 * iacc[rm][j][z] - c_sa;
+                            facc[rm][j][z] = fmaf(static_cast<float>(centered), sx_v, facc[rm][j][z]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (m0 >= m_cnt) return;
+    const float half_unit = 0.5f * unit;
+    #pragma unroll
+    for (int j = 0; j < kCols; ++j) {
+        const int tn = tn0 + j;
+        if (tn >= nt_end) continue;
+        const int global_row = tn * 16 + lane16;
+        const int local_col = (tn0_local + j) * 16 + lane16;
+        const float scale = half_unit * srow[global_row];
+        #pragma unroll
+        for (int rm = 0; rm < RM; ++rm) {
+            #pragma unroll
+            for (int z = 0; z < 8; ++z) {
+                const int m_row = m0 + 16 * rm + 2 * z + parity;
+                if (m_row < m_cnt) {
+                    dst[static_cast<size_t>(m_row) * static_cast<size_t>(row_width) + static_cast<size_t>(local_col)] =
+                        facc[rm][j][z] * scale;
+                }
+            }
+        }
+    }
+}
+
 template <int CODE_IDX, int RM>
 __global__ void __launch_bounds__(128) fitq2_raw_mac_wmma_kernel(
     const uint32_t* __restrict__ tiles,
@@ -3255,6 +3405,12 @@ void launch_matmul_code(
         if (out_is_wmma) *out_is_wmma = 1;
         const int gx = (n_tiles + 3) / 4;
         fitq2_wmma_a8_kernel<CODE_IDX, 1><<<dim3(gx, 1, 1), dim3(128, 1, 1), 0, stream>>>(
+            s->d_tiles, s->d_srow, d_a8, d_sx, d_sum_a, d_y, m, cols_k, words_per_tile, centre_x2, unit, a8_block, nt_begin, nt_end, row_width);
+    } else if (m >= 64 && a8_block == 128 && (cols_k % 128) == 0) {
+        if (out_is_wmma) *out_is_wmma = 1;
+        const int gx = (n_tiles + 1) / 2;
+        const int gy = (m + 255) / 256;
+        fitq2_wmma_a8_shared_kernel<CODE_IDX, 8, 2, 2><<<dim3(gx, gy, 1), dim3(256, 1, 1), 0, stream>>>(
             s->d_tiles, s->d_srow, d_a8, d_sx, d_sum_a, d_y, m, cols_k, words_per_tile, centre_x2, unit, a8_block, nt_begin, nt_end, row_width);
     } else {
         if (out_is_wmma) *out_is_wmma = 1;
