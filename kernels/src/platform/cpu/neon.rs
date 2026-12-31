@@ -4957,6 +4957,189 @@ impl RowSrc for K2 {
     }
 }
 
+/// Bytes per 4-row block of `Q2_32` (`8 d + 8 dm + 32 sc + 32 mn + 256 qs = 336 B = 2.625 bpw`, 32-weight groups).
+pub const Q232_LAY_BYTES: usize = 336;
+
+/// `Q2_32` `RowSrc`: identical `HALVES = false, MIN = true, KEEP = true` fast path as `K45`,
+/// with half the weight loads (1 `LD1.16B` per row-pair × 32 weights).
+struct K232 {
+    w: *const u8,
+    quad: usize,
+}
+impl RowSrc for K232 {
+    const HALVES: bool = false;
+    const MIN: bool = true;
+    const KEEP: bool = true;
+    #[inline(always)]
+    unsafe fn group(&self, q: usize, b: usize, k: usize) -> Group {
+        unsafe {
+            let g = self.w.add(q * self.quad + b * Q232_LAY_BYTES);
+            let m3 = vdupq_n_u8(3);
+            let r0 = vld1q_u8(g.add(80 + (2 * k) * 16));
+            let r1 = vld1q_u8(g.add(80 + (2 * k + 1) * 16));
+            let a = [
+                [
+                    vreinterpretq_s8_u8(vandq_u8(r0, m3)),
+                    vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(r0), m3)),
+                    vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(r0), m3)),
+                    vreinterpretq_s8_u8(vshrq_n_u8::<6>(r0)),
+                ],
+                [
+                    vreinterpretq_s8_u8(vandq_u8(r1, m3)),
+                    vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(r1), m3)),
+                    vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(r1), m3)),
+                    vreinterpretq_s8_u8(vshrq_n_u8::<6>(r1)),
+                ],
+            ];
+            let v = vmovl_u8(vreinterpret_u8_u32(vld1_dup_u32(g.add(16 + 4 * k) as *const u32)));
+            let z = vzip1q_u16(v, v);
+            let sc = [vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(z))), vreinterpretq_s32_u32(vmovl_high_u16(z))];
+            Group { a, sc: [sc; 2] }
+        }
+    }
+    #[inline(always)]
+    unsafe fn d(&self, q: usize, b: usize) -> float32x4_t {
+        unsafe { fcvtl(vld1_u16(self.w.add(q * self.quad + b * Q232_LAY_BYTES) as *const u16)) }
+    }
+    #[inline(always)]
+    unsafe fn mins(&self, q: usize, b: usize) -> ([int8x16_t; 2], float32x4_t) {
+        unsafe {
+            let g = self.w.add(q * self.quad + b * Q232_LAY_BYTES);
+            let m = vld4_u8(g.add(48));
+            let tile = |i: uint8x8_t, j: uint8x8_t| vreinterpretq_s8_u8(vcombine_u8(i, j));
+            ([tile(m.0, m.1), tile(m.2, m.3)], fcvtl(vld1_u16(g.add(8) as *const u16)))
+        }
+    }
+}
+
+/// SMMLA prefill matmul over `Q2_32` (`336 B/quad`, 32-weight groups, 6-bit scales & mins).
+/// Reuses `PackedK` and `gemm_rows` with zero second pass (`0-ULP` match with `q232_lay_matmul`).
+///
+/// # Safety
+/// FEAT_I8MM; `w` holds `rows / 4` quads of `Q2_32` layout for `nb` blocks; `pk` is `pack_k` of `nv` vectors;
+/// `y` is valid for writes at `v * y_stride + r`.
+#[target_feature(enable = "i8mm")]
+pub unsafe fn gemm_q232_lay(
+    w: &[u8],
+    rows: usize,
+    pk: &[PackedK],
+    nv: usize,
+    nb: usize,
+    y: *mut f32,
+    y_stride: usize,
+) {
+    let quad = nb * Q232_LAY_BYTES;
+    assert!(nv > 0 && rows.is_multiple_of(4) && pk.len() >= pack_k_len(nv, nb) && w.len() >= rows / 4 * quad);
+    unsafe {
+        gemm_rows(&K232 { w: w.as_ptr(), quad }, 1.0, rows, pk, nv, nb, y, y_stride);
+    }
+}
+
+/// `Q2_32` SDOT decode/verify matmul (`nv >= 1`, 5-vector batching, 32-weight groups, 6-bit scales & mins).
+///
+/// # Safety
+/// FEAT_DotProd; `w` holds `rows / 4` quads of `Q2_32` layout for `x.len() / nv` blocks; `rows` is a multiple of 4.
+#[target_feature(enable = "dotprod")]
+pub unsafe fn q232_lay_matmul(w: &[u8], rows: usize, x: &[BlockQ8K], nv: usize, y: *mut f32, y_stride: usize) {
+    assert!(nv >= 1 && rows.is_multiple_of(4) && x.len().is_multiple_of(nv));
+    let nb = x.len() / nv;
+    assert!(w.len() >= rows / 4 * nb * Q232_LAY_BYTES);
+    unsafe {
+        let mut v0 = 0usize;
+        while v0 < nv {
+            let take = (nv - v0).min(5);
+            let xs = &x[v0 * nb..(v0 + take) * nb];
+            let ys = y.add(v0 * y_stride);
+            match take {
+                1 => q232_lay_pass::<1>(w, rows, xs, nb, ys, y_stride),
+                2 => q232_lay_pass::<2>(w, rows, xs, nb, ys, y_stride),
+                3 => q232_lay_pass::<3>(w, rows, xs, nb, ys, y_stride),
+                4 => q232_lay_pass::<4>(w, rows, xs, nb, ys, y_stride),
+                _ => q232_lay_pass::<5>(w, rows, xs, nb, ys, y_stride),
+            }
+            v0 += take;
+        }
+    }
+}
+
+#[target_feature(enable = "dotprod")]
+unsafe fn q232_lay_pass<const NV: usize>(
+    w: &[u8],
+    rows: usize,
+    x: &[BlockQ8K],
+    nb: usize,
+    y: *mut f32,
+    y_stride: usize,
+) {
+    let quad = nb * Q232_LAY_BYTES;
+    unsafe {
+        let m3 = vdupq_n_u8(3);
+        for r0 in (0..rows).step_by(4) {
+            let base = w.as_ptr().add((r0 / 4) * quad);
+            let mut acc = [vdupq_n_f32(0.0); NV];
+            let mut accm = [vdupq_n_f32(0.0); NV];
+            for b in 0..nb {
+                let g = base.add(b * Q232_LAY_BYTES);
+                let pf = if b + 1 < nb {
+                    base.add((b + 1) * Q232_LAY_BYTES)
+                } else if r0 + 4 < rows {
+                    base.add(quad)
+                } else {
+                    core::ptr::null()
+                };
+                if !pf.is_null() {
+                    core::arch::asm!(
+                        "prfm pldl1keep, [{p}]",
+                        "prfm pldl1keep, [{p}, #128]",
+                        "prfm pldl1keep, [{p}, #256]",
+                        p = in(reg) pf,
+                        options(nostack, readonly, preserves_flags)
+                    );
+                }
+                let mut isum = [vdupq_n_s32(0); NV];
+                let mut imin = [vdupq_n_s32(0); NV];
+                for k in 0..8 {
+                    let lanes = |o: usize| {
+                        let s = vmovl_u8(vreinterpret_u8_u32(vld1_dup_u32(g.add(o) as *const u32)));
+                        vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(s)))
+                    };
+                    let (sc, mn) = (lanes(16 + 4 * k), lanes(48 + 4 * k));
+                    let r0b = vld1q_u8(g.add(80 + (2 * k) * 16));
+                    let r1b = vld1q_u8(g.add(80 + (2 * k + 1) * 16));
+                    let a00 = vreinterpretq_s8_u8(vandq_u8(r0b, m3));
+                    let a01 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(r0b), m3));
+                    let a02 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(r0b), m3));
+                    let a03 = vreinterpretq_s8_u8(vshrq_n_u8::<6>(r0b));
+                    let a10 = vreinterpretq_s8_u8(vandq_u8(r1b, m3));
+                    let a11 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(r1b), m3));
+                    let a12 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(r1b), m3));
+                    let a13 = vreinterpretq_s8_u8(vshrq_n_u8::<6>(r1b));
+                    for v in 0..NV {
+                        let xb = x.get_unchecked(v * nb + b);
+                        let xp = xb.qs.as_ptr().add(32 * k);
+                        let dup = |o: usize| vreinterpretq_s8_s64(vld1q_dup_s64(xp.add(o) as *const i64));
+                        let (x0, x1, x2, x3) = (dup(0), dup(8), dup(16), dup(24));
+                        let s = sdot(sdot(sdot(sdot(vdupq_n_s32(0), a00, x0), a01, x1), a02, x2), a03, x3);
+                        let t = sdot(sdot(sdot(sdot(vdupq_n_s32(0), a10, x0), a11, x1), a12, x2), a13, x3);
+                        isum[v] = vmlaq_s32(isum[v], vpaddq_s32(s, t), sc);
+                        let bs = xb.bsums[2 * k] as i32 + xb.bsums[2 * k + 1] as i32;
+                        imin[v] = vmlaq_s32(imin[v], mn, vdupq_n_s32(bs));
+                    }
+                }
+                let (d, dm) = (fcvtl(vld1_u16(g as *const u16)), fcvtl(vld1_u16(g.add(8) as *const u16)));
+                for v in 0..NV {
+                    let xd = x.get_unchecked(v * nb + b).d;
+                    acc[v] = vfmaq_f32(acc[v], vmulq_n_f32(d, xd), vcvtq_f32_s32(isum[v]));
+                    accm[v] = vfmaq_f32(accm[v], vmulq_n_f32(dm, xd), vcvtq_f32_s32(imin[v]));
+                }
+            }
+            for v in 0..NV {
+                vst1q_f32(y.add(v * y_stride + r0), vsubq_f32(acc[v], accm[v]));
+            }
+        }
+    }
+}
+
 /// SMMLA prefill matmul over rows laid out by `q2k_lay4` (`336 B/block`), followed by the exact L1-hot `dmin * bsums`
 /// subtraction pass (zero changes to `PackedQ6` or `gemm_rows`).
 ///
@@ -4979,30 +5162,56 @@ pub unsafe fn gemm_q2k_lay(
     unsafe {
         gemm_rows(&K2 { w: w.as_ptr(), quad }, 1.0, rows, pk, nv, nb, y, y_stride);
         // Subtract exact per-group min term: sum_b (dm * x_d) * sum_g (mn[g] * bsums[g]).
+        // Chunk nv by 16 so `mn` nibbles are loaded & de-interleaved ONCE via `vld4q_u8` per (quad, block, chunk).
+        const VC: usize = 16;
         for r0 in (0..rows).step_by(4) {
             let base = w.as_ptr().add((r0 / 4) * quad);
-            for v in 0..nv {
-                let mut accm = vdupq_n_f32(0.0);
+            let mut v0 = 0usize;
+            while v0 < nv {
+                let take = (nv - v0).min(VC);
+                let mut accm = [vdupq_n_f32(0.0); VC];
                 for b in 0..nb {
                     let g0 = base.add(b * Q2_LAY_BYTES);
-                    let xb = x.get_unchecked(v * nb + b);
-                    let mut imin0 = vdupq_n_s32(0);
-                    let mut imin1 = vdupq_n_s32(0);
-                    for k in 0..8 {
-                        let g0i = 2 * k;
-                        let raw0 = vreinterpret_u8_u32(vld1_dup_u32(g0.add(16 + 4 * g0i) as *const u32));
-                        let mn0 = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(vshr_n_u8::<4>(raw0)))));
-                        imin0 = vmlaq_s32(imin0, mn0, vdupq_n_s32(xb.bsums[g0i] as i32));
-                        let g1i = 2 * k + 1;
-                        let raw1 = vreinterpret_u8_u32(vld1_dup_u32(g0.add(16 + 4 * g1i) as *const u32));
-                        let mn1 = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(vshr_n_u8::<4>(raw1)))));
-                        imin1 = vmlaq_s32(imin1, mn1, vdupq_n_s32(xb.bsums[g1i] as i32));
-                    }
                     let dm = fcvtl(vld1_u16(g0.add(8) as *const u16));
-                    accm = vfmaq_f32(accm, vmulq_n_f32(dm, xb.d), vcvtq_f32_s32(vaddq_s32(imin0, imin1)));
+                    let raw4 = vld4q_u8(g0.add(16));
+                    let mn0 = vshrq_n_u8::<4>(raw4.0);
+                    let mn1 = vshrq_n_u8::<4>(raw4.1);
+                    let mn2 = vshrq_n_u8::<4>(raw4.2);
+                    let mn3 = vshrq_n_u8::<4>(raw4.3);
+                    let m0l = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(mn0)));
+                    let m0h = vreinterpretq_s16_u16(vmovl_high_u8(mn0));
+                    let m1l = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(mn1)));
+                    let m1h = vreinterpretq_s16_u16(vmovl_high_u8(mn1));
+                    let m2l = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(mn2)));
+                    let m2h = vreinterpretq_s16_u16(vmovl_high_u8(mn2));
+                    let m3l = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(mn3)));
+                    let m3h = vreinterpretq_s16_u16(vmovl_high_u8(mn3));
+                    let mut vi = 0usize;
+                    while vi < take {
+                        let xb = x.get_unchecked((v0 + vi) * nb + b);
+                        let bp = xb.bsums.as_ptr();
+                        let b0 = vld1q_s16(bp);
+                        let b1 = vld1q_s16(bp.add(8));
+                        let b0l = vget_low_s16(b0);
+                        let b0h = vget_high_s16(b0);
+                        let b1l = vget_low_s16(b1);
+                        let b1h = vget_high_s16(b1);
+                        let s0 = vmlal_s16(vmlal_s16(vmlal_s16(vmull_s16(vget_low_s16(m0l), b0l), vget_high_s16(m0l), b0h), vget_low_s16(m0h), b1l), vget_high_s16(m0h), b1h);
+                        let s1 = vmlal_s16(vmlal_s16(vmlal_s16(vmull_s16(vget_low_s16(m1l), b0l), vget_high_s16(m1l), b0h), vget_low_s16(m1h), b1l), vget_high_s16(m1h), b1h);
+                        let s2 = vmlal_s16(vmlal_s16(vmlal_s16(vmull_s16(vget_low_s16(m2l), b0l), vget_high_s16(m2l), b0h), vget_low_s16(m2h), b1l), vget_high_s16(m2h), b1h);
+                        let s3 = vmlal_s16(vmlal_s16(vmlal_s16(vmull_s16(vget_low_s16(m3l), b0l), vget_high_s16(m3l), b0h), vget_low_s16(m3h), b1l), vget_high_s16(m3h), b1h);
+                        let p01 = vpaddq_s32(s0, s1);
+                        let p23 = vpaddq_s32(s2, s3);
+                        let imin = vpaddq_s32(p01, p23);
+                        accm[vi] = vfmaq_f32(accm[vi], vmulq_n_f32(dm, xb.d), vcvtq_f32_s32(imin));
+                        vi += 1;
+                    }
                 }
-                let yp = y.add(v * y_stride + r0);
-                vst1q_f32(yp, vsubq_f32(vld1q_f32(yp), accm));
+                for vi in 0..take {
+                    let yp = y.add((v0 + vi) * y_stride + r0);
+                    vst1q_f32(yp, vsubq_f32(vld1q_f32(yp), accm[vi]));
+                }
+                v0 += take;
             }
         }
     }

@@ -2556,11 +2556,13 @@ fn nemo_flat_mqa() -> bool {
     *ON
 }
 
-/// Target laid-out format for in-RAM promoted FITQ2 routed experts (`TORC_FITQ2_EXP_CACHE=q4k_lay|q3k_lay|q4x4`).
+/// Target laid-out format for in-RAM promoted FITQ2 routed experts (`TORC_FITQ2_EXP_CACHE=q4k_lay|q3k_lay|q2k_lay|mixed|q4x4`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExpFmt {
     Q4KLay,
     Q3KLay,
+    Q2KLay,
+    Mixed,
     Q4X4,
 }
 
@@ -2568,6 +2570,8 @@ enum ExpFmt {
 fn exp_tail_fmt(has_profile: bool) -> Option<ExpFmt> {
     match crate::switches::get("TORC_FITQ2_EXP_TAIL").as_deref() {
         Some("0") | Some("none") | Some("off") | Some("fitq2") => None,
+        Some("mixed") | Some("mix") | Some("auto") => Some(ExpFmt::Mixed),
+        Some("q2_k") | Some("q2k") | Some("q2k_lay") | Some("10") => Some(ExpFmt::Q2KLay),
         Some("q3_k") | Some("q3k") | Some("q3k_lay") | Some("11") => Some(ExpFmt::Q3KLay),
         Some("q4_k") | Some("q4k") | Some("q4k_lay") | Some("12") => Some(ExpFmt::Q4KLay),
         Some("q4_0") | Some("q4") | Some("q4x4") | Some("2") => Some(ExpFmt::Q4X4),
@@ -2581,6 +2585,8 @@ fn mtp_exp_fmt(has_profile: bool) -> ExpFmt {
     match crate::switches::get("TORC_FITQ2_MTP_EXP").as_deref() {
         Some("q4_k") | Some("q4k") | Some("q4k_lay") | Some("12") => ExpFmt::Q4KLay,
         Some("q3_k") | Some("q3k") | Some("q3k_lay") | Some("11") => ExpFmt::Q3KLay,
+        Some("q2_k") | Some("q2k") | Some("q2k_lay") | Some("10") => ExpFmt::Q2KLay,
+        Some("mixed") | Some("mix") | Some("auto") => ExpFmt::Mixed,
         Some("q4_0") | Some("q4") | Some("q4x4") | Some("2") => ExpFmt::Q4X4,
         _ => exp_tail_fmt(has_profile).unwrap_or(ExpFmt::Q4KLay),
     }
@@ -2601,6 +2607,8 @@ struct ExpCacheCfg {
 impl ExpCacheCfg {
     fn from_env() -> Option<Self> {
         let fmt = match crate::switches::get("TORC_FITQ2_EXP_CACHE").as_deref() {
+            Some("mixed") | Some("mix") | Some("auto") => ExpFmt::Mixed,
+            Some("q2_k") | Some("q2k") | Some("q2k_lay") | Some("10") => ExpFmt::Q2KLay,
             Some("q4_k") | Some("q4k") | Some("q4k_lay") | Some("12") => ExpFmt::Q4KLay,
             Some("q3_k") | Some("q3k") | Some("q3k_lay") | Some("11") => ExpFmt::Q3KLay,
             Some("q4_0") | Some("q4") | Some("q4x4") | Some("2") => ExpFmt::Q4X4,
@@ -2628,9 +2636,27 @@ enum ExpWeights {
         lat: usize,
     },
     #[cfg(target_arch = "aarch64")]
+    #[cfg(target_arch = "aarch64")]
     Q3KLay {
         up: Vec<u8>,
         dn: Vec<u8>,
+        d_ff: usize,
+        lat: usize,
+    },
+    #[cfg(target_arch = "aarch64")]
+    Q2KLay {
+        up: Vec<u8>,
+        dn: Vec<u8>,
+        d_ff: usize,
+        lat: usize,
+    },
+    /// Per-matrix code-matched KLAY (`ty`: 10 = Q2_K, 11 = Q3_K, 12 = Q4_K) when `up` and `dn` use different codes.
+    #[cfg(target_arch = "aarch64")]
+    MixedLay {
+        up: Vec<u8>,
+        dn: Vec<u8>,
+        up_ty: u8,
+        dn_ty: u8,
         d_ff: usize,
         lat: usize,
     },
@@ -2763,6 +2789,102 @@ fn quantize_quad_q3k_lay(rows4: &[f32], k: usize, out: &mut [u8]) {
     }
 }
 
+/// Quantizes 4 contiguous FP32 rows (`rows4`, each `k` cols where `k = nb * 256`) directly into `Q2_32`
+/// (`336 B/block = 2.625 bpw`, 32-weight groups, 6-bit scales & mins, zero intermediate row buffers).
+#[cfg(target_arch = "aarch64")]
+fn quantize_quad_q232_lay(rows4: &[f32], k: usize, out: &mut [u8]) {
+    let nb = k / 256;
+    let lb = kernels::neon::Q232_LAY_BYTES;
+    debug_assert!(rows4.len() >= 4 * k && out.len() >= nb * lb);
+    let mut wq = [[0u8; 256]; 4];
+    for b in 0..nb {
+        let o = &mut out[b * lb..(b + 1) * lb];
+        o.fill(0);
+        for r in 0..4 {
+            let rblk = &rows4[r * k + b * 256..r * k + (b + 1) * 256];
+            let mut dl = [0.0f32; 8];
+            let mut ml = [0.0f32; 8];
+            let mut max_dl = 0.0f32;
+            let mut max_ml = 0.0f32;
+            for g in 0..8 {
+                let sub = &rblk[32 * g..32 * (g + 1)];
+                let (mut min_v, mut max_v) = (f32::INFINITY, f32::NEG_INFINITY);
+                for &x in sub {
+                    if x < min_v { min_v = x; }
+                    if x > max_v { max_v = x; }
+                }
+                if max_v - min_v < 1e-12 {
+                    continue;
+                }
+                let min_c = if min_v < 0.0 { -min_v } else { 0.0 };
+                let span = max_v + min_c;
+                if span < 1e-12 {
+                    continue;
+                }
+                let mut scale = span / 3.0;
+                let mut off = min_c;
+                // 1-step least-squares fit of (scale, -off) for q in {0, 1, 2, 3}.
+                let inv = 1.0 / scale;
+                let (mut sq, mut sq2, mut sx, mut sqx) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                for &x in sub {
+                    let q = ((x + off) * inv).round().clamp(0.0, 3.0);
+                    sq += q;
+                    sq2 += q * q;
+                    sx += x;
+                    sqx += q * x;
+                }
+                let det = 32.0 * sq2 - sq * sq;
+                if det > 1e-6 {
+                    let s_new = (32.0 * sqx - sq * sx) / det;
+                    let b_new = (sq2 * sx - sq * sqx) / det;
+                    if s_new > 0.0 && b_new <= 0.0 {
+                        scale = s_new;
+                        off = -b_new;
+                    }
+                }
+                dl[g] = scale;
+                ml[g] = off;
+                if scale > max_dl { max_dl = scale; }
+                if off > max_ml { max_ml = off; }
+            }
+            let dh = kops::fp32_to_fp16(max_dl / 63.0);
+            let mh = kops::fp32_to_fp16(max_ml / 63.0);
+            o[2 * r..2 * r + 2].copy_from_slice(&dh.to_le_bytes());
+            o[8 + 2 * r..8 + 2 * r + 2].copy_from_slice(&mh.to_le_bytes());
+            let d_eff = kernels::f16_to_f32(dh);
+            let m_eff = kernels::f16_to_f32(mh);
+            let inv_d = if d_eff > 0.0 { 1.0 / d_eff } else { 0.0 };
+            let inv_m = if m_eff > 0.0 { 1.0 / m_eff } else { 0.0 };
+            for g in 0..8 {
+                let sc_i = (dl[g] * inv_d).round().clamp(0.0, 63.0) as u8;
+                let mn_i = (ml[g] * inv_m).round().clamp(0.0, 63.0) as u8;
+                o[16 + 4 * g + r] = sc_i;
+                o[48 + 4 * g + r] = mn_i;
+                let sg = d_eff * sc_i as f32;
+                let mg = m_eff * mn_i as f32;
+                let inv_sg = if sg > 0.0 { 1.0 / sg } else { 0.0 };
+                for l in 0..32 {
+                    wq[r][32 * g + l] = if sg > 0.0 {
+                        ((rblk[32 * g + l] + mg) * inv_sg).round().clamp(0.0, 3.0) as u8
+                    } else {
+                        0
+                    };
+                }
+            }
+        }
+        for g in 0..8 {
+            for t in 0..2 {
+                for j in 0..16 {
+                    let r = 2 * t + (j / 8);
+                    let w = 32 * g + (j % 8);
+                    o[80 + (2 * g + t) * 16 + j] =
+                        (wq[r][w] & 3) | ((wq[r][w + 8] & 3) << 2) | ((wq[r][w + 16] & 3) << 4) | ((wq[r][w + 24] & 3) << 6);
+                }
+            }
+        }
+    }
+}
+
 /// Directly streams a `TY_FITQ2` matrix (128-row groups) into 4-row laid-out `Q4_K+KLAY`, `Q3_K+KLAY`, or `Q4_0+Q4X4`
 /// bytes with zero intermediate full-matrix allocation.
 #[cfg(target_arch = "aarch64")]
@@ -2822,6 +2944,23 @@ fn promote_fitq2_mat_to_lay(m: &OwnedMat, fmt: ExpFmt) -> Option<Vec<u8>> {
             advise_hugepage(&out);
             Some(out)
         }
+        ExpFmt::Q2KLay => {
+            let quad = nb * kernels::neon::Q232_LAY_BYTES;
+            let mut out = vec![0u8; (view.rows_n / 4) * quad];
+            for g in 0..ng {
+                if !kernels::fitq2::fitq2_dequant_group128_f32(&view, g, &mut gbuf) {
+                    return None;
+                }
+                for q4 in 0..32 {
+                    let r0 = q4 * 4 * k;
+                    let qi = g * 32 + q4;
+                    quantize_quad_q232_lay(&gbuf[r0..r0 + 4 * k], k, &mut out[qi * quad..(qi + 1) * quad]);
+                }
+            }
+            advise_hugepage(&out);
+            Some(out)
+        }
+        ExpFmt::Mixed => unreachable!("ExpFmt::Mixed resolves per matrix before calling promote_fitq2_mat_to_lay"),
         ExpFmt::Q4X4 => {
             let rb_src = nb * 8 * 18;
             let quad = nb * 8 * kernels::neon::Q4X4_GROUP;
@@ -2847,14 +2986,127 @@ fn promote_fitq2_mat_to_lay(m: &OwnedMat, fmt: ExpFmt) -> Option<Vec<u8>> {
 }
 
 #[cfg(target_arch = "aarch64")]
+static PROMOTE_MIX_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+#[cfg(target_arch = "aarch64")]
+static PROMOTE_CODE_COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn pick_mixed_exp_fmt(m: &OwnedMat) -> (ExpFmt, u8) {
+    if let Some(v) = kernels::fitq2::Fitq2View::parse(&m.data)
+        && let Some(idx) = kernels::fitq2::code_index(v.code_id)
+    {
+        if idx < 16 {
+            PROMOTE_CODE_COUNTS[idx].fetch_add(1, Ordering::Relaxed);
+        }
+        let k_x4 = kernels::fitq2::CODE_TABLE[idx].k_x4;
+        if k_x4 <= 10 {
+            return (ExpFmt::Q2KLay, 10);
+        } else if k_x4 <= 14 {
+            return (ExpFmt::Q3KLay, 11);
+        }
+    }
+    (ExpFmt::Q4KLay, 12)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn klay_quad_bytes(ty: u8, nb: usize) -> usize {
+    match ty {
+        10 => nb * kernels::neon::Q232_LAY_BYTES,
+        11 => nb * kernels::neon::Q3_LAY_BYTES,
+        _ => nb * kernels::neon::q45k_lay_bytes(false),
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn klay_matmul_ty(ty: u8, w: &[u8], rows: usize, x: &[kernels::BlockQ8K], nv: usize, y: *mut f32, y_stride: usize) {
+    unsafe {
+        match ty {
+            10 => kernels::neon::q232_lay_matmul(w, rows, x, nv, y, y_stride),
+            11 => kernels::neon::q3k_lay_matmul(w, rows, x, nv, y, y_stride),
+            _ => kernels::neon::q45k_lay_matmul(false, w, rows, x, nv, y, y_stride),
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn klay_gemm_or_sdot_ty(
+    ty: u8,
+    w: &[u8],
+    rows: usize,
+    x: &[kernels::BlockQ8K],
+    m: usize,
+    nb: usize,
+    y: *mut f32,
+    y_stride: usize,
+    pk6: &mut Vec<kernels::neon::PackedQ6>,
+    pkk: &mut Vec<kernels::neon::PackedK>,
+) {
+    unsafe {
+        if m >= 4 && has_i8mm() {
+            match ty {
+                10 => {
+                    let plen = kernels::neon::pack_k_len(m, nb);
+                    if pkk.len() < plen {
+                        pkk.resize(plen, kernels::neon::PackedK::default());
+                    }
+                    kernels::neon::pack_k(x, m, &mut pkk[..plen]);
+                    kernels::neon::gemm_q232_lay(w, rows, &pkk[..plen], m, nb, y, y_stride);
+                }
+                11 => {
+                    let plen = kernels::neon::pack_q6_len(m, nb);
+                    if pk6.len() < plen {
+                        pk6.resize(plen, kernels::neon::PackedQ6::default());
+                    }
+                    kernels::neon::pack_q6(x, m, &mut pk6[..plen]);
+                    kernels::neon::gemm_q3_lay(w, rows, &pk6[..plen], m, nb, y, y_stride);
+                }
+                _ => {
+                    let plen = kernels::neon::pack_k_len(m, nb);
+                    if pkk.len() < plen {
+                        pkk.resize(plen, kernels::neon::PackedK::default());
+                    }
+                    kernels::neon::pack_k(x, m, &mut pkk[..plen]);
+                    kernels::neon::gemm_q45k_lay(false, w, rows, &pkk[..plen], m, nb, y, y_stride);
+                }
+            }
+        } else {
+            klay_matmul_ty(ty, w, rows, x, m, y, y_stride);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
 fn promote_one_expert(up: &OwnedMat, dn: &OwnedMat, fmt: ExpFmt) -> Option<(ExpWeights, usize)> {
-    let up_l = promote_fitq2_mat_to_lay(up, fmt)?;
-    let dn_l = promote_fitq2_mat_to_lay(dn, fmt)?;
+    let (up_fmt, up_ty, dn_fmt, dn_ty) = match fmt {
+        ExpFmt::Mixed => {
+            let (uf, ut) = pick_mixed_exp_fmt(up);
+            let (df, dt) = pick_mixed_exp_fmt(dn);
+            PROMOTE_MIX_COUNTS[(ut - 10) as usize].fetch_add(1, Ordering::Relaxed);
+            PROMOTE_MIX_COUNTS[(dt - 10) as usize].fetch_add(1, Ordering::Relaxed);
+            (uf, ut, df, dt)
+        }
+        ExpFmt::Q2KLay => (ExpFmt::Q2KLay, 10, ExpFmt::Q2KLay, 10),
+        ExpFmt::Q3KLay => (ExpFmt::Q3KLay, 11, ExpFmt::Q3KLay, 11),
+        ExpFmt::Q4KLay => (ExpFmt::Q4KLay, 12, ExpFmt::Q4KLay, 12),
+        ExpFmt::Q4X4 => (ExpFmt::Q4X4, 2, ExpFmt::Q4X4, 2),
+    };
+    let up_l = promote_fitq2_mat_to_lay(up, up_fmt)?;
+    let dn_l = promote_fitq2_mat_to_lay(dn, dn_fmt)?;
     let gross_bytes = up_l.len() + dn_l.len();
-    let w = match fmt {
-        ExpFmt::Q4KLay => ExpWeights::Q4KLay { up: up_l, dn: dn_l, d_ff: up.rows, lat: dn.rows },
-        ExpFmt::Q3KLay => ExpWeights::Q3KLay { up: up_l, dn: dn_l, d_ff: up.rows, lat: dn.rows },
-        ExpFmt::Q4X4 => ExpWeights::Q4X4 { up: up_l, dn: dn_l, d_ff: up.rows, lat: dn.rows },
+    let w = if up_ty != dn_ty {
+        ExpWeights::MixedLay { up: up_l, dn: dn_l, up_ty, dn_ty, d_ff: up.rows, lat: dn.rows }
+    } else {
+        match up_fmt {
+            ExpFmt::Q4KLay => ExpWeights::Q4KLay { up: up_l, dn: dn_l, d_ff: up.rows, lat: dn.rows },
+            ExpFmt::Q3KLay => ExpWeights::Q3KLay { up: up_l, dn: dn_l, d_ff: up.rows, lat: dn.rows },
+            ExpFmt::Q2KLay => ExpWeights::Q2KLay { up: up_l, dn: dn_l, d_ff: up.rows, lat: dn.rows },
+            ExpFmt::Q4X4 => ExpWeights::Q4X4 { up: up_l, dn: dn_l, d_ff: up.rows, lat: dn.rows },
+            ExpFmt::Mixed => unreachable!(),
+        }
     };
     Some((w, gross_bytes))
 }
@@ -2900,13 +3152,18 @@ fn promote_eligible_slots(
         return;
     }
     todo.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let est_per_half = match cfg.fmt {
+        ExpFmt::Q2KLay | ExpFmt::Mixed => 1_050_000usize,
+        ExpFmt::Q3KLay => 1_400_000usize,
+        _ => 1_850_000usize,
+    };
     let est_gross = slots
         .get(todo[0].1)
         .and_then(|s| match &s.w {
-            ExpWeights::Fitq2(up, _) => Some(if up.rows >= 3072 { 3_700_000usize } else { 1_850_000usize }),
+            ExpWeights::Fitq2(up, _) => Some(if up.rows >= 3072 { est_per_half * 2 } else { est_per_half }),
             _ => None,
         })
-        .unwrap_or(1_850_000usize);
+        .unwrap_or(est_per_half);
     let room = cfg.max_gross_bytes.saturating_sub(*gross_bytes) / est_gross;
     if room == 0 {
         return;
@@ -6089,6 +6346,8 @@ impl Nemo {
                         #[cfg(target_arch = "aarch64")]
                         ExpWeights::Q4KLay { up, dn, .. }
                         | ExpWeights::Q3KLay { up, dn, .. }
+                        | ExpWeights::Q2KLay { up, dn, .. }
+                        | ExpWeights::MixedLay { up, dn, .. }
                         | ExpWeights::Q4X4 { up, dn, .. } => up.len() + dn.len(),
                     })
                     .sum();
@@ -6159,7 +6418,12 @@ impl Nemo {
                             })
                             .collect();
                         picks.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-                        let est_gross = if pipe_tp || three_stage { 3_700_000usize } else { 1_850_000usize };
+                        let est_per_half = match cfg.fmt {
+                            ExpFmt::Q2KLay | ExpFmt::Mixed => 1_050_000usize,
+                            ExpFmt::Q3KLay => 1_400_000usize,
+                            _ => 1_850_000usize,
+                        };
+                        let est_gross = if pipe_tp || three_stage { est_per_half * 2 } else { est_per_half };
                         let max_cnt = budget / est_gross;
                         if picks.len() > max_cnt {
                             picks.truncate(max_cnt);
@@ -6182,9 +6446,22 @@ impl Nemo {
                             }
                         }
                         trim_allocator();
+                        let mx = [
+                            PROMOTE_MIX_COUNTS[0].load(Ordering::Relaxed),
+                            PROMOTE_MIX_COUNTS[1].load(Ordering::Relaxed),
+                            PROMOTE_MIX_COUNTS[2].load(Ordering::Relaxed),
+                        ];
+                        let codes_s: String = (0..16)
+                            .filter_map(|c| {
+                                let v = PROMOTE_CODE_COUNTS[c].load(Ordering::Relaxed);
+                                (v > 0).then(|| format!("c{c}={v}"))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",");
                         eprintln!(
-                            "nemochonk exp-cache: profile-prewarmed {exp_promoted_count} experts ({:.1} MiB gross) from {prof_path} in {:.2} s",
+                            "nemochonk exp-cache: profile-prewarmed {exp_promoted_count} experts ({:.1} MiB gross{}) from {prof_path} in {:.2} s",
                             exp_promoted_net_bytes as f64 / 1048576.0,
+                            if mx[0] + mx[1] + mx[2] > 0 { format!(", q2={}/q3={}/q4+={} [{codes_s}]", mx[0], mx[1], mx[2]) } else { String::new() },
                             t_pw.elapsed().as_secs_f64()
                         );
                         if let Some(tail_fmt) = exp_tail_fmt(true) {
@@ -11713,7 +11990,7 @@ impl Nemo {
                     #[cfg(target_arch = "aarch64")]
                     ExpWeights::Q4KLay { .. } => has_q4k = true,
                     #[cfg(target_arch = "aarch64")]
-                    ExpWeights::Q3KLay { .. } => has_q3k = true,
+                    ExpWeights::Q3KLay { .. } | ExpWeights::Q2KLay { .. } | ExpWeights::MixedLay { .. } => has_q3k = true,
                     #[cfg(target_arch = "aarch64")]
                     ExpWeights::Q4X4 { .. } => has_q4x4 = true,
                 }
@@ -12108,6 +12385,89 @@ impl Nemo {
                                                     );
                                                 }
                                             }
+                                        });
+                                    });
+                                });
+                            });
+                            return;
+                        }
+                        #[cfg(target_arch = "aarch64")]
+                        ExpWeights::Q2KLay { up, dn, d_ff, lat: e_lat }
+                        | ExpWeights::MixedLay { up, dn, d_ff, lat: e_lat, .. } => {
+                            let (up_ty, dn_ty) = match &exps[e as usize].w {
+                                ExpWeights::MixedLay { up_ty, dn_ty, .. } => (*up_ty, *dn_ty),
+                                _ => (10, 10),
+                            };
+                            let d_ff = *d_ff;
+                            let e_lat = *e_lat;
+                            let nb_h = d_ff / QK;
+                            let xq_all = xq_all_ref.unwrap();
+                            thread_local! {
+                                static TL_Q8K2_IN: core::cell::RefCell<Vec<kernels::BlockQ8K>> = const { core::cell::RefCell::new(Vec::new()) };
+                                static TL_Q82_H: core::cell::RefCell<Q8> = core::cell::RefCell::new(Q8::default());
+                                static TL_PK6_2: core::cell::RefCell<Vec<kernels::neon::PackedQ6>> = const { core::cell::RefCell::new(Vec::new()) };
+                                static TL_PKK_2: core::cell::RefCell<Vec<kernels::neon::PackedK>> = const { core::cell::RefCell::new(Vec::new()) };
+                                static TL_HB_K2: core::cell::RefCell<Vec<f32>> = core::cell::RefCell::new(Vec::new());
+                            }
+                            TL_Q8K2_IN.with(|c_in| {
+                                TL_Q82_H.with(|c_hq| {
+                                    TL_PK6_2.with(|c_pk6| {
+                                        TL_PKK_2.with(|c_pkk| {
+                                            TL_HB_K2.with(|c_hb| {
+                                                let mut q_in = c_in.borrow_mut();
+                                                let mut hq = c_hq.borrow_mut();
+                                                let mut pk6 = c_pk6.borrow_mut();
+                                                let mut pkk = c_pkk.borrow_mut();
+                                                let mut hb = c_hb.borrow_mut();
+                                                if q_in.len() < m * nb_in {
+                                                    q_in.resize(m * nb_in, kernels::BlockQ8K::default());
+                                                }
+                                                for (j, &(tok, _)) in items.iter().enumerate() {
+                                                    q_in[j * nb_in..(j + 1) * nb_in]
+                                                        .copy_from_slice(&xq_all.k[tok * nb_in..(tok + 1) * nb_in]);
+                                                }
+                                                if hb.len() < m * d_ff {
+                                                    hb.resize(m * d_ff, 0.0);
+                                                }
+                                                klay_gemm_or_sdot_ty(
+                                                    up_ty,
+                                                    up,
+                                                    d_ff,
+                                                    &q_in[..m * nb_in],
+                                                    m,
+                                                    nb_in,
+                                                    hb.as_mut_ptr(),
+                                                    d_ff,
+                                                    &mut pk6,
+                                                    &mut pkk,
+                                                );
+                                                if hq.k.len() < m * nb_h {
+                                                    hq.k.resize(m * nb_h, kernels::BlockQ8K::default());
+                                                    hq.g.resize(m * nb_h, kernels::Groups32::default());
+                                                }
+                                                for j in 0..m {
+                                                    let row_h = &mut hb[j * d_ff..(j + 1) * d_ff];
+                                                    unsafe { clamped_relu2_slice_neon(row_h, clamp) };
+                                                    kops::q8k_quantize_one(
+                                                        false,
+                                                        false,
+                                                        row_h,
+                                                        hq.sub_mut(j * nb_h..(j + 1) * nb_h),
+                                                    );
+                                                }
+                                                klay_gemm_or_sdot_ty(
+                                                    dn_ty,
+                                                    dn,
+                                                    e_lat,
+                                                    &hq.k[..m * nb_h],
+                                                    m,
+                                                    nb_h,
+                                                    dst.as_mut_ptr(),
+                                                    e_lat,
+                                                    &mut pk6,
+                                                    &mut pkk,
+                                                );
+                                            });
                                         });
                                     });
                                 });
@@ -12751,7 +13111,10 @@ impl Nemo {
                         }
                     }
                     #[cfg(target_arch = "aarch64")]
-                    ExpWeights::Q4KLay { .. } | ExpWeights::Q3KLay { .. } => {
+                    ExpWeights::Q4KLay { .. }
+                    | ExpWeights::Q3KLay { .. }
+                    | ExpWeights::Q2KLay { .. }
+                    | ExpWeights::MixedLay { .. } => {
                         all_q4x4 = false;
                         all_fitq2 = false;
                     }
@@ -12809,6 +13172,14 @@ impl Nemo {
                             ExpWeights::Q3KLay { up, .. } => {
                                 kernels::neon::q3k_lay_matmul(&up[q0 * up_q3k_quad..q1 * up_q3k_quad], 512, xk_ref, 1, hb.as_mut_ptr(), 512);
                             }
+                            ExpWeights::Q2KLay { up, .. } => {
+                                let qs = nb_in * kernels::neon::Q232_LAY_BYTES;
+                                kernels::neon::q232_lay_matmul(&up[q0 * qs..q1 * qs], 512, xk_ref, 1, hb.as_mut_ptr(), 512);
+                            }
+                            ExpWeights::MixedLay { up, up_ty, .. } => {
+                                let qs = klay_quad_bytes(*up_ty, nb_in);
+                                klay_matmul_ty(*up_ty, &up[q0 * qs..q1 * qs], 512, xk_ref, 1, hb.as_mut_ptr(), 512);
+                            }
                             _ => unreachable!(),
                         }
                     }
@@ -12844,6 +13215,29 @@ impl Nemo {
                             ExpWeights::Q3KLay { dn, .. } => {
                                 kernels::neon::q3k_lay_matmul(
                                     &dn[q0 * dn_q3k_quad..q1 * dn_q3k_quad],
+                                    dn_step,
+                                    &hk_ref[ai * nb_h..(ai + 1) * nb_h],
+                                    1,
+                                    dst.as_mut_ptr(),
+                                    dn_step,
+                                );
+                            }
+                            ExpWeights::Q2KLay { dn, .. } => {
+                                let qs = nb_h * kernels::neon::Q232_LAY_BYTES;
+                                kernels::neon::q232_lay_matmul(
+                                    &dn[q0 * qs..q1 * qs],
+                                    dn_step,
+                                    &hk_ref[ai * nb_h..(ai + 1) * nb_h],
+                                    1,
+                                    dst.as_mut_ptr(),
+                                    dn_step,
+                                );
+                            }
+                            ExpWeights::MixedLay { dn, dn_ty, .. } => {
+                                let qs = klay_quad_bytes(*dn_ty, nb_h);
+                                klay_matmul_ty(
+                                    *dn_ty,
+                                    &dn[q0 * qs..q1 * qs],
                                     dn_step,
                                     &hk_ref[ai * nb_h..(ai + 1) * nb_h],
                                     1,
@@ -13197,7 +13591,15 @@ impl Nemo {
                     matches!(&exps[e as usize].w, ExpWeights::Fitq2(u, d) if u.ty != kernels::TY_FITQ2 && (matches!(u.ty, 2 | 3 | 6 | 7 | 8 | 20 | 39) || matches!(d.ty, 2 | 3 | 6 | 7 | 8 | 20 | 39)))
                 });
                 let has_q4k_mix = has_ggml_k
-                    || active.iter().any(|&(e, _)| matches!(exps[e as usize].w, ExpWeights::Q4KLay { .. } | ExpWeights::Q3KLay { .. }));
+                    || active.iter().any(|&(e, _)| {
+                        matches!(
+                            exps[e as usize].w,
+                            ExpWeights::Q4KLay { .. }
+                                | ExpWeights::Q3KLay { .. }
+                                | ExpWeights::Q2KLay { .. }
+                                | ExpWeights::MixedLay { .. }
+                        )
+                    });
                 let has_q4x4_mix = has_ggml_g
                     || active.iter().any(|&(e, _)| matches!(exps[e as usize].w, ExpWeights::Q4X4 { .. }));
                 let up_chunks = d_ff_exp / 512;
@@ -13282,6 +13684,22 @@ impl Nemo {
                                 let mut hb = [0.0f32; 512];
                                 unsafe {
                                     kernels::neon::q3k_lay_matmul(&up[q0 * up_q3k_quad..q1 * up_q3k_quad], 512, xk_ref, 1, hb.as_mut_ptr(), 512);
+                                }
+                                clamped_relu2_inplace(&mut hb, clamp);
+                                let mut dg = [kernels::Groups32::default(); 2];
+                                let kd = unsafe { hkp.slice(ai * nb_h + ci * 2, 2) };
+                                kops::q8k_quantize_one(false, false, &hb, kernels::Q8m { k: kd, g: &mut dg });
+                            }
+                            ExpWeights::Q2KLay { up, .. } | ExpWeights::MixedLay { up, .. } => {
+                                let up_ty = match &exps[e as usize].w {
+                                    ExpWeights::MixedLay { up_ty, .. } => *up_ty,
+                                    _ => 10,
+                                };
+                                let qs = klay_quad_bytes(up_ty, nb_in);
+                                let (q0, q1) = (r0 / 4, (r0 + 512) / 4);
+                                let mut hb = [0.0f32; 512];
+                                unsafe {
+                                    klay_matmul_ty(up_ty, &up[q0 * qs..q1 * qs], 512, xk_ref, 1, hb.as_mut_ptr(), 512);
                                 }
                                 clamped_relu2_inplace(&mut hb, clamp);
                                 let mut dg = [kernels::Groups32::default(); 2];
@@ -13379,6 +13797,19 @@ impl Nemo {
                                 let dst = unsafe { pp.slice(ai * lat + r0, 128) };
                                 unsafe {
                                     kernels::neon::q3k_lay_matmul(&dn[q0 * dn_q3k_quad..q1 * dn_q3k_quad], 128, &hk_ref[ai * nb_h..(ai + 1) * nb_h], 1, dst.as_mut_ptr(), 128);
+                                }
+                                for v in dst.iter_mut() { *v *= wt; }
+                            }
+                            ExpWeights::Q2KLay { dn, .. } | ExpWeights::MixedLay { dn, .. } => {
+                                let dn_ty = match &exps[e as usize].w {
+                                    ExpWeights::MixedLay { dn_ty, .. } => *dn_ty,
+                                    _ => 10,
+                                };
+                                let qs = klay_quad_bytes(dn_ty, nb_h);
+                                let (q0, q1) = (r0 / 4, (r0 + 128) / 4);
+                                let dst = unsafe { pp.slice(ai * lat + r0, 128) };
+                                unsafe {
+                                    klay_matmul_ty(dn_ty, &dn[q0 * qs..q1 * qs], 128, &hk_ref[ai * nb_h..(ai + 1) * nb_h], 1, dst.as_mut_ptr(), 128);
                                 }
                                 for v in dst.iter_mut() { *v *= wt; }
                             }
@@ -15065,7 +15496,10 @@ fn run_routed_small_batch_zero_ulp(
         let slot = &exps[g.exp as usize];
         slot.hits.fetch_add(g.cnt as u32, Ordering::Relaxed);
         match &slot.w {
-            ExpWeights::Q4KLay { .. } | ExpWeights::Q3KLay { .. } => has_q4k = true,
+            ExpWeights::Q4KLay { .. }
+            | ExpWeights::Q3KLay { .. }
+            | ExpWeights::Q2KLay { .. }
+            | ExpWeights::MixedLay { .. } => has_q4k = true,
             ExpWeights::Q4X4 { .. } => has_q4x4 = true,
             ExpWeights::Fitq2(..) => has_fitq2 = true,
         }
@@ -15208,6 +15642,37 @@ fn run_routed_small_batch_zero_ulp(
                         m += take;
                     }
                 }
+                ExpWeights::Q2KLay { up, .. } | ExpWeights::MixedLay { up, .. } => {
+                    let up_ty = match &exps[g.exp as usize].w {
+                        ExpWeights::MixedLay { up_ty, .. } => *up_ty,
+                        _ => 10,
+                    };
+                    let qs = klay_quad_bytes(up_ty, nb_in);
+                    let (q0, q1) = (r0 / 4, (r0 + 512) / 4);
+                    let w_sl = &up[q0 * qs..q1 * qs];
+                    let mut m = 0usize;
+                    while m < cnt {
+                        let take = (cnt - m).min(5);
+                        let mut xk_loc = [kernels::BlockQ8K::default(); 5 * 16];
+                        debug_assert!(nb_in <= 16);
+                        for v in 0..take {
+                            let tok = g.toks[m + v] as usize;
+                            xk_loc[v * nb_in..(v + 1) * nb_in].copy_from_slice(&xk_ref[tok * nb_in..(tok + 1) * nb_in]);
+                        }
+                        let mut hb = [0.0f32; 5 * 512];
+                        unsafe {
+                            klay_matmul_ty(up_ty, w_sl, 512, &xk_loc[..take * nb_in], take, hb.as_mut_ptr(), 512);
+                        }
+                        clamped_relu2_inplace(&mut hb[..take * 512], clamp);
+                        for v in 0..take {
+                            let pidx = g.pairs[m + v] as usize;
+                            let mut dg = [kernels::Groups32::default(); 2];
+                            let kd = unsafe { hkp.slice(pidx * nb_h + ci * 2, 2) };
+                            kops::q8k_quantize_one(false, false, &hb[v * 512..(v + 1) * 512], kernels::Q8m { k: kd, g: &mut dg });
+                        }
+                        m += take;
+                    }
+                }
                 ExpWeights::Q4X4 { up, .. } => {
                     let (q0, q1) = (r0 / 4, (r0 + 512) / 4);
                     let w_sl = &up[q0 * up_q4x_quad..q1 * up_q4x_quad];
@@ -15334,6 +15799,44 @@ fn run_routed_small_batch_zero_ulp(
                         let mut yb = [0.0f32; 5 * 192];
                         unsafe {
                             kernels::neon::q3k_lay_matmul(w_sl, dn_step, hk_slice, take, yb.as_mut_ptr(), dn_step);
+                        }
+                        for v in 0..take {
+                            let pidx = g.pairs[m + v] as usize;
+                            let wt = pair_wt[pidx];
+                            let dst = unsafe { pp.slice(pidx * lat + r0, dn_step) };
+                            for i in 0..dn_step {
+                                dst[i] = yb[v * dn_step + i] * wt;
+                            }
+                        }
+                        m += take;
+                    }
+                }
+                ExpWeights::Q2KLay { dn, .. } | ExpWeights::MixedLay { dn, .. } => {
+                    let dn_ty = match &exps[g.exp as usize].w {
+                        ExpWeights::MixedLay { dn_ty, .. } => *dn_ty,
+                        _ => 10,
+                    };
+                    let qs = klay_quad_bytes(dn_ty, nb_h);
+                    let (q0, q1) = (r0 / 4, (r0 + dn_step) / 4);
+                    let w_sl = &dn[q0 * qs..q1 * qs];
+                    let mut m = 0usize;
+                    while m < cnt {
+                        let take = (cnt - m).min(5);
+                        let mut hk_loc = Vec::new();
+                        let mut hk_stk = [kernels::BlockQ8K::default(); 5 * 16];
+                        let hk_slice: &mut [kernels::BlockQ8K] = if take * nb_h <= hk_stk.len() {
+                            &mut hk_stk[..take * nb_h]
+                        } else {
+                            hk_loc.resize(take * nb_h, kernels::BlockQ8K::default());
+                            &mut hk_loc[..]
+                        };
+                        for v in 0..take {
+                            let pidx = g.pairs[m + v] as usize;
+                            hk_slice[v * nb_h..(v + 1) * nb_h].copy_from_slice(&hk_ref[pidx * nb_h..(pidx + 1) * nb_h]);
+                        }
+                        let mut yb = [0.0f32; 5 * 192];
+                        unsafe {
+                            klay_matmul_ty(dn_ty, w_sl, dn_step, hk_slice, take, yb.as_mut_ptr(), dn_step);
                         }
                         for v in 0..take {
                             let pidx = g.pairs[m + v] as usize;

@@ -401,4 +401,104 @@ mod q2k_lay_tests {
             }
         }
     }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn q232_lay_matches_ref_and_gemm_nv1_to_16() {
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let rows = 8usize;
+        let nb = 3usize;
+        let cols = nb * 256;
+        let lb = crate::neon::Q232_LAY_BYTES;
+        let mut lay = vec![0u8; (rows / 4) * nb * lb];
+        let mut w_f32 = vec![0.0f32; rows * cols];
+        for r0 in (0..rows).step_by(4) {
+            for b in 0..nb {
+                let o = &mut lay[(r0 / 4) * nb * lb + b * lb..(r0 / 4) * nb * lb + (b + 1) * lb];
+                let mut wq = [[0u8; 256]; 4];
+                for r in 0..4 {
+                    let dh = crate::q8k::f32_to_f16(0.005 * ((next() % 10) + 1) as f32);
+                    let mh = crate::q8k::f32_to_f16(0.004 * ((next() % 10) + 1) as f32);
+                    o[2 * r..2 * r + 2].copy_from_slice(&dh.to_le_bytes());
+                    o[8 + 2 * r..8 + 2 * r + 2].copy_from_slice(&mh.to_le_bytes());
+                    let d = crate::f16_to_f32(dh);
+                    let dm = crate::f16_to_f32(mh);
+                    for g in 0..8 {
+                        let sc = (next() % 64) as u8;
+                        let mn = (next() % 64) as u8;
+                        o[16 + 4 * g + r] = sc;
+                        o[48 + 4 * g + r] = mn;
+                        for l in 0..32 {
+                            let q = (next() % 4) as u8;
+                            wq[r][32 * g + l] = q;
+                            w_f32[(r0 + r) * cols + b * 256 + 32 * g + l] = d * sc as f32 * q as f32 - dm * mn as f32;
+                        }
+                    }
+                }
+                for g in 0..8 {
+                    for t in 0..2 {
+                        for j in 0..16 {
+                            let r = 2 * t + (j / 8);
+                            let w = 32 * g + (j % 8);
+                            o[80 + (2 * g + t) * 16 + j] =
+                                wq[r][w] | (wq[r][w + 8] << 2) | (wq[r][w + 16] << 4) | (wq[r][w + 24] << 6);
+                        }
+                    }
+                }
+            }
+        }
+        for &nv in &[1usize, 2, 3, 4, 5, 16] {
+            let mut xk = Vec::with_capacity(nv * nb);
+            let mut x_f32 = vec![0.0f32; nv * cols];
+            for v in 0..nv {
+                for b in 0..nb {
+                    let mut qs = [0i8; 256];
+                    let mut bsums = [0i16; 16];
+                    let d = 0.01 * ((v % 5) + 1) as f32;
+                    for g in 0..16 {
+                        let mut sum = 0i16;
+                        for l in 0..16 {
+                            let q = ((next() % 127) as i8) - 63;
+                            qs[16 * g + l] = q;
+                            sum += q as i16;
+                            x_f32[v * cols + b * 256 + 16 * g + l] = d * q as f32;
+                        }
+                        bsums[g] = sum;
+                    }
+                    xk.push(crate::BlockQ8K { d, qs, bsums });
+                }
+            }
+            let mut y = vec![0.0f32; nv * rows];
+            unsafe {
+                crate::neon::q232_lay_matmul(&lay, rows, &xk, nv, y.as_mut_ptr(), rows);
+            }
+            for v in 0..nv {
+                for r in 0..rows {
+                    let mut ref_s = 0.0f64;
+                    for c in 0..cols {
+                        ref_s += w_f32[r * cols + c] as f64 * x_f32[v * cols + c] as f64;
+                    }
+                    let got = y[v * rows + r] as f64;
+                    assert!((got - ref_s).abs() < 1e-3, "q232 nv={nv} v={v} r={r}: got={got} ref={ref_s}");
+                }
+            }
+            if std::arch::is_aarch64_feature_detected!("i8mm") {
+                let mut pk = vec![crate::neon::PackedK::default(); crate::neon::pack_k_len(nv, nb)];
+                let mut yg = vec![0.0f32; nv * rows];
+                unsafe {
+                    crate::neon::pack_k(&xk, nv, &mut pk);
+                    crate::neon::gemm_q232_lay(&lay, rows, &pk, nv, nb, yg.as_mut_ptr(), rows);
+                }
+                for i in 0..nv * rows {
+                    assert_eq!(yg[i].to_bits(), y[i].to_bits(), "q232 0-ULP mismatch nv={nv} i={i}: {} vs {}", yg[i], y[i]);
+                }
+            }
+        }
+    }
 }
