@@ -45,6 +45,6 @@ Unblock all dense Gemma 4 checkpoints in the MISFIT FITQ2 catalogue (12B Unified
 2. **Python importer tests (`tools/test_fitq2_import.py`):**
    - Round-trip `mul1` embedding codec test against reference `pack_rows` -> `decode`.
    - Synthetic dense `gemma4_unified_text` `exl3_fitq` safetensors -> GGUF import test (validating headers, `rope_freqs`, `output.weight`, `token_embd.weight`, `gemma4.*` KVs, tokenizer KVs).
-3. **Real-weight end-to-end check on M1 Max (using weights staged on `ruin-ultra`):**
+3. **Real-weight end-to-end check on M1 Max (using staged weights):**
    - Copy `abliter8-ai__Gemma-4-12B-it-FITQ2-2.5bpw` (5.0 GB) or `gemma-4-12b-it-fitq2-2.5bpw-snap.gguf` (5.2 GB) temporarily (updating registry if kept, or staging in scratch/testing and cleaning up carefully).
    - Run `misfit plan`, `misfit convert-gguf`, `misfit check`, and a real prompt through `misfit-gemma` / `misfit-server` comparing greedy output coherence, memory footprint, and `exl3_fitq` import vs `SNAP-GGUF`.
