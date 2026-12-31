@@ -698,7 +698,7 @@ impl AttnLayer {
     }
 
     /// The q projection's rows per query head: the head, and its gate head when gated.
-    fn q_stride(&self, hd: usize) -> usize {
+    pub(crate) fn q_stride(&self, hd: usize) -> usize {
         if self.gated { 2 * hd } else { hd }
     }
 }
@@ -1315,6 +1315,32 @@ pub fn attn_front_overlapped(
     ATTN_NS[PROJ_IN].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     let tp = std::time::Instant::now();
     prep_rows(h, ly, kv, pos0, pos4, &big, &mut kk, &vv, q, gate, n);
+    ATTN_NS[PREP].fetch_add(tp.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+/// Finishes an attention layer's front half when `m0` + `q / k / v` were computed by `npu::att_front_begin`
+/// into `mixed0`, `inj0`, `q_out`, `k_out`, `v_out`: runs CPU `qsa_prepare` and `prep_rows`.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_front_from_fused(
+    w: &Weights,
+    h: &Hparams,
+    ly: &AttnLayer,
+    kv: &mut KvCache,
+    pos0: u32,
+    pos4: Option<&[[u32; 4]]>,
+    mixed0: &[f32],
+    big: &[f32],
+    kk: &mut [f32],
+    vv: &[f32],
+    q: &mut [f32],
+    gate: &mut [f32],
+    n: usize,
+    planes: Option<Planes>,
+) -> Result<()> {
+    qsa_prepare(w, h, ly, kv, mixed0, n, pos0, planes);
+    let tp = std::time::Instant::now();
+    prep_rows(h, ly, kv, pos0, pos4, big, kk, vv, q, gate, n);
     ATTN_NS[PREP].fetch_add(tp.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }

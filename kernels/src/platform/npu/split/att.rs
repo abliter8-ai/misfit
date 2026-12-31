@@ -282,3 +282,178 @@ impl Npu {
         false
     }
 }
+
+/// Fused attention-layer front half: the first hyper-connection mixer (`m0`) followed immediately by `attn_q`,
+/// `attn_k`, and `attn_v` on `mixed0` inside one NPU graph (no `g` download, no `mixed0` re-upload, no CPU `mix`).
+#[derive(Clone, Copy)]
+pub struct AttFrontSpec {
+    pub m0: MixSpec,
+    pub q: i32,
+    pub k: i32,
+    pub v: i32,
+    pub dm: usize,
+    pub hc: usize,
+    pub eps: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct AttFrontIo {
+    pub n: usize,
+    pub res: *const f32,
+    pub mixed0: *mut f32,
+    pub inj0: *mut f32,
+    pub q: *mut f32,
+    pub k: *mut f32,
+    pub v: *mut f32,
+}
+
+impl Npu {
+    /// Starts the fused attention front graph (`m0` + `q/k/v`); `rec_finish` collects `mixed0`, `inj0`, `q`, `k`, `v`.
+    ///
+    /// # Safety
+    /// Every pointer in `io` holds its sizes (`res`: `n*hc*dm`, `mixed0`: `n*dm`, `inj0`: `n*hc`, `q/k/v`: `n*rows`),
+    /// and outputs remain valid and untouched until `rec_finish` returns.
+    pub unsafe fn att_front_begin(&mut self, s: &AttFrontSpec, io: &AttFrontIo) -> bool {
+        let nodes = 48usize;
+        if self.busy || self.broken.is_some() || self.g.x.is_none() || io.n == 0 {
+            return false;
+        }
+        let x = self.g.x.as_ref().unwrap();
+        let m = &s.m0;
+        if x.hc_pre_gated.is_none() || m.inj < 0 {
+            return false;
+        }
+        if [m.down, m.up, s.q, s.k, s.v].iter().any(|&id| !self.whole(id)) || !self.ok(m.inj) {
+            return false;
+        }
+        // SAFETY: norm table lives as long as the model
+        let Some(n0) = (unsafe { self.konst(m.norm, [s.dm as i64, s.hc as i64, 1, 1]) }) else {
+            return false;
+        };
+        let (n, nn, dmi, hci) = (io.n, io.n as i64, s.dm as i64, s.hc as i64);
+        let inv = 1.0f32 / s.hc as f32;
+        let f = &self.g.f;
+        let xf = self.g.x.as_ref().unwrap();
+        const F: usize = 4;
+        let tb = Instant::now();
+        // SAFETY: tensors of this context over uploaded weights and tables; every view lies inside its source
+        unsafe {
+            let c = self.g.meta_ctx(nodes, true);
+            if c.is_null() {
+                return false;
+            }
+            let gf = (f.ggml_new_graph_custom)(c, nodes, false);
+            let mut ins: Vec<(T, *const u8, usize)> = Vec::new();
+            let res_len = n * s.dm * s.hc;
+            let res_in = if self.in_arena(io.res, res_len) {
+                let t = (f.ggml_new_tensor_2d)(c, ggml::F32, dmi * hci, nn);
+                (f.ggml_set_input)(t);
+                if !self.put_at(t, io.res.cast(), res_len) {
+                    ins.push((t, io.res.cast(), res_len * F));
+                }
+                (xf.ggml_reshape_4d)(c, t, dmi, hci, nn, 1)
+            } else {
+                let t = (xf.ggml_new_tensor_4d)(c, ggml::F32, dmi, hci, nn, 1);
+                (f.ggml_set_input)(t);
+                ins.push((t, io.res.cast(), res_len * F));
+                t
+            };
+            let xn = (f.ggml_mul)(c, (f.ggml_rms_norm)(c, res_in, s.eps), n0);
+            let flat = (xf.ggml_reshape_4d)(c, xn, dmi * hci, nn, 1, 1);
+            let inj0 = (f.ggml_mul_mat)(c, self.w[m.inj as usize].t, flat);
+            (f.ggml_set_output)(inj0);
+            (f.ggml_build_forward_expand)(gf, inj0);
+            let lo = (xf.ggml_silu)(c, (f.ggml_scale)(c, (f.ggml_mul_mat)(c, self.w[m.down as usize].t, flat), inv));
+            let gate = (xf.ggml_reshape_4d)(c, (f.ggml_mul_mat)(c, self.w[m.up as usize].t, lo), dmi, hci, nn, 1);
+            let mixed0 = (xf.hc_pre_gated.unwrap())(c, xn, gate, inv);
+            (f.ggml_set_output)(mixed0);
+            (f.ggml_build_forward_expand)(gf, mixed0);
+            let mut plain: Vec<(T, *mut f32, usize)> = Vec::with_capacity(3);
+            for (wid, dst) in [(s.q, io.q), (s.k, io.k), (s.v, io.v)] {
+                let w = &self.w[wid as usize];
+                let t = (f.ggml_mul_mat)(c, w.t, mixed0);
+                (f.ggml_set_output)(t);
+                (f.ggml_build_forward_expand)(gf, t);
+                let len = n * w.rows;
+                if !self.put_at(t, dst, len) {
+                    plain.push((t, dst, len));
+                }
+            }
+            let mut over = Vec::new();
+            if !self.put_at(mixed0, io.mixed0, n * s.dm) {
+                over.push((mixed0, io.mixed0, n * s.dm));
+            }
+            let wide = self.w[m.inj as usize].wide();
+            let inj_out = super::rec::Narrow { t: inj0, dst: io.inj0, n, cols: s.hc, wide };
+            let rows = |id: i32| self.w[id as usize].rows;
+            // (8: fused attention front, distinct from rec=5/6 and att=7)
+            let shape = vec![
+                8,
+                n,
+                s.dm,
+                s.hc,
+                rows(m.down),
+                rows(s.q),
+                rows(s.k),
+                rows(s.v),
+                ins.len(),
+                over.len(),
+                plain.len(),
+            ];
+            match Self::place(&self.g, self.galloc, &mut self.planned, shape, gf) {
+                Ok(true) => {}
+                r => {
+                    (f.ggml_free)(c);
+                    if let Err(e) = r {
+                        self.fail(e);
+                    }
+                    return false;
+                }
+            }
+            self.build_s += tb.elapsed().as_secs_f64();
+            let tc = Instant::now();
+            let free = f.ggml_free;
+            if let Err(e) = self.put_all(&ins) {
+                free(c);
+                self.fail(e);
+                return false;
+            }
+            self.copy_in_s += tc.elapsed().as_secs_f64();
+            let async_here = self.async_queue && super::TEST_FAIL.is_none();
+            if async_here {
+                super::count_graph(super::Kind::Att);
+            } else if !self.queue(gf, super::Kind::Att) {
+                if self.drain() {
+                    free(c);
+                }
+                return false;
+            }
+            self.graphs += 1;
+            self.busy = true;
+            let (nt, nf): (T, *mut f32) = (std::ptr::null_mut(), std::ptr::null_mut());
+            self.rec_pend = Some(RecPend {
+                c,
+                plain,
+                over,
+                inj: Some(inj_out),
+                last: nt,
+                new_s: nt,
+                conv: nf,
+                ssm: nf,
+                taps: 0,
+                channels: 0,
+                wt: Vec::new(),
+                sl: Vec::new(),
+                ssm_len: 0,
+                check: None,
+            });
+            let started = if async_here { self.waiter.start_graph(gf as usize) } else { self.waiter.start() };
+            if started {
+                return true;
+            }
+        }
+        self.rec_pend = None;
+        self.give_up("the thread that waits for it has ended".into());
+        false
+    }
+}

@@ -1364,7 +1364,44 @@ impl Ngram {
     /// Runs the layer over the residual streams of n consecutive tokens starting at position pos0 (res is n x hc
     /// d_model). Prefetches the whole block's table rows in one coalesced pass and batches dequant + key/val matmuls
     /// up to 512 tokens (8x fewer NPU round-trips), while keeping `hist`/`cv` inside NG_CHUNK (64) so NG_RING never wraps.
+    /// Issues an early coalesced `table_ahead` prefetch for `tokens` at `pos0` (without mutating `self.tok`).
+    /// Returns the precomputed row indices so `apply_with_rows` skips recomputation and duplicate `madvise`.
+    pub fn prefetch_rows(&self, w: &Weights, tokens: &[u32], pos0: usize) -> Option<Vec<u32>> {
+        if tokens.len() <= 1 {
+            return None;
+        }
+        const TAB: &str = "per_layer_token_embd.weight";
+        let tab = w.tensor(TAB)?;
+        let _ = tab;
+        let te = w.entry(TAB)?;
+        let rb = (te.bytes / te.dims[1].max(1)) as usize;
+        let heads = (self.n - 1) * self.per;
+        let mut ar = vec![0u32; tokens.len() * heads];
+        let mut ring = self.tok.clone();
+        let mut r = [0u32; 64];
+        for (j, &t) in tokens.iter().enumerate() {
+            let p = pos0 + j;
+            ring[p % NG_RING] = self.idmap.get(t as usize).copied().unwrap_or(t) as i32;
+            self.rows_into(&ring, p, &mut r);
+            ar[j * heads..(j + 1) * heads].copy_from_slice(&r[..heads]);
+        }
+        w.table_ahead(&ar, rb);
+        Some(ar)
+    }
+
     pub fn apply(&mut self, w: &Weights, h: &Hparams, tokens: &[u32], pos0: usize, res: &mut [f32]) -> Result<()> {
+        self.apply_with_rows(w, h, tokens, pos0, res, None)
+    }
+
+    pub fn apply_with_rows(
+        &mut self,
+        w: &Weights,
+        h: &Hparams,
+        tokens: &[u32],
+        pos0: usize,
+        res: &mut [f32],
+        prefetched: Option<&[u32]>,
+    ) -> Result<()> {
         let mut prof = crate::Laps::start(&HC_NS);
         let (dm, hc) = (h.d_model as usize, h.hc as usize);
         let d = hc * dm;
@@ -1381,7 +1418,9 @@ impl Ngram {
         let mut emb = vec![0.0f32; outer * dm];
         let mut key = vec![0.0f32; outer * d];
         let mut val = vec![0.0f32; outer * dm];
-        let all_rows = if n > 1 {
+        let all_rows = if prefetched.is_some() {
+            Vec::new()
+        } else if n > 1 {
             let mut ar = vec![0u32; n * heads];
             let mut ring = self.tok.clone();
             let mut r = [0u32; 64];
@@ -1398,8 +1437,9 @@ impl Ngram {
         } else {
             Vec::new()
         };
+        let all_rows_ref: &[u32] = prefetched.unwrap_or(&all_rows);
         let mut one_rows = [0u32; 64];
-        if n == 1 {
+        if n == 1 && prefetched.is_none() {
             let t = tokens[0];
             let mut ring = [0i32; NG_RING];
             let len = self.tok.len().min(NG_RING);
@@ -1410,7 +1450,11 @@ impl Ngram {
         for b0 in (0..n).step_by(NG_BATCH) {
             let b1 = (b0 + NG_BATCH).min(n);
             let bn = b1 - b0;
-            let rows_slice = if n == 1 { &one_rows[..heads] } else { &all_rows[b0 * heads..b1 * heads] };
+            let rows_slice = if n == 1 && prefetched.is_none() {
+                &one_rows[..heads]
+            } else {
+                &all_rows_ref[b0 * heads..b1 * heads]
+            };
             let got = match &tab {
                 Some(_) => Vec::new(),
                 None => w.table_rows(TAB, rows_slice)?,
