@@ -72,6 +72,13 @@
   "engine": "MISFIT (based on ToRc v0.1.18 + selective v0.1.19 ports)",
   "upstream": "https://github.com/Rendeverance/ToRc/tree/2fd4641a9eebc7d220362d248dda99dd83abcc96",
   "charts": {
+    "split_rabitq_explainer": {
+      "type": "diagram",
+      "title": "How Split-RaBitQ works",
+      "caption": "Subspace-deflated two-stage vocabulary screening · Concept originated by Cheblan (fastasfuck)",
+      "image": "docs/abliter8/split_rabitq_explainer.png",
+      "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/APPLE-SILICON-SPLIT-RABITQ.md"
+    },
     "wave_gains": {
       "type": "bars",
       "title": "Latest speedups on main",

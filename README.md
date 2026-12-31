@@ -66,6 +66,45 @@ flowchart LR
 
 ---
 
+## Subspace-Deflated Split-RaBitQ (key differentiator)
+
+Large vocabularies (130K–262K tokens) turn the output head into a memory-bandwidth wall, often taking **20–30% of every generated token**. **Subspace-Deflated Split-RaBitQ** — a concept originated and named by **Cheblan** (`fastasfuck` / FAF, `docs/SPLIT_RABITQ.md`) — cuts that read down dramatically while keeping greedy output exact in live audits across **five** execution backends (ARM64 NEON, x86 AVX-512 `VPOPCNTDQ`, Apple Silicon Metal, AMD ROCm HIP Wave32, and NVIDIA CUDA `sm_120`).
+
+![Four-stage visual explainer showing how Subspace-Deflated Split-RaBitQ cuts a 248,320-row 508.6 MB vocabulary head down to an 85.4 MB 1-bit Stage 1 screen, roughly 5 to 22 Stage 2 rows, and exact full-weight rescoring with 0 misses across 11,690+ audited tokens. Concept originated by Cheblan (fastasfuck).](./docs/abliter8/split_rabitq_explainer.png)
+
+<details>
+<summary><strong>Per-backend results, live audits, limits & how to enable</strong></summary>
+
+Independently implemented under MIT/Apache-2.0 (zero AGPL code reused) on top of **Cheblan's** Subspace-Deflated Split-RaBitQ architecture, RaBitQ (`arXiv:2405.12497`), and Extended RaBitQ (`arXiv:2409.09913`). Opt-in and off by default; supports `FITQ2`, `Q8_0`, and `Q6_K` output heads with automatic fail-closed fallback on overflow, NaN, or deterministic `EXACT=1` mode.
+
+| Platform & model | Full head vs Split-RaBitQ | Live audit | Source |
+| --- | --- | --- | --- |
+| **Snapdragon X · Qwen4 35B `Q6_K`** (`248K`) | **`3.98 → 1.09–1.10 ms`** (**3.62×** faster head, 92% DRAM roofline) | **`3,344 / 3,344`** (`830.4M` comps), **0 misses** | [CR-649](./docs/c-completion_reports/CR-649-misfit-snapdragon-qwen4-35b-gsq-rdma-rabitq.md) |
+| **Snapdragon X · Qwen4 35B single-box** (`R=64`) | Opt-in default on `blk.40` MTP + `SmartDraftHead` runs | **`2,948 / 2,948`**, **0 misses** | [CR-651–654](./docs/c-completion_reports/CR-654-misfit-snapdragon-qwen4-fused-att-front-and-split-overlap.md) |
+| **Snapdragon X · MiniCPM5 `Q6_K`** (`131K`) | `32.0–36.3` avg rows rescored, `0.0%` OOS fallback | **`3,463 / 3,463`** (`452.1M` comps), **0 misses** | [CR-650](./docs/c-completion_reports/CR-650-misfit-snapdragon-minicpm5-npu-rabitq-dspark.md) |
+| **Snapdragon X · Qwen3.5-2B & Inkling 2** | **`68.18 tok/s`** Qwen3.5 (`+75%` vs packed); Inkling head **`4.23 → 1.29 ms`** (`-70%`) | **`1,408 / 1,408`** (`313.3M` comps), **0 misses** | [CR-646](./docs/c-completion_reports/CR-646-misfit-snapdragon-split-rabitq-inkling-attn-and-decode.md) |
+| **Apple Silicon Metal · Qwen3.5-2B** | **508.6 MB → 85.4 MB** Stage-1 read (`R=64`, **-83%**); M4 mini **`+11–24%`** (`16K: 21.4 → 25.3 tok/s`) | **`262 / 262`**, **0 misses**, `0%` fallback | [CR-652](./docs/c-completion_reports/CR-652-misfit-apple-silicon-speed-records-rabitq-mtp-and-catalogue.md) · [docs](./docs/APPLE-SILICON-SPLIT-RABITQ.md) |
+| **Strix Point · AVX-512 `VPOPCNTDQ` & HIP** | `HipQwenGraph` w3 Qwen3.5 **`43.2 → 48.2 tok/s`**; Qwen3.8 27B `-4 to -10 ms/tok` | **`267 / 267`** (CPU), **0 misses**, `0%` fallback | [CR-655](./docs/c-completion_reports/CR-655-misfit-strix-point-gfx1150-decode-optimization.md) |
+| **RTX 5060 Ti `sm_120` CUDA · Gemma 4 12B** | **`1.86 → 0.63–0.73 ms`** head (`kb32` `56.3 → 59.9 tok/s` with overflow fallback) | **`7 / 7`** exact parity (overflow → full head) | [CR-654](./docs/c-completion_reports/CR-654-nvidia-rtx5060ti-full-gpu-runtime.md) · [CR-657](./docs/c-completion_reports/CR-657-nvidia-rtx5060ti-kb32-kv-sampling-multislot.md) |
+
+**Where not to turn it on (honest limits):**
+- **Hexagon v73 `HTP0`-only** ([harness](./tools/hexagon_htp0_rabitq/README.md)): `Q1_0` ran at `17.72 GB/s` vs `56.21 GB/s` for `Q4_0`, plus `~11 ms` per synchronous FastRPC call, so Stage 1 alone (`~18.55 ms`) tied the full `Q4_0` head (`~18.38 ms`).
+- **2× `TP=2` sharded NemoChonk head** ([CR-656](./docs/c-completion_reports/CR-656-misfit-snapdragon-nemochonk-tp2-q232-and-hillclimb.md)): rejected after A/B testing on the already-halved sharded head.
+- **Deterministic Cauchy-Schwarz (`EXACT=1`):** conservatively fell back on 100% of tokens on Qwen3.5-2B; the sub-Gaussian threshold (`Z=8.5`, opt-in) is what makes pruning practical, so use `MISFIT_LM_HEAD_RABITQ_AUDIT=1` when qualifying a new model or basis.
+
+```sh
+# Enable Split-RaBitQ (CPU / Metal / HIP) and audit every decode step against the full head
+MISFIT_LM_HEAD_RABITQ=1 MISFIT_LM_HEAD_RABITQ_RANK=64 \
+MISFIT_LM_HEAD_RABITQ_Z=8.5 MISFIT_LM_HEAD_RABITQ_AUDIT=1 \
+  ./target/release/misfit-server model.torc 8080 auto 8192
+```
+
+On CUDA (`sm_120`), set `MISFIT_CUDA_RABITQ=1` instead.
+
+</details>
+
+---
+
 ## Latest speedups on `main`
 
 ![Grouped bar chart comparing previous decode speed against merged main across seven matched configurations: Qwen3.5-2B on Strix Point rose from 7.2 to 48.2 tok/s, Inkling 2 on M1 Max from 4.9 to 28.3, Qwen3.8 27B on Strix Point from 1.5 to 6.4, LFM3-1.7B on M1 Max from 69.3 to 125.5, Qwen3.5-2B 16K on M1 Max from 51.2 to 84.9, Qwen3.5-2B 16K on M4 mini from 15.6 to 25.3, and Inkling 2 6.1K on Strix Point from 5.3 to 8.0.](./docs/abliter8/wave_gains.png)
