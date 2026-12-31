@@ -14,7 +14,7 @@ MISFIT grew from the abliter8 Snapdragon Linux fork of **[Rendeverance/ToRc](htt
 
 ## Supported hardware at a glance
 
-| <img src="https://artifacts.abliter8.ai/a8-github/strixhalo.PNG" width="84" alt="AMD Strix Halo" /> | <img src="https://artifacts.abliter8.ai/a8-github/strixpoint.PNG" width="84" alt="AMD Strix Point" /> | <img src="https://artifacts.abliter8.ai/a8-github/max.PNG" width="84" alt="Apple Silicon" /> | <img src="https://artifacts.abliter8.ai/a8-github/snap.PNG" width="84" alt="Snapdragon X" /> | NVIDIA CUDA |
+| <img src="https://artifacts.abliter8.ai/a8-github/strixhalo.PNG" width="84" alt="AMD Strix Halo" /> | <img src="https://artifacts.abliter8.ai/a8-github/strixpoint.PNG" width="84" alt="AMD Strix Point" /> | <img src="https://artifacts.abliter8.ai/a8-github/max.PNG" width="84" alt="Apple Silicon" /> | <img src="https://artifacts.abliter8.ai/a8-github/snap.PNG" width="84" alt="Snapdragon X" /> | <img src="https://get.abliter8.ai/doc-assets/other_icons/abliter8-nvidia.png" width="60" alt="NVIDIA CUDA" /> |
 | :---: | :---: | :---: | :---: | :---: |
 | **Strix Halo · 128 GB**<br/>`gfx1151` ROCm HIP<br/>Nano 95B: **35.7 tok/s** | **Strix Point · 64 GB**<br/>`gfx1150` HIP + WMMA<br/>Qwen3.5-2B: **48.2 tok/s** | **M1 Max & M4 mini**<br/>Single-CB Metal graphs<br/>LFM3-1.7B: **125.5 tok/s** | **1–3× Snapdragon X**<br/>Oryon + NPU + USB4 RDMA<br/>Qwen4 35B: **851.7 pp / 53.4 tg** | **RTX 5060 Ti · 16 GB**<br/>`sm_120` CUDA Graphs<br/>Gemma 4 12B: **232.6 tok/s**<br/>Gemma 4 31B: **100.0 tok/s** |
 

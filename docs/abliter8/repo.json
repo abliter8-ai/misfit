@@ -212,6 +212,12 @@
       "sha256": "60da3549730a6598a2b91c9f1775438ab3b66148798803428aab501e0e7d887b"
     },
     {
+      "id": "platform.nvidia",
+      "label": "NVIDIA",
+      "url": "https://get.abliter8.ai/doc-assets/other_icons/abliter8-nvidia.png",
+      "sha256": "7c1b7bfd4aea221e55ca7711d459d4bc2f7574dd16439a5fbe074c0393581d80"
+    },
+    {
       "id": "misfit.hero",
       "label": "MISFIT README hero",
       "url": "https://raw.githubusercontent.com/abliter8-ai/misfit/main/docs/abliter8/hero.png",
