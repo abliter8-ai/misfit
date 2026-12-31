@@ -54,8 +54,10 @@ flowchart LR
     E & F & G & H & I --> J["OpenAI / Responses / Anthropic API<br/>+ Live Status Page"]
 ```
 
+![Diagram of MISFIT's five-pronged attack showing how FITQ2 quantization, kb32 KV cache and SWA ring buffer, custom kernels and CUDA Graphs, GPU-resident assistant drafting with ranked draft vocabulary, and standalone Split-RaBitQ output-head screening combine on Gemma 4 12B 4.5 bpw (16 GB RTX 5060 Ti) to reach 4,659 tok/s 2K prefill, 232.6 tok/s code decode, 38/40 implied IP-615 quality, and 183.9 tok/s 4-slot aggregate throughput.](./docs/abliter8/multi_pronged_attack.png)
+
 <details>
-<summary><strong>Four ideas behind the speed</strong></summary>
+<summary><strong>How the five pieces compound (no single trick does it alone)</strong></summary>
 
 - **FITQ2 compression (1.9–4.5 bits per weight):** Non-uniform codebook quantisation with 128-element Hadamard rotations keeps token probabilities much closer to BF16 than ordinary 4-bit formats, letting a 95B Mixture-of-Experts model fit in ~30.8 GiB and dense Gemma 4 31B fit 100% in 16 GiB VRAM.
 - **Lossless load-time expansion (`plain6` / `plain8`) & `Q2_32`:** On machines with spare RAM, MISFIT unpacks FITQ2 tiles once at startup into bit-identical 6-bit (`plain6`) or 8-bit (`plain8`) SIMD-friendly layouts (AVX-512 VNNI, NEON, Metal, HIP). For Mixture-of-Experts on Snapdragon X, zero-overhead `Q2_K` (`336 B/quad`) and `Q2_32` (32-weight groups, 6-bit scales/mins, `0-ULP` `SDOT`==`SMMLA`) cut memory footprint and speed up prefill and drafting.
