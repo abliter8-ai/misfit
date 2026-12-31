@@ -4,7 +4,7 @@ title: "MISFIT Snapdragon X Single-Box Qwen4-35B-A3B: Expert Kernel Plan (`iq2xx
 date: 2026-12-31
 status: proposed
 slug: snapdragon-qwen4-single-box-expert-kernels
-branch: perf/snap3-qwen4
+branch: qwen4-single-box
 repos:
   - abliter8-ai/misfit
 ---
@@ -15,7 +15,7 @@ repos:
 
 ## 1. Problem Statement & Measured Ceiling
 
-On single-box 32 GB Snapdragon X running `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (`41` layers, `256` experts choose `8`, `40 GB` BF16 n-gram lookup table streamed from NVMe, built-in `blk.40` MTP), the `perf/snap3-qwen4` hill-climb already achieved:
+On single-box 32 GB Snapdragon X running `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (`41` layers, `256` experts choose `8`, `40 GB` BF16 n-gram lookup table streamed from NVMe, built-in `blk.40` MTP), the Qwen4 single-box hill-climb already achieved:
 
 - **Prefill (Hexagon v73 NPU `NPU_PIPE=1`, `B=2048`, `LONG=4096,8192`, `SHARE=0`, `ATT_SPAN=24576`, `FAST=1`):** `257.5` (1K) / `337.8` (4K) / `335.2` (8K) / **`340.0`** (16K) / **`304.5`** (32K, `+24.7%` vs initial `244.1` baseline where the `388 MiB` `NPU_SHARE=1` arena tripped `fastrpc_mmap` at `span 27648`).
 - **Decode (`blk.40` MTP + `SmartDraftHead` `Q4_K` + `Split-RaBitQ R=64`):** `41.5–45.8` (short/1K, `50.0` peak on tool JSON at `dv=131072`) / `35.1–38.3` (4K) / `33.0–37.5` (16K) / `32.7` (32K) tok/s (`qwen4-dflash2-q8.torc` was decisively slower: `195–198` tok/s prefill due to disabling `hc_layers_pipe`, `16.2–28.5` tok/s decode).

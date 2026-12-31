@@ -4,7 +4,7 @@ title: "MISFIT Snapdragon X Single-Box: Qwen4-35B-A3B GSQ-RCO (IQ3_XXS) Hill-Cli
 date: 2026-12-31
 status: complete
 slug: misfit-snapdragon-qwen4-single-box-hillclimb
-branch: perf/snap3-qwen4
+branch: qwen4-single-box
 repos:
   - abliter8-ai/misfit
 ---
@@ -40,7 +40,7 @@ On a single 32 GB Snapdragon X (`X1-26-100`), combining Hexagon v73 NPU whole-la
 
 ---
 
-## 2. Engineering Changes (`perf/snap3-qwen4`, 4 files, `+183 / -38` lines)
+## 2. Engineering Changes (Qwen4 single-box branch, 4 files, `+183 / -38` lines)
 
 | File | Change | Measured Impact |
 |---|---|---|
