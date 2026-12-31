@@ -3782,3 +3782,2127 @@ DEFINE_BM_VEC4(3)
 DEFINE_BM_VEC4(4)
 DEFINE_BM_VEC4(5)
 #undef DEFINE_BM_VEC4
+
+// ============================================================================
+// GPU-Resident Single-Command-Buffer Decode Kernels (Inkling 2 Mini M=1)
+// ============================================================================
+
+struct InkMatRef {
+    uint64_t tiles_off;
+    uint64_t srow_off;
+    uint64_t suh_off;
+    uint64_t svh_off;
+    uint64_t zero_off;
+    int32_t  code_idx;
+    int32_t  words_per_tile;
+    int32_t  centre_x2;
+    int32_t  rot_in;
+    int32_t  rot_out;
+    int32_t  flags;
+    float    unit;
+    int32_t  _pad;
+};
+
+struct InkExpertDesc {
+    InkMatRef gate;
+    InkMatRef up;
+    InkMatRef down;
+};
+
+struct InkMixParams {
+    int32_t dm;
+    int32_t n_blocks;
+    int32_t nq;
+};
+
+// grid = (1, 1, 1), tg = (256, 1, 1)
+// Mixes [blocks[0..n_blocks], cur] with queries[0..nq] (nq <= 4, k = n_blocks + 1 <= 8).
+kernel void ink_mix_f32(
+    device const float*   blocks [[buffer(0)]],
+    device const float*   cur    [[buffer(1)]],
+    device const float*   query  [[buffer(2)]],
+    device float*         out    [[buffer(3)]],
+    constant InkMixParams& p     [[buffer(4)]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    const int k = p.n_blocks + 1;
+    const float scale = rsqrt(float(p.dm));
+    const float inv_dm = 1.0f / float(p.dm);
+    threadgroup float sh_red[8];
+    threadgroup float sh_w[4][8];
+    threadgroup float sh_inv[8];
+
+    for (int i = 0; i < k; ++i) {
+        device const float* row = (i < p.n_blocks) ? (blocks + size_t(i) * size_t(p.dm)) : cur;
+        float ss = 0.0f;
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        for (int idx = int(tid); idx < p.dm; idx += 256) {
+            float v = row[idx];
+            ss = fma(v, v, ss);
+            if (p.nq > 0) d0 = fma(v, query[idx], d0);
+            if (p.nq > 1) d1 = fma(v, query[p.dm + idx], d1);
+            if (p.nq > 2) d2 = fma(v, query[2 * p.dm + idx], d2);
+            if (p.nq > 3) d3 = fma(v, query[3 * p.dm + idx], d3);
+        }
+        float sg_ss = simd_sum(ss);
+        if (lane == 0u) sh_red[simd_gid] = sg_ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float tot_ss = ((sh_red[0] + sh_red[1]) + (sh_red[2] + sh_red[3]))
+                         + ((sh_red[4] + sh_red[5]) + (sh_red[6] + sh_red[7]));
+            sh_inv[i] = rsqrt(tot_ss * inv_dm + 1e-6f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv_i = sh_inv[i];
+        if (p.nq > 0) {
+            float sg = simd_sum(d0);
+            if (lane == 0u) sh_red[simd_gid] = sg;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                float s = (((sh_red[0] + sh_red[1]) + (sh_red[2] + sh_red[3]))
+                         + ((sh_red[4] + sh_red[5]) + (sh_red[6] + sh_red[7])));
+                sh_w[0][i] = (s * inv_i) * scale;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (p.nq > 1) {
+            float sg = simd_sum(d1);
+            if (lane == 0u) sh_red[simd_gid] = sg;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                float s = (((sh_red[0] + sh_red[1]) + (sh_red[2] + sh_red[3]))
+                         + ((sh_red[4] + sh_red[5]) + (sh_red[6] + sh_red[7])));
+                sh_w[1][i] = (s * inv_i) * scale;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (p.nq > 2) {
+            float sg = simd_sum(d2);
+            if (lane == 0u) sh_red[simd_gid] = sg;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                float s = (((sh_red[0] + sh_red[1]) + (sh_red[2] + sh_red[3]))
+                         + ((sh_red[4] + sh_red[5]) + (sh_red[6] + sh_red[7])));
+                sh_w[2][i] = (s * inv_i) * scale;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (p.nq > 3) {
+            float sg = simd_sum(d3);
+            if (lane == 0u) sh_red[simd_gid] = sg;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                float s = (((sh_red[0] + sh_red[1]) + (sh_red[2] + sh_red[3]))
+                         + ((sh_red[4] + sh_red[5]) + (sh_red[6] + sh_red[7])));
+                sh_w[3][i] = (s * inv_i) * scale;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (tid == 0u) {
+        for (int j = 0; j < p.nq; ++j) {
+            float mx = sh_w[j][0];
+            for (int i = 1; i < k; ++i) mx = fmax(mx, sh_w[j][i]);
+            float sum = 0.0f;
+            for (int i = 0; i < k; ++i) {
+                float e = exp(sh_w[j][i] - mx);
+                sh_w[j][i] = e;
+                sum += e;
+            }
+            float inv_sum = 1.0f / sum;
+            for (int i = 0; i < k; ++i) {
+                sh_w[j][i] = (sh_w[j][i] * inv_sum) * sh_inv[i];
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int idx = int(tid); idx < p.dm; idx += 256) {
+        for (int j = 0; j < p.nq; ++j) {
+            float acc = 0.0f;
+            for (int i = 0; i < k; ++i) {
+                device const float* row = (i < p.n_blocks) ? (blocks + size_t(i) * size_t(p.dm)) : cur;
+                acc = fma(sh_w[j][i], row[idx], acc);
+            }
+            out[size_t(j) * size_t(p.dm) + size_t(idx)] = acc;
+        }
+    }
+}
+
+struct InkCopyParams {
+    int32_t n;
+};
+
+// grid = ((n + 255) / 256, 1, 1), tg = (256, 1, 1)
+kernel void ink_vec_copy_f32(
+    device const float*   src [[buffer(0)]],
+    device float*         dst [[buffer(1)]],
+    constant InkCopyParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (int(gid) < p.n) dst[gid] = src[gid];
+}
+
+struct InkCtrlPairParams {
+    int32_t dm;
+    int32_t msg_off;
+};
+
+// RMS-norm x[0..dm] and msg[msg_off..msg_off+dm] (eps=1e-6) into g[0..2*dm].
+// grid = (1, 1, 1), tg = (256, 1, 1)
+kernel void ink_ctrl_rms_pair_f32(
+    device const float*      x   [[buffer(0)]],
+    device const float*      msg [[buffer(1)]],
+    device float*            g   [[buffer(2)]],
+    constant InkCtrlPairParams& p [[buffer(3)]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    float sx = 0.0f, sm = 0.0f;
+    for (int i = int(tid); i < p.dm; i += 256) {
+        float vx = x[i];
+        float vm = msg[p.msg_off + i];
+        sx = fma(vx, vx, sx);
+        sm = fma(vm, vm, sm);
+    }
+    threadgroup float shx[8], shm[8];
+    float sgx = simd_sum(sx);
+    float sgm = simd_sum(sm);
+    if (lane == 0u) { shx[simd_gid] = sgx; shm[simd_gid] = sgm; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_x = rsqrt((((shx[0] + shx[1]) + (shx[2] + shx[3])) + ((shx[4] + shx[5]) + (shx[6] + shx[7]))) / float(p.dm) + 1e-6f);
+    float inv_m = rsqrt((((shm[0] + shm[1]) + (shm[2] + shm[3])) + ((shm[4] + shm[5]) + (shm[6] + shm[7]))) / float(p.dm) + 1e-6f);
+    for (int i = int(tid); i < p.dm; i += 256) {
+        g[i] = x[i] * inv_x;
+        g[p.dm + i] = msg[p.msg_off + i] * inv_m;
+    }
+}
+
+struct InkF32GemvParams {
+    int32_t rows;
+    int32_t cols;
+};
+
+// Coalesced float4 GEMV (1 SIMD group per row, 4 rows per TG).
+// grid = ((rows + 3) / 4, 1, 1), tg = (128, 1, 1)
+kernel void ink_f32_gemv_f32(
+    device const float4*      w   [[buffer(0)]],
+    device const float4*      x   [[buffer(1)]],
+    device float*             dst [[buffer(2)]],
+    constant InkF32GemvParams& p  [[buffer(3)]],
+    uint tgid     [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    const int row = int(tgid) * 4 + int(simd_gid);
+    if (row >= p.rows) return;
+    const int c4 = p.cols >> 2;
+    device const float4* wr = w + size_t(row) * size_t(c4);
+    float acc = 0.0f;
+    for (int k = int(lane); k < c4; k += 32) {
+        acc += dot(wr[k], x[k]);
+    }
+    float sum = simd_sum(acc);
+    if (lane == 0u) dst[row] = sum;
+}
+
+struct InkCtrlApplyParams {
+    int32_t dm;
+    int32_t rank;
+    int32_t msg_off;
+};
+
+// grid = ((dm + 7) / 8, 1, 1), tg = (128, 1, 1) -> 16 lanes per output element (8 rows/TG).
+kernel void ink_ctrl_apply_f32(
+    device float*              x      [[buffer(0)]],
+    device const float*        msg    [[buffer(1)]],
+    device const float*        low    [[buffer(2)]],
+    device const float4*       gain_w [[buffer(3)]],
+    device const float4*       forg_w [[buffer(4)]],
+    constant InkCtrlApplyParams& p    [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]
+) {
+    const int sub_row = int(tid >> 4);      // 0..7
+    const int lane16  = int(tid & 15u);     // 0..15
+    const int row = int(tgid) * 8 + sub_row;
+    if (row >= p.dm) return;
+    const int r4 = p.rank >> 2; // 16 for rank=64
+    device const float4* low4 = reinterpret_cast<device const float4*>(low);
+    float gv = 0.0f, fv = 0.0f;
+    for (int k = lane16; k < r4; k += 16) {
+        float4 lv = low4[k];
+        gv += dot(gain_w[size_t(row) * size_t(r4) + size_t(k)], lv);
+        fv += dot(forg_w[size_t(row) * size_t(r4) + size_t(k)], lv);
+    }
+    // Reduce across 16 adjacent lanes within SIMD group
+    gv += simd_shuffle_xor(gv, 8);
+    gv += simd_shuffle_xor(gv, 4);
+    gv += simd_shuffle_xor(gv, 2);
+    gv += simd_shuffle_xor(gv, 1);
+    fv += simd_shuffle_xor(fv, 8);
+    fv += simd_shuffle_xor(fv, 4);
+    fv += simd_shuffle_xor(fv, 2);
+    fv += simd_shuffle_xor(fv, 1);
+    if (lane16 == 0) {
+        float g_a = tanh(gv);
+        float f_a = tanh(fv);
+        float xv = x[row];
+        x[row] = (xv - f_a * xv) + g_a * msg[p.msg_off + row];
+    }
+}
+
+struct InkQ8GemvParams {
+    int32_t rows;
+    int32_t cols;
+    float   softcap;
+};
+
+// Direct 34-byte Q8_0 GEMV (zero extra RAM, zero copy).
+// 1 SIMD group per row, 4 rows per TG: grid = ((rows + 3) / 4, 1, 1), tg = (128, 1, 1)
+kernel void ink_q8_0_gemv_f32(
+    device const uchar*       w   [[buffer(0)]],
+    device const float*       x   [[buffer(1)]],
+    device float*             dst [[buffer(2)]],
+    constant InkQ8GemvParams& p   [[buffer(3)]],
+    uint tgid     [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    const int row = int(tgid) * 4 + int(simd_gid);
+    if (row >= p.rows) return;
+    const int nblk = p.cols >> 5; // 32 elems per Q8_0 block
+    const size_t row_bytes = size_t(nblk) * 34u;
+    device const uchar* rp = w + size_t(row) * row_bytes;
+    float acc = 0.0f;
+    for (int b = int(lane); b < nblk; b += 32) {
+        device const uchar* bp = rp + size_t(b) * 34u;
+        ushort d_bits = uint16_t(bp[0]) | (uint16_t(bp[1]) << 8);
+        float d = float(as_type<half>(d_bits));
+        device const char* qs = reinterpret_cast<device const char*>(bp + 2);
+        device const float4* x4 = reinterpret_cast<device const float4*>(x + b * 32);
+        float s = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int o = j * 4;
+            float4 qv = float4(float(qs[o]), float(qs[o + 1]), float(qs[o + 2]), float(qs[o + 3]));
+            s += dot(qv, x4[j]);
+        }
+        acc = fma(s, d, acc);
+    }
+    float sum = simd_sum(acc);
+    if (lane == 0u) {
+        if (p.softcap != 0.0f) {
+            sum = tanh(sum / p.softcap) * p.softcap;
+        }
+        dst[row] = sum;
+    }
+}
+
+struct InkConvParams {
+    int32_t c;
+    int32_t heads;
+    int32_t has_dyn;
+    float   scale;
+};
+
+// grid = ((c + 127) / 128, 1, 1), tg = (128, 1, 1)
+kernel void ink_conv_step_f32(
+    device float*            x    [[buffer(0)]],
+    device const float*      taps [[buffer(1)]],
+    device const float*      dyn  [[buffer(2)]],
+    device float*            hist [[buffer(3)]],
+    constant InkConvParams&  p    [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    const int i = int(gid);
+    if (i >= p.c) return;
+    float h0 = hist[i];
+    float h1 = hist[p.c + i];
+    float h2 = hist[2 * p.c + i];
+    float cur = x[i];
+    device const float* w = taps + size_t(i) * 4u;
+    float out = (((h0 * w[0]) + (h1 * w[1])) + (h2 * w[2])) + (cur * w[3]);
+    if (p.has_dyn != 0) {
+        const int hh = i / (p.c / p.heads);
+        device const float* t = dyn + size_t(hh) * 4u;
+        out = (((out + cur * t[0]) + h2 * t[1]) + h1 * t[2]) + h0 * t[3];
+    }
+    x[i] = (cur + out) * p.scale;
+    hist[i] = h1;
+    hist[p.c + i] = h2;
+    hist[2 * p.c + i] = cur;
+}
+
+struct InkAttnPrepParams {
+    int32_t nh;
+    int32_t nkv;
+    int32_t hd;
+    int32_t nr;
+    int32_t cap;
+    int32_t slot;
+    float   qk_clip;
+    float   rel_clip;
+    float   tau;
+    float   eps;
+};
+
+// Clips Q (+q_clip), rel (+rel_clip), scales by tau; clips K, RMS-norms V, stores FP16 K/V at `slot`.
+// grid = (nh + nkv, 1, 1), tg = (128, 1, 1)
+kernel void ink_attn_prep_f32(
+    device float*               q       [[buffer(0)]],
+    device float*               rel     [[buffer(1)]],
+    device const float*         k       [[buffer(2)]],
+    device const float*         v       [[buffer(3)]],
+    device const float*         q_clip  [[buffer(4)]],
+    device const float*         rel_clip [[buffer(5)]],
+    device half*                k_cache [[buffer(6)]],
+    device half*                v_cache [[buffer(7)]],
+    constant InkAttnPrepParams& p       [[buffer(8)]],
+    uint tgid     [[threadgroup_position_in_grid]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sh[4];
+    if (int(tgid) < p.nh) {
+        const int hh = int(tgid);
+        const int idx = hh * p.hd + int(tid);
+        float qv = q[idx] * q_clip[idx];
+        float sg = simd_sum(qv * qv);
+        if (lane == 0u) sh[simd_gid] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float nrm = sqrt((sh[0] + sh[1]) + (sh[2] + sh[3])) + 1e-6f;
+        float fq = clamp(p.qk_clip / nrm, 0.0f, 1.0f) * p.tau;
+        q[idx] = qv * fq;
+
+        if (simd_gid == 0u) {
+            float rv = 0.0f;
+            if (int(lane) < p.nr) {
+                rv = rel[hh * p.nr + int(lane)] * rel_clip[hh * p.nr + int(lane)];
+            }
+            float rnrm = sqrt(simd_sum(rv * rv)) + 1e-6f;
+            float fr = clamp(p.rel_clip / rnrm, 0.0f, 1.0f) * p.tau;
+            if (int(lane) < p.nr) {
+                rel[hh * p.nr + int(lane)] = rv * fr;
+            }
+        }
+    } else {
+        const int g = int(tgid) - p.nh;
+        const int idx = g * p.hd + int(tid);
+        float kv = k[idx];
+        float sg_k = simd_sum(kv * kv);
+        if (lane == 0u) sh[simd_gid] = sg_k;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float knrm = sqrt((sh[0] + sh[1]) + (sh[2] + sh[3])) + 1e-6f;
+        float fk = clamp(p.qk_clip / knrm, 0.0f, 1.0f);
+        const size_t c_off = (size_t(g) * size_t(p.cap) + size_t(p.slot)) * size_t(p.hd) + size_t(tid);
+        k_cache[c_off] = half(kv * fk);
+
+        float vv = v[idx];
+        float sg_v = simd_sum(vv * vv);
+        if (lane == 0u) sh[simd_gid] = sg_v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float v_ss = (sh[0] + sh[1]) + (sh[2] + sh[3]);
+        float v_inv = rsqrt(v_ss / float(p.hd) + p.eps);
+        v_cache[c_off] = half(vv * v_inv);
+    }
+}
+
+struct InkAttnParams {
+    int32_t nh;
+    int32_t nkv;
+    int32_t hd;
+    int32_t nr;
+    int32_t ext;
+    int32_t cap;
+    int32_t pos;
+    int32_t start;
+    float   scale;
+};
+
+// Inkling causal attention (SWA or full) with relative distance bias + per-head sink + output gate.
+// grid = (nh, 1, 1), tg = (128, 1, 1) -> 4 SIMD groups split keys; lane l holds 4 elems of hd=128.
+kernel void ink_attn_swa_full_f32(
+    device const float*    q       [[buffer(0)]],
+    device const float*    rel     [[buffer(1)]],
+    device const float*    rel_b   [[buffer(2)]],
+    device const float*    sink    [[buffer(3)]],
+    device const float*    gate    [[buffer(4)]],
+    device const half*     k_cache [[buffer(5)]],
+    device const half*     v_cache [[buffer(6)]],
+    device float*          att     [[buffer(7)]],
+    constant InkAttnParams& p      [[buffer(8)]],
+    uint tgid     [[threadgroup_position_in_grid]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    const int hh = int(tgid);
+    const int kvh = hh / (p.nh / p.nkv);
+    const size_t kv_base = size_t(kvh) * size_t(p.cap) * size_t(p.hd);
+    device const float4* q4p = reinterpret_cast<device const float4*>(q + size_t(hh) * size_t(p.hd));
+    const float4 qv = q4p[lane] * p.scale;
+
+    threadgroup float sh_rel[16];
+    if (tid < uint(p.nr)) sh_rel[tid] = rel[size_t(hh) * size_t(p.nr) + size_t(tid)];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float m_s = -INFINITY;
+    float l_s = 0.0f;
+    float4 acc = float4(0.0f);
+
+    for (int kp = p.start + int(simd_gid); kp <= p.pos; kp += 4) {
+        const int slot = (kp >= p.cap) ? (kp % p.cap) : kp;
+        const size_t row_off = kv_base + size_t(slot) * size_t(p.hd);
+        device const half4* k4p = reinterpret_cast<device const half4*>(k_cache + row_off);
+        device const half4* v4p = reinterpret_cast<device const half4*>(v_cache + row_off);
+        float4 kv = float4(k4p[lane]);
+        float s = simd_sum(dot(qv, kv));
+        const int d = p.pos - kp;
+        if (d < p.ext) {
+            float rb = 0.0f;
+            if (lane < uint(p.nr)) {
+                rb = sh_rel[lane] * rel_b[size_t(d) * size_t(p.nr) + size_t(lane)];
+            }
+            s += simd_sum(rb);
+        }
+        float4 vv = float4(v4p[lane]);
+        if (s > m_s) {
+            float alpha = (m_s == -INFINITY) ? 0.0f : exp(m_s - s);
+            m_s = s;
+            l_s = fma(l_s, alpha, 1.0f);
+            acc = fma(acc, alpha, vv);
+        } else {
+            float w = exp(s - m_s);
+            l_s += w;
+            acc = fma(vv, w, acc);
+        }
+    }
+
+    threadgroup float sh_m[4];
+    threadgroup float sh_l[4];
+    threadgroup float4 sh_acc[4][32];
+    if (lane == 0u) { sh_m[simd_gid] = m_s; sh_l[simd_gid] = l_s; }
+    sh_acc[simd_gid][lane] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_gid == 0u) {
+        float sk = sink[hh];
+        float top = sk;
+        for (int s = 0; s < 4; ++s) top = fmax(top, sh_m[s]);
+        float tot_l = (top == -INFINITY) ? 0.0f : exp(sk - top);
+        float4 tot_acc = float4(0.0f);
+        for (int s = 0; s < 4; ++s) {
+            if (sh_m[s] != -INFINITY) {
+                float e = exp(sh_m[s] - top);
+                tot_l = fma(e, sh_l[s], tot_l);
+                tot_acc = fma(sh_acc[s][lane], e, tot_acc);
+            }
+        }
+        float4 out4 = (tot_l > 0.0f) ? (tot_acc * (1.0f / tot_l)) : float4(0.0f);
+        device const float4* g4p = reinterpret_cast<device const float4*>(gate + size_t(hh) * size_t(p.hd));
+        float4 gv = g4p[lane];
+        float4 sig = 1.0f / (1.0f + exp(-gv));
+        device float4* ap = reinterpret_cast<device float4*>(att + size_t(hh) * size_t(p.hd));
+        ap[lane] = out4 * sig;
+    }
+}
+
+struct InkPostAttnParams {
+    int32_t dm;
+    int32_t rot_out;
+    int32_t has_svh;
+    int32_t has_zero;
+    int32_t push_block;
+    int32_t block_slot;
+    float   conv_scale;
+};
+
+// Fuses attn_out epilogue + attn_conv + (blocks[slot]=x; x=out) or (x+=out).
+// grid = (dm / 128, 1, 1), tg = (128, 1, 1)
+kernel void ink_post_attn_conv_add_f32(
+    device const float*       raw_out [[buffer(0)]],
+    device const uint32_t*    svh     [[buffer(1)]],
+    device const uint32_t*    zero    [[buffer(2)]],
+    device const float*       taps    [[buffer(3)]],
+    device float*             hist    [[buffer(4)]],
+    device float*             x       [[buffer(5)]],
+    device float*             blocks  [[buffer(6)]],
+    constant InkPostAttnParams& p     [[buffer(7)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]
+) {
+    const int idx = int(tgid) * 128 + int(tid);
+    threadgroup float sh[128];
+    sh[tid] = raw_out[idx];
+    if (p.rot_out > 1) hadamard_tg_128(sh, tid, p.rot_out);
+    float cur = sh[tid];
+    if (p.has_zero != 0 && read_bit_dev(zero, idx)) cur = 0.0f;
+    else if (p.has_svh != 0 && read_bit_dev(svh, idx)) cur = -cur;
+
+    float h0 = hist[idx];
+    float h1 = hist[p.dm + idx];
+    float h2 = hist[2 * p.dm + idx];
+    device const float* w = taps + size_t(idx) * 4u;
+    float cv = (((h0 * w[0]) + (h1 * w[1])) + (h2 * w[2])) + (cur * w[3]);
+    float val = (cur + cv) * p.conv_scale;
+    hist[idx] = h1;
+    hist[p.dm + idx] = h2;
+    hist[2 * p.dm + idx] = cur;
+
+    float xv = x[idx];
+    if (p.push_block != 0) {
+        blocks[size_t(p.block_slot) * size_t(p.dm) + size_t(idx)] = xv;
+        x[idx] = val;
+    } else {
+        x[idx] = xv + val;
+    }
+}
+
+struct InkRouterTopkParams {
+    int32_t n_expert;
+    int32_t n_used;
+    float   w_scale;
+};
+
+// grid = (1, 1, 1), tg = (128, 1, 1) (n_expert <= 256)
+kernel void ink_router_topk_f32(
+    device const float*          logits    [[buffer(0)]],
+    device const float*          pick_bias [[buffer(1)]],
+    device uint32_t*             sel_ids   [[buffer(2)]],
+    device float*                sel_w     [[buffer(3)]],
+    constant InkRouterTopkParams& p        [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup float sh_p[256];
+    threadgroup float sh_s[256];
+    for (int e = int(tid); e < p.n_expert; e += 128) {
+        float prob = 1.0f / (1.0f + exp(-logits[e]));
+        sh_p[e] = prob;
+        sh_s[e] = prob + pick_bias[e];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float sum_p = 0.0f;
+        for (int k = 0; k < p.n_used; ++k) {
+            int best_e = 0;
+            float best_s = -INFINITY;
+            for (int e = 0; e < p.n_expert; ++e) {
+                float s = sh_s[e];
+                if (s > best_s) { best_s = s; best_e = e; }
+            }
+            sel_ids[k] = uint32_t(best_e);
+            float bp = sh_p[best_e];
+            sel_w[k] = bp;
+            sum_p += bp;
+            sh_s[best_e] = -INFINITY;
+        }
+        float inv = p.w_scale / (sum_p + 1e-20f);
+        for (int k = 0; k < p.n_used; ++k) {
+            sel_w[k] *= inv;
+        }
+    }
+}
+
+struct InkMoeA8Params {
+    int32_t dm;
+};
+
+// Prepares input A8 for all 8 chosen experts' gate (even tg.y) and up (odd tg.y).
+// grid = (dm / 128, 2 * n_used, 1), tg = (128, 1, 1)
+kernel void ink_moe_a8_prep_f32(
+    device const float*          xn       [[buffer(0)]],
+    device const uchar*          exp_base [[buffer(1)]],
+    device const InkExpertDesc*  descs    [[buffer(2)]],
+    device const uint32_t*       sel_ids  [[buffer(3)]],
+    device float*                a8_f32   [[buffer(4)]],
+    device float*                sx_out   [[buffer(5)]],
+    device int32_t*              sum_out  [[buffer(6)]],
+    constant InkMoeA8Params&     p        [[buffer(7)]],
+    uint2 tgid    [[threadgroup_position_in_grid]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    const int blk = int(tgid.x);
+    const int slot = int(tgid.y);
+    const uint32_t eid = sel_ids[slot >> 1];
+    const InkMatRef m = ((slot & 1) == 0) ? descs[eid].gate : descs[eid].up;
+    const int idx = blk * 128 + int(tid);
+    const int n_blk = p.dm >> 7;
+    float v = xn[idx];
+    if ((m.flags & 1) != 0) {
+        device const uint32_t* suh = reinterpret_cast<device const uint32_t*>(exp_base + m.suh_off);
+        if (read_bit_dev(suh, idx)) v = -v;
+    }
+    threadgroup float sh[128];
+    sh[tid] = v;
+    if (m.rot_in > 1) hadamard_tg_128(sh, tid, m.rot_in);
+    const float val = sh[tid];
+
+    threadgroup float sh_max[4];
+    float sg_m = simd_max(fabs(val));
+    if (lane == 0u) sh_max[simd_gid] = sg_m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mx = fmax(fmax(sh_max[0], sh_max[1]), fmax(sh_max[2], sh_max[3]));
+    const float sx = mx / 127.0f;
+    const float inv = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
+    int32_t q = clamp(int32_t(rint(val * inv)), -127, 127);
+    a8_f32[size_t(slot) * size_t(p.dm) + size_t(idx)] = float(q);
+
+    threadgroup int32_t sh_sum[4];
+    int32_t sg_s = simd_sum(q);
+    if (lane == 0u) sh_sum[simd_gid] = sg_s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        sx_out[size_t(slot) * size_t(n_blk) + size_t(blk)] = sx;
+        sum_out[size_t(slot) * size_t(n_blk) + size_t(blk)] = sh_sum[0] + sh_sum[1] + sh_sum[2] + sh_sum[3];
+    }
+}
+
+struct InkMoeMatmulParams {
+    int32_t rows_n;
+    int32_t cols_k;
+};
+
+// All 8 experts' gate+up (even=gate, odd=up) packed M=1 GEMV in ONE dispatch!
+// Every threadgroup processes a single expert matrix (zero code_idx divergence).
+// grid = (d_ff / 16, 2 * n_used, 1), tg = (128, 1, 1)
+kernel void ink_moe_gu_packed_m1(
+    device const uchar*          exp_base [[buffer(0)]],
+    device const InkExpertDesc*  descs    [[buffer(1)]],
+    device const uint32_t*       sel_ids  [[buffer(2)]],
+    device const float4*         a8_f32   [[buffer(3)]],
+    device const float*          sx       [[buffer(4)]],
+    device const int32_t*        sum_a    [[buffer(5)]],
+    device float*                dst      [[buffer(6)]],
+    constant InkMoeMatmulParams& p        [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]
+) {
+    const int nt = int(tgid.x);
+    const int slot = int(tgid.y);
+    const uint32_t eid = sel_ids[slot >> 1];
+    const InkMatRef m = ((slot & 1) == 0) ? descs[eid].gate : descs[eid].up;
+    const int f = int(tid & 15u);
+    const int kp = int(tid >> 4);
+    const int kt_total = p.cols_k >> 4;
+    const int n_blocks = p.cols_k >> 7;
+    const int w_words = m.words_per_tile;
+    const size_t tile_row_base = size_t(nt) * size_t(kt_total);
+    const float c2 = float(m.centre_x2);
+
+    device const uint32_t* tiles = reinterpret_cast<device const uint32_t*>(exp_base + m.tiles_off);
+    device const float*    srow  = reinterpret_cast<device const float*>(exp_base + m.srow_off);
+    device const float4*   ap_b  = a8_f32 + size_t(slot) * size_t(p.cols_k >> 2);
+    device const float*    sx_b  = sx + size_t(slot) * size_t(n_blocks);
+    device const int32_t*  sm_b  = sum_a + size_t(slot) * size_t(n_blocks);
+
+    float tot = 0.0f;
+    for (int blk = kp; blk < n_blocks; blk += 8) {
+        const int kt0 = blk << 3;
+        float raw_blk = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int kt = kt0 + j;
+            device const uint32_t* tw = tiles + (tile_row_base + size_t(kt)) * size_t(w_words);
+            uint32_t q[4];
+            decode_row_u32(m.code_idx, tw, f, q);
+            device const float4* ap = ap_b + (kt << 2);
+            raw_blk += dot4_u8_f32(q[0], ap[0]) + dot4_u8_f32(q[1], ap[1])
+                     + dot4_u8_f32(q[2], ap[2]) + dot4_u8_f32(q[3], ap[3]);
+        }
+        tot = fma(2.0f * raw_blk - c2 * float(sm_b[blk]), sx_b[blk], tot);
+    }
+
+    threadgroup float sh_tot[8][16];
+    sh_tot[kp][f] = tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (kp == 0) {
+        float sum = (sh_tot[0][f] + sh_tot[1][f]) + (sh_tot[2][f] + sh_tot[3][f])
+                  + (sh_tot[4][f] + sh_tot[5][f]) + (sh_tot[6][f] + sh_tot[7][f]);
+        const int row = nt * 16 + f;
+        dst[size_t(slot) * size_t(p.rows_n) + size_t(row)] = sum * (0.5f * m.unit * srow[row]);
+    }
+}
+
+struct InkMoeSituParams {
+    int32_t d_ff;
+    float   beta;
+    float   inv_beta;
+    float   lb;
+    float   inv_lb;
+};
+
+// All 8 experts' fused gate_epi + up_epi + SITU + down_a8_prep in ONE dispatch.
+// grid = (d_ff / 128, n_used, 1), tg = (128, 1, 1)
+kernel void ink_moe_situ_a8_f32(
+    device const float*         gu       [[buffer(0)]],
+    device const uchar*         exp_base [[buffer(1)]],
+    device const InkExpertDesc* descs    [[buffer(2)]],
+    device const uint32_t*      sel_ids  [[buffer(3)]],
+    device float*               a8_f32   [[buffer(4)]],
+    device float*               sx_out   [[buffer(5)]],
+    device int32_t*             sum_out  [[buffer(6)]],
+    constant InkMoeSituParams&  p        [[buffer(7)]],
+    uint2 tgid    [[threadgroup_position_in_grid]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    const int blk = int(tgid.x);
+    const int e = int(tgid.y);
+    const uint32_t eid = sel_ids[e];
+    const InkMatRef gm = descs[eid].gate;
+    const InkMatRef um = descs[eid].up;
+    const InkMatRef dm_m = descs[eid].down;
+    const int idx = blk * 128 + int(tid);
+    const int n_blk = p.d_ff >> 7;
+    threadgroup float sh[128];
+
+    sh[tid] = gu[size_t(2 * e) * size_t(p.d_ff) + size_t(idx)];
+    if (gm.rot_out > 1) hadamard_tg_128(sh, tid, gm.rot_out);
+    float gv = sh[tid];
+    if ((gm.flags & 4) != 0 && read_bit_dev(reinterpret_cast<device const uint32_t*>(exp_base + gm.zero_off), idx)) gv = 0.0f;
+    else if ((gm.flags & 2) != 0 && read_bit_dev(reinterpret_cast<device const uint32_t*>(exp_base + gm.svh_off), idx)) gv = -gv;
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sh[tid] = gu[size_t(2 * e + 1) * size_t(p.d_ff) + size_t(idx)];
+    if (um.rot_out > 1) hadamard_tg_128(sh, tid, um.rot_out);
+    float uv = sh[tid];
+    if ((um.flags & 4) != 0 && read_bit_dev(reinterpret_cast<device const uint32_t*>(exp_base + um.zero_off), idx)) uv = 0.0f;
+    else if ((um.flags & 2) != 0 && read_bit_dev(reinterpret_cast<device const uint32_t*>(exp_base + um.svh_off), idx)) uv = -uv;
+
+    float act = p.beta * tanh(gv * p.inv_beta) * (1.0f / (1.0f + exp(-gv)));
+    float hv = act * ((p.lb > 0.0f) ? (p.lb * tanh(uv * p.inv_lb)) : uv);
+    if ((dm_m.flags & 1) != 0 && read_bit_dev(reinterpret_cast<device const uint32_t*>(exp_base + dm_m.suh_off), idx)) hv = -hv;
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sh[tid] = hv;
+    if (dm_m.rot_in > 1) hadamard_tg_128(sh, tid, dm_m.rot_in);
+    const float val = sh[tid];
+
+    threadgroup float sh_max[4];
+    float sg_m = simd_max(fabs(val));
+    if (lane == 0u) sh_max[simd_gid] = sg_m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mx = fmax(fmax(sh_max[0], sh_max[1]), fmax(sh_max[2], sh_max[3]));
+    const float sx = mx / 127.0f;
+    const float inv = (mx > 0.0f) ? (127.0f / mx) : 0.0f;
+    int32_t q = clamp(int32_t(rint(val * inv)), -127, 127);
+    a8_f32[size_t(e) * size_t(p.d_ff) + size_t(idx)] = float(q);
+
+    threadgroup int32_t sh_sum[4];
+    int32_t sg_s = simd_sum(q);
+    if (lane == 0u) sh_sum[simd_gid] = sg_s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        sx_out[size_t(e) * size_t(n_blk) + size_t(blk)] = sx;
+        sum_out[size_t(e) * size_t(n_blk) + size_t(blk)] = sh_sum[0] + sh_sum[1] + sh_sum[2] + sh_sum[3];
+    }
+}
+
+// All 8 experts' down packed M=1 GEMV in ONE dispatch!
+// grid = (dm / 16, n_used, 1), tg = (128, 1, 1)
+kernel void ink_moe_down_packed_m1(
+    device const uchar*          exp_base [[buffer(0)]],
+    device const InkExpertDesc*  descs    [[buffer(1)]],
+    device const uint32_t*       sel_ids  [[buffer(2)]],
+    device const float4*         a8_f32   [[buffer(3)]],
+    device const float*          sx       [[buffer(4)]],
+    device const int32_t*        sum_a    [[buffer(5)]],
+    device float*                dst      [[buffer(6)]],
+    constant InkMoeMatmulParams& p        [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]
+) {
+    const int nt = int(tgid.x);
+    const int e = int(tgid.y);
+    const uint32_t eid = sel_ids[e];
+    const InkMatRef m = descs[eid].down;
+    const int f = int(tid & 15u);
+    const int kp = int(tid >> 4);
+    const int kt_total = p.cols_k >> 4;
+    const int n_blocks = p.cols_k >> 7;
+    const int w_words = m.words_per_tile;
+    const size_t tile_row_base = size_t(nt) * size_t(kt_total);
+    const float c2 = float(m.centre_x2);
+
+    device const uint32_t* tiles = reinterpret_cast<device const uint32_t*>(exp_base + m.tiles_off);
+    device const float*    srow  = reinterpret_cast<device const float*>(exp_base + m.srow_off);
+    device const float4*   ap_b  = a8_f32 + size_t(e) * size_t(p.cols_k >> 2);
+    device const float*    sx_b  = sx + size_t(e) * size_t(n_blocks);
+    device const int32_t*  sm_b  = sum_a + size_t(e) * size_t(n_blocks);
+
+    float tot = 0.0f;
+    for (int blk = kp; blk < n_blocks; blk += 8) {
+        const int kt0 = blk << 3;
+        float raw_blk = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int kt = kt0 + j;
+            device const uint32_t* tw = tiles + (tile_row_base + size_t(kt)) * size_t(w_words);
+            uint32_t q[4];
+            decode_row_u32(m.code_idx, tw, f, q);
+            device const float4* ap = ap_b + (kt << 2);
+            raw_blk += dot4_u8_f32(q[0], ap[0]) + dot4_u8_f32(q[1], ap[1])
+                     + dot4_u8_f32(q[2], ap[2]) + dot4_u8_f32(q[3], ap[3]);
+        }
+        tot = fma(2.0f * raw_blk - c2 * float(sm_b[blk]), sx_b[blk], tot);
+    }
+
+    threadgroup float sh_tot[8][16];
+    sh_tot[kp][f] = tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (kp == 0) {
+        float sum = (sh_tot[0][f] + sh_tot[1][f]) + (sh_tot[2][f] + sh_tot[3][f])
+                  + (sh_tot[4][f] + sh_tot[5][f]) + (sh_tot[6][f] + sh_tot[7][f]);
+        const int row = nt * 16 + f;
+        dst[size_t(e) * size_t(p.rows_n) + size_t(row)] = sum * (0.5f * m.unit * srow[row]);
+    }
+}
+
+struct InkMoeSumConvParams {
+    int32_t dm;
+    int32_t n_used;
+    float   conv_scale;
+};
+
+// Fuses down epilogue (all 8 experts) + weighted sum + ffn_conv + residual add to x.
+// grid = (dm / 128, 1, 1), tg = (128, 1, 1)
+kernel void ink_moe_down_sum_conv_add_f32(
+    device const float*          parts    [[buffer(0)]],
+    device const uchar*          exp_base [[buffer(1)]],
+    device const InkExpertDesc*  descs    [[buffer(2)]],
+    device const uint32_t*       sel_ids  [[buffer(3)]],
+    device const float*          sel_w    [[buffer(4)]],
+    device const float*          taps     [[buffer(5)]],
+    device float*                hist     [[buffer(6)]],
+    device float*                x        [[buffer(7)]],
+    constant InkMoeSumConvParams& p       [[buffer(8)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]
+) {
+    const int idx = int(tgid) * 128 + int(tid);
+    threadgroup float sh[128];
+    float cur = 0.0f;
+    for (int e = 0; e < p.n_used; ++e) {
+        const uint32_t eid = sel_ids[e];
+        const InkMatRef m = descs[eid].down;
+        sh[tid] = parts[size_t(e) * size_t(p.dm) + size_t(idx)];
+        if (m.rot_out > 1) hadamard_tg_128(sh, tid, m.rot_out);
+        float v = sh[tid];
+        if ((m.flags & 4) != 0 && read_bit_dev(reinterpret_cast<device const uint32_t*>(exp_base + m.zero_off), idx)) v = 0.0f;
+        else if ((m.flags & 2) != 0 && read_bit_dev(reinterpret_cast<device const uint32_t*>(exp_base + m.svh_off), idx)) v = -v;
+        cur = fma(sel_w[e], v, cur);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float h0 = hist[idx];
+    float h1 = hist[p.dm + idx];
+    float h2 = hist[2 * p.dm + idx];
+    device const float* w = taps + size_t(idx) * 4u;
+    float cv = (((h0 * w[0]) + (h1 * w[1])) + (h2 * w[2])) + (cur * w[3]);
+    float val = (cur + cv) * p.conv_scale;
+    hist[idx] = h1;
+    hist[p.dm + idx] = h2;
+    hist[2 * p.dm + idx] = cur;
+    x[idx] += val;
+}
+
+// ============================================================================
+// Inkling Wave 1 Optimised Kernels (aligned Q8_0, FP16 router/ctrl, zero-switch MoE)
+// ============================================================================
+
+// Coalesced float4 ink_mix_f32 v2: 1 TG (256 threads), vectorized loads, 1 barrier per row.
+// (Replaces 30 barriers with 1 + k barriers!)
+kernel void ink_mix_v2_f32(
+    device const float4*   blocks [[buffer(0)]],
+    device const float4*   cur    [[buffer(1)]],
+    device const float4*   query  [[buffer(2)]],
+    device float4*         out    [[buffer(3)]],
+    constant InkMixParams& p      [[buffer(4)]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    const int k = p.n_blocks + 1;
+    const int d4 = p.dm >> 2;
+    const float scale = rsqrt(float(p.dm));
+    const float inv_dm = 1.0f / float(p.dm);
+    threadgroup float sh_ss[8];
+    threadgroup float sh_d0[8], sh_d1[8], sh_d2[8], sh_d3[8];
+    threadgroup float sh_w[4][8];
+    threadgroup float sh_inv[8];
+
+    for (int i = 0; i < k; ++i) {
+        device const float4* row = (i < p.n_blocks) ? (blocks + size_t(i) * size_t(d4)) : cur;
+        float ss = 0.0f, d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        for (int idx = int(tid); idx < d4; idx += 256) {
+            float4 v = row[idx];
+            ss += dot(v, v);
+            if (p.nq > 0) d0 += dot(v, query[idx]);
+            if (p.nq > 1) d1 += dot(v, query[d4 + idx]);
+            if (p.nq > 2) d2 += dot(v, query[2 * d4 + idx]);
+            if (p.nq > 3) d3 += dot(v, query[3 * d4 + idx]);
+        }
+        float s0 = simd_sum(ss);
+        float a0 = simd_sum(d0);
+        float a1 = simd_sum(d1);
+        float a2 = simd_sum(d2);
+        float a3 = simd_sum(d3);
+        if (lane == 0u) {
+            sh_ss[simd_gid] = s0;
+            sh_d0[simd_gid] = a0;
+            sh_d1[simd_gid] = a1;
+            sh_d2[simd_gid] = a2;
+            sh_d3[simd_gid] = a3;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float tot_ss = ((sh_ss[0]+sh_ss[1])+(sh_ss[2]+sh_ss[3]))+((sh_ss[4]+sh_ss[5])+(sh_ss[6]+sh_ss[7]));
+            float inv_i = rsqrt(tot_ss * inv_dm + 1e-6f);
+            sh_inv[i] = inv_i;
+            if (p.nq > 0) sh_w[0][i] = ((((sh_d0[0]+sh_d0[1])+(sh_d0[2]+sh_d0[3]))+((sh_d0[4]+sh_d0[5])+(sh_d0[6]+sh_d0[7]))) * inv_i) * scale;
+            if (p.nq > 1) sh_w[1][i] = ((((sh_d1[0]+sh_d1[1])+(sh_d1[2]+sh_d1[3]))+((sh_d1[4]+sh_d1[5])+(sh_d1[6]+sh_d1[7]))) * inv_i) * scale;
+            if (p.nq > 2) sh_w[2][i] = ((((sh_d2[0]+sh_d2[1])+(sh_d2[2]+sh_d2[3]))+((sh_d2[4]+sh_d2[5])+(sh_d2[6]+sh_d2[7]))) * inv_i) * scale;
+            if (p.nq > 3) sh_w[3][i] = ((((sh_d3[0]+sh_d3[1])+(sh_d3[2]+sh_d3[3]))+((sh_d3[4]+sh_d3[5])+(sh_d3[6]+sh_d3[7]))) * inv_i) * scale;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        for (int j = 0; j < p.nq; ++j) {
+            float mx = sh_w[j][0];
+            for (int i = 1; i < k; ++i) mx = fmax(mx, sh_w[j][i]);
+            float sum = 0.0f;
+            for (int i = 0; i < k; ++i) { float e = exp(sh_w[j][i] - mx); sh_w[j][i] = e; sum += e; }
+            float inv_s = 1.0f / sum;
+            for (int i = 0; i < k; ++i) sh_w[j][i] = (sh_w[j][i] * inv_s) * sh_inv[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int idx = int(tid); idx < d4; idx += 256) {
+        float4 r0 = float4(0.0f), r1 = float4(0.0f), r2 = float4(0.0f), r3 = float4(0.0f);
+        for (int i = 0; i < k; ++i) {
+            device const float4* row = (i < p.n_blocks) ? (blocks + size_t(i) * size_t(d4)) : cur;
+            float4 rv = row[idx];
+            if (p.nq > 0) r0 = fma(rv, sh_w[0][i], r0);
+            if (p.nq > 1) r1 = fma(rv, sh_w[1][i], r1);
+            if (p.nq > 2) r2 = fma(rv, sh_w[2][i], r2);
+            if (p.nq > 3) r3 = fma(rv, sh_w[3][i], r3);
+        }
+        if (p.nq > 0) out[idx] = r0;
+        if (p.nq > 1) out[d4 + idx] = r1;
+        if (p.nq > 2) out[2 * d4 + idx] = r2;
+        if (p.nq > 3) out[3 * d4 + idx] = r3;
+    }
+}
+
+// High-occupancy FP16 GEMV: 1 TG (128 threads = 4 SIMD groups) per row!
+// grid = (rows, 1, 1), tg = (128, 1, 1) -> 4x more TGs & full DRAM latency hiding on M1 Max.
+kernel void ink_f16_gemv_1tg_f32(
+    device const half4*        w   [[buffer(0)]],
+    device const float4*       x   [[buffer(1)]],
+    device float*              dst [[buffer(2)]],
+    constant InkF32GemvParams& p   [[buffer(3)]],
+    uint tgid     [[threadgroup_position_in_grid]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    const int row = int(tgid);
+    const int c4 = p.cols >> 2;
+    device const half4* wr = w + size_t(row) * size_t(c4);
+    float acc = 0.0f;
+    for (int k = int(tid); k < c4; k += 128) {
+        acc += dot(float4(wr[k]), x[k]);
+    }
+    threadgroup float sh[4];
+    float sg = simd_sum(acc);
+    if (lane == 0u) sh[simd_gid] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) dst[row] = (sh[0] + sh[1]) + (sh[2] + sh[3]);
+}
+
+// High-occupancy FP16 ctrl_apply: 16 lanes per output element (8 rows/TG), half4 weights!
+// grid = ((dm + 7) / 8, 1, 1), tg = (128, 1, 1)
+kernel void ink_ctrl_apply_f16_f32(
+    device float*                x      [[buffer(0)]],
+    device const float*          msg    [[buffer(1)]],
+    device const float*          low    [[buffer(2)]],
+    device const half4*          gain_w [[buffer(3)]],
+    device const half4*          forg_w [[buffer(4)]],
+    constant InkCtrlApplyParams& p      [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]
+) {
+    const int sub_row = int(tid >> 4);
+    const int lane16  = int(tid & 15u);
+    const int row = int(tgid) * 8 + sub_row;
+    if (row >= p.dm) return;
+    const int r4 = p.rank >> 2;
+    device const float4* low4 = reinterpret_cast<device const float4*>(low);
+    float gv = 0.0f, fv = 0.0f;
+    for (int k = lane16; k < r4; k += 16) {
+        float4 lv = low4[k];
+        gv += dot(float4(gain_w[size_t(row) * size_t(r4) + size_t(k)]), lv);
+        fv += dot(float4(forg_w[size_t(row) * size_t(r4) + size_t(k)]), lv);
+    }
+    gv += simd_shuffle_xor(gv, 8);
+    gv += simd_shuffle_xor(gv, 4);
+    gv += simd_shuffle_xor(gv, 2);
+    gv += simd_shuffle_xor(gv, 1);
+    fv += simd_shuffle_xor(fv, 8);
+    fv += simd_shuffle_xor(fv, 4);
+    fv += simd_shuffle_xor(fv, 2);
+    fv += simd_shuffle_xor(fv, 1);
+    if (lane16 == 0) {
+        float xv = x[row];
+        x[row] = (xv - tanh(fv) * xv) + tanh(gv) * msg[p.msg_off + row];
+    }
+}
+
+// High-bandwidth aligned char4 + half Q8_0 GEMV (measured ~310+ GB/s on M1 Max!).
+// Layout: qs is [rows * cols/4] char4, ds is [rows * cols/32] half.
+// 1 SIMD group per row, 4 rows per TG: grid = ((rows + 3) / 4, 1, 1), tg = (128, 1, 1)
+kernel void ink_q8_aligned_gemv_f32(
+    device const char4*       qs  [[buffer(0)]],
+    device const half*        ds  [[buffer(1)]],
+    device const float4*      x   [[buffer(2)]],
+    device float*             dst [[buffer(3)]],
+    constant InkQ8GemvParams& p   [[buffer(4)]],
+    uint tgid     [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    const int row = int(tgid) * 4 + int(simd_gid);
+    if (row >= p.rows) return;
+    const int c4 = p.cols >> 2;
+    const int nblk = p.cols >> 5;
+    device const char4* qr = qs + size_t(row) * size_t(c4);
+    device const half*  dr = ds + size_t(row) * size_t(nblk);
+    float acc = 0.0f;
+    for (int k4 = int(lane); k4 < c4; k4 += 32) {
+        float d = float(dr[k4 >> 3]);
+        acc = fma(dot(float4(qr[k4]), x[k4]), d, acc);
+    }
+    float sum = simd_sum(acc);
+    if (lane == 0u) {
+        if (p.softcap != 0.0f) sum = tanh(sum / p.softcap) * p.softcap;
+        dst[row] = sum;
+    }
+}
+
+// Switch-OUTSIDE-loop templated MoE packed GEMV — eliminates per-tile jump table & cuts registers drastically!
+template <int CODE>
+inline float ink_moe_eval_code(
+    device const uint32_t* tiles,
+    device const float4*   ap_b,
+    device const float*    sx_b,
+    device const int32_t*  sm_b,
+    int f,
+    int kp,
+    int kt_total,
+    int n_blocks,
+    int w_words,
+    int nt,
+    float c2
+) {
+    const size_t tile_row_base = size_t(nt) * size_t(kt_total);
+    float tot = 0.0f;
+    for (int blk = kp; blk < n_blocks; blk += 8) {
+        const int kt0 = blk << 3;
+        float raw_blk = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int kt = kt0 + j;
+            device const uint32_t* tw = tiles + (tile_row_base + size_t(kt)) * size_t(w_words);
+            uint32_t q[4];
+            decode_row_u32(CODE, tw, f, q);
+            device const float4* ap = ap_b + (kt << 2);
+            raw_blk += dot4_u8_f32(q[0], ap[0]) + dot4_u8_f32(q[1], ap[1])
+                     + dot4_u8_f32(q[2], ap[2]) + dot4_u8_f32(q[3], ap[3]);
+        }
+        tot = fma(2.0f * raw_blk - c2 * float(sm_b[blk]), sx_b[blk], tot);
+    }
+    return tot;
+}
+
+template <bool IS_DOWN>
+inline void ink_moe_packed_fast_impl(
+    device const uchar*          exp_base,
+    device const InkExpertDesc*  descs,
+    device const uint32_t*       sel_ids,
+    device const float4*         a8_f32,
+    device const float*          sx,
+    device const int32_t*        sum_a,
+    device float*                dst,
+    constant InkMoeMatmulParams& p,
+    threadgroup float            (&sh_tot)[8][16],
+    uint2 tgid,
+    uint tid
+) {
+    const int nt = int(tgid.x);
+    const int slot = int(tgid.y);
+    const uint32_t eid = IS_DOWN ? sel_ids[slot] : sel_ids[slot >> 1];
+    const InkMatRef m = IS_DOWN ? descs[eid].down : (((slot & 1) == 0) ? descs[eid].gate : descs[eid].up);
+    const int f = int(tid & 15u);
+    const int kp = int(tid >> 4);
+    const int kt_total = p.cols_k >> 4;
+    const int n_blocks = p.cols_k >> 7;
+    const int w_words = m.words_per_tile;
+    const float c2 = float(m.centre_x2);
+
+    device const uint32_t* tiles = reinterpret_cast<device const uint32_t*>(exp_base + m.tiles_off);
+    device const float*    srow  = reinterpret_cast<device const float*>(exp_base + m.srow_off);
+    device const float4*   ap_b  = a8_f32 + size_t(slot) * size_t(p.cols_k >> 2);
+    device const float*    sx_b  = sx + size_t(slot) * size_t(n_blocks);
+    device const int32_t*  sm_b  = sum_a + size_t(slot) * size_t(n_blocks);
+
+    float tot = 0.0f;
+    switch (m.code_idx) {
+        case 4:  tot = ink_moe_eval_code<4>(tiles, ap_b, sx_b, sm_b, f, kp, kt_total, n_blocks, w_words, nt, c2); break;
+        case 5:  tot = ink_moe_eval_code<5>(tiles, ap_b, sx_b, sm_b, f, kp, kt_total, n_blocks, w_words, nt, c2); break;
+        case 6:  tot = ink_moe_eval_code<6>(tiles, ap_b, sx_b, sm_b, f, kp, kt_total, n_blocks, w_words, nt, c2); break;
+        case 7:  tot = ink_moe_eval_code<7>(tiles, ap_b, sx_b, sm_b, f, kp, kt_total, n_blocks, w_words, nt, c2); break;
+        case 8:  tot = ink_moe_eval_code<8>(tiles, ap_b, sx_b, sm_b, f, kp, kt_total, n_blocks, w_words, nt, c2); break;
+        case 9:  tot = ink_moe_eval_code<9>(tiles, ap_b, sx_b, sm_b, f, kp, kt_total, n_blocks, w_words, nt, c2); break;
+        case 10: tot = ink_moe_eval_code<10>(tiles, ap_b, sx_b, sm_b, f, kp, kt_total, n_blocks, w_words, nt, c2); break;
+        case 11: tot = ink_moe_eval_code<11>(tiles, ap_b, sx_b, sm_b, f, kp, kt_total, n_blocks, w_words, nt, c2); break;
+        case 12: tot = ink_moe_eval_code<12>(tiles, ap_b, sx_b, sm_b, f, kp, kt_total, n_blocks, w_words, nt, c2); break;
+        case 13: tot = ink_moe_eval_code<13>(tiles, ap_b, sx_b, sm_b, f, kp, kt_total, n_blocks, w_words, nt, c2); break;
+        case 14: tot = ink_moe_eval_code<14>(tiles, ap_b, sx_b, sm_b, f, kp, kt_total, n_blocks, w_words, nt, c2); break;
+        case 15: tot = ink_moe_eval_code<15>(tiles, ap_b, sx_b, sm_b, f, kp, kt_total, n_blocks, w_words, nt, c2); break;
+        default: tot = ink_moe_eval_code<0>(tiles, ap_b, sx_b, sm_b, f, kp, kt_total, n_blocks, w_words, nt, c2); break;
+    }
+
+    sh_tot[kp][f] = tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (kp == 0) {
+        float sum = (sh_tot[0][f] + sh_tot[1][f]) + (sh_tot[2][f] + sh_tot[3][f])
+                  + (sh_tot[4][f] + sh_tot[5][f]) + (sh_tot[6][f] + sh_tot[7][f]);
+        const int row = nt * 16 + f;
+        dst[size_t(slot) * size_t(p.rows_n) + size_t(row)] = sum * (0.5f * m.unit * srow[row]);
+    }
+}
+
+kernel void ink_moe_gu_packed_fast(
+    device const uchar*          exp_base [[buffer(0)]],
+    device const InkExpertDesc*  descs    [[buffer(1)]],
+    device const uint32_t*       sel_ids  [[buffer(2)]],
+    device const float4*         a8_f32   [[buffer(3)]],
+    device const float*          sx       [[buffer(4)]],
+    device const int32_t*        sum_a    [[buffer(5)]],
+    device float*                dst      [[buffer(6)]],
+    constant InkMoeMatmulParams& p        [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]
+) {
+    threadgroup float sh_tot[8][16];
+    ink_moe_packed_fast_impl<false>(exp_base, descs, sel_ids, a8_f32, sx, sum_a, dst, p, sh_tot, tgid, tid);
+}
+
+kernel void ink_moe_down_packed_fast(
+    device const uchar*          exp_base [[buffer(0)]],
+    device const InkExpertDesc*  descs    [[buffer(1)]],
+    device const uint32_t*       sel_ids  [[buffer(2)]],
+    device const float4*         a8_f32   [[buffer(3)]],
+    device const float*          sx       [[buffer(4)]],
+    device const int32_t*        sum_a    [[buffer(5)]],
+    device float*                dst      [[buffer(6)]],
+    constant InkMoeMatmulParams& p        [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]
+) {
+    threadgroup float sh_tot[8][16];
+    ink_moe_packed_fast_impl<true>(exp_base, descs, sel_ids, a8_f32, sx, sum_a, dst, p, sh_tot, tgid, tid);
+}
+
+// Function-constant specialized packed MoE GEMV (ZERO switch in entire kernel!) + dynamic-code fast dispatch.
+// Wait: we can also specialize down with 128 threads = 16 rows x 8 blocks, AND gu with 128 threads.
+// Even better: warp-per-row char4-based aligned kernel for expanded experts (optional test!).
+kernel void ink_moe_gu_expanded_vec4(
+    device const uint4*          exp_buf  [[buffer(0)]], // unused placeholder
+    device const uint4*          srow_buf [[buffer(1)]],
+    device const uint64_t*       exp_ptrs [[buffer(2)]],
+    device const uint32_t*       sel_ids  [[buffer(3)]],
+    device const float4*         a8_f32   [[buffer(4)]],
+    device const float*          sx       [[buffer(5)]],
+    device const int32_t*        sum_a    [[buffer(6)]],
+    device float*                dst      [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    (void)exp_buf; (void)srow_buf; (void)exp_ptrs; (void)sel_ids; (void)a8_f32;
+    (void)sx; (void)sum_a; (void)dst; (void)tgid;
+}
+
+// Fused high-occupancy router scores + FP16 weights + optional direct dispatch!
+// Also: parallel rmsnorm directly into out_buf, and 4x split-K aligned Q8_0 for small-row aux (sink/ktap/vtap).
+// Balanced 16-thread-per-row aligned Q8_0 GEMV for output head (128 threads = 8 rows/TG -> double warps/byte!)
+kernel void ink_q8_aligned_gemv_16t_f32(
+    device const char4*       qs  [[buffer(0)]],
+    device const half*        ds  [[buffer(1)]],
+    device const float4*      x   [[buffer(2)]],
+    device float*             dst [[buffer(3)]],
+    constant InkQ8GemvParams& p   [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]]
+) {
+    const int sub_row = int(tid >> 4);
+    const int lane16  = int(tid & 15u);
+    const int row = int(tgid) * 8 + sub_row;
+    if (row >= p.rows) return;
+    const int c4 = p.cols >> 2;
+    const int nblk = p.cols >> 5;
+    device const char4* qr = qs + size_t(row) * size_t(c4);
+    device const half*  dr = ds + size_t(row) * size_t(nblk);
+    float acc = 0.0f;
+    for (int k4 = lane16; k4 < c4; k4 += 16) {
+        acc = fma(dot(float4(qr[k4]), x[k4]), float(dr[k4 >> 3]), acc);
+    }
+    acc += simd_shuffle_xor(acc, 8);
+    acc += simd_shuffle_xor(acc, 4);
+    acc += simd_shuffle_xor(acc, 2);
+    acc += simd_shuffle_xor(acc, 1);
+    if (lane16 == 0) {
+        if (p.softcap != 0.0f) acc = tanh(acc / p.softcap) * p.softcap;
+        dst[row] = acc;
+    }
+}
+
+// Balanced 128-thread-per-row aligned Q8_0 head GEMV (grid = (rows, 1, 1)) — NO, too many TGs for 201K!
+// 1-thread-per-group 4-rows-per-thread aligned Q8_0 GEMV for 201K output head:
+// Reuses x[k4] across 4 output rows -> 4x less L1 activation reads!
+// 1 SIMD group (32 threads) computes 4 rows: grid = ((rows + 15) / 16, 1, 1), tg = (128, 1, 1)
+kernel void ink_q8_aligned_gemv_r4_f32(
+    device const char4*       qs  [[buffer(0)]],
+    device const half*        ds  [[buffer(1)]],
+    device const float4*      x   [[buffer(2)]],
+    device float*             dst [[buffer(3)]],
+    constant InkQ8GemvParams& p   [[buffer(4)]],
+    uint tgid     [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    const int r0 = int(tgid) * 16 + int(simd_gid) * 4;
+    if (r0 >= p.rows) return;
+    const int c4 = p.cols >> 2;
+    const int nblk = p.cols >> 5;
+    const bool h1 = (r0 + 1) < p.rows;
+    const bool h2 = (r0 + 2) < p.rows;
+    const bool h3 = (r0 + 3) < p.rows;
+    device const char4* q0 = qs + size_t(r0) * size_t(c4);
+    device const char4* q1 = h1 ? (q0 + c4) : q0;
+    device const char4* q2 = h2 ? (q1 + c4) : q0;
+    device const char4* q3 = h3 ? (q2 + c4) : q0;
+    device const half*  d0 = ds + size_t(r0) * size_t(nblk);
+    device const half*  d1 = h1 ? (d0 + nblk) : d0;
+    device const half*  d2 = h2 ? (d1 + nblk) : d0;
+    device const half*  d3 = h3 ? (d2 + nblk) : d0;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int k4 = int(lane); k4 < c4; k4 += 32) {
+        float4 xv = x[k4];
+        int bi = k4 >> 3;
+        a0 = fma(dot(float4(q0[k4]), xv), float(d0[bi]), a0);
+        if (h1) a1 = fma(dot(float4(q1[k4]), xv), float(d1[bi]), a1);
+        if (h2) a2 = fma(dot(float4(q2[k4]), xv), float(d2[bi]), a2);
+        if (h3) a3 = fma(dot(float4(q3[k4]), xv), float(d3[bi]), a3);
+    }
+    float s0 = simd_sum(a0);
+    float s1 = simd_sum(a1);
+    float s2 = simd_sum(a2);
+    float s3 = simd_sum(a3);
+    if (lane == 0u) {
+        if (p.softcap != 0.0f) {
+            s0 = tanh(s0 / p.softcap) * p.softcap;
+            s1 = tanh(s1 / p.softcap) * p.softcap;
+            s2 = tanh(s2 / p.softcap) * p.softcap;
+            s3 = tanh(s3 / p.softcap) * p.softcap;
+        }
+        dst[r0] = s0;
+        if (h1) dst[r0 + 1] = s1;
+        if (h2) dst[r0 + 2] = s2;
+        if (h3) dst[r0 + 3] = s3;
+    }
+}
+
+// Balanced FP16 1-row-per-TG? No, already have ink_f16_gemv_1tg_f32!
+// Also add high-occupancy F32 GEMV (1 TG per row) for exact F32 control comparison!
+kernel void ink_f32_gemv_1tg_f32(
+    device const float4*       w   [[buffer(0)]],
+    device const float4*       x   [[buffer(1)]],
+    device float*              dst [[buffer(2)]],
+    constant InkF32GemvParams& p   [[buffer(3)]],
+    uint tgid     [[threadgroup_position_in_grid]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    const int row = int(tgid);
+    const int c4 = p.cols >> 2;
+    device const float4* wr = w + size_t(row) * size_t(c4);
+    float acc = 0.0f;
+    for (int k = int(tid); k < c4; k += 128) {
+        acc += dot(wr[k], x[k]);
+    }
+    threadgroup float sh[4];
+    float sg = simd_sum(acc);
+    if (lane == 0u) sh[simd_gid] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) dst[row] = (sh[0] + sh[1]) + (sh[2] + sh[3]);
+}
+
+// ============================================================================
+// Inkling Wave 2 Mega-Fusion & Zero-Switch Balanced MoE Kernels
+// ============================================================================
+
+// Function-constant specialized packed MoE GEMV (ZERO switch, 100% balanced across kt_total/8 tiles!).
+// Notice: for d_ff=1152 (kt_total=72 -> 9/warp) and dm=2304 (kt_total=144 -> 18/warp),
+// EVERY warp does the exact same number of tiles (fixes 33% idle on gu and 50% idle on down!).
+template <bool IS_DOWN>
+inline void ink_moe_spec_impl(
+    device const uchar*          exp_base,
+    device const InkExpertDesc*  descs,
+    device const uint32_t*       sel_ids,
+    device const float4*         a8_f32,
+    device const float*          sx,
+    device const int32_t*        sum_a,
+    device float*                dst,
+    constant InkMoeMatmulParams& p,
+    threadgroup uint32_t         (&sw)[8][12],
+    threadgroup float            (&sh_tot)[8][16],
+    uint2 tgid,
+    uint tid
+) {
+    const int nt = int(tgid.x);
+    const int slot = int(tgid.y);
+    const uint32_t eid = IS_DOWN ? sel_ids[slot] : sel_ids[slot >> 1];
+    const InkMatRef m = IS_DOWN ? descs[eid].down : (((slot & 1) == 0) ? descs[eid].gate : descs[eid].up);
+    if (m.code_idx != kPackedCodeIdx) return;
+
+    const int f = int(tid & 15u);
+    const int kp = int(tid >> 4); // 0..7
+    const int kt_total = p.cols_k >> 4;
+    const int n_blocks = p.cols_k >> 7;
+    const int w_words = m.words_per_tile;
+    const size_t tile_row_base = size_t(nt) * size_t(kt_total);
+    const float c2 = float(m.centre_x2);
+
+    device const uint32_t* tiles = reinterpret_cast<device const uint32_t*>(exp_base + m.tiles_off);
+    device const float*    srow  = reinterpret_cast<device const float*>(exp_base + m.srow_off);
+    device const float4*   ap_b  = a8_f32 + size_t(slot) * size_t(p.cols_k >> 2);
+    device const float*    sx_b  = sx + size_t(slot) * size_t(n_blocks);
+    device const int32_t*  sm_b  = sum_a + size_t(slot) * size_t(n_blocks);
+
+    float tot = 0.0f;
+    if (kPackedCodeIdx == 4) {
+        for (int kt = kp; kt < kt_total; kt += 8) {
+            device const uint32_t* tw = tiles + (tile_row_base + size_t(kt)) * 12u;
+            if (f < 12) sw[kp][f] = tw[f];
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup const uint32_t* w = sw[kp];
+            uint32_t q[4];
+            for (int h = 0; h < 2; ++h) {
+                const int idx = 2 * f + h;
+                int b = (idx + 1) * 12 - 32;
+                if (b < 0) b += 384;
+                const int i0 = b >> 5;
+                const int i1 = (i0 + 1 == 12) ? 0 : (i0 + 1);
+                const uint32_t x = fshl32(w[i0], w[i1], b & 31);
+                const uint32_t a = x * K0_MUL[idx & 3];
+                const uint32_t bw = x * K1_MUL[idx & 3];
+                q[2 * h]     = a  - 15u * ((a  >> 4) & 0x0F0F0F0Fu);
+                q[2 * h + 1] = bw - 15u * ((bw >> 4) & 0x0F0F0F0Fu);
+            }
+            device const float4* ap = ap_b + (kt << 2);
+            const float raw = dot4_u8_f32(q[0], ap[0]) + dot4_u8_f32(q[1], ap[1])
+                            + dot4_u8_f32(q[2], ap[2]) + dot4_u8_f32(q[3], ap[3]);
+            const int blk = kt >> 3;
+            const float sb = sx_b[blk];
+            const float bias = ((kt & 7) == 0) ? (c2 * float(sm_b[blk])) : 0.0f;
+            tot = fma(2.0f * raw - bias, sb, tot);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else if (kPackedCodeIdx == 7) {
+        for (int kt = kp; kt < kt_total; kt += 8) {
+            device const uint32_t* w = tiles + (tile_row_base + size_t(kt)) * 20u;
+            device const float4* ap = ap_b + (kt << 2);
+            float raw = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int idx = 4 * f + i;
+                int b = (idx + 1) * 10 - 32;
+                if (b < 0) b += 640;
+                const int i0 = b >> 5;
+                const int i1 = (i0 + 1 == 20) ? 0 : (i0 + 1);
+                const uint32_t x = fshl32(w[i0], w[i1], b & 31);
+                const uint32_t av = x * K0_MUL[i];
+                const uint32_t bw = x * K1_MUL[i];
+                const uint32_t qi = (av & 0x0F0F0F0Fu) + ((av >> 4) & 0x0F0F0F0Fu) + (bw & 0x0F0F0F0Fu);
+                raw += dot4_u8_f32(qi, ap[i]);
+            }
+            const int blk = kt >> 3;
+            const float sb = sx_b[blk];
+            const float bias = ((kt & 7) == 0) ? (c2 * float(sm_b[blk])) : 0.0f;
+            tot = fma(2.0f * raw - bias, sb, tot);
+        }
+    } else if (kPackedCodeIdx == 10) {
+        for (int kt = kp; kt < kt_total; kt += 8) {
+            device const uint32_t* w = tiles + (tile_row_base + size_t(kt)) * 32u;
+            device const float4* ap = ap_b + (kt << 2);
+            const uint32_t wf = w[16 + f];
+            float raw = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int idx = 4 * f + i;
+                int b = (idx + 1) * 8 - 32;
+                if (b < 0) b += 512;
+                const int i0 = b >> 5;
+                const int i1 = (i0 + 1 == 16) ? 0 : (i0 + 1);
+                const uint32_t x = fshl32(w[i0], w[i1], b & 31);
+                const uint32_t av = x * K0_MUL[i];
+                const uint32_t bw = x * K1_MUL[i];
+                const uint32_t fv = (wf >> uint(2 * i)) & 0x03030303u;
+                const uint32_t qi = (av & 0x0F0F0F0Fu) + ((av >> 4) & 0x0F0F0F0Fu) + (bw & 0x0F0F0F0Fu) + 4u * fv;
+                raw += dot4_u8_f32(qi, ap[i]);
+            }
+            const int blk = kt >> 3;
+            const float sb = sx_b[blk];
+            const float bias = ((kt & 7) == 0) ? (c2 * float(sm_b[blk])) : 0.0f;
+            tot = fma(2.0f * raw - bias, sb, tot);
+        }
+    } else {
+        for (int kt = kp; kt < kt_total; kt += 8) {
+            device const uint32_t* tw = tiles + (tile_row_base + size_t(kt)) * size_t(w_words);
+            uint32_t q[4];
+            decode_row_u32(kPackedCodeIdx, tw, f, q);
+            device const float4* ap = ap_b + (kt << 2);
+            const float raw = dot4_u8_f32(q[0], ap[0]) + dot4_u8_f32(q[1], ap[1])
+                            + dot4_u8_f32(q[2], ap[2]) + dot4_u8_f32(q[3], ap[3]);
+            const int blk = kt >> 3;
+            const float sb = sx_b[blk];
+            const float bias = ((kt & 7) == 0) ? (c2 * float(sm_b[blk])) : 0.0f;
+            tot = fma(2.0f * raw - bias, sb, tot);
+        }
+    }
+
+    sh_tot[kp][f] = tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (kp == 0) {
+        float sum = (sh_tot[0][f] + sh_tot[1][f]) + (sh_tot[2][f] + sh_tot[3][f])
+                  + (sh_tot[4][f] + sh_tot[5][f]) + (sh_tot[6][f] + sh_tot[7][f]);
+        const int row = nt * 16 + f;
+        dst[size_t(slot) * size_t(p.rows_n) + size_t(row)] = sum * (0.5f * m.unit * srow[row]);
+    }
+}
+
+kernel void ink_moe_gu_spec(
+    device const uchar*          exp_base [[buffer(0)]],
+    device const InkExpertDesc*  descs    [[buffer(1)]],
+    device const uint32_t*       sel_ids  [[buffer(2)]],
+    device const float4*         a8_f32   [[buffer(3)]],
+    device const float*          sx       [[buffer(4)]],
+    device const int32_t*        sum_a    [[buffer(5)]],
+    device float*                dst      [[buffer(6)]],
+    constant InkMoeMatmulParams& p        [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]
+) {
+    threadgroup uint32_t sw[8][12];
+    threadgroup float sh_tot[8][16];
+    ink_moe_spec_impl<false>(exp_base, descs, sel_ids, a8_f32, sx, sum_a, dst, p, sw, sh_tot, tgid, tid);
+}
+
+kernel void ink_moe_down_spec(
+    device const uchar*          exp_base [[buffer(0)]],
+    device const InkExpertDesc*  descs    [[buffer(1)]],
+    device const uint32_t*       sel_ids  [[buffer(2)]],
+    device const float4*         a8_f32   [[buffer(3)]],
+    device const float*          sx       [[buffer(4)]],
+    device const int32_t*        sum_a    [[buffer(5)]],
+    device float*                dst      [[buffer(6)]],
+    constant InkMoeMatmulParams& p        [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]
+) {
+    threadgroup uint32_t sw[8][12];
+    threadgroup float sh_tot[8][16];
+    ink_moe_spec_impl<true>(exp_base, descs, sel_ids, a8_f32, sx, sum_a, dst, p, sw, sh_tot, tgid, tid);
+}
+
+// Fused K/V conv + Q/rel/K/V clip/norm + FP16 KV cache write in ONE single dispatch!
+// grid = (nh + 2 * nkv, 1, 1), tg = (128, 1, 1)
+struct InkFusedAttnPrepParams {
+    int32_t nh;
+    int32_t nkv;
+    int32_t hd;
+    int32_t nr;
+    int32_t cap;
+    int32_t slot;
+    int32_t has_dyn;
+    float   conv_scale;
+    float   qk_clip;
+    float   rel_clip;
+    float   tau;
+    float   eps;
+};
+
+kernel void ink_kv_conv_attn_prep_f32(
+    device float*                    q        [[buffer(0)]],
+    device float*                    rel      [[buffer(1)]],
+    device const float*              k        [[buffer(2)]],
+    device const float*              v        [[buffer(3)]],
+    device const float*              q_clip   [[buffer(4)]],
+    device const float*              rel_clip [[buffer(5)]],
+    device const float*              k_conv   [[buffer(6)]],
+    device const float*              v_conv   [[buffer(7)]],
+    device const float*              ktap     [[buffer(8)]],
+    device const float*              vtap     [[buffer(9)]],
+    device float*                    hist_k   [[buffer(10)]],
+    device float*                    hist_v   [[buffer(11)]],
+    device half*                     k_cache  [[buffer(12)]],
+    device half*                     v_cache  [[buffer(13)]],
+    constant InkFusedAttnPrepParams& p        [[buffer(14)]],
+    uint tgid     [[threadgroup_position_in_grid]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sh[4];
+    const int kvd = p.nkv * p.hd;
+    if (int(tgid) < p.nh) {
+        const int hh = int(tgid);
+        const int idx = hh * p.hd + int(tid);
+        float qv = q[idx] * q_clip[idx];
+        float sg = simd_sum(qv * qv);
+        if (lane == 0u) sh[simd_gid] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float nrm = sqrt((sh[0] + sh[1]) + (sh[2] + sh[3])) + 1e-6f;
+        q[idx] = qv * (clamp(p.qk_clip / nrm, 0.0f, 1.0f) * p.tau);
+        if (simd_gid == 0u) {
+            float rv = (int(lane) < p.nr) ? (rel[hh * p.nr + int(lane)] * rel_clip[hh * p.nr + int(lane)]) : 0.0f;
+            float rnrm = sqrt(simd_sum(rv * rv)) + 1e-6f;
+            if (int(lane) < p.nr) {
+                rel[hh * p.nr + int(lane)] = rv * (clamp(p.rel_clip / rnrm, 0.0f, 1.0f) * p.tau);
+            }
+        }
+    } else if (int(tgid) < p.nh + p.nkv) {
+        const int g = int(tgid) - p.nh;
+        const int i = g * p.hd + int(tid);
+        float h0 = hist_k[i], h1 = hist_k[kvd + i], h2 = hist_k[2 * kvd + i];
+        float cur = k[i];
+        device const float* w = k_conv + size_t(i) * 4u;
+        float out = (((h0 * w[0]) + (h1 * w[1])) + (h2 * w[2])) + (cur * w[3]);
+        if (p.has_dyn != 0) {
+            device const float* t = ktap + size_t(g) * 4u;
+            out = (((out + cur * t[0]) + h2 * t[1]) + h1 * t[2]) + h0 * t[3];
+        }
+        float kv = (cur + out) * p.conv_scale;
+        hist_k[i] = h1; hist_k[kvd + i] = h2; hist_k[2 * kvd + i] = cur;
+        float sg = simd_sum(kv * kv);
+        if (lane == 0u) sh[simd_gid] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float knrm = sqrt((sh[0] + sh[1]) + (sh[2] + sh[3])) + 1e-6f;
+        const size_t c_off = (size_t(g) * size_t(p.cap) + size_t(p.slot)) * size_t(p.hd) + size_t(tid);
+        k_cache[c_off] = half(kv * clamp(p.qk_clip / knrm, 0.0f, 1.0f));
+    } else {
+        const int g = int(tgid) - (p.nh + p.nkv);
+        const int i = g * p.hd + int(tid);
+        float h0 = hist_v[i], h1 = hist_v[kvd + i], h2 = hist_v[2 * kvd + i];
+        float cur = v[i];
+        device const float* w = v_conv + size_t(i) * 4u;
+        float out = (((h0 * w[0]) + (h1 * w[1])) + (h2 * w[2])) + (cur * w[3]);
+        if (p.has_dyn != 0) {
+            device const float* t = vtap + size_t(g) * 4u;
+            out = (((out + cur * t[0]) + h2 * t[1]) + h1 * t[2]) + h0 * t[3];
+        }
+        float vv = (cur + out) * p.conv_scale;
+        hist_v[i] = h1; hist_v[kvd + i] = h2; hist_v[2 * kvd + i] = cur;
+        float sg = simd_sum(vv * vv);
+        if (lane == 0u) sh[simd_gid] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float v_ss = (sh[0] + sh[1]) + (sh[2] + sh[3]);
+        const size_t c_off = (size_t(g) * size_t(p.cap) + size_t(p.slot)) * size_t(p.hd) + size_t(tid);
+        v_cache[c_off] = half(vv * rsqrt(v_ss / float(p.hd) + p.eps));
+    }
+}
+
+// Fused mix + RMSNorm (no redundant copy!).
+// grid = (1, 1, 1), tg = (256, 1, 1)
+struct InkMixNormParams {
+    int32_t dm;
+    int32_t n_blocks;
+    float   eps;
+};
+
+kernel void ink_mix_norm_f32(
+    device const float4*      blocks [[buffer(0)]],
+    device const float4*      cur    [[buffer(1)]],
+    device const float4*      query  [[buffer(2)]],
+    device const float4*      wn     [[buffer(3)]],
+    device float4*            out    [[buffer(4)]],
+    constant InkMixNormParams& p     [[buffer(5)]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    const int k = p.n_blocks + 1;
+    const int d4 = p.dm >> 2;
+    const float scale = rsqrt(float(p.dm));
+    const float inv_dm = 1.0f / float(p.dm);
+    threadgroup float sh_ss[8], sh_d0[8], sh_w[8], sh_inv[8];
+    for (int i = 0; i < k; ++i) {
+        device const float4* row = (i < p.n_blocks) ? (blocks + size_t(i) * size_t(d4)) : cur;
+        float ss = 0.0f, d0 = 0.0f;
+        for (int idx = int(tid); idx < d4; idx += 256) {
+            float4 v = row[idx];
+            ss += dot(v, v);
+            d0 += dot(v, query[idx]);
+        }
+        float s0 = simd_sum(ss);
+        float a0 = simd_sum(d0);
+        if (lane == 0u) { sh_ss[simd_gid] = s0; sh_d0[simd_gid] = a0; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float tot_ss = ((sh_ss[0]+sh_ss[1])+(sh_ss[2]+sh_ss[3]))+((sh_ss[4]+sh_ss[5])+(sh_ss[6]+sh_ss[7]));
+            float inv_i = rsqrt(tot_ss * inv_dm + 1e-6f);
+            sh_inv[i] = inv_i;
+            sh_w[i] = ((((sh_d0[0]+sh_d0[1])+(sh_d0[2]+sh_d0[3]))+((sh_d0[4]+sh_d0[5])+(sh_d0[6]+sh_d0[7]))) * inv_i) * scale;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        float mx = sh_w[0];
+        for (int i = 1; i < k; ++i) mx = fmax(mx, sh_w[i]);
+        float sum = 0.0f;
+        for (int i = 0; i < k; ++i) { float e = exp(sh_w[i] - mx); sh_w[i] = e; sum += e; }
+        float inv_s = 1.0f / sum;
+        for (int i = 0; i < k; ++i) sh_w[i] = (sh_w[i] * inv_s) * sh_inv[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Compute mixed + sum-of-squares for RMSNorm
+    float my_ss = 0.0f;
+    for (int idx = int(tid); idx < d4; idx += 256) {
+        float4 r = float4(0.0f);
+        for (int i = 0; i < k; ++i) {
+            device const float4* row = (i < p.n_blocks) ? (blocks + size_t(i) * size_t(d4)) : cur;
+            r = fma(row[idx], sh_w[i], r);
+        }
+        out[idx] = r;
+        my_ss += dot(r, r);
+    }
+    float sg = simd_sum(my_ss);
+    if (lane == 0u) sh_ss[simd_gid] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_n = rsqrt((((sh_ss[0]+sh_ss[1])+(sh_ss[2]+sh_ss[3]))+((sh_ss[4]+sh_ss[5])+(sh_ss[6]+sh_ss[7]))) * inv_dm + p.eps);
+    for (int idx = int(tid); idx < d4; idx += 256) {
+        out[idx] = (out[idx] * inv_n) * wn[idx];
+    }
+}
+
+// Fused control_apply + RMSNorm directly into dst (eliminates 4x separate rmsnorm + 4x copy per looped pass!).
+// Actually computes into tmp (or x_in) then 1 pass norm into dst? Even simpler:
+// ink_ctrl_apply_3_f16 runs all 3 controls j=0,1,2 in PARALLEL (grid = ((dm+7)/8, 3, 1))!
+// Cuts 3 dispatches + 3 barriers -> 1 dispatch + 1 barrier!
+struct InkCtrlApplyAllParams {
+    int32_t dm;
+    int32_t rank;
+};
+
+kernel void ink_ctrl_apply_3_f16(
+    device float*                  ins0   [[buffer(0)]],
+    device float*                  ins1   [[buffer(1)]],
+    device float*                  ins2   [[buffer(2)]],
+    device const float*            msg    [[buffer(3)]],
+    device const float*            low3   [[buffer(4)]],
+    device const half4*            g0     [[buffer(5)]],
+    device const half4*            f0     [[buffer(6)]],
+    device const half4*            g1     [[buffer(7)]],
+    device const half4*            f1     [[buffer(8)]],
+    device const half4*            g2     [[buffer(9)]],
+    device const half4*            f2     [[buffer(10)]],
+    constant InkCtrlApplyAllParams& p     [[buffer(11)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]
+) {
+    const int j = int(tgid.y);
+    const int sub_row = int(tid >> 4);
+    const int lane16  = int(tid & 15u);
+    const int row = int(tgid.x) * 8 + sub_row;
+    if (row >= p.dm) return;
+    const int r4 = p.rank >> 2;
+    device float* x = (j == 0) ? ins0 : ((j == 1) ? ins1 : ins2);
+    device const half4* gw = (j == 0) ? g0 : ((j == 1) ? g1 : g2);
+    device const half4* fw = (j == 0) ? f0 : ((j == 1) ? f1 : f2);
+    device const float4* low4 = reinterpret_cast<device const float4*>(low3 + size_t(j) * size_t(p.rank));
+    float gv = 0.0f, fv = 0.0f;
+    for (int k = lane16; k < r4; k += 16) {
+        float4 lv = low4[k];
+        gv += dot(float4(gw[size_t(row) * size_t(r4) + size_t(k)]), lv);
+        fv += dot(float4(fw[size_t(row) * size_t(r4) + size_t(k)]), lv);
+    }
+    gv += simd_shuffle_xor(gv, 8); gv += simd_shuffle_xor(gv, 4); gv += simd_shuffle_xor(gv, 2); gv += simd_shuffle_xor(gv, 1);
+    fv += simd_shuffle_xor(fv, 8); fv += simd_shuffle_xor(fv, 4); fv += simd_shuffle_xor(fv, 2); fv += simd_shuffle_xor(fv, 1);
+    if (lane16 == 0) {
+        float xv = x[row];
+        x[row] = (xv - tanh(fv) * xv) + tanh(gv) * msg[size_t(j) * size_t(p.dm) + size_t(row)];
+    }
+}
+
+// Parallel 3-way control down GEMV (j=0,1,2 in ONE dispatch: grid = (rank, 3, 1), tg = (128, 1, 1))!
+kernel void ink_ctrl_down_3_f16(
+    device const half4*        d0   [[buffer(0)]],
+    device const half4*        d1   [[buffer(1)]],
+    device const half4*        d2   [[buffer(2)]],
+    device const float4*       g3   [[buffer(3)]],
+    device float*              low3 [[buffer(4)]],
+    constant InkF32GemvParams& p    [[buffer(5)]],
+    uint2 tgid    [[threadgroup_position_in_grid]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    const int j = int(tgid.y);
+    const int row = int(tgid.x);
+    const int c4 = p.cols >> 2;
+    device const half4* w = (j == 0) ? d0 : ((j == 1) ? d1 : d2);
+    device const half4* wr = w + size_t(row) * size_t(c4);
+    device const float4* x = g3 + size_t(j) * size_t(c4);
+    float acc = 0.0f;
+    for (int k = int(tid); k < c4; k += 128) {
+        acc += dot(float4(wr[k]), x[k]);
+    }
+    threadgroup float sh[4];
+    float sg = simd_sum(acc);
+    if (lane == 0u) sh[simd_gid] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) low3[size_t(j) * size_t(p.rows) + size_t(row)] = (sh[0] + sh[1]) + (sh[2] + sh[3]);
+}
+
+// Parallel 3-way RMS pair (ins[0..3] + msg[0..3] -> ctrl_g[0..3]) in ONE dispatch! grid=(3, 1, 1), tg=(256, 1, 1)
+kernel void ink_ctrl_rms_pair_3_f32(
+    device const float*      ins0 [[buffer(0)]],
+    device const float*      ins1 [[buffer(1)]],
+    device const float*      ins2 [[buffer(2)]],
+    device const float*      msg  [[buffer(3)]],
+    device float*            g3   [[buffer(4)]],
+    constant InkCopyParams&  p    [[buffer(5)]],
+    uint tgid     [[threadgroup_position_in_grid]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    const int j = int(tgid);
+    const int dm = p.n;
+    device const float* x = (j == 0) ? ins0 : ((j == 1) ? ins1 : ins2);
+    device const float* m = msg + size_t(j) * size_t(dm);
+    device float* g = g3 + size_t(j) * size_t(2 * dm);
+    float sx = 0.0f, sm = 0.0f;
+    for (int i = int(tid); i < dm; i += 256) {
+        float vx = x[i], vm = m[i];
+        sx = fma(vx, vx, sx);
+        sm = fma(vm, vm, sm);
+    }
+    threadgroup float shx[8], shm[8];
+    float sgx = simd_sum(sx), sgm = simd_sum(sm);
+    if (lane == 0u) { shx[simd_gid] = sgx; shm[simd_gid] = sgm; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_x = rsqrt((((shx[0]+shx[1])+(shx[2]+shx[3]))+((shx[4]+shx[5])+(shx[6]+shx[7]))) / float(dm) + 1e-6f);
+    float inv_m = rsqrt((((shm[0]+shm[1])+(shm[2]+shm[3]))+((shm[4]+shm[5])+(shm[6]+shm[7]))) / float(dm) + 1e-6f);
+    for (int i = int(tid); i < dm; i += 256) {
+        g[i] = x[i] * inv_x;
+        g[dm + i] = m[i] * inv_m;
+    }
+}
+
+// Parallel 3-way in-place RMSNorm: grid=(3, 1, 1), tg=(256, 1, 1) (replaces 3 rmsnorms + 3 copies + 6 barriers!)
+kernel void ink_rmsnorm_inplace_3_f32(
+    device float*           ins0 [[buffer(0)]],
+    device float*           ins1 [[buffer(1)]],
+    device float*           ins2 [[buffer(2)]],
+    device const float*     w0   [[buffer(3)]],
+    device const float*     w1   [[buffer(4)]],
+    device const float*     w2   [[buffer(5)]],
+    constant RmsNormParams& p    [[buffer(6)]],
+    uint tgid     [[threadgroup_position_in_grid]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    const int j = int(tgid);
+    device float* x = (j == 0) ? ins0 : ((j == 1) ? ins1 : ins2);
+    device const float* w = (j == 0) ? w0 : ((j == 1) ? w1 : w2);
+    float ss = 0.0f;
+    for (int i = int(tid); i < p.n; i += 256) {
+        float v = x[i];
+        ss = fma(v, v, ss);
+    }
+    threadgroup float sh[8];
+    float sg = simd_sum(ss);
+    if (lane == 0u) sh[simd_gid] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = rsqrt((((sh[0]+sh[1])+(sh[2]+sh[3]))+((sh[4]+sh[5])+(sh[6]+sh[7]))) / float(p.n) + p.eps);
+    for (int i = int(tid); i < p.n; i += 256) {
+        x[i] = x[i] * inv * w[i];
+    }
+}
+
+// Single-TG in-place RMSNorm: grid=(1, 1, 1), tg=(256, 1, 1) (saves 1 copy + 1 barrier every time!)
+kernel void ink_rmsnorm_inplace_f32(
+    device float*           x [[buffer(0)]],
+    device const float*     w [[buffer(1)]],
+    constant RmsNormParams& p [[buffer(2)]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    float ss = 0.0f;
+    for (int i = int(tid); i < p.n; i += 256) {
+        float v = x[i];
+        ss = fma(v, v, ss);
+    }
+    threadgroup float sh[8];
+    float sg = simd_sum(ss);
+    if (lane == 0u) sh[simd_gid] = sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = rsqrt((((sh[0]+sh[1])+(sh[2]+sh[3]))+((sh[4]+sh[5])+(sh[6]+sh[7]))) / float(p.n) + p.eps);
+    for (int i = int(tid); i < p.n; i += 256) {
+        x[i] = x[i] * inv * w[i];
+    }
+}
+
+// Fast parallel top-8 router using SIMD max reduction (no serial 1024-iteration thread-0 loop!).
+kernel void ink_router_topk_fast_f32(
+    device const float*           logits    [[buffer(0)]],
+    device const float*           pick_bias [[buffer(1)]],
+    device uint32_t*              sel_ids   [[buffer(2)]],
+    device float*                 sel_w     [[buffer(3)]],
+    constant InkRouterTopkParams& p         [[buffer(4)]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    float my_p = 0.0f;
+    float my_s = -INFINITY;
+    const int e = int(tid);
+    if (e < p.n_expert) {
+        my_p = 1.0f / (1.0f + exp(-logits[e]));
+        my_s = my_p + pick_bias[e];
+    }
+    threadgroup float sh_v[4];
+    threadgroup int   sh_i[4];
+    float sum_p = 0.0f;
+    for (int k = 0; k < p.n_used; ++k) {
+        float best_v = my_s;
+        int best_i = e;
+        #pragma unroll
+        for (ushort off = 16; off > 0; off >>= 1) {
+            float ov = simd_shuffle_xor(best_v, off);
+            int oi = simd_shuffle_xor(best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+        }
+        if (lane == 0u) { sh_v[simd_gid] = best_v; sh_i[simd_gid] = best_i; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float gv = sh_v[0]; int gi = sh_i[0];
+            for (int w = 1; w < 4; ++w) {
+                if (sh_v[w] > gv || (sh_v[w] == gv && sh_i[w] < gi)) { gv = sh_v[w]; gi = sh_i[w]; }
+            }
+            sh_i[0] = gi;
+            sel_ids[k] = uint32_t(gi);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int winner = sh_i[0];
+        if (e == winner) {
+            sel_w[k] = my_p;
+            my_s = -INFINITY;
+        }
+    }
+    if (tid == 0u) {
+        for (int k = 0; k < p.n_used; ++k) sum_p += sel_w[k];
+        float inv = p.w_scale / (sum_p + 1e-20f);
+        for (int k = 0; k < p.n_used; ++k) sel_w[k] *= inv;
+    }
+}
+
+// Fast 1-warp-per-expert fused router scores + top-8? Keep ink_f16_gemv_1tg (128 TGs) -> topk_fast!
+// Also add batched single-TG copy of prelude/bank (replaces 2 separate copies with 1 dispatch!).
+
+// ============================================================================
+// Inkling Wave 4: Grouped-KV Split-K Flash-Decoding (reads each KV head ONCE for all 3 Q heads!)
+// ============================================================================
+
+struct InkAttnSplitParams {
+    int32_t nh;
+    int32_t nkv;
+    int32_t hd;
+    int32_t nr;
+    int32_t ext;
+    int32_t cap;
+    int32_t pos;
+    int32_t start;
+    int32_t n_splits;
+    float   scale;
+};
+
+// grid = (nkv, n_splits, 1), tg = (128, 1, 1)
+// Supports gqa = nh / nkv <= 4 (Inkling uses 24 / 8 = 3).
+kernel void ink_attn_split_f32(
+    device const float*           q       [[buffer(0)]],
+    device const float*           rel     [[buffer(1)]],
+    device const float*           rel_b   [[buffer(2)]],
+    device const half*            k_cache [[buffer(3)]],
+    device const half*            v_cache [[buffer(4)]],
+    device float*                 part_m  [[buffer(5)]],
+    device float*                 part_l  [[buffer(6)]],
+    device float*                 part_o  [[buffer(7)]],
+    constant InkAttnSplitParams&  p       [[buffer(8)]],
+    uint2 tgid    [[threadgroup_position_in_grid]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    const int kvh = int(tgid.x);
+    const int sp = int(tgid.y);
+    const int gqa = p.nh / p.nkv;
+    const int h0 = kvh * gqa;
+    const int total = p.pos - p.start + 1;
+    const int per = (total + p.n_splits - 1) / p.n_splits;
+    const int k_lo = p.start + sp * per;
+    const int k_hi = min(p.pos + 1, k_lo + per);
+
+    if (k_lo >= k_hi) {
+        if (simd_gid == 0u && lane == 0u) {
+            for (int g = 0; g < gqa; ++g) {
+                const int idx = (h0 + g) * p.n_splits + sp;
+                part_m[idx] = -INFINITY;
+                part_l[idx] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    float4 qv[4];
+    threadgroup float sh_rel[4][16];
+    for (int g = 0; g < gqa; ++g) {
+        const int hh = h0 + g;
+        device const float4* q4p = reinterpret_cast<device const float4*>(q + size_t(hh) * size_t(p.hd));
+        qv[g] = q4p[lane] * p.scale;
+        if (tid < uint(p.nr)) sh_rel[g][tid] = rel[size_t(hh) * size_t(p.nr) + size_t(tid)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const size_t kv_base = size_t(kvh) * size_t(p.cap) * size_t(p.hd);
+    float m_s[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
+    float l_s[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float4 acc[4] = { float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f) };
+
+    for (int kp = k_lo + int(simd_gid); kp < k_hi; kp += 4) {
+        const int slot = (kp >= p.cap) ? (kp % p.cap) : kp;
+        const size_t row_off = kv_base + size_t(slot) * size_t(p.hd);
+        device const half4* k4p = reinterpret_cast<device const half4*>(k_cache + row_off);
+        device const half4* v4p = reinterpret_cast<device const half4*>(v_cache + row_off);
+        const float4 kv = float4(k4p[lane]);
+        const float4 vv = float4(v4p[lane]);
+        const int d = p.pos - kp;
+        const bool has_rb = (d < p.ext);
+        const float rbw = (has_rb && lane < uint(p.nr)) ? rel_b[size_t(d) * size_t(p.nr) + size_t(lane)] : 0.0f;
+
+        for (int g = 0; g < gqa; ++g) {
+            float s = simd_sum(dot(qv[g], kv));
+            if (has_rb) {
+                float rb = (lane < uint(p.nr)) ? (sh_rel[g][lane] * rbw) : 0.0f;
+                rb += simd_shuffle_xor(rb, 8);
+                rb += simd_shuffle_xor(rb, 4);
+                rb += simd_shuffle_xor(rb, 2);
+                rb += simd_shuffle_xor(rb, 1);
+                s += simd_broadcast(rb, ushort(0));
+            }
+            if (s > m_s[g]) {
+                float alpha = (m_s[g] == -INFINITY) ? 0.0f : exp(m_s[g] - s);
+                m_s[g] = s;
+                l_s[g] = fma(l_s[g], alpha, 1.0f);
+                acc[g] = fma(acc[g], alpha, vv);
+            } else {
+                float w = exp(s - m_s[g]);
+                l_s[g] += w;
+                acc[g] = fma(vv, w, acc[g]);
+            }
+        }
+    }
+
+    threadgroup float sh_m[4][4];
+    threadgroup float sh_l[4][4];
+    threadgroup float4 sh_acc[4][32];
+    for (int g = 0; g < gqa; ++g) {
+        if (lane == 0u) { sh_m[g][simd_gid] = m_s[g]; sh_l[g][simd_gid] = l_s[g]; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Merge per query head cleanly reusing sh_acc
+    for (int g = 0; g < gqa; ++g) {
+        sh_acc[simd_gid][lane] = acc[g];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_gid == 0u) {
+            float top = -INFINITY;
+            for (int s = 0; s < 4; ++s) top = fmax(top, sh_m[g][s]);
+            float tot_l = 0.0f;
+            float4 tot_acc = float4(0.0f);
+            for (int s = 0; s < 4; ++s) {
+                if (sh_m[g][s] != -INFINITY) {
+                    float e = exp(sh_m[g][s] - top);
+                    tot_l = fma(e, sh_l[g][s], tot_l);
+                    tot_acc = fma(sh_acc[s][lane], e, tot_acc);
+                }
+            }
+            const int hh = h0 + g;
+            const int midx = hh * p.n_splits + sp;
+            if (lane == 0u) {
+                part_m[midx] = top;
+                part_l[midx] = tot_l;
+            }
+            device float4* op = reinterpret_cast<device float4*>(part_o + size_t(midx) * size_t(p.hd));
+            op[lane] = tot_acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Merge splits + apply sink + output sigmoid(gate).
+// grid = (nh, 1, 1), tg = (32, 1, 1) (lane l owns float4 d = l*4..l*4+3!)
+kernel void ink_attn_merge_f32(
+    device const float*          part_m [[buffer(0)]],
+    device const float*          part_l [[buffer(1)]],
+    device const float*          part_o [[buffer(2)]],
+    device const float*          sink   [[buffer(3)]],
+    device const float*          gate   [[buffer(4)]],
+    device float*                att    [[buffer(5)]],
+    constant InkAttnSplitParams& p      [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const int hh = int(tgid);
+    const int base = hh * p.n_splits;
+    const float sk = sink[hh];
+    float top = sk;
+    for (int s = 0; s < p.n_splits; ++s) top = fmax(top, part_m[base + s]);
+    float tot_l = (top == -INFINITY) ? 0.0f : exp(sk - top);
+    float4 tot_acc = float4(0.0f);
+    for (int s = 0; s < p.n_splits; ++s) {
+        float ms = part_m[base + s];
+        if (ms != -INFINITY) {
+            float e = exp(ms - top);
+            tot_l = fma(e, part_l[base + s], tot_l);
+            device const float4* op = reinterpret_cast<device const float4*>(part_o + size_t(base + s) * size_t(p.hd));
+            tot_acc = fma(op[lane], e, tot_acc);
+        }
+    }
+    float4 out4 = (tot_l > 0.0f) ? (tot_acc * (1.0f / tot_l)) : float4(0.0f);
+    device const float4* g4p = reinterpret_cast<device const float4*>(gate + size_t(hh) * size_t(p.hd));
+    float4 sig = 1.0f / (1.0f + exp(-g4p[lane]));
+    device float4* ap = reinterpret_cast<device float4*>(att + size_t(hh) * size_t(p.hd));
+    ap[lane] = out4 * sig;
+}

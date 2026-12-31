@@ -385,6 +385,26 @@ fn ink_ring(h: &InkHp, n_ctx: u32) -> Option<usize> {
 
 pub struct Ink {
     pub h: InkHp,
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    metal_graph: Option<kernels::metal::MetalInkGraph>,
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    metal_graph_tried: bool,
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    metal_state_dirty_cpu: bool,
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    metal_conv_dirty_cpu: bool,
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    metal_kv_dirty_lo: usize,
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    metal_kv_dirty_hi: usize,
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    metal_state_dirty_gpu: bool,
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    metal_gpu_kv_lo: usize,
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    metal_gpu_kv_hi: usize,
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    metal_max_pos_written: usize,
     pub w: Weights,
     layers: Vec<ILayer>,
     pass: Vec<Pass>,
@@ -1407,12 +1427,12 @@ fn eval_ink_head(
     rabitq_head: Option<&mut crate::rabitq_head::RabitqHead>,
     xo_head: &[f32],
     m: usize,
-    mode: HeadMode<'_>,
+    mut mode: HeadMode<'_>,
 ) -> Result<()> {
     let dm = h.d_model;
     match mode {
         HeadMode::None => Ok(()),
-        HeadMode::Argmax(out_ids, _) => {
+        HeadMode::Argmax(ref mut out_ids, _) => {
             out_ids.clear();
             out_ids.reserve(m);
             if let Some(tp_st) = tp {
@@ -1465,7 +1485,7 @@ fn eval_ink_head(
             }
             Ok(())
         }
-        HeadMode::FullLogits(logits, _) => {
+        HeadMode::FullLogits(ref mut logits, _) => {
             if logits.len() < m * h.n_vocab {
                 return err("logits buffer too small");
             }
@@ -2048,6 +2068,26 @@ impl Ink {
         };
         Ok(Ink {
             h,
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            metal_graph: None,
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            metal_graph_tried: false,
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            metal_state_dirty_cpu: false,
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            metal_conv_dirty_cpu: false,
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            metal_kv_dirty_lo: usize::MAX,
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            metal_kv_dirty_hi: 0,
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            metal_state_dirty_gpu: false,
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            metal_gpu_kv_lo: usize::MAX,
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            metal_gpu_kv_hi: 0,
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            metal_max_pos_written: 0,
             w,
             layers,
             pass,
@@ -2123,7 +2163,11 @@ impl Ink {
         if slot_id >= self.slot_pass.len() {
             return err(format!("inkling swap_slot: slot {slot_id} out of range ({})", self.slot_pass.len()));
         }
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        self.sync_metal_to_cpu();
         std::mem::swap(&mut self.pass, &mut self.slot_pass[slot_id]);
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        self.mark_metal_cpu_dirty_all(slot_ctx as usize);
         self.n_ctx = slot_ctx;
         self.ring = ink_ring(&self.h, slot_ctx);
         Ok(())
@@ -2761,6 +2805,18 @@ impl Ink {
     /// Every pass's convolution state, end to end: with the keys and values (in each pass's cache), the model's whole
     /// state after the tokens read so far. A prompt can go on from position p only with the state as it was at p.
     pub fn conv_state(&self) -> Vec<f32> {
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        if self.metal_state_dirty_gpu
+            && let Some(g) = self.metal_graph.as_ref()
+        {
+            let mut out = Vec::with_capacity(self.conv_state_len());
+            for (s, p) in self.pass.iter().enumerate() {
+                let start = out.len();
+                out.resize(start + p.hist.len(), 0.0);
+                g.sync_conv_from_gpu(s, &mut out[start..]);
+            }
+            return out;
+        }
         self.pass.iter().flat_map(|p| p.hist.iter().copied()).collect()
     }
 
@@ -2774,6 +2830,19 @@ impl Ink {
             let n = p.hist.len();
             p.hist.copy_from_slice(&state[at..at + n]);
             at += n;
+        }
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        {
+            let hi = self.metal_max_pos_written.max(self.metal_gpu_kv_hi).max(self.metal_kv_dirty_hi).min(self.n_ctx as usize);
+            self.metal_conv_dirty_cpu = true;
+            if hi > 0 {
+                self.metal_state_dirty_cpu = true;
+                self.metal_kv_dirty_lo = 0;
+                self.metal_kv_dirty_hi = self.metal_kv_dirty_hi.max(hi);
+            }
+            self.metal_state_dirty_gpu = false;
+            self.metal_gpu_kv_lo = usize::MAX;
+            self.metal_gpu_kv_hi = 0;
         }
         Ok(())
     }
@@ -2896,6 +2965,30 @@ impl Ink {
     /// cache's format (attn::KvCache::put_row_bytes; f32 rows are 4 bytes a number).
     pub fn state_bytes_at(&self, npos: usize, conv: &[f32]) -> Vec<u8> {
         let (nkv, hd) = (self.nkv_local, self.h.head_dim);
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        if self.metal_state_dirty_gpu
+            && let Some(g) = self.metal_graph.as_ref()
+        {
+            let mut b = Vec::new();
+            b.extend((npos as u32).to_le_bytes());
+            b.extend((conv.len() as u32).to_le_bytes());
+            for x in conv {
+                b.extend(x.to_le_bytes());
+            }
+            for (s, p) in self.pass.iter().enumerate() {
+                let rows = self.kept_rows(s, npos);
+                let mut kc = p.kc.clone();
+                Self::pull_gpu_kv_into(nkv, hd, g, s, rows.start, rows.end, &mut kc);
+                for which in [false, true] {
+                    for g_h in 0..nkv {
+                        for q in rows.clone() {
+                            kc.put_row_bytes(g_h, q, hd, which, &mut b);
+                        }
+                    }
+                }
+            }
+            return b;
+        }
         let mut b = Vec::new();
         b.extend((npos as u32).to_le_bytes());
         b.extend((conv.len() as u32).to_le_bytes());
@@ -2952,6 +3045,8 @@ impl Ink {
                 }
             }
         }
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        self.mark_metal_cpu_dirty_range(0, npos);
         Ok(())
     }
 
@@ -2972,6 +3067,19 @@ impl Ink {
     fn reset_local(&mut self) {
         for p in &mut self.pass {
             p.hist.fill(0.0);
+        }
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        {
+            if let Some(g) = self.metal_graph.as_mut() {
+                g.clear_state();
+            }
+            self.metal_state_dirty_cpu = false;
+            self.metal_conv_dirty_cpu = false;
+            self.metal_kv_dirty_lo = usize::MAX;
+            self.metal_kv_dirty_hi = 0;
+            self.metal_state_dirty_gpu = false;
+            self.metal_gpu_kv_lo = usize::MAX;
+            self.metal_gpu_kv_hi = 0;
         }
     }
 
@@ -3238,7 +3346,7 @@ impl Ink {
         carry: Option<Carry>,
         from: usize,
         to: usize,
-        head_mode: HeadMode<'_>,
+        mut head_mode: HeadMode<'_>,
         mut snaps: Option<(&mut [f32], usize)>,
     ) -> Result<Option<Carry>> {
         let h = self.h.clone();
@@ -3256,6 +3364,92 @@ impl Ink {
                 let s = self.call(ci).0;
                 self.pass[s].hist.fill(0.0);
             }
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            if from == 0 {
+                if let Some(g) = self.metal_graph.as_mut() {
+                    g.clear_state();
+                }
+                self.metal_state_dirty_cpu = false;
+                self.metal_conv_dirty_cpu = false;
+                self.metal_kv_dirty_lo = usize::MAX;
+                self.metal_kv_dirty_hi = 0;
+                self.metal_state_dirty_gpu = false;
+                self.metal_gpu_kv_lo = usize::MAX;
+                self.metal_gpu_kv_hi = 0;
+            }
+        }
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        if n == 1
+            && from == 0
+            && to == total
+            && self.tp.is_none()
+            && self.head_2s.is_none()
+            && self.rabitq_head.is_none()
+            && self.dcap.is_none()
+            && snaps.is_none()
+            && self.slot_pass.is_empty()
+            && kernels::fitq2::prefers_whole_matrix_dispatch()
+            && !crate::switches::is("TORC_METAL_GRAPH", "0")
+            && (pos0 as usize) < (self.n_ctx as usize)
+        {
+            if !self.metal_graph_tried {
+                self.metal_graph_tried = true;
+                self.metal_graph = self.try_build_metal_graph();
+            }
+            if self.metal_graph.is_some() {
+                if self.metal_state_dirty_cpu || self.metal_conv_dirty_cpu {
+                    self.sync_cpu_to_metal();
+                }
+                let emb = self.w.need("token_embd.weight")?;
+                let tok = tokens[0];
+                if tok as usize >= h.n_vocab {
+                    return err("token out of range");
+                }
+                let rb = emb.row_bytes();
+                let mut row = vec![0.0f32; emb.shape().0];
+                kops::dequantize(emb.t.ty, &emb.data[tok as usize * rb..(tok as usize + 1) * rb], &mut row);
+                let mut x_in = vec![0.0f32; dm];
+                rms_norm(&mut x_in, &row[..dm], &self.tok_norm, h.eps);
+                let mut g = self.metal_graph.take().unwrap();
+                let res = match head_mode {
+                    HeadMode::None => g.step_mode(&x_in, pos0, 0, None),
+                    HeadMode::FullLogits(ref mut logits, _) => {
+                        if logits.len() < h.n_vocab {
+                            self.metal_graph = Some(g);
+                            return err("logits buffer too small");
+                        }
+                        g.step_mode(&x_in, pos0, 1, Some(&mut logits[..h.n_vocab]))
+                    }
+                    HeadMode::Argmax(ref mut out_ids, _) => {
+                        g.step_mode(&x_in, pos0, 2, None).map(|id_opt| {
+                            if let Some(id) = id_opt {
+                                out_ids.clear();
+                                out_ids.push(id);
+                            }
+                            id_opt
+                        })
+                    }
+                };
+                self.metal_graph = Some(g);
+                match res {
+                    Ok(_) => {
+                        self.metal_state_dirty_gpu = true;
+                        let p0 = pos0 as usize;
+                        self.metal_gpu_kv_lo = self.metal_gpu_kv_lo.min(p0);
+                        self.metal_gpu_kv_hi = self.metal_gpu_kv_hi.max(p0 + 1);
+                        self.metal_max_pos_written = self.metal_max_pos_written.max(p0 + 1);
+                        return Ok(None);
+                    }
+                    Err(e) => {
+                        eprintln!("inkling metal-graph: step failed ({e}); disabling graph and falling back to CPU");
+                        self.metal_graph = None;
+                    }
+                }
+            }
+        }
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        if self.metal_state_dirty_gpu {
+            self.sync_metal_to_cpu();
         }
         let emb = self.w.need("token_embd.weight")?;
         let rb = emb.row_bytes();
@@ -3312,6 +3506,10 @@ impl Ink {
             let snap_arg = snaps.as_mut().map(|(buf, stride)| (&mut **buf, *stride, pass_off));
             self.layer(s, l, &mut c.x, &mut c.blocks, msg.as_deref(), pos0, n, snap_arg)?;
         }
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        if self.metal_graph.is_some() {
+            self.mark_metal_cpu_dirty_range(pos0 as usize, pos0 as usize + n);
+        }
         if to < total {
             return Ok(Some(c));
         }
@@ -3361,6 +3559,394 @@ impl Ink {
 
     /// Layer pass `s` (on layer `l`'s weights) over the block's streams `x`, with the pass before's messages (n x 4
     /// x d_model: for the query, the keys, the values and the experts) where it is a later pass of a looped layer.
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    fn mark_metal_cpu_dirty_range(&mut self, lo: usize, hi: usize) {
+        self.metal_state_dirty_cpu = true;
+        self.metal_conv_dirty_cpu = true;
+        self.metal_kv_dirty_lo = self.metal_kv_dirty_lo.min(lo);
+        self.metal_kv_dirty_hi = self.metal_kv_dirty_hi.max(hi);
+        self.metal_max_pos_written = self.metal_max_pos_written.max(hi);
+    }
+
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    fn mark_metal_cpu_dirty_all(&mut self, ctx_len: usize) {
+        self.metal_state_dirty_cpu = true;
+        self.metal_conv_dirty_cpu = true;
+        self.metal_kv_dirty_lo = 0;
+        self.metal_kv_dirty_hi = ctx_len;
+    }
+
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    fn pull_gpu_kv_into(
+        nkv: usize,
+        hd: usize,
+        g: &kernels::metal::MetalInkGraph,
+        s: usize,
+        lo: usize,
+        hi: usize,
+        kc: &mut crate::attn::KvCache,
+    ) {
+        if hi <= lo {
+            return;
+        }
+        let cap = kc.cap;
+        let mut p = if kc.ring && hi > lo + cap { hi - cap } else { lo };
+        let hi_c = hi.min(if kc.ring { p + cap } else { cap });
+        let mut k16_buf = Vec::new();
+        let mut v16_buf = Vec::new();
+        let mut kf = vec![0.0f32; hd];
+        let mut vf = vec![0.0f32; hd];
+        while p < hi_c {
+            let slot0 = if kc.ring { p % cap } else { p };
+            let chunk = (hi_c - p).min(cap - slot0);
+            let need = nkv * chunk * hd;
+            k16_buf.resize(need, 0);
+            v16_buf.resize(need, 0);
+            g.sync_kv_range_from_gpu(s, slot0, chunk, &mut k16_buf, &mut v16_buf);
+            for gh in 0..nkv {
+                for j in 0..chunk {
+                    let off = (gh * chunk + j) * hd;
+                    for d in 0..hd {
+                        kf[d] = kernels::f16_to_f32(k16_buf[off + d]);
+                        vf[d] = kernels::f16_to_f32(v16_buf[off + d]);
+                    }
+                    kc.put_row(gh, p + j, hd, &kf, &vf);
+                }
+            }
+            p += chunk;
+        }
+    }
+
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    fn sync_metal_to_cpu(&mut self) {
+        if !self.metal_state_dirty_gpu {
+            return;
+        }
+        let Some(g) = self.metal_graph.take() else {
+            self.metal_state_dirty_gpu = false;
+            return;
+        };
+        let lo = self.metal_gpu_kv_lo;
+        let hi = self.metal_gpu_kv_hi;
+        for s in 0..self.pass.len() {
+            g.sync_conv_from_gpu(s, &mut self.pass[s].hist);
+            if hi > lo {
+                Self::pull_gpu_kv_into(self.nkv_local, self.h.head_dim, &g, s, lo, hi, &mut self.pass[s].kc);
+            }
+        }
+        self.metal_graph = Some(g);
+        self.metal_state_dirty_gpu = false;
+        self.metal_gpu_kv_lo = usize::MAX;
+        self.metal_gpu_kv_hi = 0;
+    }
+
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    fn sync_cpu_to_metal(&mut self) {
+        let Some(mut g) = self.metal_graph.take() else {
+            return;
+        };
+        let nkv = self.nkv_local;
+        let hd = self.h.head_dim;
+        let do_kv = self.metal_state_dirty_cpu && self.metal_kv_dirty_hi > self.metal_kv_dirty_lo;
+        let lo = self.metal_kv_dirty_lo;
+        let hi = self.metal_kv_dirty_hi;
+        let mut k16_buf = Vec::new();
+        let mut v16_buf = Vec::new();
+        for (s, p) in self.pass.iter().enumerate() {
+            if self.metal_conv_dirty_cpu {
+                g.sync_conv_to_gpu(s, &p.hist);
+            }
+            if do_kv {
+                let kc = &p.kc;
+                let cap = kc.cap;
+                let mut pos = if kc.ring && hi > lo + cap { hi - cap } else { lo };
+                let hi_c = hi.min(if kc.ring { pos + cap } else { cap });
+                while pos < hi_c {
+                    let slot0 = if kc.ring { pos % cap } else { pos };
+                    let chunk = (hi_c - pos).min(cap - slot0);
+                    let need = nkv * chunk * hd;
+                    k16_buf.resize(need, 0);
+                    v16_buf.resize(need, 0);
+                    let fmt = kc.fmt();
+                    for gh in 0..nkv {
+                        for j in 0..chunk {
+                            let sl = if kc.ring { (pos + j) % cap } else { pos + j };
+                            let r = gh * cap + sl;
+                            let src_at = r * hd;
+                            let dst_at = (gh * chunk + j) * hd;
+                            match fmt {
+                                crate::attn::KvFmt::I8 => {
+                                    let ks = kc.k_scale[r];
+                                    let vs = kc.v_scale[r];
+                                    for d in 0..hd {
+                                        k16_buf[dst_at + d] = kernels::q8k::f32_to_f16(kc.k[src_at + d] as f32 * ks);
+                                        v16_buf[dst_at + d] = kernels::q8k::f32_to_f16(kc.v[src_at + d] as f32 * vs);
+                                    }
+                                }
+                                crate::attn::KvFmt::I16 => {
+                                    let ks = kc.k_scale[r];
+                                    let vs = kc.v_scale[r];
+                                    for d in 0..hd {
+                                        k16_buf[dst_at + d] = kernels::q8k::f32_to_f16(kc.k16[src_at + d] as f32 * ks);
+                                        v16_buf[dst_at + d] = kernels::q8k::f32_to_f16(kc.v16[src_at + d] as f32 * vs);
+                                    }
+                                }
+                                crate::attn::KvFmt::F32 => {
+                                    for d in 0..hd {
+                                        k16_buf[dst_at + d] = kernels::q8k::f32_to_f16(kc.k32[src_at + d]);
+                                        v16_buf[dst_at + d] = kernels::q8k::f32_to_f16(kc.v32[src_at + d]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    g.sync_kv_range_to_gpu(s, slot0, chunk, &k16_buf, &v16_buf);
+                    pos += chunk;
+                }
+            }
+        }
+        self.metal_graph = Some(g);
+        self.metal_state_dirty_cpu = false;
+        self.metal_conv_dirty_cpu = false;
+        self.metal_kv_dirty_lo = usize::MAX;
+        self.metal_kv_dirty_hi = 0;
+    }
+
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    fn try_build_metal_graph(&self) -> Option<kernels::metal::MetalInkGraph> {
+        use kernels::metal::{MetalFitq2MatDesc, MetalInkConfig, MetalInkExpertDesc, MetalInkGraph, MetalInkLayerDesc, MetalInkMatRef};
+        if self.tp.is_some() || !self.dense_cache.is_empty() || !self.exp_cache.is_empty() {
+            return None;
+        }
+        let h = &self.h;
+        if h.n_expert > 256 || !h.d_model.is_multiple_of(128) || !h.d_ff.is_multiple_of(128) || h.head_dim != 128 {
+            eprintln!("inkling metal-graph: skip (unsupported shape dm={} ff={} ne={} hd={})", h.d_model, h.d_ff, h.n_expert, h.head_dim);
+            return None;
+        }
+        let use_exp = crate::switches::is("TORC_FITQ2_METAL_EXPAND", "1");
+        let head = self.w.need("output.weight").ok()?;
+        if head.t.ty != 8u32 {
+            eprintln!("inkling metal-graph: skip (output.weight ty={} != Q8_0)", head.t.ty);
+            return None;
+        }
+        let prep_mat = |lw: u32, name: &str| -> Option<MetalFitq2MatDesc> {
+            let t = self.w.layer(lw, name).ok()?;
+            if t.t.ty != kernels::TY_FITQ2 {
+                return None;
+            }
+            let view = kernels::fitq2::Fitq2View::parse(t.data)?;
+            MetalInkGraph::prepare_mat_desc(&view, use_exp).ok()
+        };
+        let t0 = std::time::Instant::now();
+        let mut layer_descs = Vec::with_capacity(h.n_layer);
+        let mut all_exp_descs: Vec<Vec<MetalInkExpertDesc>> = Vec::with_capacity(h.n_layer);
+        for l in 0..h.n_layer {
+            let lw = l as u32;
+            let ly = &self.layers[l];
+            let q = prep_mat(lw, "attn_q.weight")?;
+            let k = prep_mat(lw, "attn_k.weight")?;
+            let v = prep_mat(lw, "attn_v.weight")?;
+            let gate = prep_mat(lw, "attn_gate.weight")?;
+            let out = prep_mat(lw, "attn_output.weight")?;
+            let rel_t = self.w.layer(lw, "attn_rel.weight").ok()?;
+            let sink_t = self.w.layer(lw, "attn_sink_proj.weight").ok()?;
+            if rel_t.t.ty != 8u32 || sink_t.t.ty != 8u32 {
+                return None;
+            }
+            let (ktap_ptr, ktap_bytes, vtap_ptr, vtap_bytes) = if h.swa[l] {
+                (std::ptr::null(), 0, std::ptr::null(), 0)
+            } else {
+                let kt = self.w.layer(lw, "attn_k_conv_proj.weight").ok()?;
+                let vt = self.w.layer(lw, "attn_v_conv_proj.weight").ok()?;
+                if kt.t.ty != 8u32 || vt.t.ty != 8u32 {
+                    return None;
+                }
+                (kt.data.as_ptr(), kt.data.len(), vt.data.as_ptr(), vt.data.len())
+            };
+            let mut min_addr = usize::MAX;
+            let mut max_end = 0usize;
+            for e in 0..h.n_expert {
+                let (pk, _) = self.w.expert(ly.group, e as u32).ok()?;
+                let a = pk.as_ptr() as usize;
+                let end = a + pk.len();
+                if a < min_addr { min_addr = a; }
+                if end > max_end { max_end = end; }
+            }
+            let mut exp_vec = Vec::with_capacity(h.n_expert);
+            let make_ref = |bytes: &[u8]| -> Option<MetalInkMatRef> {
+                let view = kernels::fitq2::Fitq2View::parse(bytes)?;
+                let tiles_addr = view.tiles_bytes.as_ptr() as usize;
+                let srow_addr = view.srow_f32.as_ptr() as usize;
+                let mut flags = 0i32;
+                let suh_off = if let Some(s) = view.suh_bits {
+                    flags |= 1;
+                    (s.as_ptr() as usize - min_addr) as u64
+                } else {
+                    0
+                };
+                let svh_off = if let Some(s) = view.svh_bits {
+                    flags |= 2;
+                    (s.as_ptr() as usize - min_addr) as u64
+                } else {
+                    0
+                };
+                let zero_off = if let Some(s) = view.svh_zero {
+                    flags |= 4;
+                    (s.as_ptr() as usize - min_addr) as u64
+                } else {
+                    0
+                };
+                Some(MetalInkMatRef {
+                    tiles_off: (tiles_addr - min_addr) as u64,
+                    srow_off: (srow_addr - min_addr) as u64,
+                    suh_off,
+                    svh_off,
+                    zero_off,
+                    code_idx: view.code_idx as i32,
+                    words_per_tile: view.words_per_tile as i32,
+                    centre_x2: view.centre_x2,
+                    rot_in: view.rot_in as i32,
+                    rot_out: view.rot_out as i32,
+                    flags,
+                    unit: view.unit,
+                    _pad: 0,
+                })
+            };
+            for e in 0..h.n_expert {
+                let (pk, pack) = self.w.expert(ly.group, e as u32).ok()?;
+                if pack.gate.ty != kernels::TY_FITQ2
+                    || pack.up.ty != kernels::TY_FITQ2
+                    || pack.down.ty != kernels::TY_FITQ2
+                {
+                    return None;
+                }
+                let mats = crate::moe::mats_of(pk, pack);
+                exp_vec.push(MetalInkExpertDesc {
+                    gate: make_ref(mats[0].data)?,
+                    up: make_ref(mats[1].data)?,
+                    down: make_ref(mats[2].data)?,
+                });
+            }
+            all_exp_descs.push(exp_vec);
+            let mut in_norm_ptrs = [std::ptr::null(); 3];
+            for (i, n) in ly.in_norm.iter().enumerate().take(3) {
+                in_norm_ptrs[i] = n.as_ptr();
+            }
+            let (msg_q, c_down, c_gain, c_forg) = if let Some(ref lp) = ly.looped {
+                (
+                    lp.msg_query.as_ptr(),
+                    [lp.ctrl[0].down.as_ptr(), lp.ctrl[1].down.as_ptr(), lp.ctrl[2].down.as_ptr(), lp.ctrl[3].down.as_ptr()],
+                    [lp.ctrl[0].gain.as_ptr(), lp.ctrl[1].gain.as_ptr(), lp.ctrl[2].gain.as_ptr(), lp.ctrl[3].gain.as_ptr()],
+                    [lp.ctrl[0].forget.as_ptr(), lp.ctrl[1].forget.as_ptr(), lp.ctrl[2].forget.as_ptr(), lp.ctrl[3].forget.as_ptr()],
+                )
+            } else {
+                (std::ptr::null(), [std::ptr::null(); 4], [std::ptr::null(); 4], [std::ptr::null(); 4])
+            };
+            layer_descs.push(MetalInkLayerDesc {
+                swa: if h.swa[l] { 1 } else { 0 },
+                looped: if ly.looped.is_some() { 1 } else { 0 },
+                n_in_norm: ly.in_norm.len() as i32,
+                n_attn_query: (ly.attn_query.len() / h.d_model) as i32,
+                q,
+                k,
+                v,
+                gate,
+                out,
+                rel_ptr: rel_t.data.as_ptr(),
+                rel_bytes: rel_t.data.len(),
+                sink_ptr: sink_t.data.as_ptr(),
+                sink_bytes: sink_t.data.len(),
+                ktap_ptr,
+                ktap_bytes,
+                vtap_ptr,
+                vtap_bytes,
+                in_norm: in_norm_ptrs,
+                ffn_norm: ly.ffn_norm.as_ptr(),
+                q_clip: ly.q_clip.as_ptr(),
+                rel_clip: ly.rel_clip.as_ptr(),
+                rel_bias: ly.rel_bias.as_ptr(),
+                k_conv: ly.k_conv.as_ptr(),
+                v_conv: ly.v_conv.as_ptr(),
+                attn_conv: ly.attn_conv.as_ptr(),
+                ffn_conv: ly.ffn_conv.as_ptr(),
+                attn_query: if ly.attn_query.is_empty() { std::ptr::null() } else { ly.attn_query.as_ptr() },
+                ffn_query: ly.ffn_query.as_ptr(),
+                router: ly.router.as_ptr(),
+                pick_bias: ly.pick_bias.as_ptr(),
+                msg_query: msg_q,
+                ctrl_down: c_down,
+                ctrl_gain: c_gain,
+                ctrl_forget: c_forg,
+                exp_base_ptr: min_addr as *const core::ffi::c_void,
+                exp_base_len: max_end - min_addr,
+                experts_ptr: all_exp_descs[l].as_ptr(),
+            });
+        }
+        let pass_caps: Vec<i32> = self.pass.iter().map(|p| p.kc.cap as i32).collect();
+        let mut pass_layers = vec![0i32; h.n_pass];
+        let mut pass_loops = vec![-1i32; h.n_pass];
+        for ci in 0..self.n_calls() {
+            let (s, l, lp) = self.call(ci);
+            pass_layers[s] = l as i32;
+            pass_loops[s] = lp.map_or(-1, |v| v as i32);
+        }
+        let cfg = MetalInkConfig {
+            n_layer: h.n_layer as i32,
+            n_pass: h.n_pass as i32,
+            dm: h.d_model as i32,
+            n_head: h.n_head as i32,
+            n_head_kv: h.n_head_kv as i32,
+            head_dim: h.head_dim as i32,
+            n_vocab: h.n_vocab as i32,
+            n_vocab_pad: head.shape().1 as i32,
+            window: h.window as i32,
+            n_expert: h.n_expert as i32,
+            n_used: h.n_used as i32,
+            d_ff: h.d_ff as i32,
+            block: h.block as i32,
+            n_rel: h.n_rel as i32,
+            extent: h.extent as i32,
+            loop_start: h.loop_start as i32,
+            loop_end: h.loop_end as i32,
+            loop_count: h.loop_count as i32,
+            rank: h.rank as i32,
+            use_expanded: if use_exp { 1 } else { 0 },
+            eps: h.eps,
+            qk_clip: h.qk_clip,
+            rel_clip: h.rel_clip,
+            log_floor: h.log_floor,
+            log_alpha: h.log_alpha,
+            situ_beta: h.situ_beta,
+            situ_lb: h.situ_lb,
+            w_scale: h.w_scale,
+            softcap: h.softcap,
+            out_norm_ptr: self.out_norm.as_ptr(),
+            out_query_ptr: self.out_query.as_ptr(),
+            out_head_q8_ptr: head.data.as_ptr(),
+            out_head_q8_bytes: head.data.len(),
+            pass_cap_ptr: pass_caps.as_ptr(),
+            pass_layer_ptr: pass_layers.as_ptr(),
+            pass_loop_ptr: pass_loops.as_ptr(),
+        };
+        match MetalInkGraph::create(&cfg, &layer_descs) {
+            Ok(g) => {
+                eprintln!(
+                    "inkling metal-graph: ready ({} layers, {} passes, dense_expand={}, ctx={}, {:.2} s)",
+                    h.n_layer,
+                    h.n_pass,
+                    use_exp,
+                    self.n_ctx,
+                    t0.elapsed().as_secs_f64()
+                );
+                Some(g)
+            }
+            Err(e) => {
+                eprintln!("inkling metal-graph: create failed ({e}); using legacy path");
+                None
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn layer(
         &mut self,

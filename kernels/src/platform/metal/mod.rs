@@ -1210,3 +1210,293 @@ pub fn q6k_gemv_batch(x_in: &[f32], cols_k: usize, jobs: &mut [(&[u8], usize, &m
     }
     Ok(true)
 }
+
+// ============================================================================
+// Inkling 2 Mini single-command-buffer Metal graph (`MetalInkGraph`)
+// ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MetalInkMatRef {
+    pub tiles_off: u64,
+    pub srow_off: u64,
+    pub suh_off: u64,
+    pub svh_off: u64,
+    pub zero_off: u64,
+    pub code_idx: i32,
+    pub words_per_tile: i32,
+    pub centre_x2: i32,
+    pub rot_in: i32,
+    pub rot_out: i32,
+    pub flags: i32,
+    pub unit: f32,
+    pub _pad: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MetalInkExpertDesc {
+    pub gate: MetalInkMatRef,
+    pub up: MetalInkMatRef,
+    pub down: MetalInkMatRef,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MetalInkLayerDesc {
+    pub swa: i32,
+    pub looped: i32,
+    pub n_in_norm: i32,
+    pub n_attn_query: i32,
+    pub q: MetalFitq2MatDesc,
+    pub k: MetalFitq2MatDesc,
+    pub v: MetalFitq2MatDesc,
+    pub gate: MetalFitq2MatDesc,
+    pub out: MetalFitq2MatDesc,
+    pub rel_ptr: *const u8,
+    pub rel_bytes: usize,
+    pub sink_ptr: *const u8,
+    pub sink_bytes: usize,
+    pub ktap_ptr: *const u8,
+    pub ktap_bytes: usize,
+    pub vtap_ptr: *const u8,
+    pub vtap_bytes: usize,
+    pub in_norm: [*const f32; 3],
+    pub ffn_norm: *const f32,
+    pub q_clip: *const f32,
+    pub rel_clip: *const f32,
+    pub rel_bias: *const f32,
+    pub k_conv: *const f32,
+    pub v_conv: *const f32,
+    pub attn_conv: *const f32,
+    pub ffn_conv: *const f32,
+    pub attn_query: *const f32,
+    pub ffn_query: *const f32,
+    pub router: *const f32,
+    pub pick_bias: *const f32,
+    pub msg_query: *const f32,
+    pub ctrl_down: [*const f32; 4],
+    pub ctrl_gain: [*const f32; 4],
+    pub ctrl_forget: [*const f32; 4],
+    pub exp_base_ptr: *const c_void,
+    pub exp_base_len: usize,
+    pub experts_ptr: *const MetalInkExpertDesc,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct MetalInkConfig {
+    pub n_layer: i32,
+    pub n_pass: i32,
+    pub dm: i32,
+    pub n_head: i32,
+    pub n_head_kv: i32,
+    pub head_dim: i32,
+    pub n_vocab: i32,
+    pub n_vocab_pad: i32,
+    pub window: i32,
+    pub n_expert: i32,
+    pub n_used: i32,
+    pub d_ff: i32,
+    pub block: i32,
+    pub n_rel: i32,
+    pub extent: i32,
+    pub loop_start: i32,
+    pub loop_end: i32,
+    pub loop_count: i32,
+    pub rank: i32,
+    pub use_expanded: i32,
+    pub eps: f32,
+    pub qk_clip: f32,
+    pub rel_clip: f32,
+    pub log_floor: f32,
+    pub log_alpha: f32,
+    pub situ_beta: f32,
+    pub situ_lb: f32,
+    pub w_scale: f32,
+    pub softcap: f32,
+    pub out_norm_ptr: *const f32,
+    pub out_query_ptr: *const f32,
+    pub out_head_q8_ptr: *const u8,
+    pub out_head_q8_bytes: usize,
+    pub pass_cap_ptr: *const i32,
+    pub pass_layer_ptr: *const i32,
+    pub pass_loop_ptr: *const i32,
+}
+
+unsafe extern "C" {
+    fn misfit_ink_metal_create(
+        cfg: *const MetalInkConfig,
+        layers: *const MetalInkLayerDesc,
+        out_graph: *mut *mut c_void,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
+    fn misfit_ink_metal_destroy(graph: *mut c_void);
+    fn misfit_ink_metal_clear_state(graph: *mut c_void);
+    fn misfit_ink_metal_sync_conv_to_gpu(graph: *mut c_void, pass_idx: i32, hist: *const f32, len: usize);
+    fn misfit_ink_metal_sync_conv_from_gpu(graph: *mut c_void, pass_idx: i32, hist: *mut f32, len: usize);
+    fn misfit_ink_metal_sync_kv_range_to_gpu(
+        graph: *mut c_void,
+        pass_idx: i32,
+        slot0: i32,
+        count: i32,
+        k_f16: *const u16,
+        v_f16: *const u16,
+    );
+    fn misfit_ink_metal_sync_kv_range_from_gpu(
+        graph: *mut c_void,
+        pass_idx: i32,
+        slot0: i32,
+        count: i32,
+        k_f16: *mut u16,
+        v_f16: *mut u16,
+    );
+    fn misfit_ink_metal_step(
+        graph: *mut c_void,
+        x_in: *const f32,
+        pos: i32,
+        output_mode: i32,
+        out_logits: *mut f32,
+        out_argmax: *mut u32,
+        err_buf: *mut c_char,
+        err_cap: i32,
+    ) -> i32;
+}
+
+pub struct MetalInkGraph {
+    raw: *mut c_void,
+}
+
+// SAFETY: MetalInkGraph is owned by a single Ink instance and synchronized in C++.
+unsafe impl Send for MetalInkGraph {}
+
+impl Drop for MetalInkGraph {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { misfit_ink_metal_destroy(self.raw) };
+        }
+    }
+}
+
+impl MetalInkGraph {
+    pub fn prepare_mat_desc(view: &Fitq2View<'_>, use_expanded: bool) -> Result<MetalFitq2MatDesc, String> {
+        let handle = get_or_upload_slab(view)?;
+        if use_expanded {
+            let mut err_buf = [0 as c_char; 512];
+            let rc = unsafe { misfit_fitq2_metal_ensure_expanded(handle, err_buf.as_mut_ptr(), err_buf.len() as i32) };
+            if rc != 0 {
+                return Err(err_str(&err_buf));
+            }
+        }
+        Ok(MetalFitq2MatDesc {
+            slab_handle: handle,
+            code_idx: view.code_idx as i32,
+            rows_n: view.rows_n as i32,
+            cols_k: view.cols_k as i32,
+            words_per_tile: view.words_per_tile as i32,
+            centre_x2: view.centre_x2,
+            unit: view.unit,
+            rot_in: view.rot_in as i32,
+            rot_out: view.rot_out as i32,
+            suh_ptr: view.suh_bits.map_or(std::ptr::null(), |s| s.as_ptr()),
+            suh_words: view.suh_bits.map_or(0, |s| s.len()),
+            svh_ptr: view.svh_bits.map_or(std::ptr::null(), |s| s.as_ptr()),
+            svh_words: view.svh_bits.map_or(0, |s| s.len()),
+            svh_zero_ptr: view.svh_zero.map_or(std::ptr::null(), |s| s.as_ptr()),
+            svh_zero_words: view.svh_zero.map_or(0, |s| s.len()),
+        })
+    }
+
+    pub fn create(cfg: &MetalInkConfig, layers: &[MetalInkLayerDesc]) -> Result<Self, String> {
+        device_info()?;
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            misfit_ink_metal_create(cfg, layers.as_ptr(), &mut raw, err_buf.as_mut_ptr(), err_buf.len() as i32)
+        };
+        if rc != 0 {
+            return Err(err_str(&err_buf));
+        }
+        Ok(Self { raw })
+    }
+
+    pub fn clear_state(&mut self) {
+        unsafe { misfit_ink_metal_clear_state(self.raw) };
+    }
+
+    pub fn sync_conv_to_gpu(&mut self, pass_idx: usize, hist: &[f32]) {
+        unsafe { misfit_ink_metal_sync_conv_to_gpu(self.raw, pass_idx as i32, hist.as_ptr(), hist.len()) };
+    }
+
+    pub fn sync_conv_from_gpu(&self, pass_idx: usize, hist: &mut [f32]) {
+        unsafe { misfit_ink_metal_sync_conv_from_gpu(self.raw, pass_idx as i32, hist.as_mut_ptr(), hist.len()) };
+    }
+
+    pub fn sync_kv_range_to_gpu(&mut self, pass_idx: usize, slot0: usize, count: usize, k_f16: &[u16], v_f16: &[u16]) {
+        unsafe {
+            misfit_ink_metal_sync_kv_range_to_gpu(
+                self.raw,
+                pass_idx as i32,
+                slot0 as i32,
+                count as i32,
+                k_f16.as_ptr(),
+                v_f16.as_ptr(),
+            );
+        }
+    }
+
+    pub fn sync_kv_range_from_gpu(
+        &self,
+        pass_idx: usize,
+        slot0: usize,
+        count: usize,
+        k_f16: &mut [u16],
+        v_f16: &mut [u16],
+    ) {
+        unsafe {
+            misfit_ink_metal_sync_kv_range_from_gpu(
+                self.raw,
+                pass_idx as i32,
+                slot0 as i32,
+                count as i32,
+                k_f16.as_mut_ptr(),
+                v_f16.as_mut_ptr(),
+            );
+        }
+    }
+
+    /// Runs all 48 Inkling passes inside a single Metal command buffer.
+    /// `output_mode`: 0 = skip head, 1 = full logits (with softcap), 2 = GPU argmax (8-byte readback).
+    pub fn step_mode(
+        &mut self,
+        x_in: &[f32],
+        pos: u32,
+        output_mode: i32,
+        out_logits: Option<&mut [f32]>,
+    ) -> Result<Option<u32>, String> {
+        let mut err_buf = [0 as c_char; 512];
+        let mut argmax_id: u32 = 0;
+        let out_l = match out_logits {
+            Some(s) => s.as_mut_ptr(),
+            None => std::ptr::null_mut(),
+        };
+        let out_a = if output_mode == 2 { &mut argmax_id as *mut u32 } else { std::ptr::null_mut() };
+        let rc = unsafe {
+            misfit_ink_metal_step(
+                self.raw,
+                x_in.as_ptr(),
+                pos as i32,
+                output_mode,
+                out_l,
+                out_a,
+                err_buf.as_mut_ptr(),
+                err_buf.len() as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(err_str(&err_buf));
+        }
+        Ok(if output_mode == 2 { Some(argmax_id) } else { None })
+    }
+}

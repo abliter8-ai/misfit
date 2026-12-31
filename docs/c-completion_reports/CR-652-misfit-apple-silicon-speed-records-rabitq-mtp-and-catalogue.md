@@ -142,5 +142,28 @@ Captured 1,567 real normalized Metal head inputs (`MISFIT_RABITQ_DUMP_X`) from d
   - Control B vs frozen `e50ed93` (`A`): 100% character-identical greedy replies (`17 × 23 = 391` and 128-token Python Fibonacci); `metal-prof` confirmed `mode=argmax, head_ran=1, head_MB=508.6, copy=0.00ms`.
   - Control C (Native Metal Split-RaBitQ): **262/262 exact matches (0 misses, 0% fallback)** audited directly on GPU against the full Metal head on identical hidden states.
 - **Remaining bottlenecks for next campaign:**
-  - Single-command-buffer Metal graphs for `qwen4exp` (Inkling 2 Mini) and `nemochonk` (NemoChonk Nano 95B) to eliminate per-layer host↔GPU waits during routed-expert decode and prefill.
+  - Single-command-buffer Metal graph for `nemochonk` (NemoChonk Nano 95B); `inkling2_loop` (Inkling 2 Mini) completed below to eliminate per-layer host↔GPU waits during routed-expert decode and prefill.
   - GPU-resident chunked Metal prefill for Qwen3.5/LFM3 to remove the remaining CPU↔GPU round-trips between FFN/DeltaNet projections.
+
+---
+
+## 8. Addendum — Inkling 2 Mini (`inkling2_loop`) Single-Command-Buffer Metal Graph
+
+*(Note: Inkling 2 Mini uses architecture `inkling2_loop` in `model/src/models/inkling/`; `qwen4exp` is Qwen3.8 Flash Next.)*
+
+Implemented `MetalInkGraph` across `fitq2_metal.metal`, `fitq2_metal.mm`, `kernels/src/platform/metal/mod.rs`, and `model/src/models/inkling/inkling.rs` (48 layer passes inside a single `MTLCommandBuffer`, zero intermediate CPU waits, zero-copy `newBufferWithBytesNoCopy` routed experts, GPU-side router/top-8 indexing, aligned `char4`+`half` Q8_0 output head at **320 GB/s**, FP16 aux router/loop controls, function-constant zero-switch balanced `kt_total/8` MoE decoders specialized for codes `4`/`7`/`10`, fused K/V conv + clip/norm + FP16 KV write, parallel 3-way loop controls, fused `mix+norm`, and Grouped-KV Split-K Flash-Decoding with 4/16/32 splits).
+
+### M1 Max (64 GB) — Inkling 2 Mini FITQ2 3.5 (`MTP=0`, `dense_expand=0`, `0.08 s` graph init)
+
+| Workload | Baseline (legacy Metal) | `MetalInkGraph` + Flash-Decoding | Speedup |
+| --- | ---: | ---: | ---: |
+| Short prompt (`38` → `96` tok) | 4.93 tok/s | **28.33 tok/s** | **5.75×** |
+| `alice` (`601` tok) read / write | 18.5 / 4.7 tok/s | **38.7 / 24.2 tok/s** (`24.9` peak) | **2.1× / 5.15×** |
+| `1k` (`1,056` tok) read / write | 32.3 / 4.7 tok/s | **38.5 / 22.4 tok/s** | **1.2× / 4.77×** |
+| `4k` (`4,289` tok) read / write | 25.8 / 4.7 tok/s | **36.2 / 18.6 tok/s** | **1.4× / 3.96×** |
+
+### Verification & Bug Fixes Found During Engineering
+- **Stage-profile breakdown (`step 40`, `pos=67`):** `moe_gu`+`moe_down` dropped `16.89 → 13.12 ms`, `mix+ctrl+norm`+`ffn_mix+ctrl` dropped `12.10 → 6.06 ms`, `router` dropped `4.43 → 1.01 ms` (**4.3×**), `head+argmax` dropped `2.84 → 1.54 ms` (**320 GB/s**), and dispatches dropped `2015 → 1590`.
+- **Parity & state safety:** Fixed a stale GPU KV prefix bug on `A → B → A` mark rewind (`set_conv_state` now invalidates `0..metal_max_pos_written`), fixed a missing end-of-loop `simdgroup_barrier` on the `code 4` TG tile cache, fixed the `code 10` (`fq4`) tile stride (`20u → 32u`), and bound `a8_lin` (`char4*`) for `p_expanded_m1_vec4_r4`.
+- **Live checks passed:** `A1 == A2` byte-exact (`308/308` chars), multi-turn prefix reuse (`391 × 2 = 782`), `17 × 23 = 391`, `cargo +1.101.0 test --locked --release -p torc-kernels --lib fitq2 --features torc-kernels/metal` (**7/7**), and `cargo +1.101.0 check --locked --workspace` (0 errors).
+- **Next levers for Inkling:** native Metal Split-RaBitQ on the aligned Q8_0 201K head (`1.54 ms → ~0.45 ms`), GPU-resident chunked Metal prefill (`36–39 tok/s` currently CPU-bound), and GPU-side DFlash2 verification.
