@@ -39,7 +39,7 @@ pub struct Weights {
     /// index, read from the file (rows.rs)
     tables: std::collections::HashMap<usize, crate::runtime::rows::RowReader>,
     /// the mapped n-gram table when it is not held in memory: its rows are asked for ahead (table_ahead)
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     cold_table: Option<(usize, usize)>,
     /// a mapless load: the model file's path, and the experts asked for by name (`expert`: the NPU's hot experts),
     /// each read from the file once and kept for the life of the weights
@@ -139,26 +139,71 @@ fn touch(p: *const u8, n: usize, stop: &AtomicBool) {
 }
 
 /// Takes the whole pages inside d out of the process's working set (on Windows, VirtualUnlock on pages that were never
-/// locked does that). Mapped file pages go to the standby list, where they are free for anything else but can be read
-/// back without the disk if touched.
+/// locked; on Linux, `madvise(MADV_DONTNEED)`). Mapped file pages remain clean on disk and can be re-faulted if touched.
 #[cfg(target_arch = "aarch64")]
 fn drop_pages(d: &[u8]) {
+    const PAGE: usize = 4096;
+    let a = (d.as_ptr() as usize).next_multiple_of(PAGE);
+    let b = (d.as_ptr() as usize + d.len()) / PAGE * PAGE;
+    if b <= a {
+        return;
+    }
     #[cfg(windows)]
     {
         unsafe extern "system" {
             fn VirtualUnlock(addr: *const u8, size: usize) -> i32;
         }
-        const PAGE: usize = 4096;
-        let a = (d.as_ptr() as usize).next_multiple_of(PAGE);
-        let b = (d.as_ptr() as usize + d.len()) / PAGE * PAGE;
-        if b > a {
-            // SAFETY: [a, b) lies inside d, a live mapping, and the call only changes residency, never the contents
-            unsafe { VirtualUnlock(a as *const u8, b - a) };
+        // SAFETY: [a, b) lies inside d, a live mapping, and the call only changes residency, never the contents
+        unsafe { VirtualUnlock(a as *const u8, b - a) };
+    }
+    #[cfg(target_os = "linux")]
+    {
+        const MADV_DONTNEED: i32 = 4;
+        unsafe extern "C" {
+            fn madvise(addr: *mut core::ffi::c_void, length: usize, advice: i32) -> i32;
+        }
+        // SAFETY: [a, b) lies inside d, a live read-only mapping; MADV_DONTNEED only changes residency
+        unsafe {
+            let _ = madvise(a as *mut core::ffi::c_void, b - a, MADV_DONTNEED);
         }
     }
-    #[cfg(not(windows))]
-    let _ = d;
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let _ = (a, b);
 }
+
+/// Evicts whole file-backed page-cache pages for `mats` after their laid-out copies are complete (Linux only).
+/// Keeps raw mmap + page-cache duplicates from pinning ~10-12 GiB on 32 GB hosts running mixed-quant `klay`.
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+fn evict_file_pages(path: &str, map: Option<&Mmap>, mats: &[(&[u8], usize, usize, u32)]) {
+    use std::os::unix::io::AsRawFd;
+    const POSIX_FADV_DONTNEED: i32 = 4;
+    const PAGE: usize = 4096;
+    unsafe extern "C" {
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+    let Some(m) = map else { return };
+    let Ok(f) = fs::File::open(path) else { return };
+    let fd = f.as_raw_fd();
+    let m_start = m.as_ptr() as usize;
+    let m_end = m_start + m.len();
+    for &(d, ..) in mats {
+        let p = d.as_ptr() as usize;
+        if p < m_start || p + d.len() > m_end {
+            continue;
+        }
+        let off = (p - m_start).next_multiple_of(PAGE);
+        let end = (p - m_start + d.len()) / PAGE * PAGE;
+        if end > off {
+            // SAFETY: fd is an open read-only descriptor; advice only releases clean page cache pages
+            unsafe {
+                let _ = posix_fadvise(fd, off as i64, (end - off) as i64, POSIX_FADV_DONTNEED);
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", not(target_os = "linux")))]
+fn evict_file_pages(_path: &str, _map: Option<&Mmap>, _mats: &[(&[u8], usize, usize, u32)]) {}
 
 /// The physical memory installed, in bytes (None where it is not known). Where it is not known a model is taken not to
 /// fit, and runs through a small expert cache: several times slower than mapped whole.
@@ -1118,7 +1163,55 @@ impl Weights {
                 unsafe { PrefetchVirtualMemory(GetCurrentProcess(), ranges.len(), ranges.as_ptr(), 0) };
             });
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        if let (Some((t0, t1)), Some(map)) = (self.cold_table, &self.map) {
+            const MADV_WILLNEED: i32 = 3;
+            const PAGE: usize = 4096;
+            unsafe extern "C" {
+                fn madvise(addr: *mut core::ffi::c_void, length: usize, advice: i32) -> i32;
+            }
+            let mut pages: Vec<usize> = Vec::with_capacity(rows.len());
+            for &r in rows {
+                let a = t0 + r as usize * rb;
+                if a + rb <= t1 {
+                    pages.extend(a / PAGE..=(a + rb - 1) / PAGE);
+                }
+            }
+            if pages.is_empty() {
+                return;
+            }
+            pages.sort_unstable();
+            pages.dedup();
+            // Coalesce adjacent pages into contiguous runs to minimize madvise syscall overhead.
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            let mut rs = pages[0];
+            let mut re = rs + 1;
+            for &p in &pages[1..] {
+                if p == re {
+                    re += 1;
+                } else {
+                    runs.push((rs, re - rs));
+                    rs = p;
+                    re = p + 1;
+                }
+            }
+            runs.push((rs, re - rs));
+            let base = map.as_ptr() as usize;
+            let mlen = map.len();
+            let fire = |i: usize| {
+                let (sp, np) = runs[i];
+                let off = sp * PAGE;
+                let len = (np * PAGE).min(mlen.saturating_sub(off));
+                if len > 0 {
+                    // SAFETY: [off, off + len) lies inside the live mapping; MADV_WILLNEED only hints readahead
+                    unsafe {
+                        let _ = madvise((base + off) as *mut core::ffi::c_void, len, MADV_WILLNEED);
+                    }
+                }
+            };
+            if runs.len() < 16 { (0..runs.len()).for_each(fire) } else { crate::pool::par_for(runs.len(), &fire) }
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = (rows, rb);
     }
 
@@ -1300,6 +1393,7 @@ impl Weights {
                         for (d, ..) in &dense {
                             drop_pages(d);
                         }
+                        evict_file_pages(&self.path, self.map.as_ref(), &dense);
                         eprintln!(
                             "klay: {} of the layers' own K-quant matrices, {:.0} MB in {:.0} ms",
                             dense.len(),
@@ -1319,6 +1413,7 @@ impl Weights {
                 for (d, ..) in &mats {
                     drop_pages(d);
                 }
+                evict_file_pages(&self.path, self.map.as_ref(), &mats);
                 eprintln!(
                     "klay: layer record {g}: {} matrices, {:.0} MB in {:.0} ms",
                     mats.len(),

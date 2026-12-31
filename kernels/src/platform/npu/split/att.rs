@@ -240,7 +240,10 @@ impl Npu {
                 return no("its inputs");
             }
             self.copy_in_s += tc.elapsed().as_secs_f64();
-            if !self.queue(gf, super::Kind::Att) {
+            let async_here = self.async_queue && super::TEST_FAIL.is_none();
+            if async_here {
+                super::count_graph(super::Kind::Att);
+            } else if !self.queue(gf, super::Kind::Att) {
                 // as begin: its memory may go once whatever was queued of it is done, waited for with the limit
                 if self.drain() {
                     free(c);
@@ -263,12 +266,14 @@ impl Npu {
                 channels: 0,
                 wt: Vec::new(),
                 sl: Vec::new(),
+                ssm_len: 0,
                 check: None,
             });
-        }
-        // the helper flushes the graph to the DSP and waits; rec_finish waits for the helper, at most TORC_NPU_WAIT_S
-        if self.waiter.start() {
-            return true;
+            // the helper flushes (and with async_queue also queues) the graph to the DSP and waits
+            let started = if async_here { self.waiter.start_graph(gf as usize) } else { self.waiter.start() };
+            if started {
+                return true;
+            }
         }
         // no helper (it ended): what is queued cannot be waited for with a limit, so the NPU is given up with the graph
         // and its buffers left as they are (give_up: the DSP may still write to them), and the CPU runs the layer

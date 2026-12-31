@@ -1250,6 +1250,75 @@ pub fn attn_front(
     Ok(())
 }
 
+/// As [`attn_front`], but overlaps the NPU's `q / k / v` projections with the CPU's QSA indexer (`qsa_prepare`)
+/// when `ix` is on the CPU (`!npu::layer_on("ix")`). Both read the same `xn` and write disjoint buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_front_overlapped(
+    w: &Weights,
+    h: &Hparams,
+    ly: &AttnLayer,
+    kv: &mut KvCache,
+    pos0: u32,
+    pos4: Option<&[[u32; 4]]>,
+    xn: &[f32],
+    xq: Q8s,
+    q: &mut [f32],
+    gate: &mut [f32],
+    n: usize,
+    planes: Option<Planes>,
+) -> Result<()> {
+    if crate::npu::layer_on("ix") || ly.ix.is_none() {
+        qsa_prepare(w, h, ly, kv, xn, n, pos0, planes);
+        return attn_front(w, h, ly, kv, pos0, pos4, xn, xq, q, gate, n);
+    }
+    let (hd, nh, nkv) = (h.head_dim as usize, h.n_head as usize, h.n_head_kv as usize);
+    let kvd = nkv * hd;
+    if ly.mla.is_some() || !ly.gated || pos0 as usize + n > kv.cap || q.len() < n * nh * hd || gate.len() < n * nh * hd
+    {
+        return err("attn_front: not a plain gated attention block");
+    }
+    let qw = nh * ly.q_stride(hd);
+    let mut big = crate::scratch::buf::<f32>("attn.big", n * qw);
+    let mut kk = crate::scratch::buf::<f32>("attn.kk", n * kvd);
+    let mut vv = crate::scratch::buf::<f32>("attn.vv", n * kvd);
+    let (tq, tk, tv) =
+        (w.layer(ly.l, "attn_q.weight")?, w.layer(ly.l, "attn_k.weight")?, w.layer(ly.l, "attn_v.weight")?);
+    let t0 = std::time::Instant::now();
+    // SAFETY: `big`, `kk`, `vv` stay alive and untouched until `npu::finish()` below returns.
+    let started = unsafe {
+        let mut jobs = [(Mat::of(&tq), &mut big[..n * qw]), (Mat::of(&tk), &mut kk[..]), (Mat::of(&tv), &mut vv[..])];
+        crate::npu::apply_begin(&mut jobs, xn, n)
+    };
+    if started {
+        struct FinishGuard(bool);
+        impl Drop for FinishGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    crate::npu::finish();
+                }
+            }
+        }
+        let mut guard = FinishGuard(true);
+        // Run QSA indexer purely on CPU while the NPU computes q / k / v in parallel.
+        qsa_prepare(w, h, ly, kv, xn, n, pos0, planes);
+        guard.0 = false;
+        let ok = crate::npu::finish();
+        if !ok {
+            let mut jobs = [(Mat::of(&tq), &mut big[..n * qw]), (Mat::of(&tk), &mut kk[..]), (Mat::of(&tv), &mut vv[..])];
+            crate::moe::apply_group_multi(&mut jobs, xq, n);
+        }
+    } else {
+        qsa_prepare(w, h, ly, kv, xn, n, pos0, planes);
+        let mut jobs = [(Mat::of(&tq), &mut big[..n * qw]), (Mat::of(&tk), &mut kk[..]), (Mat::of(&tv), &mut vv[..])];
+        crate::moe::apply_group_multi(&mut jobs, xq, n);
+    }
+    ATTN_NS[PROJ_IN].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    let tp = std::time::Instant::now();
+    prep_rows(h, ly, kv, pos0, pos4, &big, &mut kk, &vv, q, gate, n);
+    ATTN_NS[PREP].fetch_add(tp.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
 /// The cache's cells from..end as f16 bits in the NPU's order (cell, KV head, head_dim), into kf and vf (each at
 /// least end x n_head_kv x head_dim long): the 16-bit rows times their scales (the f32 rows as they are). False for an
 /// int8 cache (its rows are not what the CPU attends to at 16 bits).
@@ -1737,10 +1806,26 @@ fn qsa_prepare_in(
         let (kq, ks) = (&kv.ix8.k, &kv.ix8.s);
         let mut qq = vec![0i8; n * nh * dim];
         let mut qs = vec![0.0f32; n * nh];
-        for r in 0..n * nh {
-            qs[r] = i8_row(&qv[r * dim..(r + 1) * dim], &mut qq[r * dim..(r + 1) * dim]);
+        if n >= 4 {
+            let (qqp, qsp) = (SyncPtr::new(&mut qq), SyncPtr::new(&mut qs));
+            crate::pool::par_for(n, &|j| {
+                // SAFETY: item j owns rows j*nh..(j+1)*nh of qq and qs
+                let qj = unsafe { qqp.slice(j * nh * dim, nh * dim) };
+                let sj = unsafe { qsp.slice(j * nh, nh) };
+                for hh in 0..nh {
+                    let r = j * nh + hh;
+                    sj[hh] = i8_row(&qv[r * dim..(r + 1) * dim], &mut qj[hh * dim..(hh + 1) * dim]);
+                }
+            });
+        } else {
+            for r in 0..n * nh {
+                qs[r] = i8_row(&qv[r * dim..(r + 1) * dim], &mut qq[r * dim..(r + 1) * dim]);
+            }
         }
         crate::pool::par_for(n * chunks, &|it| {
+            thread_local! {
+                static DOTS: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
             let (j, ch) = (it / chunks, it % chunks);
             let nv = (p0 + j + 1) / kp;
             if nv <= top || ch * QSA_CHUNK >= nv {
@@ -1750,21 +1835,27 @@ fn qsa_prepare_in(
             // SAFETY: item (j, ch) owns pools a..b of token j's score row
             let s = unsafe { scp.slice(j * npool + a, b - a) };
             let q = &qq[j * nh * dim..(j + 1) * nh * dim];
-            let mut dots = vec![0i32; nh];
-            for (p, sc) in (a..b).zip(s.iter_mut()) {
-                if p < ix_lo {
-                    *sc = -1.0;
-                    continue;
+            DOTS.with(|cell| {
+                let mut dv = cell.borrow_mut();
+                if dv.len() < nh {
+                    dv.resize(nh, 0);
                 }
-                crate::fattn::ix8_dots(&kq[p * dim..(p + 1) * dim], q, dim, &mut dots);
-                let mut sum = 0.0f32;
-                for hh in 0..nh {
-                    let r = j * nh + hh;
-                    let d = dots[hh] as f32 * qs[r] * ks[p];
-                    sum += wsc * if d > 0.0 { d } else { 0.0 };
+                let dots = &mut dv[..nh];
+                for (p, sc) in (a..b).zip(s.iter_mut()) {
+                    if p < ix_lo {
+                        *sc = -1.0;
+                        continue;
+                    }
+                    crate::fattn::ix8_dots(&kq[p * dim..(p + 1) * dim], q, dim, dots);
+                    let mut sum = 0.0f32;
+                    for hh in 0..nh {
+                        let r = j * nh + hh;
+                        let d = dots[hh] as f32 * qs[r] * ks[p];
+                        sum += wsc * if d > 0.0 { d } else { 0.0 };
+                    }
+                    *sc = sum;
                 }
-                *sc = sum;
-            }
+            });
         });
     } else {
         crate::pool::par_for(n * chunks, &|it| {
@@ -1803,12 +1894,19 @@ fn qsa_prepare_in(
             return;
         }
         let s = &sc[j * npool..j * npool + nv];
-        let mut ord: Vec<u32> = (0..nv as u32).collect();
-        ix_select(&mut ord, nv, top, s);
-        sel[..nv].fill(0);
-        for &o in &ord[..top] {
-            sel[o as usize] = 1;
+        thread_local! {
+            static ORD: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
         }
+        ORD.with(|cell| {
+            let mut ov = cell.borrow_mut();
+            ov.clear();
+            ov.extend(0..nv as u32);
+            ix_select(&mut ov, nv, top, s);
+            sel[..nv].fill(0);
+            for &o in &ov[..top] {
+                sel[o as usize] = 1;
+            }
+        });
         nvo[0] = nv as u32;
     });
     kv.qsa = true;

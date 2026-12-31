@@ -3503,12 +3503,24 @@ impl Model {
                     let Mixer::Attn(a, kv) = &mut layers[l].mixer else { unreachable!() };
                     let o = w.layer(a.l, "attn_output.weight").map_or(0, |t| t.data.as_ptr() as usize);
                     let pos4 = block_planes.as_deref().map(|p| &p[r0..r1]);
-                    crate::attn::qsa_prepare(w, &h, a, kv, &hs[k].xn, nk, p0k, planes);
                     qb.resize(nk * nh * hd);
                     gb.resize(nk * nh * hd);
                     {
                         let hf = &hs[k];
-                        crate::attn::attn_front(w, &h, a, kv, p0k, pos4, &hf.xn, hf.xq.view(), &mut qb, &mut gb, nk)?;
+                        crate::attn::attn_front_overlapped(
+                            w,
+                            &h,
+                            a,
+                            kv,
+                            p0k,
+                            pos4,
+                            &hf.xn,
+                            hf.xq.view(),
+                            &mut qb,
+                            &mut gb,
+                            nk,
+                            planes,
+                        )?;
                     }
                     lap.lap(5);
                     let end = p0k as usize + nk;
