@@ -497,6 +497,24 @@ impl Model {
         self.rabitq_head.is_some() || self.head_2s.is_some()
     }
 
+    /// True when greedy unpenalised decode can pick the winning token directly on device (Metal GPU
+    /// full-head argmax or screened head) without allocating or reading back the full vocabulary logits.
+    pub fn can_device_argmax(&self) -> bool {
+        if self.has_head_2s() {
+            return true;
+        }
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        if kernels::fitq2::backend_info().selected == kernels::fitq2::Fitq2Backend::Metal
+            && crate::switches::get("TORC_METAL_GRAPH").is_none_or(|v| v != "0")
+            && crate::switches::get("TORC_TRACE").is_none_or(|v| v == "0")
+            && !(self.pipe_off && crate::pipe::client().is_some())
+            && (self.metal_graph.is_some() || !self.metal_graph_tried)
+        {
+            return true;
+        }
+        false
+    }
+
     pub fn lm_head_2s_summary_and_reset(&mut self) -> Option<String> {
         self.rabitq_head
             .as_mut()
@@ -1045,13 +1063,14 @@ impl Model {
         Ok(())
     }
 
-    /// Single-token greedy decode using exact 2-stage `LmHead2S` / Split-RaBitQ when enabled (avoids scanning the full output head).
+    /// Single-token greedy decode using Metal GPU full-head argmax or 2-stage `LmHead2S` / Split-RaBitQ
+    /// when enabled (avoids allocating/reading back full vocabulary logits).
     pub fn decode_argmax(&mut self, token: u32, pos: u32) -> Result<u32> {
         if self.hcm.is_some() && !self.piped() && self.rabitq_head.is_some() {
             let _w = crate::pool::Width::decode();
             return self.forward_hc_argmax(token, pos);
         }
-        if !self.has_head_2s() || self.piped() || self.hcm.is_some() {
+        if !self.can_device_argmax() || self.piped() || self.hcm.is_some() {
             let nv = self.n_vocab()?;
             let mut lg = vec![0.0f32; nv];
             self.decode(token, pos, &mut lg)?;
@@ -1130,11 +1149,13 @@ impl Model {
                         0
                     }
                     None => {
-                        let mut lg = vec![0.0f32; self.n_vocab()?];
                         if let Some(g) = self.metal_graph.as_mut() {
-                            g.step(&x, pos, &cs, &sn, &cs_swa, &sn_swa, Some(&mut lg)).map_err(format::Error)?;
+                            let (best_id, _score) =
+                                g.step_argmax(&x, pos, &cs, &sn, &cs_swa, &sn_swa).map_err(format::Error)?;
+                            best_id
+                        } else {
+                            0
                         }
-                        crate::ops::argmax(&lg) as u32
                     }
                 };
                 self.prof.moe += t0.elapsed().as_secs_f64();
@@ -1283,9 +1304,13 @@ impl Model {
         } else if let Some(rq) = self.rabitq_head.as_mut() {
             let (id, _) = rq.eval_argmax(&xn, Some(xq.view()), m, m.rows);
             id
-        } else {
-            let (id, _) = self.head_2s.as_mut().unwrap().eval_mat_argmax(&xn, Some(xq.view()), m, m.rows);
+        } else if let Some(h2s) = self.head_2s.as_mut() {
+            let (id, _) = h2s.eval_mat_argmax(&xn, Some(xq.view()), m, m.rows);
             id
+        } else {
+            let mut full = vec![0.0f32; m.rows];
+            m.apply(xq.view(), &mut full);
+            crate::ops::argmax(&full) as u32
         };
         lap(&mut p.out, &mut t);
         self.prof = p;

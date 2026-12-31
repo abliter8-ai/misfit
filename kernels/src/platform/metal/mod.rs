@@ -62,6 +62,12 @@ struct MetalBatchJob {
     dst: *mut f32,
     y_stride: i32,
     use_expanded: i32,
+    rot_out: i32,
+    svh: *const u32,
+    svh_words: usize,
+    svh_zero: *const u32,
+    svh_zero_words: usize,
+    out_gpu_epi_done: *mut i32,
 }
 
 unsafe extern "C" {
@@ -357,8 +363,9 @@ pub fn matmul_batch(jobs: &mut [(&Fitq2View<'_>, &Fitq2A8, &mut [f32], usize)]) 
     let use_expanded = *EXPAND.get_or_init(|| crate::switches::on("TORC_FITQ2_METAL_EXPAND"));
     device_info()?;
     let mut c_jobs: Vec<MetalBatchJob> = Vec::with_capacity(jobs.len());
+    let mut gpu_epi_done: Vec<i32> = vec![0; jobs.len()];
     let mut err_buf = [0 as c_char; 512];
-    for (view, a8, dst, y_stride) in jobs.iter_mut() {
+    for (idx, (view, a8, dst, y_stride)) in jobs.iter_mut().enumerate() {
         if a8.m == 0 {
             continue;
         }
@@ -369,6 +376,10 @@ pub fn matmul_batch(jobs: &mut [(&Fitq2View<'_>, &Fitq2A8, &mut [f32], usize)]) 
                 return Err(err_str(&err_buf));
             }
         }
+        let (svh, svh_words) = view.svh_bits.map_or((std::ptr::null(), 0), |s| (s.as_ptr(), s.len()));
+        let (svh_zero, svh_zero_words) = view.svh_zero.map_or((std::ptr::null(), 0), |s| (s.as_ptr(), s.len()));
+        // Skip GPU epilogue when DeltaNet reorder flag (bit 1) is set — CPU epilogue handles reorder.
+        let can_gpu_epi = (view.flags & 2) == 0;
         c_jobs.push(MetalBatchJob {
             handle,
             code_idx: view.code_idx as i32,
@@ -385,6 +396,12 @@ pub fn matmul_batch(jobs: &mut [(&Fitq2View<'_>, &Fitq2A8, &mut [f32], usize)]) 
             dst: dst.as_mut_ptr(),
             y_stride: *y_stride as i32,
             use_expanded: if use_expanded { 1 } else { 0 },
+            rot_out: if can_gpu_epi { view.rot_out as i32 } else { 1 },
+            svh: if can_gpu_epi { svh } else { std::ptr::null() },
+            svh_words: if can_gpu_epi { svh_words } else { 0 },
+            svh_zero: if can_gpu_epi { svh_zero } else { std::ptr::null() },
+            svh_zero_words: if can_gpu_epi { svh_zero_words } else { 0 },
+            out_gpu_epi_done: if can_gpu_epi { &mut gpu_epi_done[idx] } else { std::ptr::null_mut() },
         });
     }
     if c_jobs.is_empty() {
@@ -396,8 +413,8 @@ pub fn matmul_batch(jobs: &mut [(&Fitq2View<'_>, &Fitq2A8, &mut [f32], usize)]) 
     if rc != 0 {
         return Err(err_str(&err_buf));
     }
-    for (view, a8, dst, y_stride) in jobs.iter_mut() {
-        if a8.m > 0 {
+    for (idx, (view, a8, dst, y_stride)) in jobs.iter_mut().enumerate() {
+        if a8.m > 0 && gpu_epi_done[idx] == 0 {
             apply_output_epilogue(view, a8.m, dst, *y_stride, 0, view.rows_n / 16);
         }
     }
@@ -660,7 +677,9 @@ unsafe extern "C" {
         cs_swa: *const f32,
         sn_swa: *const f32,
         logits_out: *mut f32,
-        want_logits: i32,
+        output_mode: i32,
+        out_argmax_id: *mut u32,
+        out_argmax_score: *mut f32,
         err_buf: *mut c_char,
         err_cap: i32,
     ) -> i32;
@@ -782,6 +801,8 @@ impl MetalQwenGraph {
                 sn_s,
                 l_ptr,
                 want,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
                 err_buf.as_mut_ptr(),
                 err_buf.len() as i32,
             )
@@ -790,6 +811,48 @@ impl MetalQwenGraph {
             return Err(err_str(&err_buf));
         }
         Ok(())
+    }
+
+    /// Runs a full Metal decode step and reduces the full vocabulary logits to `(best_id, best_score)`
+    /// directly on the GPU (8-byte readback, zero host logits allocation, exact lowest-global-ID tie rule).
+    pub fn step_argmax(
+        &mut self,
+        x_in: &[f32],
+        pos: u32,
+        cs: &[f32],
+        sn: &[f32],
+        cs_swa: &[f32],
+        sn_swa: &[f32],
+    ) -> Result<(u32, f32), String> {
+        let mut err_buf = [0 as c_char; 512];
+        let (cs_s, sn_s) = if cs_swa.is_empty() {
+            (std::ptr::null(), std::ptr::null())
+        } else {
+            (cs_swa.as_ptr(), sn_swa.as_ptr())
+        };
+        let mut best_id: u32 = 0;
+        let mut best_score: f32 = 0.0;
+        let rc = unsafe {
+            misfit_qwen_metal_step(
+                self.raw,
+                x_in.as_ptr(),
+                pos as i32,
+                cs.as_ptr(),
+                sn.as_ptr(),
+                cs_s,
+                sn_s,
+                std::ptr::null_mut(),
+                2,
+                &mut best_id,
+                &mut best_score,
+                err_buf.as_mut_ptr(),
+                err_buf.len() as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(err_str(&err_buf));
+        }
+        Ok((best_id, best_score))
     }
 }
 

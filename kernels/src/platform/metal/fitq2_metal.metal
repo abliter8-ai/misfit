@@ -1723,6 +1723,94 @@ kernel void qwen_attn_gqa_split_f32(
     }
 }
 
+// Grouped-KV zero-barrier Flash-Decoding for hd == 128 or hd == 256 (Qwen3.5 & LFM3):
+// - 1 TG per (kvh, split) with gqa SIMD-groups (32 lanes/Q-head): all gqa Q heads share L1 KV loads!
+// - Zero threadgroup barriers inside the KV loop (pure simd_sum + half4 vector loads + exp2).
+// grid = (nkv, n_splits, 1), threadgroup = (gqa * 32, 1, 1)
+kernel void qwen_attn_gqa_split_fast_f32(
+    device const float*       q       [[buffer(0)]],
+    device const half4*       kv_k4   [[buffer(1)]],
+    device const half4*       kv_v4   [[buffer(2)]],
+    device float*             part_m  [[buffer(3)]],
+    device float*             part_l  [[buffer(4)]],
+    device float*             part_o  [[buffer(5)]],
+    constant AttnSplitParams& p       [[buffer(6)]],
+    uint2 tgid     [[threadgroup_position_in_grid]],
+    uint  simd_gid [[simdgroup_index_in_threadgroup]],
+    uint  lane     [[thread_index_in_simdgroup]]
+) {
+    const int kvh = int(tgid.x);
+    const int sp = int(tgid.y);
+    const int gqa = p.nh / p.nkv;
+    const int h = kvh * gqa + int(simd_gid);
+    const int hd = p.hd;
+    const int hd4 = hd >> 2;
+    const int total = p.pos + 1 - p.start_pos;
+    const int chunk = (total + p.n_splits - 1) / p.n_splits;
+    const int p0 = p.start_pos + sp * chunk;
+    const int p1 = min(p.pos + 1, p0 + chunk);
+    const int slot = h * p.n_splits + sp;
+
+    if (p0 >= p1) {
+        if (lane == 0u) {
+            part_m[slot] = -INFINITY;
+            part_l[slot] = 0.0f;
+        }
+        device float4* po4 = reinterpret_cast<device float4*>(part_o + size_t(slot) * size_t(hd));
+        po4[lane] = float4(0.0f);
+        if (hd == 256) po4[lane + 32] = float4(0.0f);
+        return;
+    }
+
+    const float scale = rsqrt(float(hd));
+    const float kLog2E = 1.4426950408889634f;
+    device const float4* q4 = reinterpret_cast<device const float4*>(q + size_t(h) * size_t(hd));
+    const float4 q0 = q4[lane] * scale;
+    const float4 q1 = (hd == 256) ? (q4[lane + 32] * scale) : float4(0.0f);
+
+    float m_cur = -INFINITY;
+    float l_cur = 0.0f;
+    float4 acc0 = float4(0.0f);
+    float4 acc1 = float4(0.0f);
+
+    const size_t kv_base4 = size_t(kvh * p.cap) * size_t(hd4);
+    if (hd == 256) {
+        for (int pos = p0; pos < p1; ++pos) {
+            const size_t at4 = kv_base4 + size_t(pos) * 64u;
+            const float4 k0 = float4(kv_k4[at4 + lane]);
+            const float4 k1 = float4(kv_k4[at4 + lane + 32]);
+            const float score = simd_sum(dot(q0, k0) + dot(q1, k1));
+            const float m_new = fmax(m_cur, score);
+            const float e_old = exp2((m_cur - m_new) * kLog2E);
+            const float e_new = exp2((score - m_new) * kLog2E);
+            l_cur = fma(l_cur, e_old, e_new);
+            acc0 = fma(acc0, float4(e_old), float4(e_new) * float4(kv_v4[at4 + lane]));
+            acc1 = fma(acc1, float4(e_old), float4(e_new) * float4(kv_v4[at4 + lane + 32]));
+            m_cur = m_new;
+        }
+    } else {
+        for (int pos = p0; pos < p1; ++pos) {
+            const size_t at4 = kv_base4 + size_t(pos) * 32u;
+            const float4 k0 = float4(kv_k4[at4 + lane]);
+            const float score = simd_sum(dot(q0, k0));
+            const float m_new = fmax(m_cur, score);
+            const float e_old = exp2((m_cur - m_new) * kLog2E);
+            const float e_new = exp2((score - m_new) * kLog2E);
+            l_cur = fma(l_cur, e_old, e_new);
+            acc0 = fma(acc0, float4(e_old), float4(e_new) * float4(kv_v4[at4 + lane]));
+            m_cur = m_new;
+        }
+    }
+
+    if (lane == 0u) {
+        part_m[slot] = m_cur;
+        part_l[slot] = l_cur;
+    }
+    device float4* po4 = reinterpret_cast<device float4*>(part_o + size_t(slot) * size_t(hd));
+    po4[lane] = acc0;
+    if (hd == 256) po4[lane + 32] = acc1;
+}
+
 // Flash-Decoding split-K pass 2 (merge): grid = (nh, 1, 1), threadgroup = (256, 1, 1)
 kernel void qwen_attn_gqa_merge_f32(
     device const float*       gate    [[buffer(0)]],
@@ -2208,4 +2296,155 @@ kernel void q6k_gemv_m1_f32(
         y[row0] = acc0;
         if (has1) y[row1] = acc1;
     }
+}
+
+struct ArgmaxParams {
+    int32_t n;
+};
+
+// Stage 1: reduce [n] logits -> [(n + 1023) / 1024] (val, idx) pairs.
+// Exact lowest-global-ID tie rule: wins if (v > bv) || (v == bv && idx < bi); NaN is ignored.
+// grid = ((n + 1023) / 1024, 1, 1), threadgroup = (256, 1, 1)
+kernel void qwen_argmax_stage1_f32(
+    device const float*   logits   [[buffer(0)]],
+    device float*         part_val [[buffer(1)]],
+    device uint32_t*      part_idx [[buffer(2)]],
+    constant ArgmaxParams& p       [[buffer(3)]],
+    uint tgid     [[threadgroup_position_in_grid]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    const int base = int(tgid) * 1024 + int(tid);
+    float bv = -INFINITY;
+    uint32_t bi = 0xFFFFFFFFu;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int idx = base + k * 256;
+        if (idx < p.n) {
+            const float v = logits[idx];
+            if (v > bv || (v == bv && uint32_t(idx) < bi)) {
+                bv = v;
+                bi = uint32_t(idx);
+            }
+        }
+    }
+    // Warp reduction (32 lanes)
+    for (uint off = 16u; off > 0u; off >>= 1) {
+        const float ov = simd_shuffle_xor(bv, off);
+        const uint32_t oi = simd_shuffle_xor(bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    threadgroup float sh_v[8];
+    threadgroup uint32_t sh_i[8];
+    if (lane == 0u) {
+        sh_v[simd_gid] = bv;
+        sh_i[simd_gid] = bi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float fv = sh_v[0];
+        uint32_t fi = sh_i[0];
+        for (int s = 1; s < 8; ++s) {
+            if (sh_v[s] > fv || (sh_v[s] == fv && sh_i[s] < fi)) {
+                fv = sh_v[s];
+                fi = sh_i[s];
+            }
+        }
+        part_val[tgid] = fv;
+        part_idx[tgid] = fi;
+    }
+}
+
+struct ArgmaxOut {
+    uint32_t best_id;
+    float    best_score;
+};
+
+// Stage 2: reduce [n_groups] partial (val, idx) -> single ArgmaxOut (8 bytes).
+// grid = (1, 1, 1), threadgroup = (256, 1, 1)
+kernel void qwen_argmax_stage2_f32(
+    device const float*    part_val [[buffer(0)]],
+    device const uint32_t* part_idx [[buffer(1)]],
+    device ArgmaxOut*      out_res  [[buffer(2)]],
+    constant ArgmaxParams& p        [[buffer(3)]],
+    uint tid      [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane     [[thread_index_in_simdgroup]]
+) {
+    float bv = -INFINITY;
+    uint32_t bi = 0xFFFFFFFFu;
+    for (int i = int(tid); i < p.n; i += 256) {
+        const float v = part_val[i];
+        const uint32_t idx = part_idx[i];
+        if (v > bv || (v == bv && idx < bi)) {
+            bv = v;
+            bi = idx;
+        }
+    }
+    for (uint off = 16u; off > 0u; off >>= 1) {
+        const float ov = simd_shuffle_xor(bv, off);
+        const uint32_t oi = simd_shuffle_xor(bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    threadgroup float sh_v[8];
+    threadgroup uint32_t sh_i[8];
+    if (lane == 0u) {
+        sh_v[simd_gid] = bv;
+        sh_i[simd_gid] = bi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float fv = sh_v[0];
+        uint32_t fi = sh_i[0];
+        for (int s = 1; s < 8; ++s) {
+            if (sh_v[s] > fv || (sh_v[s] == fv && sh_i[s] < fi)) {
+                fv = sh_v[s];
+                fi = sh_i[s];
+            }
+        }
+        out_res[0].best_id = (fi == 0xFFFFFFFFu) ? 0u : fi;
+        out_res[0].best_score = fv;
+    }
+}
+
+struct BatchEpilogueParams {
+    int32_t rows_n;
+    int32_t y_stride;
+    int32_t rot_out;
+    int32_t has_svh;
+    int32_t has_zero;
+};
+
+// Batched multi-token FITQ2 output epilogue (Hadamard-128 + svh/svh_zero) on GPU!
+// Eliminates single-threaded CPU Hadamard bottleneck during prefill!
+// grid = (rows_n / 128, m, 1), threadgroup = (128, 1, 1)
+kernel void fitq2_epilogue_batch_f32(
+    device float*                 y        [[buffer(0)]],
+    device const uint32_t*        svh      [[buffer(1)]],
+    device const uint32_t*        svh_zero [[buffer(2)]],
+    constant BatchEpilogueParams& p        [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]
+) {
+    const int r = int(tgid.x) * 128 + int(tid);
+    const size_t off = size_t(tgid.y) * size_t(p.y_stride) + size_t(r);
+    threadgroup float sh[128];
+    sh[tid] = y[off];
+    if (p.rot_out > 1) {
+        hadamard_tg_128(sh, tid, p.rot_out);
+    }
+    float v = sh[tid];
+    if (p.has_zero != 0 && read_bit_dev(svh_zero, r)) {
+        v = 0.0f;
+    } else if (p.has_svh != 0 && read_bit_dev(svh, r)) {
+        v = -v;
+    }
+    y[off] = v;
 }

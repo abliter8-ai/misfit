@@ -1084,13 +1084,21 @@ impl Engine {
         } else {
             0
         };
-        let mut one = vec![0.0f32; self.nv];
-        if drafting || df_on {
-            // a block of one: the same bits as decode, with its hidden / dflash row logged
-            self.m.prefill(&ids[last..], last as u32, &mut one)?;
+        let mut one = Vec::new();
+        let greedy_dev_argmax =
+            !drafting && !df_on && sp.temp <= 0.0 && !sp.penalised() && self.m.can_device_argmax();
+        let first_tok = if greedy_dev_argmax {
+            Some(self.m.decode_argmax(ids[last], last as u32)?)
         } else {
-            self.m.decode(ids[last], last as u32, &mut one)?;
-        }
+            one.resize(self.nv, 0.0);
+            if drafting || df_on {
+                // a block of one: the same bits as decode, with its hidden / dflash row logged
+                self.m.prefill(&ids[last..], last as u32, &mut one)?;
+            } else {
+                self.m.decode(ids[last], last as u32, &mut one)?;
+            }
+            None
+        };
         self.seen.extend_from_slice(&key[self.seen.len()..]);
         if df_on {
             let dmd = self.m.h.d_model as usize;
@@ -1112,7 +1120,10 @@ impl Engine {
         // of what the worker prints)
         prof_say(&format!("reply {rn} prompt, {total} rows"), prof_a, self.m.prof, &attn_a, total);
         let (prof_b, attn_b) = (self.m.prof, attn_ns());
-        let mut t = sp.pick(&one);
+        let mut t = match first_tok {
+            Some(tok) => tok,
+            None => sp.pick(&one),
+        };
         // the MTP block's first draft (the prompt's last row with the first token) waits until the first token has
         // gone out, so the client does not wait for it
         let (mut dr, mut dr_due, t1) = (None, drafting, t);
@@ -1280,7 +1291,7 @@ impl Engine {
                         }
                         Err(e) => Err(e),
                     },
-                    (None, None) if sp.temp <= 0.0 && !sp.penalised() && self.m.has_head_2s() => {
+                    (None, None) if sp.temp <= 0.0 && !sp.penalised() && self.m.can_device_argmax() => {
                         match self.m.decode_argmax(t, self.seen.len() as u32) {
                             Ok(nt) => {
                                 self.seen.push(t);
@@ -1289,13 +1300,18 @@ impl Engine {
                             Err(e) => Err(e),
                         }
                     }
-                    (None, None) => match self.m.decode(t, self.seen.len() as u32, &mut one) {
-                        Ok(()) => {
-                            self.seen.push(t);
-                            Ok(sp.pick(&one))
+                    (None, None) => {
+                        if one.len() != self.nv {
+                            one.resize(self.nv, 0.0);
                         }
-                        Err(e) => Err(e),
-                    },
+                        match self.m.decode(t, self.seen.len() as u32, &mut one) {
+                            Ok(()) => {
+                                self.seen.push(t);
+                                Ok(sp.pick(&one))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
                 }
             };
             t = match r {

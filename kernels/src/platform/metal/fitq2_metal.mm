@@ -87,6 +87,7 @@ struct MetalState {
     id<MTLComputePipelineState> p_attn_prep = nil;
     id<MTLComputePipelineState> p_attn_gqa = nil;
     id<MTLComputePipelineState> p_attn_gqa_split = nil;
+    id<MTLComputePipelineState> p_attn_gqa_split_fast = nil;
     id<MTLComputePipelineState> p_attn_gqa_merge = nil;
     id<MTLComputePipelineState> p_swiglu = nil;
     id<MTLComputePipelineState> p_rmsnorm_add = nil;
@@ -96,6 +97,9 @@ struct MetalState {
     id<MTLComputePipelineState> p_moe_csqr_a8 = nil;
     id<MTLComputePipelineState> p_moe_weighted_sum = nil;
     id<MTLComputePipelineState> p_q6k_gemv_m1 = nil;
+    id<MTLComputePipelineState> p_argmax_s1 = nil;
+    id<MTLComputePipelineState> p_argmax_s2 = nil;
+    id<MTLComputePipelineState> p_epilogue_batch = nil;
 
     // Zero-copy registered mmap regions (whole .torc files in 1-2 MTLBuffers!)
     std::vector<MetalRegion> regions;
@@ -219,6 +223,7 @@ bool ensure_init_locked(MetalState& st, char* err_buf, int err_cap) {
             !make_pipe("qwen_attn_prep_f32", st.p_attn_prep) ||
             !make_pipe("qwen_attn_gqa_f32", st.p_attn_gqa) ||
             !make_pipe("qwen_attn_gqa_split_f32", st.p_attn_gqa_split) ||
+            !make_pipe("qwen_attn_gqa_split_fast_f32", st.p_attn_gqa_split_fast) ||
             !make_pipe("qwen_attn_gqa_merge_f32", st.p_attn_gqa_merge) ||
             !make_pipe("qwen_swiglu_f32", st.p_swiglu) ||
             !make_pipe("qwen_rmsnorm_add_f32", st.p_rmsnorm_add) ||
@@ -227,7 +232,10 @@ bool ensure_init_locked(MetalState& st, char* err_buf, int err_cap) {
             !make_pipe("moe_situ_a8_f32", st.p_moe_situ_a8) ||
             !make_pipe("moe_csqr_a8_f32", st.p_moe_csqr_a8) ||
             !make_pipe("moe_weighted_sum_f32", st.p_moe_weighted_sum) ||
-            !make_pipe("q6k_gemv_m1_f32", st.p_q6k_gemv_m1)) {
+            !make_pipe("q6k_gemv_m1_f32", st.p_q6k_gemv_m1) ||
+            !make_pipe("qwen_argmax_stage1_f32", st.p_argmax_s1) ||
+            !make_pipe("qwen_argmax_stage2_f32", st.p_argmax_s2) ||
+            !make_pipe("fitq2_epilogue_batch_f32", st.p_epilogue_batch)) {
             return false;
         }
         uint32_t zero_w = 0;
@@ -727,6 +735,20 @@ struct MetalBatchJob {
     float* dst;
     int32_t y_stride;
     int32_t use_expanded;
+    int32_t rot_out;
+    const uint32_t* svh;
+    size_t svh_words;
+    const uint32_t* svh_zero;
+    size_t svh_zero_words;
+    int32_t* out_gpu_epi_done;
+};
+
+struct BatchEpilogueParams {
+    int32_t rows_n;
+    int32_t y_stride;
+    int32_t rot_out;
+    int32_t has_svh;
+    int32_t has_zero;
 };
 
 static inline size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
@@ -848,6 +870,58 @@ int misfit_fitq2_metal_matmul_batch(
             batch_bytes += (j.use_expanded ? slab->expanded_bytes : slab->tiles_bytes)
                          + static_cast<size_t>(j.m) * static_cast<size_t>(j.cols_k);
         }
+        // Optional GPU batched epilogue (eliminates 1-thread CPU Hadamard bottleneck during prefill!)
+        bool any_epi = false;
+        std::vector<id<MTLBuffer>> epi_svh(n_jobs, nil), epi_zero(n_jobs, nil);
+        std::vector<size_t> epi_svh_off(n_jobs, 0), epi_zero_off(n_jobs, 0);
+        std::vector<bool> do_epi(n_jobs, false);
+        for (int32_t i = 0; i < n_jobs; ++i) {
+            const auto& j = jobs[i];
+            if (j.out_gpu_epi_done) *j.out_gpu_epi_done = 0;
+            const bool needs_epi = (j.rot_out > 1) || (j.svh && j.svh_words > 0) || (j.svh_zero && j.svh_zero_words > 0);
+            if (!needs_epi) {
+                if (j.out_gpu_epi_done) *j.out_gpu_epi_done = 1;
+                continue;
+            }
+            if ((j.rows_n % 128) != 0) continue;
+            bool ok = true;
+            if (j.svh && j.svh_words > 0) {
+                ok = lookup_region(st, j.svh, j.svh_words * sizeof(uint32_t), epi_svh[i], epi_svh_off[i]);
+            } else {
+                epi_svh[i] = st.moe_dummy; epi_svh_off[i] = 0;
+            }
+            if (ok && j.svh_zero && j.svh_zero_words > 0) {
+                ok = lookup_region(st, j.svh_zero, j.svh_zero_words * sizeof(uint32_t), epi_zero[i], epi_zero_off[i]);
+            } else if (ok) {
+                epi_zero[i] = st.moe_dummy; epi_zero_off[i] = 0;
+            }
+            if (ok) {
+                do_epi[i] = true;
+                any_epi = true;
+            }
+        }
+        uint64_t epi_disp = 0;
+        if (any_epi) {
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:st.p_epilogue_batch];
+            for (int32_t i = 0; i < n_jobs; ++i) {
+                if (!do_epi[i]) continue;
+                const auto& j = jobs[i];
+                BatchEpilogueParams ep{
+                    j.rows_n, j.y_stride, j.rot_out,
+                    (j.svh && j.svh_words > 0) ? 1 : 0,
+                    (j.svh_zero && j.svh_zero_words > 0) ? 1 : 0
+                };
+                [enc setBuffer:st.dst_buf offset:off_dst[i] atIndex:0];
+                [enc setBuffer:epi_svh[i] offset:epi_svh_off[i] atIndex:1];
+                [enc setBuffer:epi_zero[i] offset:epi_zero_off[i] atIndex:2];
+                [enc setBytes:&ep length:sizeof(ep) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(j.rows_n / 128), static_cast<NSUInteger>(j.m), 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (j.out_gpu_epi_done) *j.out_gpu_epi_done = 1;
+                epi_disp += 1;
+            }
+        }
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -871,7 +945,7 @@ int misfit_fitq2_metal_matmul_batch(
                 }
             }
         }
-        st.dispatches.fetch_add(static_cast<uint64_t>(n_jobs), std::memory_order_relaxed);
+        st.dispatches.fetch_add(static_cast<uint64_t>(n_jobs) + epi_disp, std::memory_order_relaxed);
         st.cmd_buffers.fetch_add(1, std::memory_order_relaxed);
         st.bytes_read.fetch_add(batch_bytes, std::memory_order_relaxed);
         return 0;
@@ -1079,6 +1153,9 @@ struct MetalQwenGraph {
     id<MTLBuffer> attn_part_m = nil;
     id<MTLBuffer> attn_part_l = nil;
     id<MTLBuffer> attn_part_o = nil;
+    id<MTLBuffer> argmax_part_val = nil;
+    id<MTLBuffer> argmax_part_idx = nil;
+    id<MTLBuffer> argmax_out = nil;
 };
 
 id<MTLBuffer> upload_bytes(id<MTLDevice> dev, const void* ptr, size_t nbytes) {
@@ -1406,6 +1483,10 @@ int misfit_qwen_metal_create(
         g->attn_part_m = alloc_f32(nh * kMaxSplits);
         g->attn_part_l = alloc_f32(nh * kMaxSplits);
         g->attn_part_o = alloc_f32(nh * kMaxSplits * hd);
+        const size_t n_ag = (static_cast<size_t>(cfg->vocab) + 1023) / 1024;
+        g->argmax_part_val = alloc_f32(std::max<size_t>(n_ag, 16));
+        g->argmax_part_idx = [st.dev newBufferWithLength:std::max<size_t>(n_ag, 16) * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        g->argmax_out = [st.dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
 
         *out_graph = g;
         return 0;
@@ -1462,6 +1543,10 @@ void misfit_qwen_metal_sync_kv_to_cpu(void* graph, int32_t l, int32_t kvh, int32
     std::memcpy(v_f16, static_cast<const uint16_t*>(gl.kv_v.contents) + off, hd * sizeof(uint16_t));
 }
 
+struct ArgmaxParams { int32_t n; };
+struct ArgmaxOut { uint32_t best_id; float best_score; };
+
+// output_mode: 0 = NoOutput, 1 = FullLogits, 2 = FullArgmax (GPU reduction -> 8B readback)
 int misfit_qwen_metal_step(
     void* graph,
     const float* x_in,
@@ -1471,7 +1556,9 @@ int misfit_qwen_metal_step(
     const float* cs_swa,
     const float* sn_swa,
     float* logits_out,
-    int32_t want_logits,
+    int32_t output_mode,
+    uint32_t* out_argmax_id,
+    float* out_argmax_score,
     char* err_buf,
     int err_cap
 ) {
@@ -1670,19 +1757,33 @@ int misfit_qwen_metal_step(
                 disp += 1;
                 mem_barrier(enc);
 
-                if (span > 256) {
-                    const int32_t n_splits = (span >= 4096) ? 32 : 16;
+                if (span > 64) {
+                    const int32_t n_splits = (span >= 2048) ? 32 : ((span >= 512) ? 16 : 8);
                     AttnSplitParams sp{c.hd, c.nh, c.nkv, gl.gated, pos, start_pos, c.cap, n_splits};
-                    [enc setComputePipelineState:st.p_attn_gqa_split];
-                    [enc setBuffer:g->q_buf offset:0 atIndex:0];
-                    [enc setBuffer:gl.kv_k offset:0 atIndex:1];
-                    [enc setBuffer:gl.kv_v offset:0 atIndex:2];
-                    [enc setBuffer:g->attn_part_m offset:0 atIndex:3];
-                    [enc setBuffer:g->attn_part_l offset:0 atIndex:4];
-                    [enc setBuffer:g->attn_part_o offset:0 atIndex:5];
-                    [enc setBytes:&sp length:sizeof(sp) atIndex:6];
-                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nh), static_cast<NSUInteger>(n_splits), 1)
-                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    const int32_t gqa = (c.nkv > 0) ? (c.nh / c.nkv) : 1;
+                    if ((c.hd == 128 || c.hd == 256) && c.nkv > 0 && (c.nh % c.nkv) == 0 && gqa <= 8) {
+                        [enc setComputePipelineState:st.p_attn_gqa_split_fast];
+                        [enc setBuffer:g->q_buf offset:0 atIndex:0];
+                        [enc setBuffer:gl.kv_k offset:0 atIndex:1];
+                        [enc setBuffer:gl.kv_v offset:0 atIndex:2];
+                        [enc setBuffer:g->attn_part_m offset:0 atIndex:3];
+                        [enc setBuffer:g->attn_part_l offset:0 atIndex:4];
+                        [enc setBuffer:g->attn_part_o offset:0 atIndex:5];
+                        [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nkv), static_cast<NSUInteger>(n_splits), 1)
+                            threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(gqa * 32), 1, 1)];
+                    } else {
+                        [enc setComputePipelineState:st.p_attn_gqa_split];
+                        [enc setBuffer:g->q_buf offset:0 atIndex:0];
+                        [enc setBuffer:gl.kv_k offset:0 atIndex:1];
+                        [enc setBuffer:gl.kv_v offset:0 atIndex:2];
+                        [enc setBuffer:g->attn_part_m offset:0 atIndex:3];
+                        [enc setBuffer:g->attn_part_l offset:0 atIndex:4];
+                        [enc setBuffer:g->attn_part_o offset:0 atIndex:5];
+                        [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.nh), static_cast<NSUInteger>(n_splits), 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
                     disp += 1;
                     mem_barrier(enc);
 
@@ -1826,10 +1927,38 @@ int misfit_qwen_metal_step(
             }
         }
 
-        if (want_logits != 0) {
+        uint64_t head_bytes = 0;
+        const bool run_head = (output_mode == 1 || output_mode == 2);
+        if (run_head) {
+            const uint64_t b0 = bytes;
             encode_rmsnorm_a8(enc, st, g, g->x_buf, g->out_norm, g->xn_buf, g->lm_head, c.dm, c.eps, false, a8c, disp);
             mem_barrier(enc);
             encode_fitq2_proj(enc, st, g, g->lm_head, g->xn_buf, g->logits_buf, nil, false, use_exp, a8c, disp, bytes);
+            head_bytes = bytes - b0;
+            if (output_mode == 2) {
+                mem_barrier(enc);
+                const int32_t n_groups = (c.vocab + 1023) / 1024;
+                ArgmaxParams ap1{c.vocab};
+                [enc setComputePipelineState:st.p_argmax_s1];
+                [enc setBuffer:g->logits_buf offset:0 atIndex:0];
+                [enc setBuffer:g->argmax_part_val offset:0 atIndex:1];
+                [enc setBuffer:g->argmax_part_idx offset:0 atIndex:2];
+                [enc setBytes:&ap1 length:sizeof(ap1) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_groups), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                disp += 1;
+                mem_barrier(enc);
+
+                ArgmaxParams ap2{n_groups};
+                [enc setComputePipelineState:st.p_argmax_s2];
+                [enc setBuffer:g->argmax_part_val offset:0 atIndex:0];
+                [enc setBuffer:g->argmax_part_idx offset:0 atIndex:1];
+                [enc setBuffer:g->argmax_out offset:0 atIndex:2];
+                [enc setBytes:&ap2 length:sizeof(ap2) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                disp += 1;
+            }
         }
 
         [enc endEncoding];
@@ -1843,8 +1972,16 @@ int misfit_qwen_metal_step(
             set_err(err_buf, err_cap, msg.c_str());
             return -1;
         }
-        if (want_logits != 0 && logits_out != nullptr) {
+        uint32_t winner_id = 0;
+        float winner_score = 0.0f;
+        if (output_mode == 1 && logits_out != nullptr) {
             std::memcpy(logits_out, g->logits_buf.contents, static_cast<size_t>(c.vocab) * sizeof(float));
+        } else if (output_mode == 2) {
+            const auto* ao = static_cast<const ArgmaxOut*>(g->argmax_out.contents);
+            winner_id = ao->best_id;
+            winner_score = ao->best_score;
+            if (out_argmax_id) *out_argmax_id = winner_id;
+            if (out_argmax_score) *out_argmax_score = winner_score;
         }
         const auto t_end = std::chrono::steady_clock::now();
         if (prof_on) {
@@ -1853,13 +1990,15 @@ int misfit_qwen_metal_step(
             prof_wait_ms += std::chrono::duration<double, std::milli>(t_wait - t_enc).count();
             prof_gpu_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
             prof_copy_ms += std::chrono::duration<double, std::milli>(t_end - t_wait).count();
-            if (prof_steps == 64 || prof_steps == 128) {
+            if (prof_steps == 1 || prof_steps == 64 || prof_steps == 128) {
                 double n = static_cast<double>(prof_steps);
                 double g_ms = prof_gpu_ms / n;
                 double gbps = (static_cast<double>(bytes) / 1e9) / (g_ms / 1e3);
+                const char* mstr = (output_mode == 2) ? "argmax" : ((output_mode == 1) ? "logits" : "none");
                 std::fprintf(stderr,
-                    "metal-prof (n=%llu): disp=%llu bytes=%.1fMB | encode=%.2fms wait=%.2fms gpu=%.2fms copy=%.2fms | %.1f GB/s\n",
-                    prof_steps, disp, static_cast<double>(bytes) / 1e6,
+                    "metal-prof (n=%llu, mode=%s, head_ran=%d, head_MB=%.1f, winner=%u): disp=%llu bytes=%.1fMB | encode=%.2fms wait=%.2fms gpu=%.2fms copy=%.2fms | %.1f GB/s\n",
+                    prof_steps, mstr, run_head ? 1 : 0, static_cast<double>(head_bytes) / 1e6, winner_id,
+                    disp, static_cast<double>(bytes) / 1e6,
                     prof_enc_ms / n, prof_wait_ms / n, g_ms, prof_copy_ms / n, gbps);
             }
         }
