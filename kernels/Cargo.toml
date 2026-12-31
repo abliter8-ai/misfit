@@ -12,6 +12,7 @@ name = "kernels"
 [features]
 hip = []
 metal = []
+cuda = []
 
 [lints]
 workspace = true

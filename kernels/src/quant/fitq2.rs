@@ -471,6 +471,7 @@ pub enum Fitq2Backend {
     X86Avx512Vnni,
     Hip,
     Metal,
+    Cuda,
 }
 
 impl Fitq2Backend {
@@ -484,6 +485,7 @@ impl Fitq2Backend {
             Fitq2Backend::X86Avx512Vnni => "x86-avx512-vnni",
             Fitq2Backend::Hip => "hip",
             Fitq2Backend::Metal => "metal",
+            Fitq2Backend::Cuda => "cuda",
         }
     }
 }
@@ -689,8 +691,27 @@ pub fn resolve_backend(requested: Option<&str>) -> Result<Fitq2BackendInfo, Stri
                 Err("requested FITQ2 backend 'metal' is unavailable: binary was built without --features metal".to_string())
             }
         }
+        "cuda" => {
+            #[cfg(fitq2_cuda)]
+            {
+                let info = crate::cuda::device_info()?;
+                let arch = info.arch_string();
+                Ok(Fitq2BackendInfo {
+                    selected: Fitq2Backend::Cuda,
+                    compiled_hip,
+                    hip_available: false,
+                    hip_device_name: Some(info.name),
+                    hip_arch: Some(arch),
+                    fallback_reason: None,
+                })
+            }
+            #[cfg(not(fitq2_cuda))]
+            {
+                Err("requested FITQ2 backend 'cuda' is unavailable: binary was built without --features cuda".to_string())
+            }
+        }
         _ => Err(format!(
-            "unknown FITQ2 backend '{raw}'; expected auto, scalar, neon-dotprod, neon-i8mm, x86-avx2, x86-avx-vnni, x86-avx512-vnni, hip, or metal"
+            "unknown FITQ2 backend '{raw}'; expected auto, scalar, neon-dotprod, neon-i8mm, x86-avx2, x86-avx-vnni, x86-avx512-vnni, hip, metal, or cuda"
         )),
     }
 }
@@ -742,6 +763,13 @@ pub fn effective_backend_for_m(m: usize) -> Fitq2Backend {
             return best_cpu_backend();
         }
     }
+    #[cfg(fitq2_cuda)]
+    if backend == Fitq2Backend::Cuda {
+        let min_m = crate::switches::num::<usize>("MISFIT_CUDA_MIN_M").unwrap_or(0);
+        if min_m > 0 && m < min_m {
+            return best_cpu_backend();
+        }
+    }
     let _ = m;
     backend
 }
@@ -750,7 +778,7 @@ pub fn effective_backend_for_m(m: usize) -> Fitq2Backend {
 /// rather than splitting row tiles across CPU threads.
 #[inline]
 pub fn prefers_whole_matrix_dispatch_for_m(m: usize) -> bool {
-    matches!(effective_backend_for_m(m), Fitq2Backend::Hip | Fitq2Backend::Metal)
+    matches!(effective_backend_for_m(m), Fitq2Backend::Hip | Fitq2Backend::Metal | Fitq2Backend::Cuda)
 }
 
 /// Returns `true` when callers should dispatch full matrices in one call rather than splitting row tiles across CPU threads.
@@ -1556,10 +1584,10 @@ pub fn try_fitq2_matmul_range(
     // Optional load-time / first-use lossless FITQ2 -> plain6 / plain8 CPU expansion (MISFIT_FITQ2_EXPAND_MB).
     // Codes 0..=11 (max <= 57) expand to 6-bit packed plain6 (192 B/tile, 25% less DRAM than plain8); codes 12..=14
     // expand to plain8 (256 B/tile). Both are 0-bit identical to native packed FITQ2.
-    #[cfg(fitq2_hip)]
-    let backend = if backend == Fitq2Backend::Hip {
+    let backend = if backend == Fitq2Backend::Hip || backend == Fitq2Backend::Cuda {
         let eff = effective_backend_for_m(a8.m);
-        if eff != Fitq2Backend::Hip {
+        #[cfg(fitq2_hip)]
+        if backend == Fitq2Backend::Hip && eff != Fitq2Backend::Hip {
             crate::hip::record_fallback("fitq2_hip_min_m_cpu");
         }
         eff
@@ -1567,7 +1595,7 @@ pub fn try_fitq2_matmul_range(
         backend
     };
     let expanded_view;
-    let view = if backend != Fitq2Backend::Metal && backend != Fitq2Backend::Hip {
+    let view = if backend != Fitq2Backend::Metal && backend != Fitq2Backend::Hip && backend != Fitq2Backend::Cuda {
         match maybe_get_expanded(view) {
             #[cfg(target_arch = "aarch64")]
             Some(ExpandedTiles::Plain6(buf)) if backend == Fitq2Backend::NeonI8mm && a8.m == 1 => {
@@ -1651,6 +1679,8 @@ pub fn try_fitq2_matmul_range(
         }
         #[cfg(fitq2_hip)]
         Fitq2Backend::Hip => crate::hip::fitq2_hip_matmul_range(view, a8, dst, y_stride, nt_begin, nt_end),
+        #[cfg(fitq2_cuda)]
+        Fitq2Backend::Cuda => crate::cuda::fitq2_cuda_matmul_range(view, a8, dst, y_stride, nt_begin, nt_end),
         #[cfg(fitq2_metal)]
         Fitq2Backend::Metal => {
             crate::metal::matmul_range(view, a8, dst, y_stride, nt_begin, nt_end)?;
@@ -1777,6 +1807,13 @@ pub fn fitq2_matmul_batch(jobs: &mut [(&Fitq2View<'_>, &Fitq2A8, &mut [f32], usi
                     );
                 }
             }
+        }
+        return;
+    }
+    #[cfg(fitq2_cuda)]
+    if matches!(cached_backend(), Ok(info) if info.selected == Fitq2Backend::Cuda) {
+        if let Err(err) = crate::cuda::matmul_batch(jobs) {
+            panic!("FITQ2 CUDA batch failed: {err}");
         }
         return;
     }
@@ -2870,6 +2907,144 @@ mod tests {
             }
         }
         crate::hip::clear_weight_cache();
+    }
+
+    #[cfg(fitq2_cuda)]
+    #[test]
+    fn cuda_all_16_codes_raw_mac_and_matmul_parity() {
+        let _tg = crate::cuda::test_lock();
+        crate::cuda::clear_weight_cache();
+        let info = crate::cuda::device_info().expect("CUDA device init");
+        assert!(!info.name.is_empty());
+        eprintln!(
+            "CUDA device: {} (dev={}, {}, total={:.1} MiB, free={:.1} MiB)",
+            info.name,
+            info.dev_id,
+            info.arch_string(),
+            info.total_mem_bytes as f64 / (1u64 << 20) as f64,
+            info.free_mem_bytes as f64 / (1u64 << 20) as f64,
+        );
+        let before = crate::cuda::stats();
+        let (n, k) = (128usize, 256usize);
+        for (ci, meta) in CODE_TABLE.iter().enumerate() {
+            let slab = build_test_slab(meta.code_id, n, k, 128, 128, 0x5151 + ci as u64 * 37, true);
+            let view = Fitq2View::parse(&slab).expect("valid slab");
+            for &m in &[1usize, 4usize, 17usize] {
+                let a_s8: Vec<i8> = (0..m * k).map(|i| (((i * 37 + ci * 13 + 7) % 251) as i32 - 125) as i8).collect();
+                let a8_raw = Fitq2A8::from_raw_int8(&a_s8, m, k, 128);
+                let mut ref_s32 = vec![0i32; m * n];
+                fitq2_raw_mac_scalar_s32(&view, &a8_raw, &mut ref_s32);
+
+                let mut got_s32 = vec![0i32; m * n];
+                crate::cuda::fitq2_cuda_raw_mac_s32(&view, &a8_raw.q8_linear, m, &mut got_s32).unwrap();
+                assert_eq!(got_s32, ref_s32, "{}: cuda raw MAC mismatch m={m}", meta.name);
+
+                let x: Vec<f32> = (0..m * k)
+                    .map(|i| (((i * 53 + ci * 19) % 1009) as f32 / 504.0) - 1.0)
+                    .collect();
+                let mut a8 = Fitq2A8::default();
+                a8.prepare_from_f32(&x, k, m, k, view.rot_in, view.suh_bits, false);
+                let ys = n + 32;
+                let mut y_sc = vec![-555.0f32; m * ys];
+                let mut y_cu = vec![-555.0f32; m * ys];
+                fitq2_matmul_range_scalar(&view, &a8, &mut y_sc, ys, 0, n / 16);
+                crate::cuda::fitq2_cuda_matmul_range(&view, &a8, &mut y_cu, ys, 0, n / 16).unwrap();
+
+                for mi in 0..m {
+                    assert!(
+                        y_cu[mi * ys + n..mi * ys + ys].iter().all(|&v| v == -555.0),
+                        "{}: cuda clobbered stride padding m={m}",
+                        meta.name
+                    );
+                    let d = y_sc[mi * ys..mi * ys + n]
+                        .iter()
+                        .zip(&y_cu[mi * ys..mi * ys + n])
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(d < 1e-4, "{}: cuda vs scalar diff={d} m={m}", meta.name);
+                }
+            }
+        }
+        // Test non-zero nt_begin slice, dead rows (svh_zero), and larger K=768 (multi-block) + batch launch
+        let slab_l = build_test_slab(CODE_FQ2P5, 256, 768, 128, 128, 0x99AA, true);
+        let view_l = Fitq2View::parse(&slab_l).expect("valid slab");
+        for &m in &[1usize, 3usize, 8usize, 64usize] {
+            let x: Vec<f32> = (0..m * 768).map(|i| (((i * 47 + 11) % 1009) as f32 / 504.0) - 1.0).collect();
+            let mut a8 = Fitq2A8::default();
+            a8.prepare_from_f32(&x, 768, m, 768, view_l.rot_in, view_l.suh_bits, false);
+            let mut y_sc = vec![-777.0f32; m * 256];
+            let mut y_cu = vec![-777.0f32; m * 256];
+            fitq2_matmul_range_scalar(&view_l, &a8, &mut y_sc, 256, 8, 16);
+            crate::cuda::fitq2_cuda_matmul_range(&view_l, &a8, &mut y_cu, 256, 8, 16).unwrap();
+            for mi in 0..m {
+                assert!(y_cu[mi * 256..mi * 256 + 128].iter().all(|&v| v == -777.0));
+                let d = y_sc[mi * 256 + 128..mi * 256 + 256]
+                    .iter()
+                    .zip(&y_cu[mi * 256 + 128..mi * 256 + 256])
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(d < 1e-4, "slice K=768 m={m} diff={d}");
+            }
+        }
+        // Test multi-matrix batch launcher
+        let slab_b = build_test_slab(CODE_FQ3, 128, 768, 128, 128, 0xBEEF, true);
+        let view_b = Fitq2View::parse(&slab_b).expect("valid slab");
+        let xb: Vec<f32> = (0..4 * 768).map(|i| (((i * 29 + 3) % 997) as f32 / 498.0) - 1.0).collect();
+        let mut a8_b = Fitq2A8::default();
+        a8_b.prepare_from_f32(&xb, 768, 4, 768, 128, view_l.suh_bits, false);
+        let mut ya = vec![0.0f32; 4 * 256];
+        let mut yb = vec![0.0f32; 4 * 128];
+        let mut ra = vec![0.0f32; 4 * 256];
+        let mut rb = vec![0.0f32; 4 * 128];
+        fitq2_matmul_range_scalar(&view_l, &a8_b, &mut ra, 256, 0, 16);
+        fitq2_matmul_range_scalar(&view_b, &a8_b, &mut rb, 128, 0, 8);
+        crate::cuda::matmul_batch(&mut [
+            (&view_l, &a8_b, &mut ya, 256),
+            (&view_b, &a8_b, &mut yb, 128),
+        ])
+        .unwrap();
+        let da = ra.iter().zip(&ya).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let db = rb.iter().zip(&yb).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(da < 1e-4 && db < 1e-4, "batch parity failed da={da} db={db}");
+
+        let after = crate::cuda::stats();
+        assert!(after.launches > before.launches);
+        crate::cuda::clear_weight_cache();
+    }
+
+    #[cfg(fitq2_cuda)]
+    #[test]
+    #[ignore]
+    fn cuda_gemv_and_prefill_bench() {
+        let _tg = crate::cuda::test_lock();
+        crate::cuda::clear_weight_cache();
+        let info = crate::cuda::device_info().expect("CUDA init");
+        // Gemma 4 12B FFN gate shape: N=15360, K=3840 (fq2 = 2.0 bpw)
+        let (n, k) = (15360usize, 3840usize);
+        let slab = build_test_slab(CODE_FQ2, n, k, 128, 128, 0xCAFE, false);
+        let view = Fitq2View::parse(&slab).expect("valid slab");
+        let wbytes = view.tiles_bytes.len() as f64;
+        for &m in &[1usize, 128usize, 256usize] {
+            let x: Vec<f32> = (0..m * k).map(|i| (((i * 17) % 101) as f32 / 50.0) - 1.0).collect();
+            let mut a8 = Fitq2A8::default();
+            a8.prepare_from_f32(&x, k, m, k, view.rot_in, view.suh_bits, false);
+            let mut y = vec![0.0f32; m * n];
+            // Warmup (uploads slab + allocates staging)
+            crate::cuda::fitq2_cuda_matmul_range(&view, &a8, &mut y, n, 0, n / 16).unwrap();
+            let reps = if m == 1 { 50 } else { 10 };
+            let t0 = std::time::Instant::now();
+            for _ in 0..reps {
+                crate::cuda::fitq2_cuda_matmul_range(&view, &a8, &mut y, n, 0, n / 16).unwrap();
+            }
+            let dt = t0.elapsed().as_secs_f64() / reps as f64;
+            let bw = (wbytes / 1e9) / dt;
+            let tops = (2.0 * n as f64 * k as f64 * m as f64 / 1e12) / dt;
+            eprintln!(
+                "CUDA {} ({}) N={n} K={k} fq2 m={m:3}: {:.3} ms | eff_w_bw={bw:.1} GB/s | {tops:.2} TOP/s",
+                info.name, info.arch_string(), dt * 1e3
+            );
+        }
+        crate::cuda::clear_weight_cache();
     }
 
     #[cfg(fitq2_metal)]

@@ -39,6 +39,11 @@
       "system": "2–3 × Snapdragon X, 32 GB each, Ubuntu ARM64",
       "status": "2× PP=2 Qwen4-35B-A3B GSQ-RCO IQ3_XXS post-rename (CR-649): native dual-rail 8×4 MiB USB4 RDMA pipeline, dual Hexagon v73 NPUs, Q6_K Act-PCA Split-RaBitQ (3,344/3,344 audit, 0 misses). 550.8 (1K) / 775.9 (4K) / 851.7 (8K) / 831.5 (16K) / 698.9 (32K) prompt tok/s; 53.4 (1K) / 45.3–48.0 (4K–16K) / 34.2 (32K) pipespec decode; 60.9 tok/s combined 2-slot. 3× PP=3 Nano 95B FITQ2 1.90 bpw historical: 617.3–621.4 prompt at 46K, 599.5 at 124K, 38/40 at 16K. 2× TP=2 Inkling 2 Mini 3.5 bpw post-rename (CR-651): 188.1/18.80 (1K), 220.0/18.65 (4K), 252.4/18.08 (16K, 67.5 s TTFT, 12.5 GiB/box, 0 swap); 4x16K in 299.4 s (TP=2) vs 229.8 s (2 independent replicas, 1.30x faster).",
       "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/CR-649-misfit-snapdragon-qwen4-35b-gsq-rdma-rabitq.md"
+    },
+    {
+      "system": "NVIDIA RTX 5060 Ti, 16 GB (sm_120, CUDA 13.3)",
+      "status": "Native CUDA FITQ2 backend verified (CR-653): zero-LUT register decoding via PTX dp4a.u32.s32, zero-barrier 4×8 warp-shuffle GEMV, GPU H_128 + svh epilogue. All 16 codebooks exact 0-bit s32 MAC parity. Gemma 4 12B FITQ2 2.5 bpw (4.90 GiB .torc, 4.78 GiB VRAM total): 48.1–56.7 prompt tok/s, 25.6–30.8 live decode tok/s (26.8 tok/s misfit-gemma, 49.5× vs x86-avx2 CPU), all 8 × 262,144 logits bit-identical to CPU. Gemma 4 12B 3.5 bpw (6.17 GiB .torc): 24.8 decode tok/s. Full-graph GPU residency and tensor-core prefill pending.",
+      "source": "https://github.com/abliter8-ai/misfit/blob/main/docs/c-completion_reports/CR-653-cuda-sm120-fitq2-backend.md"
     }
   ],
   "checks": [

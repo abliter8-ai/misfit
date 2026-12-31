@@ -25,6 +25,7 @@ bytemuck = { version = "1", optional = true }
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 hip = ["torc-kernels/hip"]
 metal = ["torc-kernels/metal"]
+cuda = ["torc-kernels/cuda"]
 
 # The developer tools: checks, benchmarks and probes used while working on ToRc (src/bin/dev). The programs for
 # using it are the rest of src/bin.

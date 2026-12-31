@@ -11,9 +11,11 @@ fn main() {
     println!("cargo:rerun-if-changed=src/platform/hip/qwen_hip.hip");
     println!("cargo:rerun-if-changed=src/platform/metal/fitq2_metal.mm");
     println!("cargo:rerun-if-changed=src/platform/metal/fitq2_metal.metal");
+    println!("cargo:rerun-if-changed=src/platform/cuda/fitq2_cuda.cu");
     println!("cargo:rustc-check-cfg=cfg(npu_guard)");
     println!("cargo:rustc-check-cfg=cfg(fitq2_hip)");
     println!("cargo:rustc-check-cfg=cfg(fitq2_metal)");
+    println!("cargo:rustc-check-cfg=cfg(fitq2_cuda)");
     let var = |name: &str| std::env::var(name).unwrap_or_default();
     let (os, arch, env) = (var("CARGO_CFG_TARGET_OS"), var("CARGO_CFG_TARGET_ARCH"), var("CARGO_CFG_TARGET_ENV"));
     if os == "linux" && (arch == "aarch64" || arch == "x86_64") {
@@ -40,6 +42,89 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_METAL").is_some() && os == "macos" {
         build_metal();
     }
+    if std::env::var_os("CARGO_FEATURE_CUDA").is_some() {
+        build_cuda();
+    }
+}
+
+fn build_cuda() {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    println!("cargo:rerun-if-env-changed=NVCC");
+    println!("cargo:rerun-if-env-changed=CUDA_PATH");
+    println!("cargo:rerun-if-env-changed=CUDA_HOME");
+    println!("cargo:rerun-if-env-changed=MISFIT_CUDA_ARCH");
+
+    let cuda_env = std::env::var("CUDA_PATH")
+        .or_else(|_| std::env::var("CUDA_HOME"))
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let nvcc = std::env::var("NVCC")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| cuda_env.as_ref().map(|r| r.join("bin/nvcc")).filter(|p| p.is_file()))
+        .or_else(|| {
+            let p = PathBuf::from("/usr/local/cuda/bin/nvcc");
+            p.is_file().then_some(p)
+        })
+        .unwrap_or_else(|| PathBuf::from("nvcc"));
+
+    let nvcc_check = Command::new(&nvcc).arg("--version").output();
+    if !matches!(nvcc_check, Ok(ref o) if o.status.success()) {
+        panic!("feature `cuda` enabled, but nvcc ({}) could not be executed", nvcc.display());
+    }
+
+    let cuda_path = cuda_env
+        .or_else(|| {
+            nvcc.parent().and_then(Path::parent).filter(|p| p.join("lib64").is_dir()).map(Path::to_path_buf)
+        })
+        .unwrap_or_else(|| PathBuf::from("/usr/local/cuda"));
+
+    let arch = std::env::var("MISFIT_CUDA_ARCH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "sm_120".to_string());
+
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set"));
+    let obj_path = out_dir.join("fitq2_cuda.o");
+    let lib_path = out_dir.join("libtorc_fitq2_cuda.a");
+
+    let mut cmd = Command::new(&nvcc);
+    cmd.args(["-O3", "--std=c++17", "-Xcompiler", "-fPIC"]);
+    for a in arch.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).filter(|s| !s.is_empty()) {
+        let sm = a.strip_prefix("sm_").unwrap_or(a);
+        cmd.arg("-gencode").arg(format!("arch=compute_{sm},code=sm_{sm}"));
+    }
+    cmd.args(["-c", "src/platform/cuda/fitq2_cuda.cu", "-o"]).arg(&obj_path);
+    let status = cmd.status().expect("failed to invoke nvcc");
+    if !status.success() {
+        panic!("nvcc failed to compile src/platform/cuda/fitq2_cuda.cu (status: {status})");
+    }
+
+    let ar_status = Command::new("ar")
+        .args(["rcs"])
+        .arg(&lib_path)
+        .arg(&obj_path)
+        .status()
+        .expect("failed to invoke ar");
+    if !ar_status.success() {
+        panic!("ar failed to archive libtorc_fitq2_cuda.a (status: {ar_status})");
+    }
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=torc_fitq2_cuda");
+    let lib_dir = if cuda_path.join("lib64").is_dir() {
+        cuda_path.join("lib64")
+    } else {
+        cuda_path.join("lib")
+    };
+    println!("cargo:rustc-link-search=native={}", lib_dir.display());
+    println!("cargo:rustc-link-lib=dylib=cudart");
+    println!("cargo:rustc-link-lib=dylib=stdc++");
+    println!("cargo:rustc-cfg=fitq2_cuda");
 }
 
 fn build_metal() {
