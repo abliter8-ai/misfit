@@ -1227,7 +1227,8 @@ unsafe fn usdot_m1_code<const CODE_IDX: usize, const RAW: bool>(
         let v0f = vdupq_n_u8(0x0F);
 
         if m1_use_legacy_usmmla() {
-            let mut w_zipped = WZipped([[[[0u8; 16]; 8]; 2]; 8]);
+            let mut w_zipped = core::mem::MaybeUninit::<WZipped>::uninit();
+            let w_zipped = &mut *w_zipped.as_mut_ptr();
             for nt in nt_begin..nt_end {
                 let nt_tiles = tiles_ptr.add(nt * kt_total * w_words);
                 let is_last_nt = nt + 1 == nt_total;
@@ -1309,20 +1310,99 @@ unsafe fn usdot_m1_code<const CODE_IDX: usize, const RAW: bool>(
         }
 
         // Direct FEAT_I8MM `usdot` M=1 path: no row-pair zipping, no half-zeroed USMMLA, 0 inner-loop spills.
-        // Fuse `usdot` directly inside `decode_tile_pairs_neon` (zero `w_plain` stack roundtrip) for codes that stay
-        // <= 32 Q-regs without spilling; fallback to `w_plain` only for register-heavier high-bit codes if needed.
-        let mut w_plain = WPlain([[[0u8; 16]; 16]; 8]);
-        for nt in nt_begin..nt_end {
-            let nt_tiles = tiles_ptr.add(nt * kt_total * w_words);
-            let is_last_nt = nt + 1 == nt_total;
-            let mut facc_s = [0.0f32; 16];
-            let mut raw_s = [0i32; 16];
+        // For `fq2` (6), `fq3` (8), `fq4` (10) (68.5% of Inkling bytes): `g`-outer 4-row-strip keeps ONLY 4 `acc` regs
+        // + all `.rodata` constants hoisted in registers (0 stack `acc` traffic, 0 constant reloads, 0 `memset`).
+        if CODE_IDX == 6 || CODE_IDX == 8 || CODE_IDX == 10 {
+            let t0 = vld1q_u8(K_FQ2_TBL0.0.as_ptr());
+            let t4 = vld1q_u8(K_FQ2_TBL4.0.as_ptr());
+            let t8 = vld1q_u8(K_FQ2_TBL8.0.as_ptr());
+            let v_shr0 = vld1q_s32(K_FQ3_FINE_SHR0.0.as_ptr());
+            let v_shr1 = vld1q_s32(K_FQ3_FINE_SHR1.0.as_ptr());
+            let v08 = vdupq_n_u8(0x08);
+            let vhu = vdupq_n_f32(half_unit);
+            for nt in nt_begin..nt_end {
+                let nt_tiles = tiles_ptr.add(nt * kt_total * w_words);
+                let out_ptr = dst_f32.as_mut_ptr().add(nt * 16);
+                let sr_ptr = view.srow_f32.as_ptr().add(nt * 16);
+                for g in 0..4 {
+                    let prev_off = ((g + 3) & 3) * 16;
+                    let curr_off = g * 16;
+                    let mut facc = vdupq_n_f32(0.0);
+                    let mut raw_acc = vdupq_n_s32(0);
+                    for kb in 0..n_blk {
+                        let kt_base = kb * tiles_per_blk;
+                        let mut a0 = vdupq_n_s32(0);
+                        let mut a1 = vdupq_n_s32(0);
+                        let mut a2 = vdupq_n_s32(0);
+                        let mut a3 = vdupq_n_s32(0);
+                        for sub in 0..tiles_per_blk {
+                            let kt = kt_base + sub;
+                            let tw = nt_tiles.add(kt * w_words);
+                            if g == 0 {
+                                prefetch_tile(tw, kt, kt_total, w_words);
+                            }
+                            let cp = tw as *const u8;
+                            let vx = vld1q_s8(a_ptr.add(kt * 16));
+                            let c_prev = vld1q_u8(cp.add(prev_off));
+                            let c_curr = vld1q_u8(cp.add(curr_off));
+                            let x0 = vreinterpretq_u32_u8(vqtbl1q_u8(vextq_u8::<12>(c_prev, c_curr), t0));
+                            let x1 = vreinterpretq_u32_u8(vqtbl1q_u8(c_curr, t0));
+                            let x2 = vreinterpretq_u32_u8(vqtbl1q_u8(c_curr, t4));
+                            let x3 = vreinterpretq_u32_u8(vqtbl1q_u8(c_curr, t8));
+                            if CODE_IDX == 6 {
+                                a0 = usdot(a0, decode_coarse3(x0, vk0, vk1, v0f), vx);
+                                a1 = usdot(a1, decode_coarse3(x1, vk0, vk1, v0f), vx);
+                                a2 = usdot(a2, decode_coarse3(x2, vk0, vk1, v0f), vx);
+                                a3 = usdot(a3, decode_coarse3(x3, vk0, vk1, v0f), vx);
+                            } else if CODE_IDX == 8 {
+                                let w0 = vdupq_n_u32(*tw.add(16 + 2 * g));
+                                let w1 = vdupq_n_u32(*tw.add(17 + 2 * g));
+                                let f0 = vandq_u8(vreinterpretq_u8_u32(vshlq_u32(w0, v_shr0)), v08);
+                                let f1 = vandq_u8(vreinterpretq_u8_u32(vshlq_u32(w0, v_shr1)), v08);
+                                let f2 = vandq_u8(vreinterpretq_u8_u32(vshlq_u32(w1, v_shr0)), v08);
+                                let f3 = vandq_u8(vreinterpretq_u8_u32(vshlq_u32(w1, v_shr1)), v08);
+                                a0 = usdot(a0, vaddq_u8(decode_coarse2(x0, vk0, v0f), f0), vx);
+                                a1 = usdot(a1, vaddq_u8(decode_coarse2(x1, vk0, v0f), f1), vx);
+                                a2 = usdot(a2, vaddq_u8(decode_coarse2(x2, vk0, v0f), f2), vx);
+                                a3 = usdot(a3, vaddq_u8(decode_coarse2(x3, vk0, v0f), f3), vx);
+                            } else {
+                                let fv = decode_fine2_quad_x4(vld1q_u8(cp.add(64 + curr_off)));
+                                a0 = usdot(a0, vaddq_u8(decode_coarse3(x0, vk0, vk1, v0f), fv[0]), vx);
+                                a1 = usdot(a1, vaddq_u8(decode_coarse3(x1, vk0, vk1, v0f), fv[1]), vx);
+                                a2 = usdot(a2, vaddq_u8(decode_coarse3(x2, vk0, vk1, v0f), fv[2]), vx);
+                                a3 = usdot(a3, vaddq_u8(decode_coarse3(x3, vk0, vk1, v0f), fv[3]), vx);
+                            }
+                        }
+                        let sum_v = vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3));
+                        if RAW {
+                            raw_acc = vaddq_s32(raw_acc, sum_v);
+                        } else {
+                            let vbias = vdupq_n_s32(c2 * a8.sum_a[kb]);
+                            let vsx = vdupq_n_f32(a8.sx[kb]);
+                            let diff = vsubq_s32(vshlq_n_s32::<1>(sum_v), vbias);
+                            facc = vfmaq_f32(facc, vcvtq_f32_s32(diff), vsx);
+                        }
+                    }
+                    if RAW {
+                        vst1q_s32(dst_raw.as_mut_ptr().add(nt * 16 + 4 * g), raw_acc);
+                    } else {
+                        let vsr = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(4 * g)));
+                        vst1q_f32(out_ptr.add(4 * g), vmulq_f32(facc, vsr));
+                    }
+                }
+            }
+            return;
+        }
 
-            for kb in 0..n_blk {
-                let kt_base = kb * tiles_per_blk;
-                let mut acc = [vdupq_n_s32(0); 16];
-                if CODE_IDX == 15 {
-                    // Direct plain8 zero-copy usdot: tiles are already [16][16] u8 in memory, skip WPlain stack copy.
+        // Direct plain8 zero-copy usdot: skip WPlain stack allocation/memset completely.
+        if CODE_IDX == 15 {
+            for nt in nt_begin..nt_end {
+                let nt_tiles = tiles_ptr.add(nt * kt_total * w_words);
+                let mut facc_s = [0.0f32; 16];
+                let mut raw_s = [0i32; 16];
+                for kb in 0..n_blk {
+                    let kt_base = kb * tiles_per_blk;
+                    let mut acc = [vdupq_n_s32(0); 16];
                     for sub in 0..tiles_per_blk {
                         let kt = kt_base + sub;
                         let tw = nt_tiles.add(kt * w_words);
@@ -1344,7 +1424,51 @@ unsafe fn usdot_m1_code<const CODE_IDX: usize, const RAW: bool>(
                             acc[r] = usdot(acc[r], vw, vx);
                         }
                     }
+                    for g in 0..4 {
+                        let p01 = vpaddq_s32(acc[4 * g], acc[4 * g + 1]);
+                        let p23 = vpaddq_s32(acc[4 * g + 2], acc[4 * g + 3]);
+                        let sum_v = vpaddq_s32(p01, p23);
+                        if RAW {
+                            let dstp = raw_s.as_mut_ptr().add(4 * g);
+                            vst1q_s32(dstp, vaddq_s32(vld1q_s32(dstp), sum_v));
+                        } else {
+                            let vbias = vdupq_n_s32(c2 * a8.sum_a[kb]);
+                            let vsx = vdupq_n_f32(a8.sx[kb]);
+                            let diff = vsubq_s32(vshlq_n_s32::<1>(sum_v), vbias);
+                            let fp = facc_s.as_mut_ptr().add(4 * g);
+                            vst1q_f32(fp, vfmaq_f32(vld1q_f32(fp), vcvtq_f32_s32(diff), vsx));
+                        }
+                    }
+                }
+                if RAW {
+                    dst_raw[nt * 16..(nt + 1) * 16].copy_from_slice(&raw_s);
                 } else {
+                    let vhu = vdupq_n_f32(half_unit);
+                    let out_ptr = dst_f32.as_mut_ptr().add(nt * 16);
+                    let sr_ptr = view.srow_f32.as_ptr().add(nt * 16);
+                    for g in 0..4 {
+                        let vsr = vmulq_f32(vhu, vld1q_f32(sr_ptr.add(4 * g)));
+                        vst1q_f32(out_ptr.add(4 * g), vmulq_f32(vld1q_f32(facc_s.as_ptr().add(4 * g)), vsr));
+                    }
+                }
+            }
+            return;
+        }
+
+        // 2-phase `WPlain` (keeps `acc` completely dead during decode) for all other compressed codes (0 spills).
+        // Uses MaybeUninit to skip the 2 KiB memset on every slab call (every byte is overwritten before read).
+        let mut w_plain = core::mem::MaybeUninit::<WPlain>::uninit();
+        let w_plain = &mut *w_plain.as_mut_ptr();
+        for nt in nt_begin..nt_end {
+            let nt_tiles = tiles_ptr.add(nt * kt_total * w_words);
+            let is_last_nt = nt + 1 == nt_total;
+            let mut facc_s = [0.0f32; 16];
+            let mut raw_s = [0i32; 16];
+
+            for kb in 0..n_blk {
+                let kt_base = kb * tiles_per_blk;
+                let mut acc = [vdupq_n_s32(0); 16];
+                {
                     let hot_subs = if needs_tail_guard(CODE_IDX) && is_last_nt && kb + 1 == n_blk {
                         tiles_per_blk - 1
                     } else {

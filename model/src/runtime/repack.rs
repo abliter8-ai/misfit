@@ -207,8 +207,9 @@ pub fn klay_on() -> bool {
 /// rows). There is one entry per type here, with its lay function in lay4 and its kernels in moe.rs's klay_* dispatch.
 #[cfg(target_arch = "aarch64")]
 pub fn klay_kind(ty: u32) -> Option<(usize, usize)> {
-    use kernels::neon::{Q3_LAY_BYTES, Q4_K_BLOCK, Q4X4_GROUP, Q5_K_BLOCK, Q6_K_BLOCK, Q6_LAY_BYTES, q45k_lay_bytes};
+    use kernels::neon::{Q2_LAY_BYTES, Q3_LAY_BYTES, Q4_K_BLOCK, Q4X4_GROUP, Q5_K_BLOCK, Q6_K_BLOCK, Q6_LAY_BYTES, q45k_lay_bytes};
     match ty {
+        10 => Some((84, Q2_LAY_BYTES)),
         11 => Some((kernels::Q3_K_BLOCK, Q3_LAY_BYTES)),
         12 => Some((Q4_K_BLOCK, q45k_lay_bytes(false))),
         13 => Some((Q5_K_BLOCK, q45k_lay_bytes(true))),
@@ -281,6 +282,7 @@ fn lay4(ty: u32, src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
         12 | 13 => kernels::neon::q45k_lay4(ty == 13, src, row_bytes, nb, out),
         14 => kernels::neon::q6_lay4(src, row_bytes, nb, out),
         20 => kernels::neon::q4_0_repack4(src, row_bytes, nb, out),
+        10 => kernels::neon::q2k_lay4(src, row_bytes, nb, out),
         11 => kernels::neon::q3k_lay4(src, row_bytes, nb, out),
         21 => kernels::neon::iq3s_lay4(src, row_bytes, nb, out),
         18 => kernels::neon::iq3xxs_lay4(src, row_bytes, nb, out),

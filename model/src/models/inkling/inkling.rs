@@ -197,6 +197,7 @@ struct ILayer {
     ffn_query: Vec<f32>,
     ffn_norm: Vec<f32>,
     router: Vec<f32>,
+    router_q8: Option<OwnedMat>,
     pick_bias: Vec<f32>,
     group: u32,
     looped: Option<Loop>,
@@ -267,14 +268,36 @@ struct InkExpTriple {
     down: OwnedMat,
 }
 
+const INK_EXP_MIXED: u32 = 99;
+
 fn parse_ink_cache_ty(key: &str, default_ty: u32) -> Option<u32> {
     match crate::switches::get(key).as_deref() {
+        Some("mixed") | Some("mix") | Some("code") => Some(INK_EXP_MIXED),
+        Some("q2_k") | Some("q2k") | Some("Q2_K") => Some(10),
+        Some("q3_k") | Some("q3k") | Some("Q3_K") => Some(11),
         Some("q4_k") | Some("q4k") | Some("Q4_K") => Some(12),
         Some("q5_k") | Some("q5k") | Some("Q5_K") => Some(13),
         Some("q6_k") | Some("q6k") | Some("Q6_K") => Some(14),
         Some("1") | Some("on") | Some("true") => Some(default_ty),
         _ => None,
     }
+}
+
+/// Code-matched KLAY target type for a single FITQ2 matrix:
+/// `<= 2.5 bpw` (`fq1p5`/`fq2`/`fq2p5`) -> `Q2_K` (10), `3.0-3.5 bpw` (`fq3`/`fq3p5`) -> `Q3_K` (11),
+/// `>= 4.0 bpw` (`fq4`+, incl. down projections) -> `Q4_K` (12).
+fn pick_mixed_klay_ty(m: &Mat<'_>) -> u32 {
+    if let Some(v) = kernels::fitq2::Fitq2View::parse(m.data)
+        && let Some(idx) = kernels::fitq2::code_index(v.code_id)
+    {
+        let k_x4 = kernels::fitq2::CODE_TABLE[idx].k_x4;
+        if k_x4 <= 10 {
+            return 10;
+        } else if k_x4 <= 14 {
+            return 11;
+        }
+    }
+    12
 }
 
 fn slice_ggml_cols_local(ty: u32, data: &[u8], rows: usize, cols_full: usize, c0: usize, c1: usize) -> Option<Vec<u8>> {
@@ -1569,6 +1592,21 @@ impl Ink {
             } else {
                 None
             };
+            let router_f32 = f("ffn_gate_inp.weight")?;
+            let router_q8 = if crate::switches::on("TORC_INK_ROUTER_Q8") && dm.is_multiple_of(32) {
+                let nb = dm / 32;
+                let rb = nb * 34;
+                let mut data = vec![0u8; h.n_expert * rb];
+                for e in 0..h.n_expert {
+                    crate::models::nemochonk::nemochonk::quantize_row_q8_0(
+                        &router_f32[e * dm..(e + 1) * dm],
+                        &mut data[e * rb..(e + 1) * rb],
+                    );
+                }
+                Some(OwnedMat { ty: 8, rows: h.n_expert, cols: dm, data })
+            } else {
+                None
+            };
             let ly = ILayer {
                 in_norm,
                 q_clip: f("attn_q_clip.weight")?,
@@ -1581,7 +1619,8 @@ impl Ink {
                 attn_query: if l > 0 { f("attn_res_query.weight")? } else { Vec::new() },
                 ffn_query: f("ffn_res_query.weight")?,
                 ffn_norm: f("ffn_norm.weight")?,
-                router: f("ffn_gate_inp.weight")?,
+                router: router_f32,
+                router_q8,
                 pick_bias: f("exp_probs_b.bias")?,
                 group,
                 looped,
@@ -1837,7 +1876,7 @@ impl Ink {
                 );
             }
             if let Some(ety) = exp_cache_ty
-                && crate::repack::klay_type_on(ety)
+                && (ety == INK_EXP_MIXED || crate::repack::klay_type_on(ety))
             {
                 // Stop the background mmap warm-up thread before releasing raw expert mmap pages.
                 w.stop_warm();
@@ -1847,6 +1886,7 @@ impl Ink {
                 #[allow(unused_mut)]
                 let mut total_mmap_drop = 0usize;
                 let mut local_count = 0usize;
+                let mut counts = [0usize; 3];
                 let mut ok_all = true;
                 exp_cache.reserve(h.n_layer);
                 for ly in &layers {
@@ -1862,10 +1902,20 @@ impl Ink {
                             break;
                         };
                         let [gm, um, dm_raw] = crate::moe::mats_of(slot, lay);
+                        let tg_ty = if ety == INK_EXP_MIXED { pick_mixed_klay_ty(&gm) } else { ety };
+                        let tu_ty = if ety == INK_EXP_MIXED { pick_mixed_klay_ty(&um) } else { ety };
+                        let td_ty = if ety == INK_EXP_MIXED { pick_mixed_klay_ty(&dm_raw) } else { ety };
+                        for tt in [tg_ty, tu_ty, td_ty] {
+                            match tt {
+                                10 => counts[0] += 1,
+                                11 => counts[1] += 1,
+                                _ => counts[2] += 1,
+                            }
+                        }
                         let (Some((gt, gr, gc, gd)), Some((ut, ur, uc, ud)), Some((dt, dr, dc, dd))) = (
-                            crate::models::nemochonk::nemochonk::unpack_fitq2_to_ggml_padded(&gm, ety, h.d_model),
-                            crate::models::nemochonk::nemochonk::unpack_fitq2_to_ggml_padded(&um, ety, h.d_model),
-                            crate::models::nemochonk::nemochonk::unpack_fitq2_to_ggml_padded(&dm_raw, ety, h.d_ff_pad),
+                            crate::models::nemochonk::nemochonk::unpack_fitq2_to_ggml_padded(&gm, tg_ty, h.d_model),
+                            crate::models::nemochonk::nemochonk::unpack_fitq2_to_ggml_padded(&um, tu_ty, h.d_model),
+                            crate::models::nemochonk::nemochonk::unpack_fitq2_to_ggml_padded(&dm_raw, td_ty, h.d_ff_pad),
                         ) else {
                             layer_ok = false;
                             break;
@@ -1911,7 +1961,10 @@ impl Ink {
                 }
                 if ok_all {
                     eprintln!(
-                        "inkling exp-klay: ty={ety} {local_count} local experts across {} layers ({:.1} MiB packed, {:.1} MiB shadow + {:.1} MiB mmap reclaimed) in {:.2} s",
+                        "inkling exp-klay: ty={ety} (q2={}/q3={}/q4+={}) {local_count} local experts across {} layers ({:.1} MiB packed, {:.1} MiB shadow + {:.1} MiB mmap reclaimed) in {:.2} s",
+                        counts[0],
+                        counts[1],
+                        counts[2],
                         h.n_layer,
                         total_packed as f64 / 1048576.0,
                         total_shadow as f64 / 1048576.0,
@@ -2359,14 +2412,20 @@ impl Ink {
         }
         for (j, v) in ins.iter_mut().enumerate() {
             let wn = &ly.in_norm[if ly.in_norm.len() == 3 { j } else { 0 }];
-            let vp = SyncPtr::new(v);
-            each(n, &|t| {
-                // SAFETY: item t owns token t's row
-                let r = unsafe { vp.slice(t * dm, dm) };
+            if n == 1 {
                 let mut tmp = crate::scratch::buf::<f32>("ink.norm_tmp", dm);
-                tmp.copy_from_slice(r);
-                rms_norm(r, &tmp, wn, h.eps);
-            });
+                tmp.copy_from_slice(&v[..dm]);
+                rms_norm(&mut v[..dm], &tmp, wn, h.eps);
+            } else {
+                let vp = SyncPtr::new(v);
+                each(n, &|t| {
+                    // SAFETY: item t owns token t's row
+                    let r = unsafe { vp.slice(t * dm, dm) };
+                    let mut tmp = crate::scratch::buf::<f32>("ink.norm_tmp", dm);
+                    tmp.copy_from_slice(r);
+                    rms_norm(r, &tmp, wn, h.eps);
+                });
+            }
         }
         let mut qs: Vec<Option<Q8>> = (0..ins.len()).map(|_| None).collect();
         let dc = self.dense_cache.get(l);
@@ -2558,7 +2617,12 @@ impl Ink {
         {
             let ne = h.n_expert;
             let mut score = vec![0.0f32; n * ne];
-            sgemm_nt_f32(&xn, dm, &ly.router, dm, &mut score, ne, n, ne, dm);
+            if let Some(ref rq) = ly.router_q8 {
+                let xq = quant(&xn, n, dm);
+                apply_group_multi(&mut [(rq.as_mat(), &mut score[..])], xq.view(), n);
+            } else {
+                sgemm_nt_f32(&xn, dm, &ly.router, dm, &mut score, ne, n, ne, dm);
+            }
             for t in 0..n {
                 let row = &score[t * ne..(t + 1) * ne];
                 let mut lg: Vec<(usize, f32, f32)> = (0..ne)
@@ -3409,14 +3473,20 @@ impl Ink {
         }
         for (j, v) in ins.iter_mut().enumerate() {
             let wn = &ly.in_norm[if ly.in_norm.len() == 3 { j } else { 0 }];
-            let vp = SyncPtr::new(v);
-            each(n, &|t| {
-                // SAFETY: item t owns token t's row
-                let r = unsafe { vp.slice(t * dm, dm) };
+            if n == 1 {
                 let mut tmp = crate::scratch::buf::<f32>("ink.norm_tmp", dm);
-                tmp.copy_from_slice(r);
-                rms_norm(r, &tmp, wn, h.eps);
-            });
+                tmp.copy_from_slice(&v[..dm]);
+                rms_norm(&mut v[..dm], &tmp, wn, h.eps);
+            } else {
+                let vp = SyncPtr::new(v);
+                each(n, &|t| {
+                    // SAFETY: item t owns token t's row
+                    let r = unsafe { vp.slice(t * dm, dm) };
+                    let mut tmp = crate::scratch::buf::<f32>("ink.norm_tmp", dm);
+                    tmp.copy_from_slice(r);
+                    rms_norm(r, &tmp, wn, h.eps);
+                });
+            }
         }
         let mut qs: Vec<Option<Q8>> = (0..ins.len()).map(|_| None).collect();
         let dc = self.dense_cache.get(l);
@@ -3530,27 +3600,46 @@ impl Ink {
                 };
                 if swa {
                     // Lazy Q8: when NPU handles k and v on SWA layers, ins[ki]/ins[vi] are never quantized on CPU.
-                    if !npu_k {
+                    if ki == vi && !npu_k && !npu_v {
                         let xki = qs[ki].get_or_insert_with(|| quant(&ins[ki], n, dm)).view();
-                        apply_group_multi(&mut [(mk, &mut kk[..])], xki, n);
-                    }
-                    if !npu_v {
-                        let xvi = qs[vi].get_or_insert_with(|| quant(&ins[vi], n, dm)).view();
-                        apply_group_multi(&mut [(mv, &mut vv[..])], xvi, n);
+                        apply_group_multi(&mut [(mk, &mut kk[..]), (mv, &mut vv[..])], xki, n);
+                    } else {
+                        if !npu_k {
+                            let xki = qs[ki].get_or_insert_with(|| quant(&ins[ki], n, dm)).view();
+                            apply_group_multi(&mut [(mk, &mut kk[..])], xki, n);
+                        }
+                        if !npu_v {
+                            let xvi = qs[vi].get_or_insert_with(|| quant(&ins[vi], n, dm)).view();
+                            apply_group_multi(&mut [(mv, &mut vv[..])], xvi, n);
+                        }
                     }
                 } else {
                     let (pk, pv) = (t_("attn_k_conv_proj.weight")?, t_("attn_v_conv_proj.weight")?);
-                    let xki = qs[ki].get_or_insert_with(|| quant(&ins[ki], n, dm)).view();
-                    if npu_k {
-                        apply_group_multi(&mut [(Mat::of(&pk), &mut ktap[..])], xki, n);
+                    if ki == vi && !npu_k && !npu_v {
+                        let xki = qs[ki].get_or_insert_with(|| quant(&ins[ki], n, dm)).view();
+                        apply_group_multi(
+                            &mut [
+                                (mk, &mut kk[..]),
+                                (Mat::of(&pk), &mut ktap[..]),
+                                (mv, &mut vv[..]),
+                                (Mat::of(&pv), &mut vtap[..]),
+                            ],
+                            xki,
+                            n,
+                        );
                     } else {
-                        apply_group_multi(&mut [(mk, &mut kk[..]), (Mat::of(&pk), &mut ktap[..])], xki, n);
-                    }
-                    let xvi = qs[vi].get_or_insert_with(|| quant(&ins[vi], n, dm)).view();
-                    if npu_v {
-                        apply_group_multi(&mut [(Mat::of(&pv), &mut vtap[..])], xvi, n);
-                    } else {
-                        apply_group_multi(&mut [(mv, &mut vv[..]), (Mat::of(&pv), &mut vtap[..])], xvi, n);
+                        let xki = qs[ki].get_or_insert_with(|| quant(&ins[ki], n, dm)).view();
+                        if npu_k {
+                            apply_group_multi(&mut [(Mat::of(&pk), &mut ktap[..])], xki, n);
+                        } else {
+                            apply_group_multi(&mut [(mk, &mut kk[..]), (Mat::of(&pk), &mut ktap[..])], xki, n);
+                        }
+                        let xvi = qs[vi].get_or_insert_with(|| quant(&ins[vi], n, dm)).view();
+                        if npu_v {
+                            apply_group_multi(&mut [(Mat::of(&pv), &mut vtap[..])], xvi, n);
+                        } else {
+                            apply_group_multi(&mut [(mv, &mut vv[..]), (Mat::of(&pv), &mut vtap[..])], xvi, n);
+                        }
                     }
                 }
             }
@@ -3712,7 +3801,11 @@ impl Ink {
         if let (Some(m), Some(lp)) = (msg, &ly.looped) {
             control(&mut xn, m, 4 * dm, 3 * dm, &lp.ctrl[3], n, dm, h.rank);
         }
-        {
+        if n == 1 {
+            let mut tmp = crate::scratch::buf::<f32>("ink.norm_tmp", dm);
+            tmp.copy_from_slice(&xn[..dm]);
+            rms_norm(&mut xn[..dm], &tmp, &ly.ffn_norm, h.eps);
+        } else {
             let vp = SyncPtr::new(&mut xn);
             each(n, &|t| {
                 // SAFETY: item t owns token t's row
@@ -3729,7 +3822,12 @@ impl Ink {
             let ne = h.n_expert;
             if n > 1 {
                 let mut score = vec![0.0f32; n * ne];
-                sgemm_nt_f32(&xn, dm, &ly.router, dm, &mut score, ne, n, ne, dm);
+                if let Some(ref rq) = ly.router_q8 {
+                    let xq = quant(&xn, n, dm);
+                    apply_group_multi(&mut [(rq.as_mat(), &mut score[..])], xq.view(), n);
+                } else {
+                    sgemm_nt_f32(&xn, dm, &ly.router, dm, &mut score, ne, n, ne, dm);
+                }
                 let cp = SyncPtr::new(&mut choice);
                 let score_ref = &score;
                 each(n, &|t| {
@@ -3751,6 +3849,36 @@ impl Ink {
                     // SAFETY: item t owns choice[t]
                     unsafe { cp.slice(t, 1)[0] = lg.iter().map(|&(e, _, p)| (e, p / sum * h.w_scale)).collect() };
                 });
+            } else if let Some(ref rq) = ly.router_q8 {
+                let mut score = [0.0f32; 256];
+                let xq = quant(&xn, 1, dm);
+                let rm = rq.as_mat();
+                let rb = rm.data.len() / rm.rows;
+                let sp = SyncPtr::new(&mut score);
+                let n_split = 8usize;
+                let per = ne.div_ceil(n_split);
+                each(n_split, &|s| {
+                    let (e0, e1) = ((s * per).min(ne), ((s + 1) * per).min(ne));
+                    if e0 < e1 {
+                        // SAFETY: item s owns experts e0..e1
+                        let st = unsafe { sp.slice(e0, e1 - e0) };
+                        crate::moe::dot_rows(rm.ty, &rm.data[e0 * rb..e1 * rb], rb, xq.view(), st);
+                    }
+                });
+                let mut lg = [(0usize, 0.0f32, 0.0f32); 256];
+                for e in 0..ne {
+                    let p = crate::act::sigmoid(score[e]);
+                    lg[e] = (e, p + ly.pick_bias[e], p);
+                }
+                let k = h.n_used.min(ne);
+                let cmp = |a: &(usize, f32, f32), b: &(usize, f32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+                if k < ne && k > 0 {
+                    lg[..ne].select_nth_unstable_by(k - 1, cmp);
+                }
+                let top = &mut lg[..k];
+                top.sort_by(cmp);
+                let sum: f32 = top.iter().map(|c| c.2).sum::<f32>() + 1e-20;
+                choice[0] = top.iter().map(|&(e, _, p)| (e, p / sum * h.w_scale)).collect();
             } else {
                 let mut score = vec![0.0f32; ne];
                 {
@@ -3802,12 +3930,6 @@ impl Ink {
         }
         crate::npu::record(lw, &choice);
         lap.lap(6);
-        let mut users: Vec<Vec<usize>> = vec![Vec::new(); h.n_expert];
-        for (t, c) in choice.iter().enumerate() {
-            for &(e, _) in c {
-                users[e].push(t);
-            }
-        }
         let tp_rw = self.tp.as_ref().map(|t| (t.rank, t.world));
         let keep_exp = |e: usize| tp_rw.is_none_or(|(r, world)| e % world == r);
         let mut moe = vec![0.0f32; n * dm];
@@ -3815,46 +3937,51 @@ impl Ink {
         let mut dall: Vec<f32> = Vec::new();
         let (ff, ffp) = (h.d_ff, h.d_ff_pad);
         if n == 1 {
-            // one token: use pre-unpacked KLAY experts when enabled, else raw FITQ2 direct FP32 expert wave.
-            let local_choice: Vec<(usize, f32)> = choice[0].iter().copied().filter(|&(e, _)| keep_exp(e)).collect();
-            if !local_choice.is_empty() {
-                let ids: Vec<u32> = local_choice.iter().map(|c| c.0 as u32).collect();
-                let k = ids.len();
+            // one token: single-sweep 1-barrier L1-hot KLAY experts when enabled (skipping 129-Vec `users` alloc),
+            // else raw FITQ2 direct FP32 expert wave.
+            let mut local_ids = [0u32; 32];
+            let mut local_wgt = [0.0f32; 32];
+            let mut k = 0usize;
+            for &(e, wgt) in &choice[0] {
+                if keep_exp(e) && k < local_ids.len() {
+                    local_ids[k] = e as u32;
+                    local_wgt[k] = wgt;
+                    k += 1;
+                }
+            }
+            if k > 0 {
+                let ids = &local_ids[..k];
                 if let Some(ec) = self.exp_cache.get(l) {
                     let xq = quant(&xn, 1, dm);
-                    let mut gu = vec![0.0f32; 2 * k * ffp];
-                    {
-                        let mut jobs: Vec<(Mat, &mut [f32])> = Vec::with_capacity(2 * k);
-                        for (i, part) in gu.chunks_mut(ffp).enumerate() {
-                            let tr = ec[ids[i / 2] as usize].as_ref().expect("local expert in exp_cache");
-                            let m = if i % 2 == 0 { tr.gate.as_mat() } else { tr.up.as_mat() };
-                            jobs.push((m, &mut part[..ff]));
+                    let xqv = xq.view();
+                    let mut y = crate::scratch::buf::<f32>("ink.moe_y", k * dm);
+                    let yp = SyncPtr::new(&mut y);
+                    let (beta, lb) = (h.situ_beta, h.situ_lb);
+                    crate::pool::par_for_token(k, &|i| {
+                        let tr = ec[ids[i] as usize].as_ref().expect("local expert in exp_cache");
+                        let mut g = crate::scratch::buf::<f32>("ink.moe_g", ff);
+                        let mut u = crate::scratch::buf::<f32>("ink.moe_u", ff);
+                        let mut row = crate::scratch::buf::<f32>("ink.moe_row", ffp);
+                        if ff < ffp {
+                            row[ff..ffp].fill(0.0);
                         }
-                        crate::moe::apply_group(&mut jobs, xq.view());
-                    }
-                    let mut y = vec![0.0f32; k * dm];
-                    {
-                        let yp = SyncPtr::new(&mut y);
-                        let gu_ref = &gu;
-                        let (beta, lb) = (h.situ_beta, h.situ_lb);
-                        each(k, &|i| {
-                            let (g, u) =
-                                (&gu_ref[2 * i * ffp..(2 * i + 1) * ffp], &gu_ref[(2 * i + 1) * ffp..(2 * i + 2) * ffp]);
-                            let mut row = vec![0.0f32; ffp];
-                            crate::act::situ_row(beta, lb, &g[..ff], &u[..ff], &mut row[..ff]);
-                            let mut hq = Q8::new(ffp / QK);
-                            kops::q8k_quantize(&row, hq.view_mut());
-                            let d = ec[ids[i] as usize].as_ref().expect("local expert in exp_cache").down.as_mat();
-                            // SAFETY: item i owns expert i's row of y
-                            let ys = unsafe { yp.slice(i * dm, dm) };
-                            crate::moe::dot_rows(d.ty, d.data, d.data.len() / d.rows, hq.view(), ys);
-                        });
-                    }
-                    for (i, &(_, wgt)) in local_choice.iter().enumerate() {
-                        kops::axpy_f32(&mut moe, wgt, &y[i * dm..(i + 1) * dm]);
+                        let gm = tr.gate.as_mat();
+                        let um = tr.up.as_mat();
+                        let dm_mat = tr.down.as_mat();
+                        crate::moe::dot_rows(gm.ty, gm.data, gm.data.len() / gm.rows, xqv, &mut g);
+                        crate::moe::dot_rows(um.ty, um.data, um.data.len() / um.rows, xqv, &mut u);
+                        crate::act::situ_row(beta, lb, &g, &u, &mut row[..ff]);
+                        let mut hq = Q8::new(ffp / QK);
+                        kops::q8k_quantize(&row, hq.view_mut());
+                        // SAFETY: item `i` owns expert `i`'s row of `y`.
+                        let ys = unsafe { yp.slice(i * dm, dm) };
+                        crate::moe::dot_rows(dm_mat.ty, dm_mat.data, dm_mat.data.len() / dm_mat.rows, hq.view(), ys);
+                    });
+                    for i in 0..k {
+                        kops::axpy_f32(&mut moe, local_wgt[i], &y[i * dm..(i + 1) * dm]);
                     }
                 } else {
-                    let packs = self.w.experts_of(lw, ly.group, &ids)?;
+                    let packs = self.w.experts_of(lw, ly.group, ids)?;
                     if packs.iter().all(|(_, pack)| {
                         pack.gate.ty == kernels::TY_FITQ2
                             && pack.up.ty == kernels::TY_FITQ2
@@ -3874,7 +4001,7 @@ impl Ink {
                                 let gv = kernels::fitq2::Fitq2View::parse(mats[0].data).expect("FTQ2 gate");
                                 let uv = kernels::fitq2::Fitq2View::parse(mats[1].data).expect("FTQ2 up");
                                 let dv = kernels::fitq2::Fitq2View::parse(mats[2].data).expect("FTQ2 down");
-                                parsed.push((gv, uv, dv, local_choice[i].1));
+                                parsed.push((gv, uv, dv, local_wgt[i]));
                             }
                             let exp_refs: Vec<(
                                 Option<&kernels::fitq2::Fitq2View<'_>>,
@@ -3907,7 +4034,7 @@ impl Ink {
                                 crate::act::situ_row(beta, lb, gate, up, h_out);
                             };
                             crate::moe::run_ejobs_fitq2_f32(situ, &jobs, &xn, dm, &mut y);
-                            for (i, &(_, wgt)) in local_choice.iter().enumerate() {
+                            for (i, &wgt) in local_wgt[..k].iter().enumerate() {
                                 kops::axpy_f32(&mut moe, wgt, &y[i * dm..(i + 1) * dm]);
                             }
                         }
@@ -3959,7 +4086,7 @@ impl Ink {
                                 }
                             });
                         }
-                        for (i, &(_, wgt)) in local_choice.iter().enumerate() {
+                        for (i, &wgt) in local_wgt[..k].iter().enumerate() {
                             kops::axpy_f32(&mut moe, wgt, &y[i * dm..(i + 1) * dm]);
                         }
                     }
@@ -3968,6 +4095,14 @@ impl Ink {
         }
         // the layer's hot experts with enough tokens go to the NPU (its graph, SITU in f32), started before the CPU
         // takes the rest and collected after (TORC_NPU_HOT_MIN tokens at least; rows padded to 32s, at least 64)
+        let mut users: Vec<Vec<usize>> = if n > 1 { vec![Vec::new(); h.n_expert] } else { Vec::new() };
+        if n > 1 {
+            for (t, c) in choice.iter().enumerate() {
+                for &(e, _) in c {
+                    users[e].push(t);
+                }
+            }
+        }
         let hot = if n > 1 && SITU_NPU.load(std::sync::atomic::Ordering::Relaxed) {
             crate::npu::hot(lw, n)
         } else {

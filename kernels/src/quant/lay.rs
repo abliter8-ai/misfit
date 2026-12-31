@@ -173,6 +173,45 @@ pub fn q3k_lay4(src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
     }
 }
 
+/// The bytes of one block of 4 Q2_K rows laid out by q2k_lay4: exact 4 x 84 = 336 B (zero overhead).
+pub const Q2_LAY_BYTES: usize = 8 + 8 + 64 + 256;
+
+/// Lays out 4 Q2_K rows (nb blocks each, row_bytes apart) for q2k_lay_matmul, block after block (Q2_LAY_BYTES each).
+/// Layout per block of 4 rows x 256 weights:
+///   [0..8]:    4 fp16 d values (rows 0..3)
+///   [8..16]:   4 fp16 dmin values (rows 0..3)
+///   [16..80]:  16 groups x 4 bytes of packed (mn << 4) | sc (exact source scale byte per group/row)
+///   [80..336]: 16 groups x 16 bytes of 2-bit codes in q3k_lay4's exact operand order (no hmask plane).
+pub fn q2k_lay4(src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
+    const Q2K: usize = 84;
+    assert!(src.len() >= 3 * row_bytes + nb * Q2K && out.len() >= nb * Q2_LAY_BYTES);
+    for b in 0..nb {
+        let blk = |i: usize| &src[i * row_bytes + b * Q2K..i * row_bytes + (b + 1) * Q2K];
+        let o = &mut out[b * Q2_LAY_BYTES..(b + 1) * Q2_LAY_BYTES];
+        o[80..].fill(0);
+        for i in 0..4 {
+            o[2 * i..2 * i + 2].copy_from_slice(&blk(i)[80..82]);
+            o[8 + 2 * i..8 + 2 * i + 2].copy_from_slice(&blk(i)[82..84]);
+        }
+        for g in 0..16 {
+            let (chunk, half, shift) = (32 * (g / 8), 16 * (g % 2), 2 * ((g % 8) / 2));
+            for i in 0..4 {
+                o[16 + 4 * g + i] = blk(i)[g];
+            }
+            for t in 0..2 {
+                let (ri, rj) = (blk(2 * t), blk(2 * t + 1));
+                for m in 0..16 {
+                    let r = if m < 8 { ri } else { rj };
+                    let l0 = m % 8;
+                    let w0 = (r[16 + chunk + half + l0] >> shift) & 3;
+                    let w1 = (r[16 + chunk + half + 8 + l0] >> shift) & 3;
+                    o[80 + 16 * g + m] |= (w0 << (4 * t)) | (w1 << (4 * t + 2));
+                }
+            }
+        }
+    }
+}
+
 const Q80: usize = 34;
 
 /// The bytes of one block position (32 weights) of 4 Q8_0 rows laid out by q8_0_lay4: the source's 4 x 34.
@@ -266,6 +305,98 @@ pub fn iq3xxs_lay4(src: &[u8], row_bytes: usize, nb: usize, out: &mut [u8]) {
                 };
                 for j in 0..16 {
                     o[6 + 16 * g + j] = code(j) | code(16 + j) << 4;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod q2k_lay_tests {
+    use super::*;
+
+    #[test]
+    fn q2k_lay_matches_dequant_nv1_to_5() {
+        let rows = 8usize;
+        let nb = 3usize;
+        let row_bytes = nb * 84;
+        let mut src = vec![0u8; rows * row_bytes];
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for r in 0..rows {
+            for b in 0..nb {
+                let blk = &mut src[r * row_bytes + b * 84..r * row_bytes + (b + 1) * 84];
+                for x in &mut blk[..80] {
+                    *x = (next() & 0xFF) as u8;
+                }
+                // small valid fp16 scales d, dmin
+                blk[80..82].copy_from_slice(&0x2400u16.to_le_bytes()); // 0.015625
+                blk[82..84].copy_from_slice(&0x2000u16.to_le_bytes()); // 0.0078125
+            }
+        }
+        let mut lay = vec![0u8; (rows / 4) * nb * Q2_LAY_BYTES];
+        for r0 in (0..rows).step_by(4) {
+            q2k_lay4(
+                &src[r0 * row_bytes..(r0 + 4) * row_bytes],
+                row_bytes,
+                nb,
+                &mut lay[(r0 / 4) * nb * Q2_LAY_BYTES..(r0 / 4 + 1) * nb * Q2_LAY_BYTES],
+            );
+        }
+        let cols = nb * 256;
+        let mut w_f32 = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            assert!(crate::dequant::dequantize(10, &src[r * row_bytes..(r + 1) * row_bytes], &mut w_f32[r * cols..(r + 1) * cols]));
+        }
+        for nv in 1..=5 {
+            let mut xk = Vec::with_capacity(nv * nb);
+            let mut x_f32 = vec![0.0f32; nv * cols];
+            for v in 0..nv {
+                for b in 0..nb {
+                    let mut qs = [0i8; 256];
+                    let mut bsums = [0i16; 16];
+                    let d = 0.01 * (v + 1) as f32;
+                    for g in 0..16 {
+                        let mut s = 0i16;
+                        for l in 0..16 {
+                            let q = ((next() % 127) as i8) - 63;
+                            qs[16 * g + l] = q;
+                            s += q as i16;
+                            x_f32[v * cols + b * 256 + 16 * g + l] = d * q as f32;
+                        }
+                        bsums[g] = s;
+                    }
+                    xk.push(crate::BlockQ8K { d, qs, bsums });
+                }
+            }
+            let mut y = vec![0.0f32; nv * rows];
+            unsafe {
+                crate::neon::q2k_lay_matmul(&lay, rows, &xk, nv, y.as_mut_ptr(), rows);
+            }
+            for v in 0..nv {
+                for r in 0..rows {
+                    let mut ref_s = 0.0f64;
+                    for c in 0..cols {
+                        ref_s += w_f32[r * cols + c] as f64 * x_f32[v * cols + c] as f64;
+                    }
+                    let got = y[v * rows + r] as f64;
+                    let diff = (got - ref_s).abs();
+                    assert!(diff < 1e-4, "nv={nv} v={v} r={r}: got={got} ref={ref_s} diff={diff}");
+                }
+            }
+            if std::arch::is_aarch64_feature_detected!("i8mm") {
+                let mut pk = vec![crate::neon::PackedQ6::default(); crate::neon::pack_q6_len(nv, nb)];
+                let mut yg = vec![0.0f32; nv * rows];
+                unsafe {
+                    crate::neon::pack_q6(&xk, nv, &mut pk);
+                    crate::neon::gemm_q2k_lay(&lay, rows, &pk, &xk, nv, nb, yg.as_mut_ptr(), rows);
+                }
+                for i in 0..nv * rows {
+                    let diff = (yg[i] - y[i]).abs();
+                    assert!(diff < 1e-4, "gemm nv={nv} i={i}: yg={} y={} diff={diff}", yg[i], y[i]);
                 }
             }
         }

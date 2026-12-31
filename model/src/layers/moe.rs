@@ -364,6 +364,11 @@ pub fn dot_rows(ty: u32, w: &[u8], rb: usize, x: Q8s, y: &mut [f32]) {
             // SAFETY: FEAT_DotProd was checked above; the kernel asserts the sizes; y holds y.len() rows (one vector)
             return unsafe { kernels::neon::q45k_matmul(ty == 13, w, rb, y.len(), x.k, 1, y.as_mut_ptr(), y.len()) };
         }
+        // a laid-out copy of these rows (TORC_KLAY=1) goes through q2k_lay_matmul, with the same bits
+        // SAFETY: as for Q6_K's klay_matmul above
+        if ty == 10 && unsafe { klay_matmul(ty, &w[..y.len() * rb], y.len(), x, 1, y.as_mut_ptr(), y.len()) } {
+            return;
+        }
         // a laid-out copy of these rows (TORC_KLAY=1) goes through q3k_lay_matmul, with the same bits
         // SAFETY: as for Q6_K's klay_matmul above
         if ty == 11 && unsafe { klay_matmul(ty, &w[..y.len() * rb], y.len(), x, 1, y.as_mut_ptr(), y.len()) } {
@@ -627,7 +632,7 @@ fn use_q6m(m: &Mat, nv: usize) -> bool {
 /// original rows again.
 fn use_q6e(ty: u32, nv: usize) -> bool {
     #[cfg(target_arch = "aarch64")]
-    if (ty == 14 || ty == 11) && nv >= kmm_min() && crate::repack::klay_on() && crate::repack::klay_type_on(ty) {
+    if (ty == 14 || ty == 11 || ty == 10) && nv >= kmm_min() && crate::repack::klay_on() && crate::repack::klay_type_on(ty) {
         return true;
     }
     use_q6(ty, nv)
@@ -869,10 +874,10 @@ unsafe fn dot_multi_rows(
         }
         return;
     }
-    // Q3_K with a laid-out copy (TORC_KLAY=1, use_q6e packed the vectors): gemm_q3_lay, with q3k_matmul's bits
+    // Q3_K / Q2_K with a laid-out copy (TORC_KLAY=1, use_q6e packed the vectors): gemm_q3_lay / gemm_q2k_lay
     #[cfg(target_arch = "aarch64")]
     if !pk6.is_empty()
-        && ty == 11
+        && (ty == 11 || ty == 10)
         && rows >= 4
         && let Some(lay) = crate::repack::klay_on()
             .then(|| crate::repack::find(&w[..rows / 4 * 4 * row_bytes], rows / 4 * 4))
@@ -881,7 +886,11 @@ unsafe fn dot_multi_rows(
         let (r4, nb) = (rows / 4 * 4, x.len() / nv);
         // SAFETY: within this function's contract (its # Safety section above)
         unsafe {
-            kernels::neon::gemm_q3_lay(lay, r4, pk6, nv, nb, y, y_stride);
+            if ty == 10 {
+                kernels::neon::gemm_q2k_lay(lay, r4, pk6, x.k, nv, nb, y, y_stride);
+            } else {
+                kernels::neon::gemm_q3_lay(lay, r4, pk6, nv, nb, y, y_stride);
+            }
             if r4 < rows {
                 rest_multi(ty, &w[r4 * row_bytes..], row_bytes, rows - r4, x, nv, y.add(r4), y_stride);
             }
@@ -1156,7 +1165,7 @@ unsafe fn dot_multi_rows(
         // iq3xxs_lay_matmul, and of IQ4_NL rows x4_matmul, with the same bits
         // SAFETY: within dot_multi_rows's contract (its # Safety section), which klay_matmul shares; wr is the
         // rows' bytes
-        if matches!(ty, 11..=14 | 18 | 20 | 21) && unsafe { klay_matmul(ty, wr, rows, x, nv, y, y_stride) } {
+        if matches!(ty, 10..=14 | 18 | 20 | 21) && unsafe { klay_matmul(ty, wr, rows, x, nv, y, y_stride) } {
             return;
         }
         if *MODE == 1 && (matches!(ty, 3 | 6 | 7 | 8 | 11 | 12 | 13 | 14 | 20 | 21 | 23) || kernels::iqg_on(ty)) {
@@ -1202,8 +1211,8 @@ unsafe fn dot_multi_rows(
 /// As for dot_multi_rows.
 #[cfg(target_arch = "aarch64")]
 unsafe fn klay_matmul(ty: u32, w: &[u8], rows: usize, x: Q8s, nv: usize, y: *mut f32, y_stride: usize) -> bool {
-    let nv_ok = if matches!(ty, 11..=14) { nv >= 1 } else { (1..=3).contains(&nv) };
-    if !(matches!(ty, 11..=14 | 18 | 20 | 21)
+    let nv_ok = if matches!(ty, 10..=14) { nv >= 1 } else { (1..=3).contains(&nv) };
+    if !(matches!(ty, 10..=14 | 18 | 20 | 21)
         && nv_ok
         && rows.is_multiple_of(4)
         && crate::repack::klay_on())
@@ -1223,6 +1232,8 @@ unsafe fn klay_matmul(ty: u32, w: &[u8], rows: usize, x: Q8s, nv: usize, y: *mut
                 kernels::neon::q6_lay_matmul(lay, rows, x.k, nv, y, y_stride)
             } else if ty == 11 {
                 kernels::neon::q3k_lay_matmul(lay, rows, x.k, nv, y, y_stride)
+            } else if ty == 10 {
+                kernels::neon::q2k_lay_matmul(lay, rows, x.k, nv, y, y_stride)
             } else {
                 kernels::neon::q45k_lay_matmul(ty == 13, lay, rows, x.k, nv, y, y_stride)
             }

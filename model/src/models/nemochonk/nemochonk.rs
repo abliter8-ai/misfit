@@ -2090,7 +2090,7 @@ fn quantize_row_q5_0(v_row: &[f32], o_row: &mut [u8]) {
 }
 
 #[inline(never)]
-fn quantize_row_q8_0(v_row: &[f32], o_row: &mut [u8]) {
+pub(crate) fn quantize_row_q8_0(v_row: &[f32], o_row: &mut [u8]) {
     for (b, o) in o_row.chunks_exact_mut(34).enumerate() {
         let v = &v_row[b * 32..b * 32 + 32];
         let amax = v.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
@@ -2174,6 +2174,177 @@ fn reorder_rows_12x3(buf: &mut [u8], rows_n: usize, row_bytes: usize) {
         let c_out = (c_in % 3) * 12 + (c_in / 3);
         buf[c_out * block_bytes..(c_out + 1) * block_bytes]
             .copy_from_slice(&src[c_in * block_bytes..(c_in + 1) * block_bytes]);
+    }
+}
+
+/// Quantizes one FP32 row (`cols % 256 == 0`) into GGML `Q3_K` (`110` bytes per 256 weights = `3.4375 bpw`),
+/// matching `kernels::dequant` (`ty == 11`) bit-for-bit using 1-step least-squares 16-weight group scales.
+#[inline(never)]
+pub(crate) fn quantize_row_q2_k(v_row: &[f32], o_row: &mut [u8]) {
+    for (b, o) in o_row.chunks_exact_mut(84).enumerate() {
+        let v = &v_row[b * 256..b * 256 + 256];
+        o.fill(0);
+        let mut dl = [0.0f32; 16];
+        let mut ml = [0.0f32; 16];
+        let mut max_dl = 0.0f32;
+        let mut max_ml = 0.0f32;
+        for g in 0..16 {
+            let sub = &v[16 * g..16 * (g + 1)];
+            let (mut min_v, mut max_v) = (f32::INFINITY, f32::NEG_INFINITY);
+            for &x in sub {
+                if x < min_v { min_v = x; }
+                if x > max_v { max_v = x; }
+            }
+            if max_v - min_v < 1e-12 {
+                continue;
+            }
+            let min_c = if min_v < 0.0 { -min_v } else { 0.0 };
+            let span = max_v + min_c;
+            if span < 1e-12 {
+                continue;
+            }
+            let mut scale = span / 3.0;
+            let mut off = min_c;
+            // 1-step least-squares fit of (scale, -off) to q in {0, 1, 2, 3}.
+            let inv = 1.0 / scale;
+            let (mut sq, mut sq2, mut sx, mut sqx) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for &x in sub {
+                let q = ((x + off) * inv).round().clamp(0.0, 3.0);
+                sq += q;
+                sq2 += q * q;
+                sx += x;
+                sqx += q * x;
+            }
+            let det = 16.0 * sq2 - sq * sq;
+            if det > 1e-6 {
+                let s_new = (16.0 * sqx - sq * sx) / det;
+                let b_new = (sq2 * sx - sq * sqx) / det;
+                if s_new > 0.0 && b_new <= 0.0 {
+                    scale = s_new;
+                    off = -b_new;
+                }
+            }
+            dl[g] = scale;
+            ml[g] = off;
+            if scale > max_dl { max_dl = scale; }
+            if off > max_ml { max_ml = off; }
+        }
+        let dh = kops::fp32_to_fp16(max_dl / 15.0);
+        let mh = kops::fp32_to_fp16(max_ml / 15.0);
+        let d_eff = kernels::f16_to_f32(dh);
+        let m_eff = kernels::f16_to_f32(mh);
+        let inv_d = if d_eff > 0.0 { 1.0 / d_eff } else { 0.0 };
+        let inv_m = if m_eff > 0.0 { 1.0 / m_eff } else { 0.0 };
+        for g in 0..16 {
+            let sc_i = (dl[g] * inv_d).round().clamp(0.0, 15.0) as u8;
+            let mn_i = (ml[g] * inv_m).round().clamp(0.0, 15.0) as u8;
+            o[g] = (sc_i & 0x0F) | ((mn_i & 0x0F) << 4);
+            let sg = d_eff * sc_i as f32;
+            let mg = m_eff * mn_i as f32;
+            let inv_sg = if sg > 0.0 { 1.0 / sg } else { 0.0 };
+            let (chunk, half, shift) = (32 * (g / 8), 16 * (g % 2), 2 * ((g % 8) / 2));
+            for l in 0..16 {
+                let q = if sg > 0.0 {
+                    ((v[16 * g + l] + mg) * inv_sg).round().clamp(0.0, 3.0) as u8
+                } else {
+                    0
+                };
+                o[16 + chunk + half + l] |= (q & 3) << shift;
+            }
+        }
+        o[80..82].copy_from_slice(&dh.to_le_bytes());
+        o[82..84].copy_from_slice(&mh.to_le_bytes());
+    }
+}
+
+pub(crate) fn quantize_row_q3_k(v_row: &[f32], o_row: &mut [u8]) {
+    for (b, o) in o_row.chunks_exact_mut(110).enumerate() {
+        let v = &v_row[b * 256..b * 256 + 256];
+        o.fill(0);
+        let mut g_scales = [0.0f32; 16];
+        let mut max_as = 0.0f32;
+        for g in 0..16 {
+            let sub = &v[16 * g..16 * (g + 1)];
+            let (mut min_v, mut max_v) = (0.0f32, 0.0f32);
+            for &x in sub {
+                if x < min_v { min_v = x; }
+                if x > max_v { max_v = x; }
+            }
+            if max_v - min_v >= 1e-12 {
+                let pos_isc = if max_v > 0.0 && -min_v <= (4.0 / 3.0) * max_v {
+                    3.0 / max_v
+                } else {
+                    -4.0 / min_v
+                };
+                let neg_isc = if max_v > 0.0 && -min_v <= (3.0 / 4.0) * max_v {
+                    -4.0 / max_v
+                } else if min_v < 0.0 {
+                    3.0 / min_v
+                } else {
+                    -4.0 / max_v
+                };
+                let mut best_err = f32::INFINITY;
+                let mut best_sg = 0.0f32;
+                for isc in [pos_isc, pos_isc * 1.12, neg_isc, neg_isc * 1.12] {
+                    let (mut sum_lx, mut sum_l2) = (0.0f32, 0.0f32);
+                    for &x in sub {
+                        let l = (isc * x).round().clamp(-4.0, 3.0);
+                        sum_lx += x * l;
+                        sum_l2 += l * l;
+                    }
+                    if sum_l2 <= 0.0 { continue; }
+                    let sg = sum_lx / sum_l2;
+                    let inv = 1.0 / sg;
+                    let mut err = 0.0f32;
+                    for &x in sub {
+                        let q = (x * inv).round().clamp(-4.0, 3.0);
+                        let d = x - sg * q;
+                        err += d * d;
+                    }
+                    if err < best_err {
+                        best_err = err;
+                        best_sg = sg;
+                    }
+                }
+                g_scales[g] = best_sg;
+                let a = best_sg.abs();
+                if a > max_as { max_as = a; }
+            }
+        }
+        let dh = kops::fp32_to_fp16(max_as / 31.5);
+        let d_eff = kernels::f16_to_f32(dh);
+        let inv_d = if d_eff > 0.0 { 1.0 / d_eff } else { 0.0 };
+        let mut sc_u = [32u8; 16];
+        for g in 0..16 {
+            let sc_i = (g_scales[g] * inv_d).round().clamp(-32.0, 31.0) as i8;
+            sc_u[g] = (sc_i as i32 + 32) as u8;
+            let sg_eff = d_eff * sc_i as f32;
+            let inv_sg = if sg_eff != 0.0 { 1.0 / sg_eff } else { 0.0 };
+            for ll in 0..16 {
+                let e = 16 * g + ll;
+                let lval = if sg_eff != 0.0 {
+                    (v[e] * inv_sg).round().clamp(-4.0, 3.0) as i32
+                } else {
+                    0
+                };
+                let uq = (lval + 4) as u8;
+                let (n, j, hh, l) = (e / 128, (e % 128) / 32, (e % 32) / 16, e % 16);
+                o[32 + 32 * n + 16 * hh + l] |= (uq & 3) << (2 * j);
+                if (uq & 4) != 0 {
+                    o[16 * hh + l] |= 1u8 << (j + 4 * n);
+                }
+            }
+        }
+        let sc = &mut o[96..108];
+        for g in 0..4 {
+            sc[g] = (sc_u[g] & 0x0F) | ((sc_u[g + 8] & 0x0F) << 4);
+            sc[g + 4] = (sc_u[g + 4] & 0x0F) | ((sc_u[g + 12] & 0x0F) << 4);
+            sc[g + 8] = ((sc_u[g] >> 4) & 3)
+                | (((sc_u[g + 4] >> 4) & 3) << 2)
+                | (((sc_u[g + 8] >> 4) & 3) << 4)
+                | (((sc_u[g + 12] >> 4) & 3) << 6);
+        }
+        o[108..110].copy_from_slice(&dh.to_le_bytes());
     }
 }
 
@@ -2810,6 +2981,8 @@ fn unpack_fitq2_to_ggml(m: &Mat<'_>, target_ty: u32) -> Option<OwnedMat> {
                     2 => quantize_row_q4_0(row, dst),
                     6 => quantize_row_q5_0(row, dst),
                     8 => quantize_row_q8_0(row, dst),
+                    10 => quantize_row_q2_k(row, dst),
+                    11 => quantize_row_q3_k(row, dst),
                     12 => quantize_row_q4_k(row, dst),
                     13 => quantize_row_q5_k(row, dst),
                     14 => quantize_row_q6_k(row, dst),
@@ -2870,6 +3043,8 @@ pub(crate) fn unpack_fitq2_to_ggml_padded(
                     2 => quantize_row_q4_0(row, dst),
                     6 => quantize_row_q5_0(row, dst),
                     8 => quantize_row_q8_0(row, dst),
+                    10 => quantize_row_q2_k(row, dst),
+                    11 => quantize_row_q3_k(row, dst),
                     12 => quantize_row_q4_k(row, dst),
                     13 => quantize_row_q5_k(row, dst),
                     14 => quantize_row_q6_k(row, dst),

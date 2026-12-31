@@ -3989,7 +3989,7 @@ impl<const FIVE: bool> RowSrc for Own45<FIVE> {
 }
 
 pub use crate::lay::{IQ3S_LAY_BLOCK, IQ3S_LAY_LEVELS, IQ3XXS_LAY_LEVELS, iq3s_lay4, iq3xxs_lay4};
-pub use crate::lay::{Q3_LAY_BYTES, Q6_LAY_BYTES, q3k_lay4, q6_lay4, q45k_lay_bytes, q45k_lay4};
+pub use crate::lay::{Q2_LAY_BYTES, Q3_LAY_BYTES, Q6_LAY_BYTES, q2k_lay4, q3k_lay4, q6_lay4, q45k_lay_bytes, q45k_lay4};
 
 /// Q5_K: each operand's fifth bit (bit 4) is ORed in from the sub-block's fifth-bit register h (tile t's operand n is
 /// in bit n + 4t of each byte).
@@ -4283,16 +4283,22 @@ impl<const Q3: bool> RowSrc for K6<Q3> {
             let half = |h: usize, t: usize| {
                 if Q3 { q3_lay_ops(g, 2 * k + h, t) } else { q6_lay_ops(g, 2 * k + h, t) }
             };
-            let ops = |t: usize| {
-                let ([o0, o1], [o2, o3]) = (half(0, t), half(1, t));
-                [o0, o1, o2, o3]
+            let a = if Q3 {
+                let (h0, h1) = q3_lay_pair_ops(g, k);
+                [[h0[0][0], h0[0][1], h1[0][0], h1[0][1]], [h0[1][0], h0[1][1], h1[1][0], h1[1][1]]]
+            } else {
+                let ops = |t: usize| {
+                    let ([o0, o1], [o2, o3]) = (half(0, t), half(1, t));
+                    [o0, o1, o2, o3]
+                };
+                [ops(0), ops(1)]
             };
             let scales = |h: usize| {
                 let v = vmovl_s8(vreinterpret_s8_u32(vld1_dup_u32(g.add(8 + 4 * (2 * k + h)) as *const u32)));
                 let z = vzip1q_s16(v, v);
                 [vmovl_s16(vget_low_s16(z)), vmovl_high_s16(z)]
             };
-            Group { a: [ops(0), ops(1)], sc: [scales(0), scales(1)] }
+            Group { a, sc: [scales(0), scales(1)] }
         }
     }
     #[inline(always)]
@@ -4603,23 +4609,66 @@ unsafe fn q6_lay_ops(g0: *const u8, g: usize, t: usize) -> [int8x16_t; 2] {
 /// Group g's two A operands for tile t, from a q3k_lay4 block g0 (signed, the source's value: the low bits, less 4
 /// where the block's bit says so).
 #[inline(always)]
+/// Zero-variable-shift immediate unpack for both `t=0` and `t=1` of one `q3k_lay4` 16-element group `g`.
+///
+/// # Safety
+/// g0 points at one whole q3k_lay4 block (repack.rs), g < 16.
+unsafe fn q3_lay_ops_g(g0: *const u8, h: uint8x16_t, g: usize) -> [[int8x16_t; 2]; 2] {
+    unsafe {
+        let (m3, m4) = (vdupq_n_u8(3), vdupq_n_u8(4));
+        let r = vld1q_u8(g0.add(72 + 16 * g));
+        let l0 = vandq_u8(r, m3);
+        let l1 = vandq_u8(vshrq_n_u8::<2>(r), m3);
+        let l2 = vandq_u8(vshrq_n_u8::<4>(r), m3);
+        let l3 = vshrq_n_u8::<6>(r);
+        let (f0, f1, f2, f3) = if g & 1 == 0 {
+            (
+                vandq_u8(vshlq_n_u8::<2>(h), m4),
+                vandq_u8(vshlq_n_u8::<1>(h), m4),
+                vandq_u8(h, m4),
+                vandq_u8(vshrq_n_u8::<1>(h), m4),
+            )
+        } else {
+            (
+                vandq_u8(vshrq_n_u8::<2>(h), m4),
+                vandq_u8(vshrq_n_u8::<3>(h), m4),
+                vandq_u8(vshrq_n_u8::<4>(h), m4),
+                vandq_u8(vshrq_n_u8::<5>(h), m4),
+            )
+        };
+        [
+            [
+                vsubq_s8(vreinterpretq_s8_u8(l0), vreinterpretq_s8_u8(f0)),
+                vsubq_s8(vreinterpretq_s8_u8(l1), vreinterpretq_s8_u8(f1)),
+            ],
+            [
+                vsubq_s8(vreinterpretq_s8_u8(l2), vreinterpretq_s8_u8(f2)),
+                vsubq_s8(vreinterpretq_s8_u8(l3), vreinterpretq_s8_u8(f3)),
+            ],
+        ]
+    }
+}
+
+#[inline(always)]
+/// Unpacks both groups `2*k` and `2*k+1` sharing one `h` load (`g0 + 328 + 16*k`).
+///
+/// # Safety
+/// g0 points at one whole q3k_lay4 block (repack.rs), k < 8.
+unsafe fn q3_lay_pair_ops(g0: *const u8, k: usize) -> ([[int8x16_t; 2]; 2], [[int8x16_t; 2]; 2]) {
+    unsafe {
+        let h = vld1q_u8(g0.add(328 + 16 * k));
+        (q3_lay_ops_g(g0, h, 2 * k), q3_lay_ops_g(g0, h, 2 * k + 1))
+    }
+}
+
+#[inline(always)]
 ///
 /// # Safety
 /// g0 points at one whole q3k_lay4 block (repack.rs), g < 16 and t < 2.
 unsafe fn q3_lay_ops(g0: *const u8, g: usize, t: usize) -> [int8x16_t; 2] {
-    // SAFETY: within this function's contract (its # Safety section above)
     unsafe {
-        let (m3, m4) = (vdupq_n_u8(3), vdupq_n_u8(4));
-        let r = vld1q_u8(g0.add(72 + 16 * g));
         let h = vld1q_u8(g0.add(328 + 16 * (g / 2)));
-        let (lo, k) = ((4 * t) as i8, (4 * (g % 2) + 2 * t) as i8);
-        let o = |s: i8| {
-            let l = vandq_u8(vshlq_u8(r, vdupq_n_s8(-(lo + 2 * s))), m3);
-            // the operand's bit k + s, moved to bit 2 (4)
-            let f = vandq_u8(vshlq_u8(h, vdupq_n_s8(2 - (k + s))), m4);
-            vsubq_s8(vreinterpretq_s8_u8(l), vreinterpretq_s8_u8(f))
-        };
-        [o(0), o(1)]
+        q3_lay_ops_g(g0, h, g)[t]
     }
 }
 
@@ -4733,6 +4782,232 @@ pub unsafe fn q3k_lay_matmul(w: &[u8], rows: usize, x: &[BlockQ8K], nv: usize, y
     }
 }
 
+/// Dot-product matmul over rows laid out by q2k_lay4 (rows / 4 quads of nb * Q2_LAY_BYTES = 336 B/block).
+/// Uses zero-hmask 2-bit unpacking (6 ops/group = 96 ops/block, matching Q4_K's ALU efficiency at 43% fewer bytes).
+///
+/// # Safety
+/// The CPU has FEAT_DotProd; w holds rows / 4 quads of q2k_lay4's layout for nb blocks; x holds nv vectors of nb
+/// blocks; y is valid for writes at v * y_stride + r for every v < nv and r < rows.
+#[target_feature(enable = "dotprod")]
+pub unsafe fn q2k_lay_matmul(w: &[u8], rows: usize, x: &[BlockQ8K], nv: usize, y: *mut f32, y_stride: usize) {
+    assert!(nv >= 1 && rows.is_multiple_of(4) && x.len().is_multiple_of(nv));
+    let nb = x.len() / nv;
+    assert!(w.len() >= rows / 4 * nb * Q2_LAY_BYTES);
+    unsafe {
+        let mut v0 = 0usize;
+        while v0 < nv {
+            let take = (nv - v0).min(5);
+            let xs = &x[v0 * nb..(v0 + take) * nb];
+            let ys = y.add(v0 * y_stride);
+            match take {
+                1 => q2k_lay_pass::<1>(w, rows, xs, nb, ys, y_stride),
+                2 => q2k_lay_pass::<2>(w, rows, xs, nb, ys, y_stride),
+                3 => q2k_lay_pass::<3>(w, rows, xs, nb, ys, y_stride),
+                4 => q2k_lay_pass::<4>(w, rows, xs, nb, ys, y_stride),
+                _ => q2k_lay_pass::<5>(w, rows, xs, nb, ys, y_stride),
+            }
+            v0 += take;
+        }
+    }
+}
+
+#[target_feature(enable = "dotprod")]
+unsafe fn q2k_lay_pass<const NV: usize>(
+    w: &[u8],
+    rows: usize,
+    x: &[BlockQ8K],
+    nb: usize,
+    y: *mut f32,
+    y_stride: usize,
+) {
+    let lb = Q2_LAY_BYTES;
+    let quad = nb * lb;
+    unsafe {
+        let m3 = vdupq_n_u8(3);
+        let m15 = vdup_n_u8(0x0F);
+        for r0 in (0..rows).step_by(4) {
+            let base = w.as_ptr().add((r0 / 4) * quad);
+            let mut acc = [vdupq_n_f32(0.0); NV];
+            let mut accm = [vdupq_n_f32(0.0); NV];
+            for b in 0..nb {
+                let g0 = base.add(b * lb);
+                let pf = if b + 1 < nb {
+                    base.add((b + 1) * lb)
+                } else if r0 + 4 < rows {
+                    base.add(quad)
+                } else {
+                    core::ptr::null()
+                };
+                if !pf.is_null() {
+                    core::arch::asm!(
+                        "prfm pldl1keep, [{p}]",
+                        "prfm pldl1keep, [{p}, #128]",
+                        "prfm pldl1keep, [{p}, #256]",
+                        p = in(reg) pf,
+                        options(nostack, readonly, preserves_flags)
+                    );
+                }
+                let mut isum_e = [vdupq_n_s32(0); NV];
+                let mut isum_o = [vdupq_n_s32(0); NV];
+                let mut imin_e = [vdupq_n_s32(0); NV];
+                let mut imin_o = [vdupq_n_s32(0); NV];
+                for k in 0..8 {
+                    let g0i = 2 * k;
+                    let raw_sc0 = vreinterpret_u8_u32(vld1_dup_u32(g0.add(16 + 4 * g0i) as *const u32));
+                    let sc0 = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(vand_u8(raw_sc0, m15)))));
+                    let mn0 = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(vshr_n_u8::<4>(raw_sc0)))));
+                    let r0b = vld1q_u8(g0.add(80 + 16 * g0i));
+                    let a00 = vreinterpretq_s8_u8(vandq_u8(r0b, m3));
+                    let a01 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(r0b), m3));
+                    let a10 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(r0b), m3));
+                    let a11 = vreinterpretq_s8_u8(vshrq_n_u8::<6>(r0b));
+                    for v in 0..NV {
+                        let xb = x.get_unchecked(v * nb + b);
+                        let xp = xb.qs.as_ptr().add(16 * g0i);
+                        let x0 = vreinterpretq_s8_s64(vld1q_dup_s64(xp as *const i64));
+                        let x1 = vreinterpretq_s8_s64(vld1q_dup_s64(xp.add(8) as *const i64));
+                        let s = sdot(sdot(vdupq_n_s32(0), a00, x0), a01, x1);
+                        let t = sdot(sdot(vdupq_n_s32(0), a10, x0), a11, x1);
+                        isum_e[v] = vmlaq_s32(isum_e[v], vpaddq_s32(s, t), sc0);
+                        imin_e[v] = vmlaq_s32(imin_e[v], mn0, vdupq_n_s32(xb.bsums[g0i] as i32));
+                    }
+                    let g1i = 2 * k + 1;
+                    let raw_sc1 = vreinterpret_u8_u32(vld1_dup_u32(g0.add(16 + 4 * g1i) as *const u32));
+                    let sc1 = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(vand_u8(raw_sc1, m15)))));
+                    let mn1 = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(vshr_n_u8::<4>(raw_sc1)))));
+                    let r1b = vld1q_u8(g0.add(80 + 16 * g1i));
+                    let b00 = vreinterpretq_s8_u8(vandq_u8(r1b, m3));
+                    let b01 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(r1b), m3));
+                    let b10 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(r1b), m3));
+                    let b11 = vreinterpretq_s8_u8(vshrq_n_u8::<6>(r1b));
+                    for v in 0..NV {
+                        let xb = x.get_unchecked(v * nb + b);
+                        let xp = xb.qs.as_ptr().add(16 * g1i);
+                        let x0 = vreinterpretq_s8_s64(vld1q_dup_s64(xp as *const i64));
+                        let x1 = vreinterpretq_s8_s64(vld1q_dup_s64(xp.add(8) as *const i64));
+                        let s = sdot(sdot(vdupq_n_s32(0), b00, x0), b01, x1);
+                        let t = sdot(sdot(vdupq_n_s32(0), b10, x0), b11, x1);
+                        isum_o[v] = vmlaq_s32(isum_o[v], vpaddq_s32(s, t), sc1);
+                        imin_o[v] = vmlaq_s32(imin_o[v], mn1, vdupq_n_s32(xb.bsums[g1i] as i32));
+                    }
+                }
+                let d = fcvtl(vld1_u16(g0 as *const u16));
+                let dm = fcvtl(vld1_u16(g0.add(8) as *const u16));
+                for v in 0..NV {
+                    let xd = x.get_unchecked(v * nb + b).d;
+                    let isum = vaddq_s32(isum_e[v], isum_o[v]);
+                    let imin = vaddq_s32(imin_e[v], imin_o[v]);
+                    acc[v] = vfmaq_f32(acc[v], vmulq_n_f32(d, xd), vcvtq_f32_s32(isum));
+                    accm[v] = vfmaq_f32(accm[v], vmulq_n_f32(dm, xd), vcvtq_f32_s32(imin));
+                }
+            }
+            for v in 0..NV {
+                vst1q_f32(y.add(v * y_stride + r0), vsubq_f32(acc[v], accm[v]));
+            }
+        }
+    }
+}
+
+struct K2 {
+    w: *const u8,
+    quad: usize,
+}
+impl RowSrc for K2 {
+    const HALVES: bool = true;
+    const MIN: bool = false;
+    const KEEP: bool = true;
+    #[inline(always)]
+    unsafe fn group(&self, q: usize, b: usize, k: usize) -> Group {
+        unsafe {
+            let g0 = self.w.add(q * self.quad + b * Q2_LAY_BYTES);
+            let m3 = vdupq_n_u8(3);
+            let m15 = vdup_n_u8(0x0F);
+            let r0 = vld1q_u8(g0.add(80 + 16 * (2 * k)));
+            let r1 = vld1q_u8(g0.add(80 + 16 * (2 * k + 1)));
+            let a = [
+                [
+                    vreinterpretq_s8_u8(vandq_u8(r0, m3)),
+                    vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(r0), m3)),
+                    vreinterpretq_s8_u8(vandq_u8(r1, m3)),
+                    vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(r1), m3)),
+                ],
+                [
+                    vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(r0), m3)),
+                    vreinterpretq_s8_u8(vshrq_n_u8::<6>(r0)),
+                    vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(r1), m3)),
+                    vreinterpretq_s8_u8(vshrq_n_u8::<6>(r1)),
+                ],
+            ];
+            let scales = |h: usize| {
+                let raw = vreinterpret_u8_u32(vld1_dup_u32(g0.add(16 + 4 * (2 * k + h)) as *const u32));
+                let v = vreinterpretq_s16_u16(vmovl_u8(vand_u8(raw, m15)));
+                let z = vzip1q_s16(v, v);
+                [vmovl_s16(vget_low_s16(z)), vmovl_high_s16(z)]
+            };
+            Group { a, sc: [scales(0), scales(1)] }
+        }
+    }
+    #[inline(always)]
+    unsafe fn d(&self, q: usize, b: usize) -> float32x4_t {
+        unsafe { fcvtl(vld1_u16(self.w.add(q * self.quad + b * Q2_LAY_BYTES) as *const u16)) }
+    }
+    #[inline(always)]
+    unsafe fn mins(&self, _: usize, _: usize) -> ([int8x16_t; 2], float32x4_t) {
+        unreachable!("handled separately")
+    }
+}
+
+/// SMMLA prefill matmul over rows laid out by `q2k_lay4` (`336 B/block`), followed by the exact L1-hot `dmin * bsums`
+/// subtraction pass (zero changes to `PackedQ6` or `gemm_rows`).
+///
+/// # Safety
+/// FEAT_I8MM; `w` holds `rows / 4` quads of `q2k_lay4` layout for `nb` blocks; `pk` is `pack_q6` of `x` (`nv` vectors
+/// of `nb` blocks); `y` is valid for writes at `v * y_stride + r`.
+#[target_feature(enable = "i8mm")]
+pub unsafe fn gemm_q2k_lay(
+    w: &[u8],
+    rows: usize,
+    pk: &[PackedQ6],
+    x: &[BlockQ8K],
+    nv: usize,
+    nb: usize,
+    y: *mut f32,
+    y_stride: usize,
+) {
+    let quad = nb * Q2_LAY_BYTES;
+    assert!(nv > 0 && rows.is_multiple_of(4) && pk.len() >= pack_q6_len(nv, nb) && x.len() >= nv * nb && w.len() >= rows / 4 * quad);
+    unsafe {
+        gemm_rows(&K2 { w: w.as_ptr(), quad }, 1.0, rows, pk, nv, nb, y, y_stride);
+        // Subtract exact per-group min term: sum_b (dm * x_d) * sum_g (mn[g] * bsums[g]).
+        for r0 in (0..rows).step_by(4) {
+            let base = w.as_ptr().add((r0 / 4) * quad);
+            for v in 0..nv {
+                let mut accm = vdupq_n_f32(0.0);
+                for b in 0..nb {
+                    let g0 = base.add(b * Q2_LAY_BYTES);
+                    let xb = x.get_unchecked(v * nb + b);
+                    let mut imin0 = vdupq_n_s32(0);
+                    let mut imin1 = vdupq_n_s32(0);
+                    for k in 0..8 {
+                        let g0i = 2 * k;
+                        let raw0 = vreinterpret_u8_u32(vld1_dup_u32(g0.add(16 + 4 * g0i) as *const u32));
+                        let mn0 = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(vshr_n_u8::<4>(raw0)))));
+                        imin0 = vmlaq_s32(imin0, mn0, vdupq_n_s32(xb.bsums[g0i] as i32));
+                        let g1i = 2 * k + 1;
+                        let raw1 = vreinterpret_u8_u32(vld1_dup_u32(g0.add(16 + 4 * g1i) as *const u32));
+                        let mn1 = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(vshr_n_u8::<4>(raw1)))));
+                        imin1 = vmlaq_s32(imin1, mn1, vdupq_n_s32(xb.bsums[g1i] as i32));
+                    }
+                    let dm = fcvtl(vld1_u16(g0.add(8) as *const u16));
+                    accm = vfmaq_f32(accm, vmulq_n_f32(dm, xb.d), vcvtq_f32_s32(vaddq_s32(imin0, imin1)));
+                }
+                let yp = y.add(v * y_stride + r0);
+                vst1q_f32(yp, vsubq_f32(vld1q_f32(yp), accm));
+            }
+        }
+    }
+}
+
 /// q6_lay_matmul's pass (Q3 = false) and q3k_lay_matmul's (Q3 = true).
 #[target_feature(enable = "dotprod")]
 ///
@@ -4756,23 +5031,68 @@ unsafe fn q6_lay_pass<const NV: usize, const Q3: bool>(
             let mut acc = [vdupq_n_f32(0.0); NV];
             for b in 0..nb {
                 let g0 = base.add(b * lb);
+                let pf = if b + 1 < nb {
+                    base.add((b + 1) * lb)
+                } else if r0 + 4 < rows {
+                    base.add(quad)
+                } else {
+                    core::ptr::null()
+                };
+                if !pf.is_null() {
+                    core::arch::asm!(
+                        "prfm pldl1keep, [{p}]",
+                        "prfm pldl1keep, [{p}, #128]",
+                        "prfm pldl1keep, [{p}, #256]",
+                        "prfm pldl1keep, [{p}, #384]",
+                        p = in(reg) pf,
+                        options(nostack, readonly, preserves_flags)
+                    );
+                }
                 let mut isum = [vdupq_n_s32(0); NV];
-                for g in 0..16 {
-                    // the 4 rows' scales as lanes [r0 r1 r2 r3]
-                    let v = vmovl_s8(vreinterpret_s8_u32(vld1_dup_u32(g0.add(8 + 4 * g) as *const u32)));
-                    let sc = vmovl_s16(vget_low_s16(v));
-                    let (a0, a1) = if Q3 {
-                        (q3_lay_ops(g0, g, 0), q3_lay_ops(g0, g, 1))
-                    } else {
-                        (q6_lay_ops(g0, g, 0), q6_lay_ops(g0, g, 1))
-                    };
+                if Q3 {
+                    let mut isum_o = [vdupq_n_s32(0); NV];
+                    for k in 0..8 {
+                        let (p0, p1) = q3_lay_pair_ops(g0, k);
+                        let g0i = 2 * k;
+                        let vsc0 = vmovl_s8(vreinterpret_s8_u32(vld1_dup_u32(g0.add(8 + 4 * g0i) as *const u32)));
+                        let sc0 = vmovl_s16(vget_low_s16(vsc0));
+                        for v in 0..NV {
+                            let xp = x.get_unchecked(v * nb + b).qs.as_ptr().add(16 * g0i);
+                            let dup = |o: usize| vreinterpretq_s8_s64(vld1q_dup_s64(xp.add(o) as *const i64));
+                            let (x0, x1) = (dup(0), dup(8));
+                            let s = sdot(sdot(vdupq_n_s32(0), p0[0][0], x0), p0[0][1], x1);
+                            let t = sdot(sdot(vdupq_n_s32(0), p0[1][0], x0), p0[1][1], x1);
+                            isum[v] = vmlaq_s32(isum[v], vpaddq_s32(s, t), sc0);
+                        }
+                        let g1i = 2 * k + 1;
+                        let vsc1 = vmovl_s8(vreinterpret_s8_u32(vld1_dup_u32(g0.add(8 + 4 * g1i) as *const u32)));
+                        let sc1 = vmovl_s16(vget_low_s16(vsc1));
+                        for v in 0..NV {
+                            let xp = x.get_unchecked(v * nb + b).qs.as_ptr().add(16 * g1i);
+                            let dup = |o: usize| vreinterpretq_s8_s64(vld1q_dup_s64(xp.add(o) as *const i64));
+                            let (x0, x1) = (dup(0), dup(8));
+                            let s = sdot(sdot(vdupq_n_s32(0), p1[0][0], x0), p1[0][1], x1);
+                            let t = sdot(sdot(vdupq_n_s32(0), p1[1][0], x0), p1[1][1], x1);
+                            isum_o[v] = vmlaq_s32(isum_o[v], vpaddq_s32(s, t), sc1);
+                        }
+                    }
                     for v in 0..NV {
-                        let xp = x.get_unchecked(v * nb + b).qs.as_ptr().add(16 * g);
-                        let dup = |o: usize| vreinterpretq_s8_s64(vld1q_dup_s64(xp.add(o) as *const i64));
-                        let (x0, x1) = (dup(0), dup(8));
-                        let s = sdot(sdot(vdupq_n_s32(0), a0[0], x0), a0[1], x1);
-                        let t = sdot(sdot(vdupq_n_s32(0), a1[0], x0), a1[1], x1);
-                        isum[v] = vmlaq_s32(isum[v], vpaddq_s32(s, t), sc);
+                        isum[v] = vaddq_s32(isum[v], isum_o[v]);
+                    }
+                } else {
+                    for g in 0..16 {
+                        // the 4 rows' scales as lanes [r0 r1 r2 r3]
+                        let v = vmovl_s8(vreinterpret_s8_u32(vld1_dup_u32(g0.add(8 + 4 * g) as *const u32)));
+                        let sc = vmovl_s16(vget_low_s16(v));
+                        let (a0, a1) = (q6_lay_ops(g0, g, 0), q6_lay_ops(g0, g, 1));
+                        for v in 0..NV {
+                            let xp = x.get_unchecked(v * nb + b).qs.as_ptr().add(16 * g);
+                            let dup = |o: usize| vreinterpretq_s8_s64(vld1q_dup_s64(xp.add(o) as *const i64));
+                            let (x0, x1) = (dup(0), dup(8));
+                            let s = sdot(sdot(vdupq_n_s32(0), a0[0], x0), a0[1], x1);
+                            let t = sdot(sdot(vdupq_n_s32(0), a1[0], x0), a1[1], x1);
+                            isum[v] = vmlaq_s32(isum[v], vpaddq_s32(s, t), sc);
+                        }
                     }
                 }
                 let d = fcvtl(vld1_u16(g0 as *const u16));

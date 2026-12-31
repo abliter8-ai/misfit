@@ -388,8 +388,15 @@ unsafe fn inkling_i8_kvh<const NS: usize, const Q8: bool>(
                 let kp0 = k_all.add((base + i) * HD);
                 let kp1 = k_all.add((base + i + 1) * HD);
                 if i + 4 < len {
-                    let pf = k_all.add((base + i + 4) * HD);
-                    asm!("prfm pldl1keep, [{p}]", "prfm pldl1keep, [{p}, #64]", p = in(reg) pf, options(nostack, readonly, preserves_flags));
+                    let pf0 = k_all.add((base + i + 4) * HD);
+                    asm!(
+                        "prfm pldl1keep, [{p0}]",
+                        "prfm pldl1keep, [{p0}, #64]",
+                        "prfm pldl1keep, [{p0}, #128]",
+                        "prfm pldl1keep, [{p0}, #192]",
+                        p0 = in(reg) pf0,
+                        options(nostack, readonly, preserves_flags)
+                    );
                 }
                 let k2 = vld1_f32(ks_all.add(base + i));
                 let vk = vcombine_f32(k2, k2);
