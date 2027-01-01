@@ -21,6 +21,8 @@
 
 pub mod encoder;
 pub mod head;
+pub mod minicpm;
+pub mod minicpm_pack;
 pub mod mmproj;
 pub mod pixel;
 pub mod qwen3vl;

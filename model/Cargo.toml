@@ -66,6 +66,10 @@ name = "torc-vit"
 path = "src/bin/dev/torc-vit.rs"
 
 [[bin]]
+name = "minicpm-vit"
+path = "src/bin/dev/minicpm-vit.rs"
+
+[[bin]]
 name = "torc-gpubench"
 path = "src/bin/dev/torc-gpubench.rs"
 

@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Instant;
 
+pub mod minicpm_vit;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HipDeviceInfo {
     pub dev_id: i32,

@@ -9,6 +9,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/platform/hip/mqa_hip.hip");
     println!("cargo:rerun-if-changed=src/platform/hip/gdp_hip.hip");
     println!("cargo:rerun-if-changed=src/platform/hip/qwen_hip.hip");
+    println!("cargo:rerun-if-changed=src/platform/hip/minicpm_vit_hip.hip");
     println!("cargo:rerun-if-changed=src/platform/hip/rabitq_hip.cuh");
     println!("cargo:rerun-if-changed=src/platform/metal/fitq2_metal.mm");
     println!("cargo:rerun-if-changed=src/platform/metal/fitq2_metal.metal");
@@ -207,6 +208,7 @@ fn build_hip() {
     let mqa_obj_path = out_dir.join("mqa_hip.o");
     let gdp_obj_path = out_dir.join("gdp_hip.o");
     let qwen_obj_path = out_dir.join("qwen_hip.o");
+    let minicpm_vit_obj_path = out_dir.join("minicpm_vit_hip.o");
     let lib_path = out_dir.join("libtorc_fitq2_hip.a");
 
     for (src, obj) in [
@@ -215,6 +217,7 @@ fn build_hip() {
         ("src/platform/hip/mqa_hip.hip", &mqa_obj_path),
         ("src/platform/hip/gdp_hip.hip", &gdp_obj_path),
         ("src/platform/hip/qwen_hip.hip", &qwen_obj_path),
+        ("src/platform/hip/minicpm_vit_hip.hip", &minicpm_vit_obj_path),
     ] {
         let mut cmd = Command::new(&hipcc);
         cmd.args(["-O3", "-std=c++17", "-fPIC"]);
@@ -236,6 +239,7 @@ fn build_hip() {
         .arg(&mqa_obj_path)
         .arg(&gdp_obj_path)
         .arg(&qwen_obj_path)
+        .arg(&minicpm_vit_obj_path)
         .status()
         .expect("failed to invoke ar");
     if !ar_status.success() {
