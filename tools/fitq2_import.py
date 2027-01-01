@@ -1790,12 +1790,103 @@ def import_exl3_fitq_gemma4(
 
 # ── Format 2: canonical fitq_manifest.json v2.0 (dense qwen35 etc.) ───────────
 
+def _permute_ftq_out_vheads(
+    tiles_nt_kt_w: np.ndarray,
+    srow: np.ndarray,
+    svh_u32: np.ndarray | None,
+    perm: np.ndarray,
+    row_offset: int,
+    head_dim: int,
+    rot_out: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Permute contiguous ``head_dim`` output-row blocks (aligned to 32 and ``rot_out``)."""
+    if head_dim % 32 != 0 or row_offset % 32 != 0:
+        raise ValueError(f"V-head output permutation requires 32-element alignment (offset={row_offset}, head_dim={head_dim})")
+    if rot_out > 1 and (head_dim % rot_out != 0 or row_offset % rot_out != 0):
+        raise ValueError(f"V-head output permutation crosses rot_out={rot_out} boundary (offset={row_offset}, head_dim={head_dim})")
+    nv = int(perm.size)
+    tp = head_dim // 16
+    t0 = row_offset // 16
+    t1 = t0 + nv * tp
+    k_tiles, w_u32 = tiles_nt_kt_w.shape[1], tiles_nt_kt_w.shape[2]
+    tiles_out = tiles_nt_kt_w.copy()
+    blk = tiles_nt_kt_w[t0:t1].reshape(nv, tp, k_tiles, w_u32)
+    tiles_out[t0:t1] = blk[perm].reshape(nv * tp, k_tiles, w_u32)
+
+    r1 = row_offset + nv * head_dim
+    srow_out = srow.copy()
+    srow_out[row_offset:r1] = srow[row_offset:r1].reshape(nv, head_dim)[perm].reshape(nv * head_dim)
+
+    svh_out = None
+    if svh_u32 is not None:
+        wp = head_dim // 32
+        w0 = row_offset // 32
+        w1 = w0 + nv * wp
+        svh_out = svh_u32.copy()
+        svh_out[w0:w1] = svh_u32[w0:w1].reshape(nv, wp)[perm].reshape(nv * wp)
+    return tiles_out, srow_out, svh_out
+
+
+def _permute_ftq_in_vheads(
+    tiles_nt_kt_w: np.ndarray,
+    suh_u32: np.ndarray | None,
+    perm: np.ndarray,
+    head_dim: int,
+    rot_in: int,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Permute contiguous ``head_dim`` input-column blocks (aligned to 32 and ``rot_in``)."""
+    if head_dim % 32 != 0:
+        raise ValueError(f"V-head input permutation requires 32-element alignment (head_dim={head_dim})")
+    if rot_in > 1 and head_dim % rot_in != 0:
+        raise ValueError(f"V-head input permutation crosses rot_in={rot_in} boundary (head_dim={head_dim})")
+    nv = int(perm.size)
+    tp = head_dim // 16
+    n_tiles, k_tiles, w_u32 = tiles_nt_kt_w.shape
+    if k_tiles != nv * tp:
+        raise ValueError(f"V-head input permutation width mismatch: k_tiles={k_tiles} != {nv * tp}")
+    tiles_out = np.ascontiguousarray(tiles_nt_kt_w.reshape(n_tiles, nv, tp, w_u32)[:, perm, :, :].reshape(n_tiles, k_tiles, w_u32))
+    suh_out = None
+    if suh_u32 is not None:
+        wp = head_dim // 32
+        if suh_u32.shape != (nv * wp,):
+            raise ValueError(f"V-head input sign shape {suh_u32.shape} != ({nv * wp},)")
+        suh_out = np.ascontiguousarray(suh_u32.reshape(nv, wp)[perm].reshape(nv * wp))
+    return tiles_out, suh_out
+
+
+def _build_ftqg_v1_from_producers(
+    blob_prods: list[Callable[[], bytes]],
+    env_bytes: int,
+    offsets: list[int],
+) -> bytes:
+    count = len(blob_prods)
+    if count == 0 or 12 + (count + 1) * 4 > PAGE_ALIGN:
+        raise ValueError(f"FTQG v1 cannot hold count={count} in {PAGE_ALIGN}-byte header")
+    if offsets[-1] >= (1 << 32):
+        raise ValueError(f"FTQG v1 offset overflow: {offsets[-1]}")
+    packed = bytearray(env_bytes)
+    struct.pack_into("<4sII", packed, 0, b"FTQG", 1, count)
+    struct.pack_into(f"<{count + 1}I", packed, 12, *offsets)
+    for eid, fn in enumerate(blob_prods):
+        blob = fn()
+        off = offsets[eid]
+        if off + len(blob) > offsets[eid + 1]:
+            raise ValueError(f"FTQG entry {eid}: blob size {len(blob)} > slot {offsets[eid + 1] - off}")
+        packed[off:off + len(blob)] = blob
+    return bytes(packed)
+
+
 def import_manifest_v2(
     pack_dir: pathlib.Path,
     out_gguf: pathlib.Path,
     receipt_path: pathlib.Path,
 ) -> dict[str, Any]:
-    """Import a canonical FITQ 2.0 ``fitq_manifest.json`` v2.0 (``input_major``) pack."""
+    """Import a canonical FITQ 2.0 ``fitq_manifest.json`` v2.0 (``input_major``) pack.
+
+    Supports both dense ``qwen35`` and MoE ``qwen35moe`` (including fused ``gate_up``
+    expert splits into ``FTQG`` v1 groups, shared experts, ``int8row`` embeddings/heads,
+    and block-aligned DeltaNet V-head permutation when ``linear_num_value_heads > linear_num_key_heads``).
+    """
     t0 = time.time()
     manifest_path = pack_dir / "fitq_manifest.json"
     if not manifest_path.is_file():
@@ -1830,7 +1921,26 @@ def import_manifest_v2(
     tcfg = cfg.get("text_config", cfg)
     n_layers = int(tcfg["num_hidden_layers"])
     d_model = int(tcfg["hidden_size"])
-    d_ff = int(tcfg["intermediate_size"])
+    n_experts = int(tcfg.get("num_experts") or 0)
+    is_moe = n_experts > 0
+    if is_moe:
+        n_used = int(tcfg["num_experts_per_tok"])
+        moe_ff = int(tcfg.get("moe_intermediate_size", tcfg["intermediate_size"]))
+        shared_ff = int(tcfg.get("shared_expert_intermediate_size") or 0)
+        d_ff = shared_ff if shared_ff > 0 else moe_ff
+        arch = "qwen35moe"
+        if n_used <= 0 or n_used > n_experts:
+            raise ValueError(f"Invalid num_experts_per_tok={n_used} for num_experts={n_experts}")
+        if moe_ff <= 0 or moe_ff % 128 != 0:
+            raise ValueError(f"MoE expert intermediate_size={moe_ff} must be a positive multiple of 128")
+        if shared_ff < 0 or (shared_ff > 0 and shared_ff % 128 != 0):
+            raise ValueError(f"shared_expert_intermediate_size={shared_ff} must be 0 or a multiple of 128")
+    else:
+        n_used = 0
+        moe_ff = 0
+        shared_ff = 0
+        d_ff = int(tcfg["intermediate_size"])
+        arch = "qwen35"
     n_head = int(tcfg["num_attention_heads"])
     n_head_kv = int(tcfg["num_key_value_heads"])
     head_dim = int(tcfg["head_dim"])
@@ -1855,8 +1965,12 @@ def import_manifest_v2(
     ]
     if len(layer_types) != n_layers:
         raise ValueError(f"layer_types length {len(layer_types)} != num_hidden_layers {n_layers}")
-    if nv // nk != 1:
-        raise NotImplementedError(f"nv_per_k={nv // nk} != 1 requires tile-level V-head permutation")
+    if nv % nk != 0 or nv < nk:
+        raise ValueError(f"linear_num_value_heads={nv} must be a positive multiple of linear_num_key_heads={nk}")
+    nv_per_k = nv // nk
+    v_perm = v_head_group_perm(nk, nv_per_k) if nv_per_k > 1 else None
+    if v_perm is not None and (dv % 32 != 0):
+        raise ValueError(f"linear_value_head_dim={dv} must be divisible by 32 for V-head permutation")
 
     pool = ShardPool(pack_dir)
     try:
@@ -1864,12 +1978,29 @@ def import_manifest_v2(
         used: set[str] = set()
         hist: dict[str, int] = {}
 
-        def add_fitq(src: str, dst: str) -> None:
+        def _rec_part(rec: dict[str, Any], src: str, part: str, fallback: str) -> str:
+            parts = rec.get("parts")
+            if isinstance(parts, dict) and part in parts:
+                return str(parts[part])
+            return fallback
+
+        def _sign_key(rec: dict[str, Any]) -> str | None:
+            sik = rec.get("signs_in") or rec.get("in_signs") or rec.get("sign_in")
+            if not sik:
+                return None
+            if sik in records:
+                sk = _rec_part(records[sik], sik, "bits", f"{sik}.signs")
+                if pool.has(sk):
+                    return sk
+            if pool.has(f"{sik}.signs"):
+                return f"{sik}.signs"
+            if pool.has(sik):
+                return sik
+            raise KeyError(f"Missing sign tensor for sign_in={sik!r}")
+
+        def _fitq_info(src: str) -> tuple[dict[str, Any], str, int, int, int, int, int, int, str | None, bool]:
             if src not in records:
                 raise KeyError(f"Missing manifest FITQ2 record {src!r}")
-            if src in used:
-                raise ValueError(f"Duplicate mapping for {src!r}")
-            used.add(src)
             rec = records[src]
             kind = rec["kind"]
             n, k = int(rec["shape"][0]), int(rec["shape"][1])
@@ -1885,10 +2016,39 @@ def import_manifest_v2(
                 cid, _kx4, words, _c, _u = CODE_BY_NAME["plain8"]
             else:
                 raise ValueError(f"{src}: unsupported kind={kind!r}")
-            sign_in_key = rec.get("signs_in") or rec.get("in_signs") or rec.get("sign_in")
-            has_suh = bool(rot_in > 1 and sign_in_key)
-            has_svh = pool.has(f"{src}.out_signs")
-            sz = ftq2_slab_size(n, k, words, has_suh, has_svh, False)
+            sk = _sign_key(rec) if rot_in > 1 else None
+            has_svh = pool.has(_rec_part(rec, src, "out_signs", f"{src}.out_signs"))
+            return rec, kind, cid, n, k, words, rot_in, rot_out, sk, has_svh
+
+        def _load_fitq_parts(
+            rec: dict[str, Any], src: str, kind: str, rn: int, ck: int, words: int, sk: str | None, has_svh: bool,
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+            suh_u32 = np.ascontiguousarray(pool.array(sk), dtype="<u4") if sk else None
+            svh_key = _rec_part(rec, src, "out_signs", f"{src}.out_signs")
+            svh_u32 = np.ascontiguousarray(pool.array(svh_key), dtype="<u4") if has_svh else None
+            srow = pool.array_f32(_rec_part(rec, src, "s_row", f"{src}.s_row"))
+            if kind == "packed":
+                streams = np.ascontiguousarray(pool.array(_rec_part(rec, src, "streams", f"{src}.streams")), dtype="<u4")
+                tiles = np.ascontiguousarray(streams.transpose(1, 0, 2))
+            else:
+                q_u8 = np.ascontiguousarray(pool.array(_rec_part(rec, src, "u8", f"{src}.q")), dtype=np.uint8)
+                tiles = np.ascontiguousarray(
+                    q_u8.reshape(rn // 16, 16, ck // 16, 16).transpose(0, 2, 1, 3)
+                ).view("<u4").reshape(rn // 16, ck // 16, 64)
+            return tiles, srow, suh_u32, svh_u32
+
+        def add_fitq(src: str, dst: str, *, perm_out_offset: int | None = None, perm_in: bool = False) -> None:
+            if src in used:
+                raise ValueError(f"Duplicate mapping for {src!r}")
+            used.add(src)
+            rec, kind, cid, n, k, words, rot_in, rot_out, sk, has_svh = _fitq_info(src)
+            cname = CODE_BY_ID[cid][0]
+            if v_perm is not None:
+                if perm_out_offset is not None and (dv % rot_out != 0 or perm_out_offset % rot_out != 0):
+                    raise ValueError(f"{src}: V-head output perm crosses rot_out={rot_out}")
+                if perm_in and dv % rot_in != 0:
+                    raise ValueError(f"{src}: V-head input perm crosses rot_in={rot_in}")
+            sz = ftq2_slab_size(n, k, words, sk is not None, has_svh, False)
             ggml_ty, env_len = pick_envelope(n, k, sz, block_table=FTQ2_ENVELOPES)
             hist[str(cid)] = hist.get(str(cid), 0) + 1
             prov: dict[str, Any] = {
@@ -1905,25 +2065,26 @@ def import_manifest_v2(
                 "slab_bytes": sz,
                 "env_bytes": env_len,
             }
+            if v_perm is not None and (perm_out_offset is not None or perm_in):
+                prov["v_head_perm"] = "grouped->strided"
 
-            def prod(s: str = src, c_id: int = cid, kd: str = kind, rn: int = n, ck: int = k,
-                     ri: int = rot_in, ro: int = rot_out, sik: str | None = sign_in_key,
-                     h_svh: bool = has_svh, el: int = env_len) -> bytes:
-                suh_b = None
-                if ri > 1 and sik:
-                    sk = f"{sik}.signs" if pool.has(f"{sik}.signs") else sik
-                    suh_b = np.ascontiguousarray(pool.array(sk), dtype="<u4").tobytes()
-                svh_b = np.ascontiguousarray(pool.array(f"{s}.out_signs"), dtype="<u4").tobytes() if h_svh else None
-                srow = pool.array_f32(f"{s}.s_row")
-                if kd == "packed":
-                    streams = np.ascontiguousarray(pool.array(f"{s}.streams"), dtype="<u4")
-                    tiles = np.ascontiguousarray(streams.transpose(1, 0, 2))
-                else:
-                    q_u8 = np.ascontiguousarray(pool.array(f"{s}.q"), dtype=np.uint8)
-                    tiles = np.ascontiguousarray(
-                        q_u8.reshape(rn // 16, 16, ck // 16, 16).transpose(0, 2, 1, 3)
-                    ).view("<u4").reshape(rn // 16, ck // 16, 64)
-                slab = build_ftq2_slab(c_id, rn, ck, ri, ro, srow, tiles, suh_b, svh_b, None, flags=0)
+            def prod(
+                r_obj: dict[str, Any] = rec, s: str = src, c_id: int = cid, kd: str = kind,
+                rn: int = n, ck: int = k, ws: int = words, ri: int = rot_in, ro: int = rot_out,
+                s_key: str | None = sk, h_svh: bool = has_svh, el: int = env_len,
+                po: int | None = perm_out_offset, pi: bool = perm_in,
+            ) -> bytes:
+                tiles, srow, suh_u32, svh_u32 = _load_fitq_parts(r_obj, s, kd, rn, ck, ws, s_key, h_svh)
+                if v_perm is not None and po is not None:
+                    tiles, srow, svh_u32 = _permute_ftq_out_vheads(tiles, srow, svh_u32, v_perm, po, dv, ro)
+                if v_perm is not None and pi:
+                    tiles, suh_u32 = _permute_ftq_in_vheads(tiles, suh_u32, v_perm, dv, ri)
+                slab = build_ftq2_slab(
+                    c_id, rn, ck, ri, ro, srow, tiles,
+                    suh_u32.tobytes() if suh_u32 is not None else None,
+                    svh_u32.tobytes() if svh_u32 is not None else None,
+                    None, flags=0,
+                )
                 return slab + b"\x00" * (el - len(slab))
 
             plans.append(
@@ -1933,14 +2094,61 @@ def import_manifest_v2(
                 )
             )
 
+        def add_int8row_as_q8_0(src: str, dst: str) -> None:
+            if src not in records:
+                raise KeyError(f"Missing manifest record {src!r}")
+            if src in used:
+                raise ValueError(f"Duplicate mapping for {src!r}")
+            used.add(src)
+            rec = records[src]
+            q_key = _rec_part(rec, src, "u8", f"{src}.q")
+            sc_key = _rec_part(rec, src, "scale", f"{src}.scales")
+            _qdt, q_sh = pool.meta(q_key)
+            if len(q_sh) != 2 or q_sh[1] % 32 != 0:
+                raise ValueError(f"{src}: int8row shape {q_sh} invalid for Q8_0")
+            rn, ck = q_sh[0], q_sh[1]
+            nbytes = (rn * ck // 32) * 34
+            prov: dict[str, Any] = {
+                "dst": dst,
+                "dims": [ck, rn],
+                "ggml_type": GGML_TYPE_Q8_0,
+                "src": src,
+                "kind": "int8row->Q8_0_lossless",
+                "shape_nk": [rn, ck],
+                "bytes": nbytes,
+            }
+
+            def prod(qk: str = q_key, sk: str = sc_key, rows_n: int = rn, cols_k: int = ck) -> bytes:
+                q_arr = pool.array(qk)
+                s_arr = pool.array(sk)
+                out = bytearray(nbytes)
+                row_bytes = (cols_k // 32) * 34
+                chunk = 8192
+                for r0 in range(0, rows_n, chunk):
+                    r1 = min(r0 + chunk, rows_n)
+                    q_c = np.ascontiguousarray(q_arr[r0:r1], dtype=np.uint8)
+                    if str(s_arr.dtype) != "float16":
+                        raise ValueError(f"{src}: expected float16 int8row scales, got {s_arr.dtype}")
+                    s_c = np.ascontiguousarray(s_arr[r0:r1], dtype="<f2")
+                    out[r0 * row_bytes:r1 * row_bytes] = int8row_to_q8_0(q_c, s_c)
+                return bytes(out)
+
+            plans.append(
+                StreamingTensorPlan(
+                    dst, [rn, ck], GGML_TYPE_Q8_0, nbytes, prod,
+                    provenance=prov, hash_key="sha256",
+                )
+            )
+
         def add_f32(src: str, dst: str, transform: str = "identity") -> None:
             if src not in records:
                 raise KeyError(f"Missing manifest record {src!r}")
             if src in used:
                 raise ValueError(f"Duplicate mapping for {src!r}")
             used.add(src)
-            _dt, sh = pool.meta(src)
-            out_sh = [sh[0], sh[2]] if (transform == "squeeze_conv1d" and len(sh) == 3 and sh[1] == 1) else list(sh)
+            data_key = _rec_part(records[src], src, "data", src)
+            _dt, sh = pool.meta(data_key)
+            out_sh = [sh[0], sh[2]] if (transform in ("squeeze_conv1d", "squeeze_conv1d_perm_v") and len(sh) == 3 and sh[1] == 1) else list(sh)
             nbytes = math.prod(out_sh) * 4
             prov: dict[str, Any] = {
                 "dst": dst,
@@ -1952,15 +2160,29 @@ def import_manifest_v2(
                 "shape": out_sh,
                 "bytes": nbytes,
             }
+            if v_perm is not None and transform in ("squeeze_conv1d_perm_v", "perm_v_rows"):
+                prov["v_head_perm"] = "grouped->strided"
 
-            def prod(s: str = src, tr: str = transform) -> bytes:
-                a = pool.array_f32(s)
+            def prod(dk_name: str = data_key, s: str = src, tr: str = transform) -> bytes:
+                a = pool.array_f32(dk_name)
                 if tr == "plus_one":
                     a = a + np.float32(1.0)
                 elif tr == "neg_exp":
                     a = -np.exp(a)
+                    if v_perm is not None:
+                        a = a[v_perm]
                 elif tr == "squeeze_conv1d" and a.ndim == 3 and a.shape[1] == 1:
                     a = a[:, 0, :]
+                elif tr == "squeeze_conv1d_perm_v":
+                    if a.ndim == 3 and a.shape[1] == 1:
+                        a = a[:, 0, :]
+                    if v_perm is not None:
+                        a = a.copy()
+                        v0 = 2 * nk * dk
+                        a[v0:] = a[v0:].reshape(nv, dv, a.shape[1])[v_perm].reshape(nv * dv, a.shape[1])
+                elif tr == "perm_v_rows":
+                    if v_perm is not None:
+                        a = a[v_perm]
                 elif tr != "identity":
                     raise ValueError(f"Unknown transform {tr!r}")
                 if not np.isfinite(a).all():
@@ -1974,57 +2196,164 @@ def import_manifest_v2(
                 )
             )
 
+        def add_moe_experts_layer(l: int, p: str) -> None:
+            gate_up_0 = f"{p}.mlp.experts.0.gate_up"
+            if gate_up_0 not in records:
+                raise KeyError(f"Layer {l}: expected fused expert record {gate_up_0!r} (other MoE layouts not yet supported)")
+            if moe_ff % 128 != 0:
+                raise ValueError(f"Layer {l}: moe_ff={moe_ff} must be divisible by 128 to split fused gate_up")
+            gate_prods: list[Callable[[], bytes]] = []
+            up_prods: list[Callable[[], bytes]] = []
+            down_prods: list[Callable[[], bytes]] = []
+            gate_szs: list[int] = []
+            up_szs: list[int] = []
+            down_szs: list[int] = []
+            for e in range(n_experts):
+                gu_src = f"{p}.mlp.experts.{e}.gate_up"
+                dn_src = f"{p}.mlp.experts.{e}.down"
+                if gu_src in used or dn_src in used:
+                    raise ValueError(f"Duplicate mapping for expert {l}/{e}")
+                used.add(gu_src)
+                used.add(dn_src)
+                gu_rec, gu_kd, gu_cid, gu_n, gu_k, gu_w, gu_ri, gu_ro, gu_sk, gu_svh = _fitq_info(gu_src)
+                dn_rec, dn_kd, dn_cid, dn_n, dn_k, dn_w, dn_ri, dn_ro, dn_sk, dn_svh = _fitq_info(dn_src)
+                if gu_kd != "packed":
+                    raise ValueError(f"{gu_src}: expected kind='packed' for fused gate_up split, got {gu_kd!r}")
+                if (gu_n, gu_k) != (2 * moe_ff, d_model):
+                    raise ValueError(f"{gu_src}: shape {(gu_n, gu_k)} != {(2 * moe_ff, d_model)}")
+                if (dn_n, dn_k) != (d_model, moe_ff):
+                    raise ValueError(f"{dn_src}: shape {(dn_n, dn_k)} != {(d_model, moe_ff)}")
+                if gu_ro > 1 and moe_ff % gu_ro != 0:
+                    raise ValueError(f"{gu_src}: split at {moe_ff} crosses rot_out={gu_ro}")
+                half_sz = ftq2_slab_size(moe_ff, d_model, gu_w, gu_sk is not None, gu_svh, False)
+                dn_sz = ftq2_slab_size(d_model, moe_ff, dn_w, dn_sk is not None, dn_svh, False)
+                gate_szs.append(half_sz)
+                up_szs.append(half_sz)
+                down_szs.append(dn_sz)
+                # Count gate, up, and down slabs (matches per-slab histogram across routed matrices)
+                hist[str(gu_cid)] = hist.get(str(gu_cid), 0) + 2
+                hist[str(dn_cid)] = hist.get(str(dn_cid), 0) + 1
+
+                def mk_half(
+                    r_obj: dict[str, Any] = gu_rec, s: str = gu_src, c_id: int = gu_cid,
+                    ri: int = gu_ri, ro: int = gu_ro, s_key: str | None = gu_sk, h_svh: bool = gu_svh,
+                    half: int = 0,
+                ) -> Callable[[], bytes]:
+                    def prod() -> bytes:
+                        suh_b = np.ascontiguousarray(pool.array(s_key), dtype="<u4").tobytes() if s_key else None
+                        streams = pool.array(_rec_part(r_obj, s, "streams", f"{s}.streams"))
+                        t0_r = half * (moe_ff // 16)
+                        t1_r = (half + 1) * (moe_ff // 16)
+                        tiles = np.ascontiguousarray(streams[:, t0_r:t1_r, :], dtype="<u4").transpose(1, 0, 2)
+                        tiles = np.ascontiguousarray(tiles)
+                        srow_all = pool.array_f32(_rec_part(r_obj, s, "s_row", f"{s}.s_row"))
+                        srow = srow_all[half * moe_ff:(half + 1) * moe_ff]
+                        svh_b = None
+                        if h_svh:
+                            svh_all = np.ascontiguousarray(
+                                pool.array(_rec_part(r_obj, s, "out_signs", f"{s}.out_signs")), dtype="<u4",
+                            )
+                            w0 = half * (moe_ff // 32)
+                            w1 = (half + 1) * (moe_ff // 32)
+                            svh_b = np.ascontiguousarray(svh_all[w0:w1], dtype="<u4").tobytes()
+                        return build_ftq2_slab(c_id, moe_ff, d_model, ri, ro, srow, tiles, suh_b, svh_b, None, flags=0)
+                    return prod
+
+                def mk_down(
+                    r_obj: dict[str, Any] = dn_rec, s: str = dn_src, kd: str = dn_kd,
+                    c_id: int = dn_cid, ws: int = dn_w, ri: int = dn_ri, ro: int = dn_ro,
+                    s_key: str | None = dn_sk, h_svh: bool = dn_svh,
+                ) -> Callable[[], bytes]:
+                    def prod() -> bytes:
+                        tiles, srow, suh_u32, svh_u32 = _load_fitq_parts(r_obj, s, kd, d_model, moe_ff, ws, s_key, h_svh)
+                        return build_ftq2_slab(
+                            c_id, d_model, moe_ff, ri, ro, srow, tiles,
+                            suh_u32.tobytes() if suh_u32 is not None else None,
+                            svh_u32.tobytes() if svh_u32 is not None else None,
+                            None, flags=0,
+                        )
+                    return prod
+
+                gate_prods.append(mk_half(half=0))
+                up_prods.append(mk_half(half=1))
+                down_prods.append(mk_down())
+
+            for role, prods, szs, rn, ck in (
+                ("gate", gate_prods, gate_szs, moe_ff, d_model),
+                ("up", up_prods, up_szs, moe_ff, d_model),
+                ("down", down_prods, down_szs, d_model, moe_ff),
+            ):
+                ggml_ty, env_bytes, offs = _plan_ftqg_size(szs, rn, ck)
+                dst = f"blk.{l}.ffn_{role}_exps.weight"
+                prov = {
+                    "dst": dst,
+                    "dims": [ck, rn, n_experts],
+                    "ggml_type": ggml_ty,
+                    "src": f"{p}.mlp.experts.0..{n_experts - 1}.{'gate_up' if role != 'down' else 'down'}",
+                    "kind": "ftqg_v1",
+                    "n_experts": n_experts,
+                    "shape_nk": [rn, ck],
+                    "total_slab_bytes": int(sum(szs)),
+                    "ftqg_used_bytes": int(offs[-1]),
+                    "env_bytes": int(env_bytes),
+                }
+                plans.append(
+                    StreamingTensorPlan(
+                        dst, [n_experts, rn, ck], ggml_ty, env_bytes,
+                        lambda ps=prods, eb=env_bytes, o=offs: _build_ftqg_v1_from_producers(ps, eb, o),
+                        provenance=prov, hash_key="ftqg_sha256", hash_len=offs[-1],
+                    )
+                )
+
         emb_src = "model.language_model.embed_tokens.weight"
         if emb_src not in records:
             raise KeyError(f"Missing embedding record {emb_src!r}")
-        used.add(emb_src)
         emb_kind = records[emb_src]["kind"]
         if emb_kind == "int8row":
-            emb_bytes = (vocab_size * d_model // 32) * 34
-            emb_prov: dict[str, Any] = {
-                "dst": "token_embd.weight",
-                "dims": [d_model, vocab_size],
-                "ggml_type": GGML_TYPE_Q8_0,
-                "src": emb_src,
-                "kind": "int8row->Q8_0_lossless",
-                "shape_nk": [vocab_size, d_model],
-                "bytes": emb_bytes,
-            }
-
-            def prod_emb() -> bytes:
-                return int8row_to_q8_0(
-                    np.ascontiguousarray(pool.array(f"{emb_src}.q"), dtype=np.uint8),
-                    np.ascontiguousarray(pool.array(f"{emb_src}.scales"), dtype="<f2"),
-                )
-
-            plans.append(
-                StreamingTensorPlan(
-                    "token_embd.weight", [vocab_size, d_model], GGML_TYPE_Q8_0, emb_bytes, prod_emb,
-                    provenance=emb_prov, hash_key="sha256",
-                )
-            )
+            add_int8row_as_q8_0(emb_src, "token_embd.weight")
         elif emb_kind == "exact":
-            used.remove(emb_src)
             add_f32(emb_src, "token_embd.weight")
         else:
             raise ValueError(f"Unsupported embedding kind={emb_kind!r}")
 
         add_f32("model.language_model.norm.weight", "output_norm.weight", transform="plus_one")
         if "lm_head.weight" in records:
-            add_fitq("lm_head.weight", "output.weight")
+            lm_kind = records["lm_head.weight"]["kind"]
+            if lm_kind == "int8row":
+                add_int8row_as_q8_0("lm_head.weight", "output.weight")
+            elif lm_kind in ("packed", "plain8"):
+                add_fitq("lm_head.weight", "output.weight")
+            else:
+                raise ValueError(f"Unsupported lm_head kind={lm_kind!r}")
 
         for l in range(n_layers):
             p = f"model.language_model.layers.{l}"
             add_f32(f"{p}.input_layernorm.weight", f"blk.{l}.attn_norm.weight", transform="plus_one")
             add_f32(f"{p}.post_attention_layernorm.weight", f"blk.{l}.post_attention_norm.weight", transform="plus_one")
             if layer_types[l] == "linear_attention":
-                add_fitq(f"{p}.linear_attn.in_proj_qkv.weight", f"blk.{l}.attn_qkv.weight")
-                add_fitq(f"{p}.linear_attn.in_proj_z.weight", f"blk.{l}.attn_gate.weight")
-                add_fitq(f"{p}.linear_attn.out_proj.weight", f"blk.{l}.ssm_out.weight")
-                add_f32(f"{p}.linear_attn.in_proj_b.weight", f"blk.{l}.ssm_beta.weight")
-                add_f32(f"{p}.linear_attn.in_proj_a.weight", f"blk.{l}.ssm_alpha.weight")
-                add_f32(f"{p}.linear_attn.conv1d.weight", f"blk.{l}.ssm_conv1d.weight", transform="squeeze_conv1d")
-                add_f32(f"{p}.linear_attn.dt_bias", f"blk.{l}.ssm_dt.bias")
+                add_fitq(
+                    f"{p}.linear_attn.in_proj_qkv.weight",
+                    f"blk.{l}.attn_qkv.weight",
+                    perm_out_offset=2 * nk * dk if v_perm is not None else None,
+                )
+                add_fitq(
+                    f"{p}.linear_attn.in_proj_z.weight",
+                    f"blk.{l}.attn_gate.weight",
+                    perm_out_offset=0 if v_perm is not None else None,
+                )
+                add_fitq(
+                    f"{p}.linear_attn.out_proj.weight",
+                    f"blk.{l}.ssm_out.weight",
+                    perm_in=v_perm is not None,
+                )
+                add_f32(f"{p}.linear_attn.in_proj_b.weight", f"blk.{l}.ssm_beta.weight", transform="perm_v_rows")
+                add_f32(f"{p}.linear_attn.in_proj_a.weight", f"blk.{l}.ssm_alpha.weight", transform="perm_v_rows")
+                add_f32(
+                    f"{p}.linear_attn.conv1d.weight",
+                    f"blk.{l}.ssm_conv1d.weight",
+                    transform="squeeze_conv1d_perm_v" if v_perm is not None else "squeeze_conv1d",
+                )
+                add_f32(f"{p}.linear_attn.dt_bias", f"blk.{l}.ssm_dt.bias", transform="perm_v_rows")
                 add_f32(f"{p}.linear_attn.A_log", f"blk.{l}.ssm_a", transform="neg_exp")
                 add_f32(f"{p}.linear_attn.norm.weight", f"blk.{l}.ssm_norm.weight")
             elif layer_types[l] == "full_attention":
@@ -2036,9 +2365,19 @@ def import_manifest_v2(
                 add_f32(f"{p}.self_attn.k_norm.weight", f"blk.{l}.attn_k_norm.weight", transform="plus_one")
             else:
                 raise ValueError(f"Unknown layer_type={layer_types[l]!r}")
-            add_fitq(f"{p}.mlp.gate_proj.weight", f"blk.{l}.ffn_gate.weight")
-            add_fitq(f"{p}.mlp.up_proj.weight", f"blk.{l}.ffn_up.weight")
-            add_fitq(f"{p}.mlp.down_proj.weight", f"blk.{l}.ffn_down.weight")
+            if is_moe:
+                add_f32(f"{p}.mlp.gate.weight", f"blk.{l}.ffn_gate_inp.weight")
+                if shared_ff > 0:
+                    add_fitq(f"{p}.mlp.shared_expert.gate_proj.weight", f"blk.{l}.ffn_gate_shexp.weight")
+                    add_fitq(f"{p}.mlp.shared_expert.up_proj.weight", f"blk.{l}.ffn_up_shexp.weight")
+                    add_fitq(f"{p}.mlp.shared_expert.down_proj.weight", f"blk.{l}.ffn_down_shexp.weight")
+                    if f"{p}.mlp.shared_expert_gate.weight" in records:
+                        add_f32(f"{p}.mlp.shared_expert_gate.weight", f"blk.{l}.ffn_gate_inp_shexp.weight")
+                add_moe_experts_layer(l, p)
+            else:
+                add_fitq(f"{p}.mlp.gate_proj.weight", f"blk.{l}.ffn_gate.weight")
+                add_fitq(f"{p}.mlp.up_proj.weight", f"blk.{l}.ffn_up.weight")
+                add_fitq(f"{p}.mlp.down_proj.weight", f"blk.{l}.ffn_down.weight")
 
         # Account for every unused source record (signs, vision, mtp) before writing
         excluded: dict[str, list[str]] = {"signs": [], "vision": [], "mtp": [], "other": []}
@@ -2070,39 +2409,41 @@ def import_manifest_v2(
                 token_types[idx] = 3 if info.get("special", False) else 4
         merges = [" ".join(m) if isinstance(m, list) else str(m) for m in tok_json["model"].get("merges", [])]
 
-        def _added_id(tok_val: Any, default: int) -> int:
+        def _added_id(tok_val: Any, default: int | None) -> int | None:
             if isinstance(tok_val, dict):
                 tok_val = tok_val.get("content")
-            for idx, info in added.items():
-                if info.get("content") == tok_val:
-                    return idx
+            if tok_val is not None:
+                for idx, info in added.items():
+                    if info.get("content") == tok_val:
+                        return idx
             return default
 
-        eos_id = _added_id(tok_cfg.get("eos_token"), 248044)
-        pad_id = _added_id(tok_cfg.get("pad_token"), eos_id)
+        eos_id = _added_id(tok_cfg.get("eos_token"), int(tcfg.get("eos_token_id", 248044)))
+        pad_id = _added_id(tok_cfg.get("pad_token"), int(tcfg.get("pad_token_id", eos_id)))
+        bos_id = _added_id(tok_cfg.get("bos_token"), tcfg.get("bos_token_id"))
 
         kv_entries = [
-            kv_bytes("general.architecture", GGUF_STRING, "qwen35"),
+            kv_bytes("general.architecture", GGUF_STRING, arch),
             kv_bytes("general.name", GGUF_STRING, out_gguf.stem),
             kv_bytes("general.alignment", GGUF_UINT32, 32),
-            kv_bytes("qwen35.block_count", GGUF_UINT32, n_layers),
-            kv_bytes("qwen35.context_length", GGUF_UINT32, int(tcfg.get("max_position_embeddings", 262144))),
-            kv_bytes("qwen35.embedding_length", GGUF_UINT32, d_model),
-            kv_bytes("qwen35.feed_forward_length", GGUF_UINT32, d_ff),
-            kv_bytes("qwen35.attention.head_count", GGUF_UINT32, n_head),
-            kv_bytes("qwen35.attention.head_count_kv", GGUF_UINT32, n_head_kv),
-            kv_bytes("qwen35.attention.key_length", GGUF_UINT32, head_dim),
-            kv_bytes("qwen35.attention.value_length", GGUF_UINT32, head_dim),
-            kv_bytes("qwen35.attention.layer_norm_rms_epsilon", GGUF_FLOAT32, rms_eps),
-            kv_bytes("qwen35.rope.dimension_count", GGUF_UINT32, n_rot),
-            kv_bytes("qwen35.rope.freq_base", GGUF_FLOAT32, rope_theta),
-            kv_array("qwen35.rope.dimension_sections", GGUF_INT32, mrope_sec),
-            kv_bytes("qwen35.full_attention_interval", GGUF_UINT32, full_attn_interval),
-            kv_bytes("qwen35.ssm.conv_kernel", GGUF_UINT32, d_conv),
-            kv_bytes("qwen35.ssm.state_size", GGUF_UINT32, dk),
-            kv_bytes("qwen35.ssm.group_count", GGUF_UINT32, nk),
-            kv_bytes("qwen35.ssm.time_step_rank", GGUF_UINT32, nv),
-            kv_bytes("qwen35.ssm.inner_size", GGUF_UINT32, d_inner),
+            kv_bytes(f"{arch}.block_count", GGUF_UINT32, n_layers),
+            kv_bytes(f"{arch}.context_length", GGUF_UINT32, int(tcfg.get("max_position_embeddings", 262144))),
+            kv_bytes(f"{arch}.embedding_length", GGUF_UINT32, d_model),
+            kv_bytes(f"{arch}.feed_forward_length", GGUF_UINT32, d_ff),
+            kv_bytes(f"{arch}.attention.head_count", GGUF_UINT32, n_head),
+            kv_bytes(f"{arch}.attention.head_count_kv", GGUF_UINT32, n_head_kv),
+            kv_bytes(f"{arch}.attention.key_length", GGUF_UINT32, head_dim),
+            kv_bytes(f"{arch}.attention.value_length", GGUF_UINT32, head_dim),
+            kv_bytes(f"{arch}.attention.layer_norm_rms_epsilon", GGUF_FLOAT32, rms_eps),
+            kv_bytes(f"{arch}.rope.dimension_count", GGUF_UINT32, n_rot),
+            kv_bytes(f"{arch}.rope.freq_base", GGUF_FLOAT32, rope_theta),
+            kv_array(f"{arch}.rope.dimension_sections", GGUF_INT32, mrope_sec),
+            kv_bytes(f"{arch}.full_attention_interval", GGUF_UINT32, full_attn_interval),
+            kv_bytes(f"{arch}.ssm.conv_kernel", GGUF_UINT32, d_conv),
+            kv_bytes(f"{arch}.ssm.state_size", GGUF_UINT32, dk),
+            kv_bytes(f"{arch}.ssm.group_count", GGUF_UINT32, nk),
+            kv_bytes(f"{arch}.ssm.time_step_rank", GGUF_UINT32, nv),
+            kv_bytes(f"{arch}.ssm.inner_size", GGUF_UINT32, d_inner),
             kv_bytes("snap.fitq2.version", GGUF_UINT32, 2),
             kv_bytes("snap.fitq2.swizzle", GGUF_STRING, "oryon_nt_kt_v1"),
             kv_bytes("snap.fitq2.dense_native", GGUF_UINT32, 1),
@@ -2112,10 +2453,21 @@ def import_manifest_v2(
             kv_array("tokenizer.ggml.tokens", GGUF_STRING, tokens),
             kv_array("tokenizer.ggml.token_type", GGUF_INT32, token_types),
             kv_array("tokenizer.ggml.merges", GGUF_STRING, merges),
-            kv_bytes("tokenizer.ggml.eos_token_id", GGUF_UINT32, eos_id),
-            kv_bytes("tokenizer.ggml.padding_token_id", GGUF_UINT32, pad_id),
+            kv_bytes("tokenizer.ggml.eos_token_id", GGUF_UINT32, int(eos_id)),
+            kv_bytes("tokenizer.ggml.padding_token_id", GGUF_UINT32, int(pad_id)),
             kv_bytes("tokenizer.ggml.add_bos_token", GGUF_BOOL, False),
         ]
+        if bos_id is not None:
+            kv_entries.append(kv_bytes("tokenizer.ggml.bos_token_id", GGUF_UINT32, int(bos_id)))
+        if is_moe:
+            kv_entries.extend([
+                kv_bytes(f"{arch}.expert_count", GGUF_UINT32, n_experts),
+                kv_bytes(f"{arch}.expert_used_count", GGUF_UINT32, n_used),
+                kv_bytes(f"{arch}.expert_feed_forward_length", GGUF_UINT32, moe_ff),
+                kv_bytes(f"{arch}.expert_shared_count", GGUF_UINT32, 1 if shared_ff > 0 else 0),
+                kv_bytes(f"{arch}.expert_weights_norm", GGUF_BOOL, bool(tcfg.get("norm_topk_prob", True))),
+                kv_bytes(f"{arch}.expert_gating_func", GGUF_UINT32, 1),
+            ])
         tmpl = pack_dir / "chat_template.jinja"
         if tmpl.is_file():
             kv_entries.append(kv_bytes("tokenizer.chat_template", GGUF_STRING, tmpl.read_text(encoding="utf-8")))
@@ -2124,7 +2476,8 @@ def import_manifest_v2(
         receipt = {
             "format": "misfit-fitq2-import/1",
             "source_format": "manifest_v2",
-            "arch": "qwen35",
+            "arch": arch,
+            "v_head_perm": "grouped->strided" if v_perm is not None else "identity",
             "weights_sha256": manifest.get("weights_sha256"),
             "out_gguf": str(out_gguf.name),
             "out_gguf_bytes": out_bytes,
@@ -2275,7 +2628,7 @@ def import_lfm3(pack_dir: pathlib.Path, out_gguf: pathlib.Path, receipt_path: pa
                 raise ValueError(f"Duplicate mapping of source record {src!r}")
             used.add(src)
             _dt, sh = pool.meta(src)
-            out_sh = [sh[0], sh[2]] if (transform == "squeeze_conv1d" and len(sh) == 3 and sh[1] == 1) else list(sh)
+            out_sh = [sh[0], sh[2]] if (transform in ("squeeze_conv1d", "squeeze_conv1d_perm_v") and len(sh) == 3 and sh[1] == 1) else list(sh)
             nbytes = math.prod(out_sh) * 4
 
             def make_prod(s_k: str = src, tr: str = transform) -> Callable[[], bytes]:

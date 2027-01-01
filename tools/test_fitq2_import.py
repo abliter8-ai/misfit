@@ -745,6 +745,268 @@ class Fitq2ImportTests(unittest.TestCase):
             self.assertIn("blk.1.ffn_down.weight", names)
             self.assertEqual(len([n for n in names if "vision" in n]), 0)
 
+    def test_manifest_v2_qwen35moe_fused_experts_and_vperm(self) -> None:
+        rng = np.random.default_rng(2027)
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            pack = root / "q35moe_pack"
+            pack.mkdir()
+            d = 256
+            moe_ff = 128
+            shared_ff = 128
+            n_exp = 4
+            n_used = 2
+            nk, nv, dk, dv = 2, 4, 128, 128
+            qkv_n = 2 * nk * dk + nv * dv  # 256 + 256 + 512 = 1024
+            z_n = nv * dv  # 512
+            vocab = 128
+            (pack / "config.json").write_text(json.dumps({
+                "model_type": "qwen3_5_moe",
+                "hidden_size": d,
+                "intermediate_size": moe_ff,
+                "moe_intermediate_size": moe_ff,
+                "shared_expert_intermediate_size": shared_ff,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 128,
+                "num_experts": n_exp,
+                "num_experts_per_tok": n_used,
+                "norm_topk_prob": True,
+                "linear_conv_kernel_dim": 4,
+                "linear_key_head_dim": dk,
+                "linear_num_key_heads": nk,
+                "linear_num_value_heads": nv,
+                "linear_value_head_dim": dv,
+                "vocab_size": vocab,
+                "bos_token_id": 125,
+                "eos_token_id": 126,
+                "pad_token_id": 124,
+                "rms_norm_eps": 1e-6,
+                "layer_types": ["linear_attention", "full_attention"],
+                "rope_parameters": {"rope_theta": 10000000.0, "partial_rotary_factor": 0.25, "mrope_section": [11, 5, 0]},
+            }), encoding="utf-8")
+            (pack / "tokenizer.json").write_text(json.dumps({
+                "model": {"vocab": {f"t{i}": i for i in range(124)}, "merges": []},
+                "added_tokens": [
+                    {"id": 124, "content": "<|endoftext|>", "special": True},
+                    {"id": 125, "content": "<|im_start|>", "special": True},
+                    {"id": 126, "content": "<|im_end|>", "special": True},
+                    {"id": 127, "content": "<|extra|>", "special": True},
+                ],
+            }), encoding="utf-8")
+            (pack / "tokenizer_config.json").write_text(json.dumps({
+                "bos_token": "<|im_start|>", "eos_token": "<|im_end|>", "pad_token": "<|endoftext|>",
+            }), encoding="utf-8")
+
+            tensors: dict[str, np.ndarray] = {}
+            recs: dict[str, dict[str, object]] = {}
+
+            def add_signs(name: str, elems: int) -> str:
+                key = f"{name}.signs"
+                tensors[key] = rng.integers(1, 1 << 30, size=(elems // 32,), dtype="<u4")
+                recs[name] = {"kind": "signs", "shape": [elems], "parts": {"bits": key}}
+                return name
+
+            def add_fitq(name: str, n: int, k: int, sign_in: str, *, kind: str = "packed", code: str = "fq4", with_weight_sfx: bool = True) -> None:
+                s_row_k = f"{name}.s_row"
+                os_k = f"{name}.out_signs"
+                tensors[s_row_k] = (np.arange(n, dtype=np.float32) + 1.0) * 0.001
+                tensors[os_k] = rng.integers(1, 1 << 30, size=(n // 32,), dtype="<u4")
+                if kind == "packed":
+                    st_k = f"{name}.streams"
+                    w = imp.CODE_BY_NAME[code][2]
+                    tensors[st_k] = rng.integers(0, 1 << 30, size=(k // 16, n // 16, w), dtype="<u4")
+                    recs[name] = {
+                        "kind": "packed", "code": code, "shape": [n, k], "rot_in": 128, "rot_out": 128,
+                        "sign_in": sign_in, "parts": {"streams": st_k, "s_row": s_row_k, "out_signs": os_k},
+                    }
+                else:
+                    q_k = f"{name}.q"
+                    tensors[q_k] = rng.integers(0, 256, size=(n, k), dtype=np.uint8)
+                    recs[name] = {
+                        "kind": "plain8", "shape": [n, k], "rot_in": 128, "rot_out": 128,
+                        "sign_in": sign_in, "parts": {"u8": q_k, "s_row": s_row_k, "out_signs": os_k},
+                    }
+
+            def add_ex(name: str, arr: np.ndarray) -> None:
+                tensors[name] = arr.astype(np.float32)
+                recs[name] = {"kind": "exact", "shape": list(arr.shape), "parts": {"data": name}}
+
+            # int8row embedding + int8row lm_head
+            for src in ("model.language_model.embed_tokens.weight", "lm_head.weight"):
+                tensors[f"{src}.q"] = rng.integers(1, 255, size=(vocab, d), dtype=np.uint8)
+                tensors[f"{src}.scales"] = np.full((vocab,), 0.05, dtype=np.float16)
+                recs[src] = {"kind": "int8row", "shape": [vocab, d], "parts": {"u8": f"{src}.q", "scale": f"{src}.scales"}}
+            add_ex("model.language_model.norm.weight", np.zeros((d,), dtype=np.float32))
+
+            # Layer 0: linear_attention + MoE
+            p0 = "model.language_model.layers.0"
+            s_qkv = add_signs("L0.in.linear_attn.in_proj_qkv", d)
+            s_out = add_signs("L0.in.linear_attn.out_proj", z_n)
+            s_gu = add_signs("L0.in.mlp.experts.gate_up", d)
+            s_sd = add_signs("L0.in.mlp.shared_expert.down_proj", shared_ff)
+            add_ex(f"{p0}.input_layernorm.weight", np.zeros((d,), dtype=np.float32))
+            add_ex(f"{p0}.post_attention_layernorm.weight", np.zeros((d,), dtype=np.float32))
+            add_fitq(f"{p0}.linear_attn.in_proj_qkv.weight", qkv_n, d, s_qkv, code="fq5p5")
+            add_fitq(f"{p0}.linear_attn.in_proj_z.weight", z_n, d, s_qkv, code="fq5p5")
+            add_fitq(f"{p0}.linear_attn.out_proj.weight", d, z_n, s_out, kind="plain8")
+            add_ex(f"{p0}.linear_attn.in_proj_b.weight", np.arange(nv * d, dtype=np.float32).reshape(nv, d))
+            add_ex(f"{p0}.linear_attn.in_proj_a.weight", np.arange(nv * d, dtype=np.float32).reshape(nv, d) + 100.0)
+            add_ex(f"{p0}.linear_attn.conv1d.weight", np.arange(qkv_n * 4, dtype=np.float32).reshape(qkv_n, 1, 4))
+            add_ex(f"{p0}.linear_attn.dt_bias", np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float32))
+            add_ex(f"{p0}.linear_attn.A_log", np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float32))
+            add_ex(f"{p0}.linear_attn.norm.weight", np.ones((dv,), dtype=np.float32) * 0.9)
+            add_ex(f"{p0}.mlp.gate.weight", rng.normal(size=(n_exp, d)).astype(np.float32))
+            add_ex(f"{p0}.mlp.shared_expert_gate.weight", rng.normal(size=(1, d)).astype(np.float32))
+            add_fitq(f"{p0}.mlp.shared_expert.gate_proj.weight", shared_ff, d, s_gu, code="fq6")
+            add_fitq(f"{p0}.mlp.shared_expert.up_proj.weight", shared_ff, d, s_gu, code="fq6")
+            add_fitq(f"{p0}.mlp.shared_expert.down_proj.weight", d, shared_ff, s_sd, code="fq6")
+            for e in range(n_exp):
+                s_dn = add_signs(f"L0.in.mlp.experts.{e}.down", moe_ff)
+                add_fitq(f"{p0}.mlp.experts.{e}.gate_up", 2 * moe_ff, d, s_gu, code="fq3" if e % 2 == 0 else "fq4")
+                add_fitq(f"{p0}.mlp.experts.{e}.down", d, moe_ff, s_dn, code="fq3p5")
+
+            # Layer 1: full_attention + MoE
+            p1 = "model.language_model.layers.1"
+            s_q = add_signs("L1.in.self_attn.q_proj", d)
+            s_o = add_signs("L1.in.self_attn.o_proj", 512)
+            s_gu1 = add_signs("L1.in.mlp.experts.gate_up", d)
+            s_sd1 = add_signs("L1.in.mlp.shared_expert.down_proj", shared_ff)
+            add_ex(f"{p1}.input_layernorm.weight", np.zeros((d,), dtype=np.float32))
+            add_ex(f"{p1}.post_attention_layernorm.weight", np.zeros((d,), dtype=np.float32))
+            add_fitq(f"{p1}.self_attn.q_proj.weight", 1024, d, s_q, code="fq6")
+            add_fitq(f"{p1}.self_attn.k_proj.weight", 256, d, s_q, code="fq6")
+            add_fitq(f"{p1}.self_attn.v_proj.weight", 256, d, s_q, code="fq6")
+            add_fitq(f"{p1}.self_attn.o_proj.weight", d, 512, s_o, code="fq6")
+            add_ex(f"{p1}.self_attn.q_norm.weight", np.zeros((128,), dtype=np.float32))
+            add_ex(f"{p1}.self_attn.k_norm.weight", np.zeros((128,), dtype=np.float32))
+            add_ex(f"{p1}.mlp.gate.weight", rng.normal(size=(n_exp, d)).astype(np.float32))
+            add_ex(f"{p1}.mlp.shared_expert_gate.weight", rng.normal(size=(1, d)).astype(np.float32))
+            add_fitq(f"{p1}.mlp.shared_expert.gate_proj.weight", shared_ff, d, s_gu1, code="fq6")
+            add_fitq(f"{p1}.mlp.shared_expert.up_proj.weight", shared_ff, d, s_gu1, code="fq6")
+            add_fitq(f"{p1}.mlp.shared_expert.down_proj.weight", d, shared_ff, s_sd1, code="fq6")
+            for e in range(n_exp):
+                s_dn = add_signs(f"L1.in.mlp.experts.{e}.down", moe_ff)
+                add_fitq(f"{p1}.mlp.experts.{e}.gate_up", 2 * moe_ff, d, s_gu1, code="fq4")
+                add_fitq(f"{p1}.mlp.experts.{e}.down", d, moe_ff, s_dn, code="fq4")
+
+            write_safetensors(pack / "model.safetensors", tensors)
+            (pack / "fitq_manifest.json").write_text(json.dumps({
+                "format": "FITQ", "version": "2.0", "tile_order": "input_major", "tensors": recs,
+            }), encoding="utf-8")
+
+            out_gguf = root / "q35moe.gguf"
+            receipt_p = root / "receipt.json"
+            rec = imp.import_manifest_v2(pack, out_gguf, receipt_p)
+            self.assertEqual(rec["arch"], "qwen35moe")
+            self.assertEqual(rec["v_head_perm"], "grouped->strided")
+            self.assertEqual(rec["excluded_counts"]["other"], 0)
+
+            # Parse GGUF header and verify exact tensor contents for v_perm=[0,2,1,3] & fused gate_up splits
+            raw = out_gguf.read_bytes()
+            ver, nt, nkv_cnt = struct.unpack_from("<IQQ", raw, 4)
+            self.assertEqual(ver, 3)
+            off = 24
+            def rstr() -> str:
+                nonlocal off
+                ln = struct.unpack_from("<Q", raw, off)[0]; off += 8
+                s = raw[off:off + ln].decode("utf-8"); off += ln
+                return s
+            def rval(t: int):
+                nonlocal off
+                if t == 7: v = bool(raw[off]); off += 1; return v
+                if t == 4: v = struct.unpack_from("<I", raw, off)[0]; off += 4; return v
+                if t == 5: v = struct.unpack_from("<i", raw, off)[0]; off += 4; return v
+                if t == 6: v = struct.unpack_from("<f", raw, off)[0]; off += 4; return v
+                if t == 8: return rstr()
+                if t == 9:
+                    et, ln = struct.unpack_from("<IQ", raw, off); off += 12
+                    return [rval(et) for _ in range(ln)]
+                raise AssertionError(f"unexpected type {t}")
+            kvs: dict[str, object] = {}
+            for _ in range(nkv_cnt):
+                k = rstr(); t = struct.unpack_from("<I", raw, off)[0]; off += 4
+                kvs[k] = rval(t)
+            tinfo: dict[str, tuple[list[int], int, int]] = {}
+            for _ in range(nt):
+                nm = rstr(); nd = struct.unpack_from("<I", raw, off)[0]; off += 4
+                dims = list(struct.unpack_from(f"<{nd}Q", raw, off)); off += 8 * nd
+                gty, toff = struct.unpack_from("<IQ", raw, off); off += 12
+                tinfo[nm] = (dims, gty, toff)
+            data_base = imp.align_up(off, 32)
+            self.assertEqual(kvs["general.architecture"], "qwen35moe")
+            self.assertEqual(kvs["qwen35moe.expert_count"], n_exp)
+            self.assertEqual(kvs["qwen35moe.expert_used_count"], n_used)
+            self.assertEqual(kvs["tokenizer.ggml.bos_token_id"], 125)
+            self.assertEqual(kvs["tokenizer.ggml.eos_token_id"], 126)
+            self.assertEqual(kvs["tokenizer.ggml.padding_token_id"], 124)
+            self.assertEqual(kvs["tokenizer.ggml.add_bos_token"], False)
+
+            perm = np.array([0, 2, 1, 3], dtype=np.int64)
+            def get_bytes(nm: str, sz: int) -> bytes:
+                base = data_base + tinfo[nm][2]
+                return raw[base:base + sz]
+
+            # Check dt_bias & ssm_a permuted by [0, 2, 1, 3]
+            dt_got = np.frombuffer(get_bytes("blk.0.ssm_dt.bias", 16), dtype="<f4")
+            np.testing.assert_array_equal(dt_got, np.array([10.0, 30.0, 20.0, 40.0], dtype=np.float32))
+            sa_got = np.frombuffer(get_bytes("blk.0.ssm_a", 16), dtype="<f4")
+            np.testing.assert_allclose(sa_got, -np.exp(np.array([0.0, 2.0, 1.0, 3.0], dtype=np.float32)))
+
+            # Check conv1d V-slice permuted, Q/K untouched
+            conv_got = np.frombuffer(get_bytes("blk.0.ssm_conv1d.weight", qkv_n * 4 * 4), dtype="<f4").reshape(qkv_n, 4)
+            conv_src = tensors[f"{p0}.linear_attn.conv1d.weight"][:, 0, :]
+            np.testing.assert_array_equal(conv_got[:512], conv_src[:512])
+            np.testing.assert_array_equal(conv_got[512:], conv_src[512:].reshape(4, 128, 4)[perm].reshape(512, 4))
+
+            # Check in_proj_qkv V-slice s_row & tiles permuted, Q/K untouched
+            qkv_slab = get_bytes("blk.0.attn_qkv.weight", imp.ftq2_slab_size(qkv_n, d, 44, True, True, False))
+            qh = parse_ftq2_header(qkv_slab)
+            q_sr = np.frombuffer(qkv_slab, dtype="<f4", count=qkv_n, offset=qh["off_srow"])
+            src_sr = tensors[f"{p0}.linear_attn.in_proj_qkv.weight.s_row"]
+            np.testing.assert_array_equal(q_sr[:512], src_sr[:512])
+            np.testing.assert_array_equal(q_sr[512:], src_sr[512:].reshape(4, 128)[perm].reshape(512))
+
+            # Check plain8 out_proj matches permuting q_u8 columns BEFORE tiling, plus suh input signs permuted
+            op_slab = get_bytes("blk.0.ssm_out.weight", imp.ftq2_slab_size(d, z_n, 64, True, True, False))
+            oh = parse_ftq2_header(op_slab)
+            op_suh = np.frombuffer(op_slab, dtype="<u4", count=z_n // 32, offset=oh["off_suh"])
+            np.testing.assert_array_equal(op_suh, tensors["L0.in.linear_attn.out_proj.signs"].reshape(4, 4)[perm].reshape(16))
+            op_tiles = np.frombuffer(op_slab, dtype="<u4", count=(d // 16) * (z_n // 16) * 64, offset=oh["off_tiles"]).reshape(d // 16, z_n // 16, 64)
+            q_perm = tensors[f"{p0}.linear_attn.out_proj.weight.q"].reshape(d, 4, 128)[:, perm, :].reshape(d, z_n)
+            ref_tiles = np.ascontiguousarray(q_perm.reshape(d // 16, 16, z_n // 16, 16).transpose(0, 2, 1, 3)).view("<u4").reshape(d // 16, z_n // 16, 64)
+            np.testing.assert_array_equal(op_tiles, ref_tiles)
+
+            # Check FTQG v1 split of fused gate_up for expert 0 (fq3) and expert 1 (fq4)
+            for role, half in (("gate", 0), ("up", 1)):
+                nm = f"blk.0.ffn_{role}_exps.weight"
+                base = data_base + tinfo[nm][2]
+                magic, fver, cnt = struct.unpack_from("<4sII", raw, base)
+                self.assertEqual((magic, fver, cnt), (b"FTQG", 1, n_exp))
+                offs = struct.unpack_from(f"<{n_exp + 1}I", raw, base + 12)
+                for e, code in ((0, "fq3"), (1, "fq4")):
+                    w = imp.CODE_BY_NAME[code][2]
+                    eslab = raw[base + offs[e]:base + offs[e] + imp.ftq2_slab_size(moe_ff, d, w, True, True, False)]
+                    eh = parse_ftq2_header(eslab)
+                    self.assertEqual((eh["code_id"], eh["rows_n"], eh["cols_k"]), (imp.CODE_BY_NAME[code][0], moe_ff, d))
+                    esr = np.frombuffer(eslab, dtype="<f4", count=moe_ff, offset=eh["off_srow"])
+                    src_gu_sr = tensors[f"{p0}.mlp.experts.{e}.gate_up.s_row"]
+                    np.testing.assert_array_equal(esr, src_gu_sr[half * moe_ff:(half + 1) * moe_ff])
+                    etiles = np.frombuffer(eslab, dtype="<u4", count=(moe_ff // 16) * (d // 16) * w, offset=eh["off_tiles"]).reshape(moe_ff // 16, d // 16, w)
+                    src_st = tensors[f"{p0}.mlp.experts.{e}.gate_up.streams"]
+                    np.testing.assert_array_equal(etiles, src_st[:, half * (moe_ff // 16):(half + 1) * (moe_ff // 16), :].transpose(1, 0, 2))
+                    esvh = np.frombuffer(eslab, dtype="<u4", count=moe_ff // 32, offset=eh["off_svh"])
+                    np.testing.assert_array_equal(esvh, tensors[f"{p0}.mlp.experts.{e}.gate_up.out_signs"][half * (moe_ff // 32):(half + 1) * (moe_ff // 32)])
+
+            # Unaccounted stray record must fail before writing
+            recs["stray.unknown"] = {"kind": "exact"}
+            (pack / "fitq_manifest.json").write_text(json.dumps({
+                "format": "FITQ", "version": "2.0", "tile_order": "input_major", "tensors": recs,
+            }), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                imp.import_manifest_v2(pack, root / "bad.gguf", root / "bad.json")
+
 
 if __name__ == "__main__":
     unittest.main()
