@@ -877,7 +877,13 @@ pub struct Fitq2A8 {
 }
 
 impl Fitq2A8 {
+    #[inline]
+    pub fn needs_mm2x8() -> bool {
+        cfg!(target_arch = "aarch64")
+    }
+
     pub fn prepare_space(&mut self, m: usize, k: usize, rot_in: usize, build_mm2x8: bool) {
+        let build_mm2x8 = build_mm2x8 && Self::needs_mm2x8();
         let b = choose_a8_block(k, rot_in);
         let n_blk = k / b;
         let m_pairs = m.div_ceil(2);
@@ -1074,6 +1080,7 @@ impl Fitq2A8 {
         suh_bits: Option<&[u32]>,
         build_mm2x8: bool,
     ) {
+        let build_mm2x8 = build_mm2x8 && Self::needs_mm2x8();
         self.prepare_space(m, k, rot_in, build_mm2x8);
         for row_idx in 0..m {
             self.tmp_row[..k].copy_from_slice(&x[row_idx * x_stride..row_idx * x_stride + k]);
@@ -1096,6 +1103,7 @@ impl Fitq2A8 {
         build_mm2x8: bool,
     ) {
         debug_assert!(k <= nb * 256);
+        let build_mm2x8 = build_mm2x8 && Self::needs_mm2x8();
         self.prepare_space(nv, k, rot_in, build_mm2x8);
         for v in 0..nv {
             Self::unpack_q8g_row(&g[v * nb..(v + 1) * nb], k, &mut self.tmp_row[..k]);

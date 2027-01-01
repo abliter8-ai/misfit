@@ -166,6 +166,7 @@ pub fn prepare_fitq2_a8_from_f32(
         return a8;
     }
     let mut a8 = Fitq2A8::default();
+    let build_mm2x8 = build_mm2x8 && Fitq2A8::needs_mm2x8();
     a8.prepare_space(nv, k, rot_in, build_mm2x8);
     let b = a8.a8_block;
     let n_blk = a8.blocks_per_row;
@@ -215,6 +216,7 @@ pub fn prepare_fitq2_a8_from_q8(
         return a8;
     }
     let mut a8 = Fitq2A8::default();
+    let build_mm2x8 = build_mm2x8 && Fitq2A8::needs_mm2x8();
     a8.prepare_space(nv, k, rot_in, build_mm2x8);
     let b = a8.a8_block;
     let n_blk = a8.blocks_per_row;
@@ -2733,13 +2735,13 @@ pub(crate) fn run_ejobs_fitq2_f32<A: Fn(&[f32], &[f32], &mut [f32]) + Sync>(
         let k = src.k;
         let n_blk = src.blocks_per_row;
         let mut a8 = kernels::fitq2::Fitq2A8::default();
-        a8.prepare_space(nv, k, rot_in, nv >= 2);
+        a8.prepare_space(nv, k, rot_in, kernels::fitq2::Fitq2A8::needs_mm2x8() && nv >= 2);
         for (i, &t) in toks.iter().enumerate() {
             a8.q8_linear[i * k..(i + 1) * k].copy_from_slice(&src.q8_linear[t * k..(t + 1) * k]);
             a8.sx[i * n_blk..(i + 1) * n_blk].copy_from_slice(&src.sx[t * n_blk..(t + 1) * n_blk]);
             a8.sum_a[i * n_blk..(i + 1) * n_blk].copy_from_slice(&src.sum_a[t * n_blk..(t + 1) * n_blk]);
         }
-        if nv >= 2 {
+        if kernels::fitq2::Fitq2A8::needs_mm2x8() && nv >= 2 {
             a8.pack_mm2x8();
         }
         a8
@@ -4730,22 +4732,30 @@ pub fn moe_token_with(
     } else {
         RC
     };
-    let gu_a8: Vec<[Option<kernels::fitq2::Fitq2A8>; 2]> = mats
-        .iter()
-        .map(|mj| {
-            let mk = |m: &Mat| {
-                if m.ty == kernels::TY_FITQ2 {
-                    let view = kernels::fitq2::Fitq2View::parse(m.data).expect("valid FTQ2 slab");
+    // Deduplicate input Hadamard-128 + A8 quantization across experts/shared sharing (cols_k, rot_in, suh_bits).
+    let mut a8_cache: Vec<(usize, usize, Option<&[u32]>, kernels::fitq2::Fitq2A8)> = Vec::new();
+    let mut gu_a8: Vec<[Option<usize>; 2]> = Vec::with_capacity(mats.len());
+    for mj in &mats {
+        let mut pair = [None, None];
+        for (which, m) in mj[..2].iter().enumerate() {
+            if m.ty == kernels::TY_FITQ2 {
+                let view = kernels::fitq2::Fitq2View::parse(m.data).expect("valid FTQ2 slab");
+                if let Some(pos) = a8_cache
+                    .iter()
+                    .position(|(ck, ri, suh, _)| *ck == view.cols_k && *ri == view.rot_in && *suh == view.suh_bits)
+                {
+                    pair[which] = Some(pos);
+                } else {
                     let mut a8 = kernels::fitq2::Fitq2A8::default();
                     a8.prepare_from_f32(xn, dm, 1, view.cols_k, view.rot_in, view.suh_bits, false);
-                    Some(a8)
-                } else {
-                    None
+                    let pos = a8_cache.len();
+                    a8_cache.push((view.cols_k, view.rot_in, view.suh_bits, a8));
+                    pair[which] = Some(pos);
                 }
-            };
-            [mk(&mj[0]), mk(&mj[1])]
-        })
-        .collect();
+            }
+        }
+        gu_a8.push(pair);
+    }
     let down_a8: Vec<std::sync::OnceLock<kernels::fitq2::Fitq2A8>> =
         (0..job_count).map(|_| std::sync::OnceLock::new()).collect();
     let per_job = 2 * ffmax / grc;
@@ -4820,7 +4830,7 @@ pub fn moe_token_with(
                 for (idx, &job) in jl.iter().enumerate() {
                     for which in 0..2 {
                         let v = &gu_views[idx][which];
-                        let a8 = gu_a8[job][which].as_ref().unwrap();
+                        let a8 = &a8_cache[gu_a8[job][which].unwrap()].3;
                         // SAFETY: each (job, which) owns disjoint slice [job*2*ffmax + which*ffmax .. + v.rows_n].
                         let ys = unsafe { gp.slice(job * 2 * ffmax + which * ffmax, v.rows_n) };
                         gu_batch.push((v, a8, ys, v.rows_n));
@@ -4881,7 +4891,7 @@ pub fn moe_token_with(
                     && grc.is_multiple_of(gr)
                     && (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) == 0;
                 if r0 < view.rows_n && (parallel_ok || r0 == 0) {
-                    let a8 = gu_a8[job][which].as_ref().unwrap();
+                    let a8 = &a8_cache[gu_a8[job][which].unwrap()].3;
                     let (tb, te) = if parallel_ok {
                         let n = grc.min(view.rows_n - r0);
                         (r0 / 16, (r0 + n) / 16)

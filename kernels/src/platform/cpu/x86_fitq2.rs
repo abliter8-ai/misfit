@@ -37,10 +37,10 @@ macro_rules! dispatch_code {
 
 #[inline(always)]
 unsafe fn prefetch_tile_t0(tw: *const u32, kt: usize, kt_total: usize, words: usize) {
-    if kt + 2 < kt_total {
+    if kt + 4 < kt_total {
         // SAFETY: prefetch is a non-faulting hint.
         unsafe {
-            let pf = tw.add(2 * words).cast::<i8>();
+            let pf = tw.add(4 * words).cast::<i8>();
             _mm_prefetch::<_MM_HINT_T0>(pf);
             if words * 4 > 64 {
                 _mm_prefetch::<_MM_HINT_T0>(pf.add(64));
@@ -179,6 +179,179 @@ pub unsafe fn quantize_block_avx2_a8(x_rot: &[f32], out_q8: &mut [i8]) -> (f32, 
 // =================================================================================================
 
 #[inline]
+const fn split_v4_idx_r(f0: usize, ks_c: usize) -> ([i32; 16], [i32; 16], [i32; 16], [i32; 16]) {
+    let wc = 2 * ks_c;
+    let total_bits = 32 * wc;
+    let mut i0 = [0i32; 16];
+    let mut i1 = [0i32; 16];
+    let mut r = [0i32; 16];
+    let mut ri = [0i32; 16];
+    let mut lane = 0;
+    while lane < 16 {
+        let t = 4 * f0 + lane;
+        let b = (((t + 1) * ks_c) as isize - 32).rem_euclid(total_bits as isize) as usize;
+        let w0 = b >> 5;
+        let sh = b & 31;
+        i0[lane] = w0 as i32;
+        i1[lane] = ((w0 + 1) % wc) as i32;
+        r[lane] = sh as i32;
+        ri[lane] = (32 - sh) as i32;
+        lane += 1;
+    }
+    (i0, i1, r, ri)
+}
+
+#[inline]
+#[target_feature(enable = "avx512f")]
+unsafe fn split_v4_4rows_zmm<
+    const L_BITS: usize,
+    const KS_C: usize,
+    const F_BITS: usize,
+    const N_NIBBLES: usize,
+    const SC: u32,
+    const DELTA: u32,
+    const F0: usize,
+>(
+    tw: &[u32],
+    tbl0: __m512i,
+    tbl1: __m512i,
+) -> __m512i {
+    // SAFETY: AVX-512F guaranteed; callers load tbl0 (words 0..16) and tbl1 (words 16..20 if wc > 16).
+    unsafe {
+        let (i0_a, i1_a, r_a, ri_a) = const { split_v4_idx_r(F0, KS_C) };
+        let idx0 = _mm512_loadu_si512(i0_a.as_ptr().cast());
+        let idx1 = _mm512_loadu_si512(i1_a.as_ptr().cast());
+        let rv = _mm512_loadu_si512(r_a.as_ptr().cast());
+        let riv = _mm512_loadu_si512(ri_a.as_ptr().cast());
+        let (hi, lo) = if 2 * KS_C <= 16 {
+            (_mm512_permutexvar_epi32(idx0, tbl0), _mm512_permutexvar_epi32(idx1, tbl0))
+        } else {
+            (_mm512_permutex2var_epi32(tbl0, idx0, tbl1), _mm512_permutex2var_epi32(tbl0, idx1, tbl1))
+        };
+        // In AVX-512, shifting right by 32 yields 0, so r == 0 returns `hi` identically without masking.
+        let mut x = _mm512_or_si512(_mm512_sllv_epi32(hi, rv), _mm512_srlv_epi32(lo, riv));
+        if L_BITS < 32 {
+            x = _mm512_and_si512(x, _mm512_set1_epi32(((1u32 << L_BITS) - 1) as i32));
+        }
+        let k0v = _mm512_setr_epi32(
+            0xA4B0_A0D3u32 as i32, 0x56A3_8BFBu32 as i32, 0x67BC_822Du32 as i32, 0xED74_4423u32 as i32,
+            0xA4B0_A0D3u32 as i32, 0x56A3_8BFBu32 as i32, 0x67BC_822Du32 as i32, 0xED74_4423u32 as i32,
+            0xA4B0_A0D3u32 as i32, 0x56A3_8BFBu32 as i32, 0x67BC_822Du32 as i32, 0xED74_4423u32 as i32,
+            0xA4B0_A0D3u32 as i32, 0x56A3_8BFBu32 as i32, 0x67BC_822Du32 as i32, 0xED74_4423u32 as i32,
+        );
+        let m0f = _mm512_set1_epi32(0x0F0F_0F0F);
+        let a = _mm512_mullo_epi32(x, k0v);
+        let ya = _mm512_and_si512(_mm512_srli_epi32::<4>(a), m0f);
+        let mut c = _mm512_sub_epi32(a, _mm512_sub_epi32(_mm512_slli_epi32::<4>(ya), ya));
+        if N_NIBBLES >= 3 {
+            let k1v = _mm512_setr_epi32(
+                0xCA26_0199u32 as i32, 0xE0A3_BAE7u32 as i32, 0x3054_1CA5u32 as i32, 0x6764_AA37u32 as i32,
+                0xCA26_0199u32 as i32, 0xE0A3_BAE7u32 as i32, 0x3054_1CA5u32 as i32, 0x6764_AA37u32 as i32,
+                0xCA26_0199u32 as i32, 0xE0A3_BAE7u32 as i32, 0x3054_1CA5u32 as i32, 0x6764_AA37u32 as i32,
+                0xCA26_0199u32 as i32, 0xE0A3_BAE7u32 as i32, 0x3054_1CA5u32 as i32, 0x6764_AA37u32 as i32,
+            );
+            let bw = _mm512_mullo_epi32(x, k1v);
+            if N_NIBBLES == 3 {
+                c = _mm512_add_epi32(c, _mm512_and_si512(bw, m0f));
+            } else {
+                let yb = _mm512_and_si512(_mm512_srli_epi32::<4>(bw), m0f);
+                c = _mm512_add_epi32(c, _mm512_sub_epi32(bw, _mm512_sub_epi32(_mm512_slli_epi32::<4>(yb), yb)));
+            }
+        }
+        let base = match SC {
+            1 => c,
+            3 => _mm512_add_epi32(c, _mm512_slli_epi32::<1>(c)),
+            4 => _mm512_slli_epi32::<2>(c),
+            _ => _mm512_mullo_epi32(c, _mm512_set1_epi32(SC as i32)),
+        };
+        let wc = 2 * KS_C;
+        let fv = match F_BITS {
+            0 => return base,
+            1 => {
+                let g0 = wc + (F0 >> 1);
+                let w2 = _mm512_castsi128_si512(_mm_loadl_epi64(tw.as_ptr().add(g0).cast()));
+                let wp = _mm512_permutexvar_epi32(_mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1), w2);
+                let sh = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7);
+                _mm512_and_si512(_mm512_srlv_epi32(wp, sh), _mm512_set1_epi32(0x0101_0101))
+            }
+            2 => {
+                let g0 = wc + F0;
+                let w4 = _mm512_castsi128_si512(_mm_loadu_si128(tw.as_ptr().add(g0).cast()));
+                let wp = _mm512_permutexvar_epi32(_mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3), w4);
+                let sh = _mm512_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6);
+                _mm512_and_si512(_mm512_srlv_epi32(wp, sh), _mm512_set1_epi32(0x0303_0303))
+            }
+            4 => {
+                let g0 = wc + 2 * F0;
+                let w8 = _mm512_castsi256_si512(_mm256_loadu_si256(tw.as_ptr().add(g0).cast()));
+                let wp = _mm512_permutexvar_epi32(_mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7), w8);
+                let sh = _mm512_setr_epi32(0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4);
+                _mm512_and_si512(_mm512_srlv_epi32(wp, sh), _mm512_set1_epi32(0x0F0F_0F0F))
+            }
+            _ => unreachable!(),
+        };
+        let scaled_fv = match DELTA {
+            4 => _mm512_slli_epi32::<2>(fv),
+            8 => _mm512_slli_epi32::<3>(fv),
+            _ => _mm512_mullo_epi32(fv, _mm512_set1_epi32(DELTA as i32)),
+        };
+        _mm512_add_epi32(base, scaled_fv)
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f")]
+unsafe fn decode_tile_4x4_zmm<const CODE_IDX: usize>(tw: &[u32]) -> [__m512i; 4] {
+    // SAFETY: AVX-512F guaranteed; tile word counts match CODE_TABLE.
+    unsafe {
+        if CODE_IDX == 15 {
+            let p = tw.as_ptr();
+            return [
+                _mm512_loadu_si512(p.cast()),
+                _mm512_loadu_si512(p.add(16).cast()),
+                _mm512_loadu_si512(p.add(32).cast()),
+                _mm512_loadu_si512(p.add(48).cast()),
+            ];
+        }
+        if matches!(CODE_IDX, 6..=11 | 13..=14) {
+            let tbl0 = _mm512_loadu_si512(tw.as_ptr().cast());
+            let tbl1 = if CODE_IDX == 7 || CODE_IDX == 11 {
+                _mm512_castsi128_si512(_mm_loadu_si128(tw.as_ptr().add(16).cast()))
+            } else {
+                _mm512_setzero_si512()
+            };
+            macro_rules! dec4 {
+                ($l:expr, $k:expr, $f:expr, $n:expr, $s:expr, $d:expr) => {
+                    [
+                        split_v4_4rows_zmm::<$l, $k, $f, $n, $s, $d, 0>(tw, tbl0, tbl1),
+                        split_v4_4rows_zmm::<$l, $k, $f, $n, $s, $d, 4>(tw, tbl0, tbl1),
+                        split_v4_4rows_zmm::<$l, $k, $f, $n, $s, $d, 8>(tw, tbl0, tbl1),
+                        split_v4_4rows_zmm::<$l, $k, $f, $n, $s, $d, 12>(tw, tbl0, tbl1),
+                    ]
+                };
+            }
+            return match CODE_IDX {
+                6 => dec4!(32, 8, 0, 3, 1, 0),
+                7 => dec4!(32, 10, 0, 3, 1, 0),
+                8 => dec4!(32, 8, 1, 2, 1, 8),
+                9 => dec4!(24, 6, 2, 2, 1, 4),
+                10 => dec4!(32, 8, 2, 3, 1, 4),
+                11 => dec4!(32, 10, 2, 3, 1, 4),
+                13 => dec4!(24, 6, 4, 3, 3, 4),
+                14 => dec4!(32, 8, 4, 4, 3, 4),
+                _ => unreachable!(),
+            };
+        }
+        [
+            decode_4rows_zmm::<CODE_IDX>(tw, 0),
+            decode_4rows_zmm::<CODE_IDX>(tw, 4),
+            decode_4rows_zmm::<CODE_IDX>(tw, 8),
+            decode_4rows_zmm::<CODE_IDX>(tw, 12),
+        ]
+    }
+}
+
+#[inline]
 #[target_feature(enable = "avx512f")]
 unsafe fn decode_4rows_zmm<const CODE_IDX: usize>(tw: &[u32], f0: usize) -> __m512i {
     if CODE_IDX == 15 {
@@ -241,10 +414,7 @@ unsafe fn avx512_panel<const CODE_IDX: usize, const BM: usize>(
                     let tw_ptr = nt_tiles.add(kt * w_words);
                     prefetch_tile_t0(tw_ptr, kt, kt_total, w_words);
                     let tw = core::slice::from_raw_parts(tw_ptr, w_words);
-                    let w0 = decode_4rows_zmm::<CODE_IDX>(tw, 0);
-                    let w1 = decode_4rows_zmm::<CODE_IDX>(tw, 4);
-                    let w2 = decode_4rows_zmm::<CODE_IDX>(tw, 8);
-                    let w3 = decode_4rows_zmm::<CODE_IDX>(tw, 12);
+                    let [w0, w1, w2, w3] = decode_tile_4x4_zmm::<CODE_IDX>(tw);
                     for bm in 0..BM {
                         let ap = act_base.add((m0 + bm) * k + kt * 16);
                         let a_bcast = _mm512_broadcast_i32x4(_mm_loadu_si128(ap.cast()));
@@ -272,6 +442,70 @@ unsafe fn avx512_panel<const CODE_IDX: usize, const BM: usize>(
     }
 }
 
+/// Tile-outer strip panel for `m > 4`: decodes each 16x16 weight tile ONCE per strip of up to 32 tokens,
+/// keeping L1D-resident accumulators (`<= 8 KiB`) and exact per-`kb` FP32 accumulation order.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn avx512_strip<const CODE_IDX: usize>(
+    view: &Fitq2View<'_>,
+    a8: &Fitq2A8,
+    dst: &mut [f32],
+    y_stride: usize,
+    nt_begin: usize,
+    nt_end: usize,
+    m0: usize,
+    mlen: usize,
+) {
+    debug_assert!(mlen > 0 && mlen <= 32);
+    let k = view.cols_k;
+    let kt_total = k / 16;
+    let tiles_per_blk = a8.a8_block / 16;
+    let n_blk = a8.blocks_per_row;
+    let w_words = view.words_per_tile;
+    let c2 = view.centre_x2;
+    let tiles = view.tiles_u32();
+    let act_base = a8.q8_linear.as_ptr();
+    // SAFETY: AVX-512 F/BW/VL/VNNI guaranteed; `mlen <= 32` bounds all local arrays.
+    unsafe {
+        let v_half_unit = _mm512_set1_ps(0.5f32 * view.unit);
+        for nt in nt_begin..nt_end {
+            let mut facc = [_mm512_setzero_ps(); 32];
+            let nt_tiles = tiles.as_ptr().add(nt * kt_total * w_words);
+            for kb in 0..n_blk {
+                let mut acc = [[_mm512_setzero_si512(); 4]; 32];
+                let kt_base = kb * tiles_per_blk;
+                for sub in 0..tiles_per_blk {
+                    let kt = kt_base + sub;
+                    let tw_ptr = nt_tiles.add(kt * w_words);
+                    prefetch_tile_t0(tw_ptr, kt, kt_total, w_words);
+                    let tw = core::slice::from_raw_parts(tw_ptr, w_words);
+                    let [w0, w1, w2, w3] = decode_tile_4x4_zmm::<CODE_IDX>(tw);
+                    for bm in 0..mlen {
+                        let ap = act_base.add((m0 + bm) * k + kt * 16);
+                        let a_bcast = _mm512_broadcast_i32x4(_mm_loadu_si128(ap.cast()));
+                        acc[bm][0] = _mm512_dpbusd_epi32(acc[bm][0], w0, a_bcast);
+                        acc[bm][1] = _mm512_dpbusd_epi32(acc[bm][1], w1, a_bcast);
+                        acc[bm][2] = _mm512_dpbusd_epi32(acc[bm][2], w2, a_bcast);
+                        acc[bm][3] = _mm512_dpbusd_epi32(acc[bm][3], w3, a_bcast);
+                    }
+                }
+                for bm in 0..mlen {
+                    let raw16 = reduce_16_zmm(acc[bm][0], acc[bm][1], acc[bm][2], acc[bm][3]);
+                    let sa = a8.sum_a[(m0 + bm) * n_blk + kb];
+                    let sx = a8.sx[(m0 + bm) * n_blk + kb];
+                    let centered = _mm512_sub_epi32(_mm512_slli_epi32::<1>(raw16), _mm512_set1_epi32(c2 * sa));
+                    facc[bm] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(centered), _mm512_set1_ps(sx), facc[bm]);
+                }
+            }
+            let srow = _mm512_loadu_ps(view.srow_f32.as_ptr().add(nt * 16));
+            let scale = _mm512_mul_ps(v_half_unit, srow);
+            for bm in 0..mlen {
+                let y_ptr = dst.as_mut_ptr().add((m0 + bm) * y_stride + nt * 16);
+                _mm512_storeu_ps(y_ptr, _mm512_mul_ps(facc[bm], scale));
+            }
+        }
+    }
+}
+
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
 unsafe fn avx512_range_code<const CODE_IDX: usize>(
     view: &Fitq2View<'_>,
@@ -286,6 +520,20 @@ unsafe fn avx512_range_code<const CODE_IDX: usize>(
     unsafe {
         if a8.m == 1 {
             avx512_panel::<CODE_IDX, 1>(view, a8, dst, y_stride, nt_begin, nt_end, 0);
+            return;
+        }
+        if CODE_IDX != 15 && a8.m > 4 {
+            while m0 < a8.m {
+                let mlen = (a8.m - m0).min(32);
+                match mlen {
+                    1 => avx512_panel::<CODE_IDX, 1>(view, a8, dst, y_stride, nt_begin, nt_end, m0),
+                    2 => avx512_panel::<CODE_IDX, 2>(view, a8, dst, y_stride, nt_begin, nt_end, m0),
+                    3 => avx512_panel::<CODE_IDX, 3>(view, a8, dst, y_stride, nt_begin, nt_end, m0),
+                    4 => avx512_panel::<CODE_IDX, 4>(view, a8, dst, y_stride, nt_begin, nt_end, m0),
+                    _ => avx512_strip::<CODE_IDX>(view, a8, dst, y_stride, nt_begin, nt_end, m0, mlen),
+                }
+                m0 += mlen;
+            }
             return;
         }
         while m0 + 4 <= a8.m {
@@ -461,10 +709,7 @@ unsafe fn avx512_raw_mac_code<const CODE_IDX: usize>(view: &Fitq2View<'_>, a8: &
                 let mut a3 = _mm512_setzero_si512();
                 for kt in 0..kt_total {
                     let tw = core::slice::from_raw_parts(nt_tiles.add(kt * w_words), w_words);
-                    let w0 = decode_4rows_zmm::<CODE_IDX>(tw, 0);
-                    let w1 = decode_4rows_zmm::<CODE_IDX>(tw, 4);
-                    let w2 = decode_4rows_zmm::<CODE_IDX>(tw, 8);
-                    let w3 = decode_4rows_zmm::<CODE_IDX>(tw, 12);
+                    let [w0, w1, w2, w3] = decode_tile_4x4_zmm::<CODE_IDX>(tw);
                     let a_bcast = _mm512_broadcast_i32x4(_mm_loadu_si128(act_base.add(m * k + kt * 16).cast()));
                     a0 = _mm512_dpbusd_epi32(a0, w0, a_bcast);
                     a1 = _mm512_dpbusd_epi32(a1, w1, a_bcast);
