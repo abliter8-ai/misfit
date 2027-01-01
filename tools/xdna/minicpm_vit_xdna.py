@@ -388,10 +388,12 @@ class XdnaGemmRunner:
         out_dt: Any = np.float32,
         placement: GEMMPlacement = GEMMPlacement.SHIMS,
         ret_dt: Any = np.float32,
+        on_dispatch: Any = None,
     ) -> np.ndarray:
         m_real, _k_real = a_bf16.shape
         chunks, n_real, kp, chunk_max = self.weights[w_key]
         op = self.get_op(mp, kp, chunk_max, tile_m, out_dt=out_dt, placement=placement)
+        op_key = ("gemm", mp, kp, chunk_max, tile_m, self.num_cols, getattr(out_dt, "__name__", str(out_dt)), placement.name)
 
         tc0 = time.monotonic()
         a_buf = self.get_a(mp, kp)
@@ -401,6 +403,8 @@ class XdnaGemmRunner:
         c_buf = self.get_c(mp, chunk_max, out_dt)
         out = np.empty((m_real, n_real), dtype=ret_dt)
         for si, b_chunk in enumerate(chunks):
+            if on_dispatch is not None:
+                on_dispatch(op_key)
             tg0 = time.monotonic()
             op(a_buf, b_chunk, c_buf)
             self.npu_gemm_ms += (time.monotonic() - tg0) * 1e3
@@ -562,6 +566,16 @@ class MiniCpmXdnaVision:
         self.precompile_ms = (time.monotonic() - tc0) * 1e3
         self.gelu_ms = 0.0
         self.gelu_calls = 0
+        self._last_op_key: tuple[Any, ...] | None = None
+
+    def _record_npu_op(self, bucket: str, op_key: tuple[Any, ...], stats: dict[str, Any]) -> None:
+        stats[bucket] += 1
+        if self._last_op_key is not None and self._last_op_key != op_key:
+            stats["program_switches"] += 1
+        self._last_op_key = op_key
+        trace = stats.get("_op_trace")
+        if trace is not None:
+            trace.append({"bucket": bucket, "op_key": str(op_key)})
 
     def _run_gelu(self, x_in: np.ndarray, is_pre: bool, stats: dict[str, Any]) -> np.ndarray:
         if self.use_npu_gelu:
@@ -569,20 +583,24 @@ class MiniCpmXdnaVision:
             if is_pre and xb.size == self.gelu_pre_sz:
                 t0 = time.monotonic()
                 _write_buf(self.gelu_pre_x, xb, zero_rest=False)
+                self._record_npu_op("npu_gelu_calls", ("gelu", self.gelu_pre_sz, "tanh"), stats)
                 self.gelu_pre(self.gelu_pre_x, self.gelu_pre_y)
+                if hasattr(self.gelu_pre_y, "_sync_from_device"):
+                    self.gelu_pre_y._sync_from_device()
                 out = np.asarray(self.gelu_pre_y.numpy()).reshape(x_in.shape).copy()
                 self.gelu_ms += (time.monotonic() - t0) * 1e3
                 self.gelu_calls += 1
-                stats["npu_ops"] += 1
                 return out
             if (not is_pre) and xb.size == self.gelu_post_sz:
                 t0 = time.monotonic()
                 _write_buf(self.gelu_post_x, xb, zero_rest=False)
+                self._record_npu_op("npu_gelu_calls", ("gelu", self.gelu_post_sz, "tanh"), stats)
                 self.gelu_post(self.gelu_post_x, self.gelu_post_y)
+                if hasattr(self.gelu_post_y, "_sync_from_device"):
+                    self.gelu_post_y._sync_from_device()
                 out = np.asarray(self.gelu_post_y.numpy()).reshape(x_in.shape).copy()
                 self.gelu_ms += (time.monotonic() - t0) * 1e3
                 self.gelu_calls += 1
-                stats["npu_ops"] += 1
                 return out
         t0 = time.monotonic()
         y = gelu_tanh_np(x_in)
@@ -594,10 +612,12 @@ class MiniCpmXdnaVision:
         if self.use_npu_ln and w_key is not None and x_f32.shape == (1056, 1152) and w_key in self.ln_weights_npu:
             t0 = time.monotonic()
             _write_buf(self.ln_pre_x, _to_bf16(x_f32), zero_rest=False)
+            self._record_npu_op("npu_ln_calls", ("ln", 1056, 1152), stats)
             self.ln_npu_pre(self.ln_pre_x, self.ln_weights_npu[w_key], self.ln_pre_y)
+            if hasattr(self.ln_pre_y, "_sync_from_device"):
+                self.ln_pre_y._sync_from_device()
             y = np.asarray(self.ln_pre_y.numpy()).astype(np.float32) + b_bf16.astype(np.float32)[None, :]
             stats["npu_misc_ms"] += (time.monotonic() - t0) * 1e3
-            stats["npu_ops"] += 1
             return _to_bf16(y) if out_bf16 else y
         t0 = time.monotonic()
         y = layernorm_cpu_bf16(x_f32, w_bf16, b_bf16, self.eps) if out_bf16 else layernorm_cpu_f32(x_f32, w_bf16, b_bf16, self.eps)
@@ -648,13 +668,13 @@ class MiniCpmXdnaVision:
                 self.ak_buf._sync_to_device()
             self.gemm.copy_in_ms += (time.monotonic() - tc) * 1e3
 
+            self._record_npu_op("attn_qkt_calls", ("gemm", 1152, 128, 1536, 32, 8, getattr(self.qkt_out_dt, "__name__", str(self.qkt_out_dt)), self.placement.name), stats)
             tg = time.monotonic()
             self.attn_qkt_op(self.aq_buf, self.ak_buf, self.as_buf)
             dt = (time.monotonic() - tg) * 1e3
             self.gemm.npu_gemm_ms += dt
             t_qkt += dt
             self.gemm.npu_gemm_calls += 1
-            stats["npu_ops"] += 1
 
             td = time.monotonic()
             if hasattr(self.as_buf, "_sync_from_device"):
@@ -675,11 +695,11 @@ class MiniCpmXdnaVision:
                 sm_in[:, :n] = scores_all[h] if self.qkt_bf16 else _to_bf16(scores_all[h])
                 if hasattr(self.sm_x, "_sync_to_device"):
                     self.sm_x._sync_to_device()
+                self._record_npu_op("attn_sm_calls", ("softmax", 1056, 1088), stats)
                 self.attn_sm_op(self.sm_x, self.sm_y)
                 if hasattr(self.sm_y, "_sync_from_device"):
                     self.sm_y._sync_from_device()
                 probs_all[h] = sm_out[:, :n]
-                stats["npu_ops"] += 1
             dt = (time.monotonic() - ts0) * 1e3
             stats["npu_misc_ms"] += dt
             stats["sm_ms"] = stats.get("sm_ms", 0.0) + dt
@@ -718,13 +738,13 @@ class MiniCpmXdnaVision:
                 self.av_buf._sync_to_device()
             self.gemm.copy_in_ms += (time.monotonic() - tc) * 1e3
 
+            self._record_npu_op("attn_pv_calls", ("gemm", 1152, 1088, 128, 32, 2, "float32", self.placement.name), stats)
             tg = time.monotonic()
             self.attn_pv_op(self.ap_buf, self.av_buf, self.ao_buf)
             dt = (time.monotonic() - tg) * 1e3
             self.gemm.npu_gemm_ms += dt
             t_pv += dt
             self.gemm.npu_gemm_calls += 1
-            stats["npu_ops"] += 1
 
             td = time.monotonic()
             if hasattr(self.ao_buf, "_sync_from_device"):
@@ -738,8 +758,9 @@ class MiniCpmXdnaVision:
     def _encoder_layer(self, x: np.ndarray, li: int, mp: int, is_pre: bool, stats: dict[str, Any]) -> np.ndarray:
         p = f"vpm.encoder.layers.{li}"
         pl = self.placement
+        on_disp = lambda ok: self._record_npu_op("enc_gemm_calls", ok, stats)
         ln1_b = self._run_ln(x, self.t[f"{p}.layer_norm1.weight"], self.t[f"{p}.layer_norm1.bias"], f"{p}.ln1" if is_pre else None, stats, out_bf16=True)
-        qkv = self.gemm.matmul(ln1_b, f"l{li}.qkv", self.bias_f32[f"l{li}.qkv"], mp, 32, out_dt=np.float32, placement=pl)
+        qkv = self.gemm.matmul(ln1_b, f"l{li}.qkv", self.bias_f32[f"l{li}.qkv"], mp, 32, out_dt=np.float32, placement=pl, on_dispatch=on_disp)
         if is_pre:
             attn = self._run_pre_attn(qkv, x.shape[0], stats)
         else:
@@ -747,15 +768,22 @@ class MiniCpmXdnaVision:
             attn = attn_cpu_f32(qkv, 1, x.shape[0], self.nh, self.hd)
             stats["cpu_attn_ms"] += (time.monotonic() - ta) * 1e3
             stats["cpu_ops"] += 1
-        out_p = self.gemm.matmul(_to_bf16(attn), f"l{li}.out", self.bias_f32[f"l{li}.out"], mp, 32, out_dt=np.float32, placement=pl)
+        out_p = self.gemm.matmul(_to_bf16(attn), f"l{li}.out", self.bias_f32[f"l{li}.out"], mp, 32, out_dt=np.float32, placement=pl, on_dispatch=on_disp)
         x = x + out_p
         ln2_b = self._run_ln(x, self.t[f"{p}.layer_norm2.weight"], self.t[f"{p}.layer_norm2.bias"], f"{p}.ln2" if is_pre else None, stats, out_bf16=True)
-        h = self.gemm.matmul(ln2_b, f"l{li}.fc1", self.bias_f32[f"l{li}.fc1"], mp, 32, out_dt=np.float32, placement=pl)
+        h = self.gemm.matmul(ln2_b, f"l{li}.fc1", self.bias_f32[f"l{li}.fc1"], mp, 32, out_dt=np.float32, placement=pl, on_dispatch=on_disp)
         h = self._run_gelu(h, is_pre=is_pre, stats=stats)
-        ff_out = self.gemm.matmul(_to_bf16(h), f"l{li}.fc2", self.bias_f32[f"l{li}.fc2"], mp, 32, out_dt=np.float32, placement=pl)
+        ff_out = self.gemm.matmul(_to_bf16(h), f"l{li}.fc2", self.bias_f32[f"l{li}.fc2"], mp, 32, out_dt=np.float32, placement=pl, on_dispatch=on_disp)
         return x + ff_out
 
-    def forward(self, pixel_values_bf16: np.ndarray, tgt_h: int, tgt_w: int) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    def forward(
+        self,
+        pixel_values_bf16: np.ndarray,
+        tgt_h: int,
+        tgt_w: int,
+        on_yield: Any = None,
+        record_trace: bool = False,
+    ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
         n = tgt_h * tgt_w
         m_tokens = n // 4
         r_tokens = m_tokens // 4
@@ -765,17 +793,42 @@ class MiniCpmXdnaVision:
         self.gemm.copy_out_ms = 0.0
         self.gelu_ms = 0.0
         self.gelu_calls = 0
+        self._last_op_key = None
         stats: dict[str, Any] = {
             "cpu_embed_ms": 0.0,
             "cpu_attn_ms": 0.0,
             "cpu_ln_ms": 0.0,
             "cpu_gelu_ms": 0.0,
             "npu_misc_ms": 0.0,
+            "enc_gemm_calls": 0,
+            "attn_qkt_calls": 0,
+            "attn_pv_calls": 0,
+            "attn_sm_calls": 0,
+            "npu_gelu_calls": 0,
+            "npu_ln_calls": 0,
+            "program_switches": 0,
             "npu_ops": 0,
             "cpu_ops": 0,
+            "yield_calls": 0,
+            "max_yield_gap_ms": 0.0,
             "npu_attn_mode": self.npu_attn,
         }
+        if record_trace:
+            stats["_op_trace"] = []
+        on_disp = lambda ok: self._record_npu_op("enc_gemm_calls", ok, stats)
         t_all = time.monotonic()
+        last_yield_t = t_all
+
+        def _do_yield() -> None:
+            nonlocal last_yield_t
+            now_y = time.monotonic()
+            gap_ms = (now_y - last_yield_t) * 1e3
+            if gap_ms > stats["max_yield_gap_ms"]:
+                stats["max_yield_gap_ms"] = gap_ms
+            if on_yield is not None:
+                stats["yield_calls"] += 1
+                on_yield()
+            last_yield_t = time.monotonic()
 
         # 1. Patch embedding + pos emb (CPU fallback: 588-col patch conv)
         t0 = time.monotonic()
@@ -791,31 +844,33 @@ class MiniCpmXdnaVision:
         t1 = time.monotonic()
         layer5_out = None
         for li in range(self.insert_after + 1):
+            _do_yield()
             x = self._encoder_layer(x, li, 1152, True, stats)
             if li == 5:
                 layer5_out = x.copy()
         pre_ms = (time.monotonic() - t1) * 1e3
 
         # 3. vit_merger (M=264 -> first 256 rows on NPU 256x4608x4608 tm=64, 8 tail rows on M=128 tm=32)
+        _do_yield()
         t2 = time.monotonic()
         widx1 = window_index_2x2(tgt_h, tgt_w)
         ln1 = self._run_ln(x, self.t["vpm.vit_merger.layer_norm1.weight"], self.t["vpm.vit_merger.layer_norm1.bias"], "m.ln1", stats)
         ln_w = ln1[widx1]
         res_w = x[widx1]
-        qkv_m = self.gemm.matmul(ln_w.astype(bfloat16), "m.qkv", self.bias_f32["m.qkv"], 1152, 32, out_dt=np.float32, placement=self.placement)
+        qkv_m = self.gemm.matmul(ln_w.astype(bfloat16), "m.qkv", self.bias_f32["m.qkv"], 1152, 32, out_dt=np.float32, placement=self.placement, on_dispatch=on_disp)
         ta = time.monotonic()
         att_m = attn_cpu_f32(qkv_m, m_tokens, 4, self.nh, self.hd)
         stats["cpu_attn_ms"] += (time.monotonic() - ta) * 1e3
         stats["cpu_ops"] += 1
-        out_m = self.gemm.matmul(att_m.astype(bfloat16), "m.out", self.bias_f32["m.out"], 1152, 32, out_dt=np.float32, placement=self.placement)
+        out_m = self.gemm.matmul(att_m.astype(bfloat16), "m.out", self.bias_f32["m.out"], 1152, 32, out_dt=np.float32, placement=self.placement, on_dispatch=on_disp)
         hw = res_w + out_m
         patch_res = hw.reshape(m_tokens, 4, self.d).mean(axis=1)
         flat = hw.reshape(m_tokens, 4 * self.d)
         pre_m = self._run_ln(flat, self.t["vpm.vit_merger.pre_norm.weight"], self.t["vpm.vit_merger.pre_norm.bias"], None, stats)
         pre_m_b = pre_m.astype(bfloat16)
         m_bias1 = self.t["vpm.vit_merger.linear_1.bias"].astype(np.float32)
-        h1_head = self.gemm.matmul(pre_m_b[:256], "m.l1", m_bias1, 256, 64, out_dt=bfloat16)
-        h1_tail = self.gemm.matmul(pre_m_b[256:], "m.l1", m_bias1, 128, 32, out_dt=np.float32)
+        h1_head = self.gemm.matmul(pre_m_b[:256], "m.l1", m_bias1, 256, 64, out_dt=bfloat16, on_dispatch=on_disp)
+        h1_tail = self.gemm.matmul(pre_m_b[256:], "m.l1", m_bias1, 128, 32, out_dt=np.float32, on_dispatch=on_disp)
         h1 = np.concatenate([h1_head, h1_tail], axis=0)
         tg = time.monotonic()
         h1 = gelu_tanh_np(h1)
@@ -823,8 +878,8 @@ class MiniCpmXdnaVision:
         stats["cpu_ops"] += 1
         h1_b = h1.astype(bfloat16)
         zero_b = np.zeros((self.d,), dtype=np.float32)
-        m_a = self.gemm.matmul(h1_b[:, :8640], "m.l2_a", zero_b, 512, 64, out_dt=bfloat16)
-        m_b = self.gemm.matmul(h1_b[:, 8640:], "m.l2_b", self.merger_l2_b, 512, 64, out_dt=bfloat16)
+        m_a = self.gemm.matmul(h1_b[:, :8640], "m.l2_a", zero_b, 512, 64, out_dt=bfloat16, on_dispatch=on_disp)
+        m_b = self.gemm.matmul(h1_b[:, 8640:], "m.l2_b", self.merger_l2_b, 512, 64, out_dt=bfloat16, on_dispatch=on_disp)
         merger_out = m_a + m_b + patch_res
         x = merger_out
         merger_ms = (time.monotonic() - t2) * 1e3
@@ -832,10 +887,12 @@ class MiniCpmXdnaVision:
         # 4. Post-merger encoder layers
         t3 = time.monotonic()
         for li in range(self.insert_after + 1, self.depth):
+            _do_yield()
             x = self._encoder_layer(x, li, 384, False, stats)
         post_ms = (time.monotonic() - t3) * 1e3
 
         # 5. post_layernorm
+        _do_yield()
         t4 = time.monotonic()
         post_ln_out = layernorm_cpu_f32(x, self.t["vpm.post_layernorm.weight"], self.t["vpm.post_layernorm.bias"], self.eps)
         post_ln_ms = (time.monotonic() - t4) * 1e3
@@ -847,16 +904,34 @@ class MiniCpmXdnaVision:
         widx2 = window_index_2x2(tgt_h // 2, tgt_w // 2)
         r_flat = post_ln_out[widx2].reshape(r_tokens, 4 * self.d)
         r_pre = self._run_ln(r_flat, self.t["resampler.mlp.0.pre_norm.weight"], self.t["resampler.mlp.0.pre_norm.bias"], None, stats)
-        r_h = self.gemm.matmul(r_pre.astype(bfloat16), "r.l1", self.t["resampler.mlp.0.linear_1.bias"], 128, 32, out_dt=np.float32)
+        r_h = self.gemm.matmul(r_pre.astype(bfloat16), "r.l1", self.t["resampler.mlp.0.linear_1.bias"], 128, 32, out_dt=np.float32, on_dispatch=on_disp)
         tg = time.monotonic()
         r_h = gelu_exact_np(r_h)
         stats["cpu_gelu_ms"] += (time.monotonic() - tg) * 1e3
         stats["cpu_ops"] += 1
-        resampler_out = self.gemm.matmul(r_h.astype(bfloat16), "r.l2", self.t["resampler.mlp.0.linear_2.bias"], 128, 32, out_dt=np.float32)
+        resampler_out = self.gemm.matmul(r_h.astype(bfloat16), "r.l2", self.t["resampler.mlp.0.linear_2.bias"], 128, 32, out_dt=np.float32, on_dispatch=on_disp)
         resamp_ms = (time.monotonic() - t5) * 1e3
-        total_ms = (time.monotonic() - t_all) * 1e3
+        t_end = time.monotonic()
+        end_gap = (t_end - last_yield_t) * 1e3
+        if end_gap > stats["max_yield_gap_ms"]:
+            stats["max_yield_gap_ms"] = end_gap
+        total_ms = (t_end - t_all) * 1e3
 
-        stats["npu_ops"] += self.gemm.npu_gemm_calls
+        # Reconciled, non-double-counted NPU op total!
+        stats["npu_ops"] = (
+            stats["enc_gemm_calls"]
+            + stats["attn_qkt_calls"]
+            + stats["attn_pv_calls"]
+            + stats["attn_sm_calls"]
+            + stats["npu_gelu_calls"]
+            + stats["npu_ln_calls"]
+        )
+        assert stats["enc_gemm_calls"] + stats["attn_qkt_calls"] + stats["attn_pv_calls"] == self.gemm.npu_gemm_calls, (
+            f"GEMM count mismatch: {stats['enc_gemm_calls']}+{stats['attn_qkt_calls']}+{stats['attn_pv_calls']} != {self.gemm.npu_gemm_calls}"
+        )
+        if record_trace:
+            stats["op_trace_len"] = len(stats["_op_trace"])
+            assert stats["op_trace_len"] == stats["npu_ops"], f"trace len {stats['op_trace_len']} != npu_ops {stats['npu_ops']}"
         stats.update({
             "embed_ms": stats["cpu_embed_ms"],
             "pre_ms": pre_ms,
@@ -881,6 +956,31 @@ class MiniCpmXdnaVision:
         }, stats
 
 
+def make_input_variants(pv_bf16: np.ndarray, tgt_h: int, tgt_w: int, patch: int = 14, enabled: bool = False) -> list[np.ndarray]:
+    if not enabled:
+        return [pv_bf16]
+    # v0: exact golden input; v1: patch-column flip; v2: 0.96x; v3: 1.04x (golden parity always uses v0).
+    n = tgt_h * tgt_w
+    p4 = pv_bf16.reshape(3, patch, tgt_h, tgt_w, patch)
+    v1 = np.ascontiguousarray(p4[:, :, :, ::-1, :].reshape(pv_bf16.shape))
+    pf = pv_bf16.astype(np.float32)
+    v2 = np.ascontiguousarray((pf * np.float32(0.96)).astype(bfloat16))
+    v3 = np.ascontiguousarray((pf * np.float32(1.04)).astype(bfloat16))
+    return [pv_bf16, v1, v2, v3]
+
+
+def wait_start_file(path: str, run_id: str, timeout_s: float = 240.0) -> float:
+    p = Path(path)
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if p.is_file():
+            parts = p.read_text().strip().split()
+            if len(parts) == 2 and parts[0] == run_id:
+                return float(parts[1])
+        time.sleep(0.005)
+    raise RuntimeError(f"start_file_timeout:{path}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--pack", required=True)
@@ -896,6 +996,10 @@ def main() -> None:
     ap.add_argument("--fps", type=float, default=0.0)
     ap.add_argument("--seconds", type=float, default=0.0)
     ap.add_argument("--cpu-threads", type=int, default=4)
+    ap.add_argument("--run-id", default="standalone")
+    ap.add_argument("--start-file", default="")
+    ap.add_argument("--alternate-inputs", action="store_true")
+    ap.add_argument("--record-trace", action="store_true")
     ap.add_argument("--json-out", default="")
     args = ap.parse_args()
     if _CPU_LIB is not None:
@@ -919,14 +1023,27 @@ def main() -> None:
         f"minicpm-xdna: loaded={eng.load_ms:.1f}ms upload={eng.upload_ms:.1f}ms "
         f"precompile={eng.precompile_ms:.1f}ms precision={args.precision} npu_attn={args.npu_attn} "
         f"placement={args.placement} qkt_bf16={args.qkt_bf16} cpu_helper={'on' if _CPU_LIB is not None else 'off'}({args.cpu_threads}T) "
-        f"npu_ln={args.npu_ln} npu_gelu={not args.no_npu_gelu} tgt_sizes=({tgt_h},{tgt_w})"
+        f"npu_ln={args.npu_ln} npu_gelu={not args.no_npu_gelu} tgt_sizes=({tgt_h},{tgt_w}) alt_inputs={args.alternate_inputs}"
     )
 
     digests = []
     run_stats = []
     last_out = None
     for r in range(args.repeat):
-        outs, st = eng.forward(pv, tgt_h, tgt_w)
+        outs, st = eng.forward(pv, tgt_h, tgt_w, record_trace=(args.record_trace and r == args.repeat - 1))
+        if "_op_trace" in st:
+            st["op_trace_summary"] = {
+                "enc_gemm_calls": st["enc_gemm_calls"],
+                "attn_qkt_calls": st["attn_qkt_calls"],
+                "attn_pv_calls": st["attn_pv_calls"],
+                "attn_sm_calls": st["attn_sm_calls"],
+                "npu_gelu_calls": st["npu_gelu_calls"],
+                "npu_ln_calls": st["npu_ln_calls"],
+                "npu_ops_reconciled": st["npu_ops"],
+                "program_switches": st["program_switches"],
+                "trace_entries": len(st["_op_trace"]),
+            }
+            del st["_op_trace"]
         h = hashlib.blake2b(outs["resampler_out"].astype(np.float32).tobytes(), digest_size=32).hexdigest()
         digests.append(h)
         run_stats.append(st)
@@ -939,7 +1056,8 @@ def main() -> None:
             f"npu_gelu={st['npu_gelu_ms']:.2f} npu_misc={st['npu_misc_ms']:.2f} "
             f"sm={st.get('sm_ms',0):.1f} copy_in={st['copy_in_ms']:.2f} copy_out={st['copy_out_ms']:.2f} "
             f"cpu_attn={st['cpu_attn_ms']:.2f} cpu_ln={st['cpu_ln_ms']:.2f} cpu_gelu={st['cpu_gelu_ms']:.2f}) "
-            f"npu_ops={st['npu_ops']} cpu_ops={st['cpu_ops']} b2={h[:16]}"
+            f"npu_ops={st['npu_ops']} [gemm={st['enc_gemm_calls']} qkt={st['attn_qkt_calls']} pv={st['attn_pv_calls']} sm={st['attn_sm_calls']} gelu={st['npu_gelu_calls']} ln={st['npu_ln_calls']}] "
+            f"sw={st['program_switches']} cpu_ops={st['cpu_ops']} b2={h[:16]}"
         )
 
     checks = []
@@ -961,65 +1079,118 @@ def main() -> None:
     print(f"repeatability: {'EXACT' if repeatable else 'DIFF'} ({args.repeat} run(s))")
 
     stream_doc = None
+    t_start_abs = 0.0
     if args.fps > 0 and args.seconds > 0:
+        variants = make_input_variants(pv, tgt_h, tgt_w, eng.patch, enabled=args.alternate_inputs)
         period_s = 1.0 / args.fps
         n_frames = int(round(args.seconds * args.fps))
-        print(f"pacing stream: {n_frames} frames @ {args.fps:.2f} fps ({args.seconds:.1f} s)...")
-        t_start = time.monotonic()
+        print(f"READY run_id={args.run_id} mono={time.monotonic():.6f}", flush=True)
+        t_start_abs = wait_start_file(args.start_file, args.run_id) if args.start_file else time.monotonic()
+        print(f"pacing stream: {n_frames} frames @ {args.fps:.2f} fps ({args.seconds:.1f} s) policy=newest_pending...", flush=True)
         records = []
         late = 0
-        for fi in range(n_frames):
-            due_s = fi * period_s
-            now_s = time.monotonic() - t_start
-            if due_s > now_s:
-                time.sleep(due_s - now_s)
-            arrive_s = time.monotonic() - t_start
-            outs, st = eng.forward(pv, tgt_h, tgt_w)
-            done_s = time.monotonic() - t_start
-            is_late = (done_s - due_s) > period_s
-            if is_late:
-                late += 1
-            records.append({
-                "frame": fi,
-                "due_ms": due_s * 1e3,
-                "arrive_ms": arrive_s * 1e3,
-                "done_ms": done_s * 1e3,
-                "exec_ms": (done_s - arrive_s) * 1e3,
-                "e2e_from_due_ms": (done_s - due_s) * 1e3,
-                "late_or_dropped": is_late,
-                "npu_gemm_ms": st["npu_gemm_ms"],
-                "npu_gelu_ms": st["npu_gelu_ms"],
-                "npu_misc_ms": st["npu_misc_ms"],
-                "copy_in_ms": st["copy_in_ms"],
-                "copy_out_ms": st["copy_out_ms"],
-                "cpu_attn_ms": st["cpu_attn_ms"],
-                "cpu_ln_ms": st["cpu_ln_ms"],
-                "cpu_gelu_ms": st["cpu_gelu_ms"],
-                "digest_16": hashlib.blake2b(outs["resampler_out"].astype(np.float32).tobytes(), digest_size=32).hexdigest()[:16],
-            })
-        e2es = sorted(r["e2e_from_due_ms"] for r in records)
+        next_fi = 0
+        pending: tuple[int, float] | None = None
+
+        def enqueue(now_abs: float) -> None:
+            nonlocal next_fi, pending, late
+            while next_fi < n_frames:
+                due_abs = t_start_abs + next_fi * period_s
+                if due_abs <= now_abs:
+                    if pending is not None:
+                        old_fi, old_due = pending
+                        late += 1
+                        records.append({
+                            "frame": old_fi,
+                            "due_ms": (old_due - t_start_abs) * 1e3,
+                            "abs_release_mono": old_due,
+                            "abs_start_mono": None,
+                            "abs_done_mono": None,
+                            "start_ms": None,
+                            "done_ms": None,
+                            "exec_ms": None,
+                            "e2e_from_due_ms": None,
+                            "late_or_dropped": True,
+                            "status": "dropped_replaced",
+                        })
+                    pending = (next_fi, due_abs)
+                    next_fi += 1
+                else:
+                    break
+
+        while next_fi < n_frames or pending is not None:
+            enqueue(time.monotonic())
+            if pending is not None:
+                fi, due_abs = pending
+                pending = None
+                arrive_abs = time.monotonic()
+                vi = fi % len(variants)
+                outs, st = eng.forward(variants[vi], tgt_h, tgt_w)
+                done_abs = time.monotonic()
+                fin_ok = bool(np.all(np.isfinite(outs["resampler_out"])))
+                e2e_ms = (done_abs - due_abs) * 1e3
+                is_late = (not fin_ok) or (e2e_ms > period_s * 1e3)
+                if is_late:
+                    late += 1
+                records.append({
+                    "frame": fi,
+                    "variant_id": vi,
+                    "due_ms": (due_abs - t_start_abs) * 1e3,
+                    "arrive_ms": (arrive_abs - t_start_abs) * 1e3,
+                    "start_ms": (arrive_abs - t_start_abs) * 1e3,
+                    "done_ms": (done_abs - t_start_abs) * 1e3,
+                    "abs_release_mono": due_abs,
+                    "abs_start_mono": arrive_abs,
+                    "abs_done_mono": done_abs,
+                    "exec_ms": (done_abs - arrive_abs) * 1e3,
+                    "e2e_from_due_ms": e2e_ms,
+                    "late_or_dropped": is_late,
+                    "status": "failed" if not fin_ok else ("late" if is_late else "on_time"),
+                    "npu_ops": st["npu_ops"],
+                    "program_switches": st["program_switches"],
+                    "npu_gemm_ms": st["npu_gemm_ms"],
+                    "npu_gelu_ms": st["npu_gelu_ms"],
+                    "npu_misc_ms": st["npu_misc_ms"],
+                    "copy_in_ms": st["copy_in_ms"],
+                    "copy_out_ms": st["copy_out_ms"],
+                    "cpu_attn_ms": st["cpu_attn_ms"],
+                    "cpu_ln_ms": st["cpu_ln_ms"],
+                    "cpu_gelu_ms": st["cpu_gelu_ms"],
+                    "digest_16": hashlib.blake2b(outs["resampler_out"].astype(np.float32).tobytes(), digest_size=32).hexdigest()[:16],
+                })
+                continue
+            rem = (t_start_abs + next_fi * period_s) - time.monotonic()
+            if rem > 0:
+                time.sleep(min(0.01, rem))
+
+        records.sort(key=lambda r: r["frame"])
+        e2es = sorted(r["e2e_from_due_ms"] for r in records if r["e2e_from_due_ms"] is not None)
         stream_doc = {
+            "policy": "newest_pending",
             "fps": args.fps,
             "seconds": args.seconds,
             "total_frames": n_frames,
             "late_or_dropped": late,
-            "e2e_p50_ms": e2es[len(e2es) // 2],
-            "e2e_p95_ms": e2es[min(len(e2es) - 1, int(len(e2es) * 0.95))],
-            "e2e_max_ms": e2es[-1],
+            "e2e_p50_ms": e2es[len(e2es) // 2] if e2es else None,
+            "e2e_p95_ms": e2es[min(len(e2es) - 1, int(len(e2es) * 0.95))] if e2es else None,
+            "e2e_max_ms": e2es[-1] if e2es else None,
             "frames": records,
         }
         print(
             f"stream done: {n_frames} frames, late_or_dropped={late}, "
-            f"e2e p50={stream_doc['e2e_p50_ms']:.2f}ms p95={stream_doc['e2e_p95_ms']:.2f}ms max={stream_doc['e2e_max_ms']:.2f}ms"
+            f"e2e p50={stream_doc['e2e_p50_ms']} p95={stream_doc['e2e_p95_ms']} max={stream_doc['e2e_max_ms']}"
         )
 
     if args.json_out:
         Path(args.json_out).write_text(json.dumps({
+            "run_id": args.run_id,
+            "t_start_abs": t_start_abs,
             "backend": f"xdna2-aie2p-hybrid-{args.precision}-attn_{args.npu_attn}",
             "precision": args.precision,
             "npu_attn": args.npu_attn,
             "placement": args.placement,
             "qkt_bf16": args.qkt_bf16,
+            "alternate_inputs": args.alternate_inputs,
             "cpu_helper": _CPU_LIB is not None,
             "cpu_threads": args.cpu_threads,
             "npu_ln": args.npu_ln,

@@ -436,6 +436,7 @@ int hip_audio_encode_mel(
     int n_tok = n_conv - trim_pre - trim_suf;
     if (n_tok <= 0 || n_tok > 64 || mel_len > 128) return -1;
 
+    int kv_before_pre_clear = ctx->kv_len;
     if (ctx->kv_len + n_conv >= AUD_MAX_CTX) hip_audio_clear_kv(ctx);
     int pos_off = ctx->kv_iter * n_tok;
     if (pos_off + n_tok > AUD_MAX_CTX) { hip_audio_clear_kv(ctx); pos_off = 0; }
@@ -514,7 +515,7 @@ int hip_audio_encode_mel(
 
     if (kv_info_out) {
         kv_info_out[0] = pos_off;
-        kv_info_out[1] = n_cached;
+        kv_info_out[1] = kv_before_pre_clear;
         kv_info_out[2] = total_kv;
     }
     return n_out;

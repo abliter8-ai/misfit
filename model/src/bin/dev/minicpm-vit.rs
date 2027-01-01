@@ -8,13 +8,100 @@ use model::vision::minicpm::{
 };
 use model::vision::minicpm_pack::SafetensorsFile;
 use serde_json::json;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+fn clock_monotonic_s() -> f64 {
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+    unsafe extern "C" {
+        fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
+    }
+    #[cfg(target_os = "linux")]
+    const CLOCK_MONOTONIC: i32 = 1;
+    #[cfg(not(target_os = "linux"))]
+    const CLOCK_MONOTONIC: i32 = 6;
+    let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid initialized stack struct matching POSIX `struct timespec`.
+    unsafe { clock_gettime(CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
+}
+
+#[cfg(not(unix))]
+fn clock_monotonic_s() -> f64 {
+    0.0
+}
+
+fn wait_start_file(path: &str, run_id: &str, timeout_s: f64) -> Result<f64, String> {
+    let t0 = Instant::now();
+    loop {
+        if let Ok(txt) = std::fs::read_to_string(path) {
+            let parts: Vec<&str> = txt.split_whitespace().collect();
+            if parts.len() == 2 && parts[0] == run_id
+                && let Ok(v) = parts[1].parse::<f64>()
+            {
+                return Ok(v);
+            }
+        }
+        if t0.elapsed().as_secs_f64() > timeout_s {
+            return Err(format!("start_file_timeout:{path}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn bf16_to_f32(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
+}
+
+fn f32_to_bf16_rne(x: f32) -> u16 {
+    let u = x.to_bits();
+    ((u.wrapping_add(0x7fff).wrapping_add((u >> 16) & 1)) >> 16) as u16
+}
+
+fn build_variants_bf16(patches: &[u16], n_patches: usize, cp: usize, tgt_w: usize, enabled: bool) -> Vec<Vec<u16>> {
+    if !enabled {
+        return vec![patches.to_vec()];
+    }
+    // v0: exact golden input
+    let v0 = patches.to_vec();
+    // v1: horizontal patch flip within each row
+    let mut v1 = vec![0u16; patches.len()];
+    let tgt_h = n_patches / tgt_w;
+    for r in 0..tgt_h {
+        for c in 0..tgt_w {
+            let src = (r * tgt_w + c) * cp;
+            let dst = (r * tgt_w + (tgt_w - 1 - c)) * cp;
+            v1[dst..dst + cp].copy_from_slice(&patches[src..src + cp]);
+        }
+    }
+    // v2: 0.96x scale
+    let v2: Vec<u16> = patches.iter().map(|&b| f32_to_bf16_rne(bf16_to_f32(b) * 0.96)).collect();
+    // v3: 1.04x scale
+    let v3: Vec<u16> = patches.iter().map(|&b| f32_to_bf16_rne(bf16_to_f32(b) * 1.04)).collect();
+    vec![v0, v1, v2, v3]
+}
+
+fn build_variants_f32(patches_bf16_vars: &[Vec<u16>], pv: &[f32], enabled: bool) -> Vec<Vec<f32>> {
+    let _ = patches_bf16_vars;
+    if !enabled {
+        return vec![pv.to_vec()];
+    }
+    let v0 = pv.to_vec();
+    let v1: Vec<f32> = pv.iter().map(|&x| x * 0.96).collect();
+    let v2: Vec<f32> = pv.iter().map(|&x| x * 1.04).collect();
+    vec![v0, v1, v2]
+}
 
 fn usage() -> ! {
     eprintln!(
         "usage: minicpm-vit --pack <vision.faf> --ref <golden_vision_ref.safetensors> \
          [--backend cpu-scalar|cpu|hip] [--threads N] [--insert-after 5|6] [--round-bf16] \
-         [--repeat N] [--fps F --seconds S] [--dump-dir <dir>] [--json-out <file>]"
+         [--repeat N] [--fps F --seconds S] [--run-id ID] [--start-file FILE] \
+         [--alternate-inputs] [--dump-dir <dir>] [--json-out <file>]"
     );
     std::process::exit(2);
 }
@@ -33,59 +120,29 @@ pub fn main() {
     let mut repeat = 1usize;
     let mut dump_dir = String::new();
     let mut json_out = String::new();
+    let mut run_id = "standalone".to_string();
+    let mut start_file = String::new();
+    let mut alternate_inputs = false;
     let mut fps = 0.0f64;
     let mut seconds = 0.0f64;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--pack" => {
-                pack_path = args.get(i + 1).cloned().unwrap_or_default();
-                i += 2;
-            }
-            "--ref" => {
-                ref_path = args.get(i + 1).cloned().unwrap_or_default();
-                i += 2;
-            }
-            "--backend" => {
-                backend = args.get(i + 1).cloned().unwrap_or_default();
-                i += 2;
-            }
-            "--threads" => {
-                threads = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0);
-                i += 2;
-            }
-            "--insert-after" => {
-                insert_after = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(6);
-                i += 2;
-            }
-            "--round-bf16" => {
-                round_bf16 = true;
-                i += 1;
-            }
-            "--repeat" => {
-                repeat = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(1).max(1);
-                i += 2;
-            }
-            "--fps" => {
-                fps = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0.0);
-                i += 2;
-            }
-            "--seconds" => {
-                seconds = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0.0);
-                i += 2;
-            }
-            "--dump-dir" => {
-                dump_dir = args.get(i + 1).cloned().unwrap_or_default();
-                i += 2;
-            }
-            "--json-out" => {
-                json_out = args.get(i + 1).cloned().unwrap_or_default();
-                i += 2;
-            }
-            other => {
-                eprintln!("unknown arg: {other}");
-                usage();
-            }
+            "--pack" => { pack_path = args.get(i + 1).cloned().unwrap_or_default(); i += 2; }
+            "--ref" => { ref_path = args.get(i + 1).cloned().unwrap_or_default(); i += 2; }
+            "--backend" => { backend = args.get(i + 1).cloned().unwrap_or_default(); i += 2; }
+            "--threads" => { threads = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0); i += 2; }
+            "--insert-after" => { insert_after = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(6); i += 2; }
+            "--round-bf16" => { round_bf16 = true; i += 1; }
+            "--repeat" => { repeat = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(1).max(1); i += 2; }
+            "--fps" => { fps = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0.0); i += 2; }
+            "--seconds" => { seconds = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0.0); i += 2; }
+            "--run-id" => { run_id = args.get(i + 1).cloned().unwrap_or_default(); i += 2; }
+            "--start-file" => { start_file = args.get(i + 1).cloned().unwrap_or_default(); i += 2; }
+            "--alternate-inputs" => { alternate_inputs = true; i += 1; }
+            "--dump-dir" => { dump_dir = args.get(i + 1).cloned().unwrap_or_default(); i += 2; }
+            "--json-out" => { json_out = args.get(i + 1).cloned().unwrap_or_default(); i += 2; }
+            other => { eprintln!("unknown arg: {other}"); usage(); }
         }
     }
     if pack_path.is_empty() || ref_path.is_empty() {
@@ -124,13 +181,10 @@ pub fn main() {
 
     println!(
         "minicpm-vit: loaded pack in {load_ms:.1} ms | depth={} d={} heads={} ff={} merger_ff={} out={} \
-         tgt_sizes=({tgt_h},{tgt_w}) pixel_values={pv_shape:?} backend={backend} insert_after={insert_after} round_bf16={round_bf16}",
-        vis.cfg.depth,
-        vis.cfg.hidden_size,
-        vis.cfg.num_heads,
-        vis.cfg.intermediate_size,
-        vis.cfg.merger_ffn_size,
-        vis.cfg.out_hidden_size
+         tgt_sizes=({tgt_h},{tgt_w}) pixel_values={pv_shape:?} backend={backend} insert_after={insert_after} \
+         round_bf16={round_bf16} alt_inputs={alternate_inputs}",
+        vis.cfg.depth, vis.cfg.hidden_size, vis.cfg.num_heads, vis.cfg.intermediate_size,
+        vis.cfg.merger_ffn_size, vis.cfg.out_hidden_size
     );
 
     #[cfg(feature = "hip")]
@@ -145,62 +199,44 @@ pub fn main() {
     } else {
         None
     };
-    let mut run_once = |b: &str, want_inter: bool| -> VisionCheckpoints {
+
+    let mut run_once = |b: &str, p_f32: &[f32], p_bf16: &[u16], want_inter: bool| -> VisionCheckpoints {
         match b {
-            "cpu-scalar" => vis
-                .forward_cpu(&pv, tgt_h, tgt_w, CpuMode::Scalar, insert_after, round_bf16)
-                .unwrap_or_else(|e| panic!("{e}")),
-            "cpu" => vis
-                .forward_cpu(&pv, tgt_h, tgt_w, CpuMode::Fast, insert_after, round_bf16)
-                .unwrap_or_else(|e| panic!("{e}")),
+            "cpu-scalar" => vis.forward_cpu(p_f32, tgt_h, tgt_w, CpuMode::Scalar, insert_after, round_bf16).unwrap_or_else(|e| panic!("{e}")),
+            "cpu" => vis.forward_cpu(p_f32, tgt_h, tgt_w, CpuMode::Fast, insert_after, round_bf16).unwrap_or_else(|e| panic!("{e}")),
             "hip" => {
                 #[cfg(feature = "hip")]
                 {
-                    vis.forward_hip_with(
-                        hip_ctx.as_mut().unwrap(),
-                        &patches_bf16,
-                        tgt_h,
-                        tgt_w,
-                        insert_after,
-                        round_bf16,
-                        want_inter,
-                    )
-                    .unwrap_or_else(|e| panic!("{e}"))
+                    vis.forward_hip_with(hip_ctx.as_mut().unwrap(), p_bf16, tgt_h, tgt_w, insert_after, round_bf16, want_inter)
+                        .unwrap_or_else(|e| panic!("{e}"))
                 }
                 #[cfg(not(feature = "hip"))]
                 {
-                    let _ = want_inter;
+                    let _ = (p_bf16, want_inter);
                     eprintln!("minicpm-vit: backend=hip requires --features hip");
                     std::process::exit(2);
                 }
             }
             other => {
-                let _ = want_inter;
+                let _ = (p_bf16, want_inter);
                 eprintln!("minicpm-vit: unsupported backend {other}");
                 std::process::exit(2);
             }
         }
     };
-    let _ = &patches_bf16;
 
-    // Warm/parity run(s)
+    // Warm/parity run(s) strictly on unmodified golden frame
     let mut hashes = Vec::new();
     let mut run_ms = Vec::new();
     let mut last_ck: Option<VisionCheckpoints> = None;
     for r in 0..repeat {
-        let ck = run_once(&backend, true);
+        let ck = run_once(&backend, &pv, &patches_bf16, true);
         let h = hash_f32_slice(&ck.resampler_out);
         println!(
             "run {}/{repeat}: total={:.2} ms (embed={:.2} pre={:.2} merger={:.2} post={:.2} post_ln={:.2} resamp={:.2}) blake3={}",
-            r + 1,
-            ck.stage_ms.total_ms,
-            ck.stage_ms.embed_ms,
-            ck.stage_ms.layers_pre_ms,
-            ck.stage_ms.merger_ms,
-            ck.stage_ms.layers_post_ms,
-            ck.stage_ms.post_ln_ms,
-            ck.stage_ms.resampler_ms,
-            &h[..16]
+            r + 1, ck.stage_ms.total_ms, ck.stage_ms.embed_ms, ck.stage_ms.layers_pre_ms,
+            ck.stage_ms.merger_ms, ck.stage_ms.layers_post_ms, ck.stage_ms.post_ln_ms,
+            ck.stage_ms.resampler_ms, &h[..16]
         );
         hashes.push(h);
         run_ms.push(ck.stage_ms.total_ms);
@@ -227,22 +263,11 @@ pub fn main() {
         println!(
             "  [{status}] {name:16} len={len:7} cos={cos:.6} rel_l2={l2:.6} max_abs={mx:.6} non_finite={nf} b3={b3}",
             status = if ok { "PASS" } else { "FAIL" },
-            len = s.len,
-            cos = s.cosine,
-            l2 = s.rel_l2,
-            mx = s.max_abs,
-            nf = s.non_finite,
-            b3 = &s.sha256_hex[..16]
+            len = s.len, cos = s.cosine, l2 = s.rel_l2, mx = s.max_abs, nf = s.non_finite, b3 = &s.sha256_hex[..16]
         );
         stats_json.push(json!({
-            "name": s.name,
-            "len": s.len,
-            "cosine": s.cosine,
-            "rel_l2": s.rel_l2,
-            "max_abs": s.max_abs,
-            "non_finite": s.non_finite,
-            "blake3": s.sha256_hex,
-            "pass": ok,
+            "name": s.name, "len": s.len, "cosine": s.cosine, "rel_l2": s.rel_l2,
+            "max_abs": s.max_abs, "non_finite": s.non_finite, "blake3": s.sha256_hex, "pass": ok,
         }));
     }
 
@@ -266,63 +291,119 @@ pub fn main() {
         }
     }
 
-    // Optional monotonic paced frame stream (for paired GPU-contention trials)
+    // Optional monotonic paced frame stream with newest-pending-frame replacement policy
     let mut stream_json = json!(null);
+    let mut t_start_abs = 0.0f64;
     if fps > 0.0 && seconds > 0.0 {
+        let bf16_vars = build_variants_bf16(&patches_bf16, tgt_h * tgt_w, vis.cfg.patch_in_cols, tgt_w, alternate_inputs);
+        let f32_vars = build_variants_f32(&bf16_vars, &pv, alternate_inputs);
         let period_s = 1.0 / fps;
         let total_frames = (seconds * fps).round() as usize;
-        println!("pacing stream: {total_frames} frames @ {fps:.2} fps ({seconds:.1} s)...");
-        let t_start = Instant::now();
-        let mut records = Vec::with_capacity(total_frames);
-        let mut late_frames = 0usize;
-        for f_idx in 0..total_frames {
-            let due_s = f_idx as f64 * period_s;
-            let now_s = t_start.elapsed().as_secs_f64();
-            if due_s > now_s {
-                std::thread::sleep(std::time::Duration::from_secs_f64(due_s - now_s));
-            }
-            let arrive_s = t_start.elapsed().as_secs_f64();
-            let c = run_once(&backend, false);
-            let done_s = t_start.elapsed().as_secs_f64();
-            let e2e_ms = (done_s - due_s) * 1e3;
-            let exec_ms = (done_s - arrive_s) * 1e3;
-            let late = (done_s - due_s) > period_s;
-            if late {
-                late_frames += 1;
-            }
-            records.push(json!({
-                "frame": f_idx,
-                "due_ms": due_s * 1e3,
-                "arrive_ms": arrive_s * 1e3,
-                "done_ms": done_s * 1e3,
-                "exec_ms": exec_ms,
-                "e2e_from_due_ms": e2e_ms,
-                "late_or_dropped": late,
-                "blake3_16": &hash_f32_slice(&c.resampler_out)[..16],
-                "stage_ms": {
-                    "embed": c.stage_ms.embed_ms,
-                    "pre": c.stage_ms.layers_pre_ms,
-                    "merger": c.stage_ms.merger_ms,
-                    "post": c.stage_ms.layers_post_ms,
-                    "post_ln": c.stage_ms.post_ln_ms,
-                    "resampler": c.stage_ms.resampler_ms,
-                    "total": c.stage_ms.total_ms,
+        println!("READY run_id={run_id} mono={:.6}", clock_monotonic_s());
+        t_start_abs = if !start_file.is_empty() {
+            wait_start_file(&start_file, &run_id, 240.0).unwrap_or_else(|e| {
+                eprintln!("minicpm-vit: {e}");
+                std::process::exit(1);
+            })
+        } else {
+            clock_monotonic_s()
+        };
+        println!("pacing stream: {total_frames} frames @ {fps:.2} fps ({seconds:.1} s) policy=newest_pending...");
+
+        let mut records: Vec<serde_json::Value> = Vec::with_capacity(total_frames);
+        let mut next_frame = 0usize;
+        let mut pending: Option<(usize, f64)> = None;
+        let mut late_or_dropped = 0usize;
+
+        let enqueue = |now_abs: f64, next_f: &mut usize, pend: &mut Option<(usize, f64)>, recs: &mut Vec<serde_json::Value>, late_c: &mut usize| {
+            while *next_f < total_frames {
+                let due_abs = t_start_abs + (*next_f as f64) * period_s;
+                if due_abs <= now_abs {
+                    if let Some((old_f, old_due_abs)) = pend.take() {
+                        *late_c += 1;
+                        recs.push(json!({
+                            "frame": old_f,
+                            "due_ms": (old_due_abs - t_start_abs) * 1e3,
+                            "abs_release_mono": old_due_abs,
+                            "abs_start_mono": null,
+                            "abs_done_mono": null,
+                            "start_ms": null,
+                            "done_ms": null,
+                            "exec_ms": null,
+                            "e2e_from_due_ms": null,
+                            "late_or_dropped": true,
+                            "status": "dropped_replaced",
+                        }));
+                    }
+                    *pend = Some((*next_f, due_abs));
+                    *next_f += 1;
+                } else {
+                    break;
                 }
-            }));
+            }
+        };
+
+        while next_frame < total_frames || pending.is_some() {
+            let now_abs = clock_monotonic_s();
+            enqueue(now_abs, &mut next_frame, &mut pending, &mut records, &mut late_or_dropped);
+            if let Some((f_idx, due_abs)) = pending.take() {
+                let arrive_abs = clock_monotonic_s();
+                let vi_b = f_idx % bf16_vars.len();
+                let vi_f = f_idx % f32_vars.len();
+                let c = run_once(&backend, &f32_vars[vi_f], &bf16_vars[vi_b], false);
+                let done_abs = clock_monotonic_s();
+                let e2e_ms = (done_abs - due_abs) * 1e3;
+                let exec_ms = (done_abs - arrive_abs) * 1e3;
+                let fin_ok = c.resampler_out.iter().all(|v| v.is_finite());
+                let late = (!fin_ok) || (e2e_ms > period_s * 1e3);
+                if late {
+                    late_or_dropped += 1;
+                }
+                records.push(json!({
+                    "frame": f_idx,
+                    "variant_id": vi_b,
+                    "due_ms": (due_abs - t_start_abs) * 1e3,
+                    "arrive_ms": (arrive_abs - t_start_abs) * 1e3,
+                    "start_ms": (arrive_abs - t_start_abs) * 1e3,
+                    "done_ms": (done_abs - t_start_abs) * 1e3,
+                    "abs_release_mono": due_abs,
+                    "abs_start_mono": arrive_abs,
+                    "abs_done_mono": done_abs,
+                    "exec_ms": exec_ms,
+                    "e2e_from_due_ms": e2e_ms,
+                    "late_or_dropped": late,
+                    "status": if !fin_ok { "failed" } else if late { "late" } else { "on_time" },
+                    "blake3_16": &hash_f32_slice(&c.resampler_out)[..16],
+                    "stage_ms": {
+                        "embed": c.stage_ms.embed_ms, "pre": c.stage_ms.layers_pre_ms,
+                        "merger": c.stage_ms.merger_ms, "post": c.stage_ms.layers_post_ms,
+                        "post_ln": c.stage_ms.post_ln_ms, "resampler": c.stage_ms.resampler_ms,
+                        "total": c.stage_ms.total_ms,
+                    }
+                }));
+                continue;
+            }
+            if next_frame < total_frames {
+                let due_abs = t_start_abs + (next_frame as f64) * period_s;
+                let rem = due_abs - clock_monotonic_s();
+                if rem > 0.0 {
+                    std::thread::sleep(Duration::from_secs_f64(rem.min(0.01)));
+                }
+            }
         }
-        let mut e2es: Vec<f64> = records.iter().map(|r| r["e2e_from_due_ms"].as_f64().unwrap()).collect();
+        records.sort_by_key(|r| r["frame"].as_u64().unwrap_or(0));
+        let mut e2es: Vec<f64> = records.iter().filter_map(|r| r["e2e_from_due_ms"].as_f64()).collect();
         e2es.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let p50 = e2es[e2es.len() / 2];
-        let p95 = e2es[((e2es.len() as f64 * 0.95) as usize).min(e2es.len() - 1)];
-        let worst = *e2es.last().unwrap();
-        println!(
-            "stream done: {total_frames} frames, late_or_dropped={late_frames}, e2e p50={p50:.2} ms p95={p95:.2} ms max={worst:.2} ms"
-        );
+        let p50 = e2es.get(e2es.len() / 2).copied();
+        let p95 = e2es.get(((e2es.len() as f64 * 0.95) as usize).min(e2es.len().saturating_sub(1))).copied();
+        let worst = e2es.last().copied();
+        println!("stream done: {total_frames} frames, late_or_dropped={late_or_dropped}, e2e p50={p50:?} p95={p95:?} max={worst:?}");
         stream_json = json!({
+            "policy": "newest_pending",
             "fps": fps,
             "seconds": seconds,
             "total_frames": total_frames,
-            "late_or_dropped": late_frames,
+            "late_or_dropped": late_or_dropped,
             "e2e_p50_ms": p50,
             "e2e_p95_ms": p95,
             "e2e_max_ms": worst,
@@ -332,10 +413,13 @@ pub fn main() {
 
     if !json_out.is_empty() {
         let doc = json!({
+            "run_id": run_id,
+            "t_start_abs": t_start_abs,
             "backend": backend,
             "threads": threads,
             "insert_after": insert_after,
             "round_bf16": round_bf16,
+            "alternate_inputs": alternate_inputs,
             "load_ms": load_ms,
             "tgt_sizes": [tgt_h, tgt_w],
             "all_pass": all_pass,

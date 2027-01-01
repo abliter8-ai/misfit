@@ -435,13 +435,44 @@ struct VitContext {
     hipStream_t stream = nullptr;
 };
 
-static inline void check_hip(hipError_t e) {
-    if (e != hipSuccess) {
-        fprintf(stderr, "minicpm_vit_hip error: %s\n", hipGetErrorString(e));
-    }
+static void destroy_ctx_inner(VitContext* ctx) {
+    if (!ctx) return;
+    if (ctx->stream) { hipStreamDestroy(ctx->stream); ctx->stream = nullptr; }
+    if (ctx->w_slab) { hipFree(ctx->w_slab); ctx->w_slab = nullptr; }
+    if (ctx->f_slab) { hipFree(ctx->f_slab); ctx->f_slab = nullptr; }
+    if (ctx->ws_x) { hipFree(ctx->ws_x); ctx->ws_x = nullptr; }
+    if (ctx->ws_tmp) { hipFree(ctx->ws_tmp); ctx->ws_tmp = nullptr; }
+    if (ctx->ws_qkv) { hipFree(ctx->ws_qkv); ctx->ws_qkv = nullptr; }
+    if (ctx->ws_attn) { hipFree(ctx->ws_attn); ctx->ws_attn = nullptr; }
+    if (ctx->ws_ff) { hipFree(ctx->ws_ff); ctx->ws_ff = nullptr; }
+    if (ctx->ws_res) { hipFree(ctx->ws_res); ctx->ws_res = nullptr; }
+    if (ctx->ws_x_bf16) { hipFree(ctx->ws_x_bf16); ctx->ws_x_bf16 = nullptr; }
+    if (ctx->ws_tmp_bf16) { hipFree(ctx->ws_tmp_bf16); ctx->ws_tmp_bf16 = nullptr; }
+    if (ctx->ws_attn_bf16) { hipFree(ctx->ws_attn_bf16); ctx->ws_attn_bf16 = nullptr; }
+    if (ctx->ws_ff_bf16) { hipFree(ctx->ws_ff_bf16); ctx->ws_ff_bf16 = nullptr; }
+    if (ctx->ws_pos) { hipFree(ctx->ws_pos); ctx->ws_pos = nullptr; }
+    if (ctx->ws_win) { hipFree(ctx->ws_win); ctx->ws_win = nullptr; }
+    delete ctx;
 }
 
-static inline void launch_gemm(
+static inline hipError_t record_hip_err(hipError_t e, const char* what, int line) {
+    if (e != hipSuccess) {
+        fprintf(stderr, "minicpm_vit_hip error at line %d (%s): %s\n", line, what, hipGetErrorString(e));
+    }
+    return e;
+}
+
+#define VIT_HIP_TRY_PTR(expr, ctx_ptr) do { \
+    hipError_t _e = record_hip_err((expr), #expr, __LINE__); \
+    if (_e != hipSuccess) { destroy_ctx_inner(ctx_ptr); return nullptr; } \
+} while (0)
+
+#define VIT_HIP_TRY_RC(expr, err_rc) do { \
+    hipError_t _e = record_hip_err((expr), #expr, __LINE__); \
+    if (_e != hipSuccess) { rc = (err_rc); goto cleanup; } \
+} while (0)
+
+static inline hipError_t launch_gemm(
     const uint16_t* A, const VitLinDev& lin, const float* residual,
     float* C_f32, uint16_t* C_bf16, int M, int act_mode, int round_bf16, hipStream_t stream)
 {
@@ -449,39 +480,35 @@ static inline void launch_gemm(
     dim3 grid((lin.rows + 63) / 64, (M + 63) / 64);
     vit_bf16_gemm_wmma_kernel<<<grid, block, 0, stream>>>(
         A, lin.w, lin.b, residual, C_f32, C_bf16, M, lin.rows, lin.cols, act_mode, round_bf16);
+    return hipGetLastError();
 }
 
-static inline void launch_ln(
+static inline hipError_t launch_ln(
     const float* x, const VitLnDev& ln, float* out_f32, uint16_t* out_bf16,
     int n_rows, float eps, int round_bf16, hipStream_t stream)
 {
     vit_layernorm_kernel<<<n_rows, 256, 0, stream>>>(
         x, ln.w, ln.b, out_f32, out_bf16, n_rows, ln.dim, eps, round_bf16);
+    return hipGetLastError();
 }
 
-static void run_encoder_layer(
+static hipError_t run_encoder_layer(
     VitContext* ctx, int li, int n, int round_bf16, hipStream_t stream)
 {
     const auto& ly = ctx->layers[li];
-    int d = ctx->hidden_size;
     float scale = 1.0f / sqrtf(static_cast<float>(ctx->head_dim));
-    // LN1 -> ws_tmp (f32 + bf16)
-    launch_ln(ctx->ws_x, ly.ln1, ctx->ws_tmp, ctx->ws_tmp_bf16, n, ctx->eps, round_bf16, stream);
-    // QKV -> ws_qkv (f32)
-    launch_gemm(ctx->ws_tmp_bf16, ly.qkv, nullptr, ctx->ws_qkv, nullptr, n, 0, round_bf16, stream);
-    // Attention -> ws_attn (f32 + bf16)
+    hipError_t e;
+    if ((e = launch_ln(ctx->ws_x, ly.ln1, ctx->ws_tmp, ctx->ws_tmp_bf16, n, ctx->eps, round_bf16, stream)) != hipSuccess) return e;
+    if ((e = launch_gemm(ctx->ws_tmp_bf16, ly.qkv, nullptr, ctx->ws_qkv, nullptr, n, 0, round_bf16, stream)) != hipSuccess) return e;
     dim3 agrid(n, ctx->num_heads);
     vit_attn_hd72_kernel<<<agrid, 32, 0, stream>>>(
         ctx->ws_qkv, ctx->ws_attn, ctx->ws_attn_bf16, 1, n, ctx->num_heads, scale, round_bf16);
-    // Out proj + residual -> ws_x (f32)
-    launch_gemm(ctx->ws_attn_bf16, ly.out_proj, ctx->ws_x, ctx->ws_x, nullptr, n, 0, round_bf16, stream);
-    // LN2 -> ws_tmp (f32 + bf16)
-    launch_ln(ctx->ws_x, ly.ln2, ctx->ws_tmp, ctx->ws_tmp_bf16, n, ctx->eps, round_bf16, stream);
-    // FC1 + gelu_tanh -> ws_ff (f32 + bf16)
-    launch_gemm(ctx->ws_tmp_bf16, ly.fc1, nullptr, ctx->ws_ff, ctx->ws_ff_bf16, n, 1, round_bf16, stream);
-    // FC2 + residual -> ws_x (f32)
-    launch_gemm(ctx->ws_ff_bf16, ly.fc2, ctx->ws_x, ctx->ws_x, nullptr, n, 0, round_bf16, stream);
-    (void)d;
+    if ((e = hipGetLastError()) != hipSuccess) return e;
+    if ((e = launch_gemm(ctx->ws_attn_bf16, ly.out_proj, ctx->ws_x, ctx->ws_x, nullptr, n, 0, round_bf16, stream)) != hipSuccess) return e;
+    if ((e = launch_ln(ctx->ws_x, ly.ln2, ctx->ws_tmp, ctx->ws_tmp_bf16, n, ctx->eps, round_bf16, stream)) != hipSuccess) return e;
+    if ((e = launch_gemm(ctx->ws_tmp_bf16, ly.fc1, nullptr, ctx->ws_ff, ctx->ws_ff_bf16, n, 1, round_bf16, stream)) != hipSuccess) return e;
+    if ((e = launch_gemm(ctx->ws_ff_bf16, ly.fc2, ctx->ws_x, ctx->ws_x, nullptr, n, 0, round_bf16, stream)) != hipSuccess) return e;
+    return hipSuccess;
 }
 
 } // namespace
@@ -540,7 +567,13 @@ struct HipVitCreateDesc {
 };
 
 void* misfit_minicpm_vit_hip_create(const HipVitCreateDesc* d) {
-    if (!d || d->head_dim != 72 || d->max_tokens <= 0) return nullptr;
+    if (!d || d->head_dim != 72 || d->max_tokens <= 0 || (d->max_tokens % 16) != 0 ||
+        d->depth <= 0 || d->hidden_size <= 0 || d->num_heads <= 0 ||
+        d->num_heads * d->head_dim != d->hidden_size ||
+        d->patch_in_cols <= 0 || d->num_positions <= 0 || d->out_hidden_size <= 0 ||
+        !d->patch_w || !d->patch_b || !d->pos_emb || !d->layers) {
+        return nullptr;
+    }
     auto* ctx = new VitContext();
     ctx->hidden_size = d->hidden_size;
     ctx->intermediate_size = d->intermediate_size;
@@ -582,11 +615,8 @@ void* misfit_minicpm_vit_hip_create(const HipVitCreateDesc* d) {
     n_bf16 = (n_bf16 + 127) & ~static_cast<size_t>(127);
     n_f32 = (n_f32 + 63) & ~static_cast<size_t>(63);
 
-    if (hipMalloc(&ctx->w_slab, n_bf16 * sizeof(uint16_t)) != hipSuccess ||
-        hipMalloc(&ctx->f_slab, n_f32 * sizeof(float)) != hipSuccess) {
-        delete ctx;
-        return nullptr;
-    }
+    VIT_HIP_TRY_PTR(hipMalloc(&ctx->w_slab, n_bf16 * sizeof(uint16_t)), ctx);
+    VIT_HIP_TRY_PTR(hipMalloc(&ctx->f_slab, n_f32 * sizeof(float)), ctx);
     std::vector<uint16_t> h_bf16(n_bf16, 0);
     std::vector<float> h_f32(n_f32, 0.0f);
     size_t ob = 0, of = 0;
@@ -634,8 +664,8 @@ void* misfit_minicpm_vit_hip_create(const HipVitCreateDesc* d) {
     ctx->r_l1 = up_lin(d->r_l1);
     ctx->r_l2 = up_lin(d->r_l2);
 
-    check_hip(hipMemcpy(ctx->w_slab, h_bf16.data(), n_bf16 * sizeof(uint16_t), hipMemcpyHostToDevice));
-    check_hip(hipMemcpy(ctx->f_slab, h_f32.data(), n_f32 * sizeof(float), hipMemcpyHostToDevice));
+    VIT_HIP_TRY_PTR(hipMemcpy(ctx->w_slab, h_bf16.data(), n_bf16 * sizeof(uint16_t), hipMemcpyHostToDevice), ctx);
+    VIT_HIP_TRY_PTR(hipMemcpy(ctx->f_slab, h_f32.data(), n_f32 * sizeof(float), hipMemcpyHostToDevice), ctx);
 
     size_t mt = static_cast<size_t>(d->max_tokens);
     size_t hd = static_cast<size_t>(d->hidden_size);
@@ -650,45 +680,29 @@ void* misfit_minicpm_vit_hip_create(const HipVitCreateDesc* d) {
     size_t patch_elems = mt * static_cast<size_t>(d->patch_in_cols);
     if (patch_elems > tmp_elems) tmp_elems = patch_elems;
 
-    check_hip(hipMalloc(&ctx->ws_x, mt * hd * sizeof(float)));
-    check_hip(hipMalloc(&ctx->ws_tmp, tmp_elems * sizeof(float)));
-    check_hip(hipMalloc(&ctx->ws_qkv, mt * 3 * hd * sizeof(float)));
-    check_hip(hipMalloc(&ctx->ws_attn, mt * hd * sizeof(float)));
-    check_hip(hipMalloc(&ctx->ws_ff, ff_buf_elems * sizeof(float)));
-    check_hip(hipMalloc(&ctx->ws_res, (mt / 4 + 1) * hd * sizeof(float)));
-    check_hip(hipMalloc(&ctx->ws_x_bf16, mt * hd * sizeof(uint16_t)));
-    check_hip(hipMalloc(&ctx->ws_tmp_bf16, tmp_elems * sizeof(uint16_t)));
-    check_hip(hipMalloc(&ctx->ws_attn_bf16, mt * hd * sizeof(uint16_t)));
-    check_hip(hipMalloc(&ctx->ws_ff_bf16, ff_buf_elems * sizeof(uint16_t)));
-    check_hip(hipMalloc(&ctx->ws_pos, mt * sizeof(int32_t)));
-    check_hip(hipMalloc(&ctx->ws_win, mt * sizeof(int32_t)));
-    check_hip(hipStreamCreate(&ctx->stream));
+    VIT_HIP_TRY_PTR(hipMalloc(&ctx->ws_x, mt * hd * sizeof(float)), ctx);
+    VIT_HIP_TRY_PTR(hipMalloc(&ctx->ws_tmp, tmp_elems * sizeof(float)), ctx);
+    VIT_HIP_TRY_PTR(hipMalloc(&ctx->ws_qkv, mt * 3 * hd * sizeof(float)), ctx);
+    VIT_HIP_TRY_PTR(hipMalloc(&ctx->ws_attn, mt * hd * sizeof(float)), ctx);
+    VIT_HIP_TRY_PTR(hipMalloc(&ctx->ws_ff, ff_buf_elems * sizeof(float)), ctx);
+    VIT_HIP_TRY_PTR(hipMalloc(&ctx->ws_res, (mt / 4 + 1) * hd * sizeof(float)), ctx);
+    VIT_HIP_TRY_PTR(hipMalloc(&ctx->ws_x_bf16, mt * hd * sizeof(uint16_t)), ctx);
+    VIT_HIP_TRY_PTR(hipMalloc(&ctx->ws_tmp_bf16, tmp_elems * sizeof(uint16_t)), ctx);
+    VIT_HIP_TRY_PTR(hipMalloc(&ctx->ws_attn_bf16, mt * hd * sizeof(uint16_t)), ctx);
+    VIT_HIP_TRY_PTR(hipMalloc(&ctx->ws_ff_bf16, ff_buf_elems * sizeof(uint16_t)), ctx);
+    VIT_HIP_TRY_PTR(hipMalloc(&ctx->ws_pos, mt * sizeof(int32_t)), ctx);
+    VIT_HIP_TRY_PTR(hipMalloc(&ctx->ws_win, mt * sizeof(int32_t)), ctx);
+    VIT_HIP_TRY_PTR(hipStreamCreate(&ctx->stream), ctx);
     return ctx;
 }
 
 void misfit_minicpm_vit_hip_destroy(void* handle) {
-    if (!handle) return;
-    auto* ctx = static_cast<VitContext*>(handle);
-    if (ctx->stream) hipStreamDestroy(ctx->stream);
-    hipFree(ctx->w_slab);
-    hipFree(ctx->f_slab);
-    hipFree(ctx->ws_x);
-    hipFree(ctx->ws_tmp);
-    hipFree(ctx->ws_qkv);
-    hipFree(ctx->ws_attn);
-    hipFree(ctx->ws_ff);
-    hipFree(ctx->ws_res);
-    hipFree(ctx->ws_x_bf16);
-    hipFree(ctx->ws_tmp_bf16);
-    hipFree(ctx->ws_attn_bf16);
-    hipFree(ctx->ws_ff_bf16);
-    hipFree(ctx->ws_pos);
-    hipFree(ctx->ws_win);
-    delete ctx;
+    destroy_ctx_inner(static_cast<VitContext*>(handle));
 }
 
 // Run full vision + merger + resampler on packed patch matrix `patches_bf16` [n_tokens, patch_in_cols].
 // Outputs all 5 checkpoints + stage timing in ms (via HIP events).
+// Returns 0 on success, negative error code on any validation, allocation, launch, copy, or sync failure.
 int misfit_minicpm_vit_hip_forward(
     void* handle,
     const uint16_t* patches_bf16,
@@ -706,104 +720,116 @@ int misfit_minicpm_vit_hip_forward(
     double* out_stage_ms)
 {
     auto* ctx = static_cast<VitContext*>(handle);
-    if (!ctx || n_tokens > ctx->max_tokens || (n_tokens % 16) != 0) return -1;
+    if (!ctx || !patches_bf16 || !pos_ids || !win_idx1 || !win_idx2) return -1;
+    if (n_tokens <= 0 || n_tokens > ctx->max_tokens || (n_tokens % 16) != 0) return -2;
+    if (insert_after_layer < 0 || insert_after_layer >= ctx->depth) return -3;
+
     int d = ctx->hidden_size;
     int m_tokens = n_tokens / 4;
     int r_tokens = m_tokens / 4;
     hipStream_t s = ctx->stream;
+    int rc = 0;
 
-    hipEvent_t ev[7];
-    for (int i = 0; i < 7; ++i) check_hip(hipEventCreate(&ev[i]));
+    hipEvent_t ev[7] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    for (int i = 0; i < 7; ++i) {
+        VIT_HIP_TRY_RC(hipEventCreate(&ev[i]), -10);
+    }
 
-    check_hip(hipEventRecord(ev[0], s));
-    // H2D: patches + pos_ids + win_idx1
-    check_hip(hipMemcpyAsync(ctx->ws_tmp_bf16, patches_bf16,
-        static_cast<size_t>(n_tokens) * ctx->patch_in_cols * sizeof(uint16_t), hipMemcpyHostToDevice, s));
-    check_hip(hipMemcpyAsync(ctx->ws_pos, pos_ids, n_tokens * sizeof(int32_t), hipMemcpyHostToDevice, s));
-    check_hip(hipMemcpyAsync(ctx->ws_win, win_idx1, n_tokens * sizeof(int32_t), hipMemcpyHostToDevice, s));
+    VIT_HIP_TRY_RC(hipEventRecord(ev[0], s), -11);
+    VIT_HIP_TRY_RC(hipMemcpyAsync(ctx->ws_tmp_bf16, patches_bf16,
+        static_cast<size_t>(n_tokens) * ctx->patch_in_cols * sizeof(uint16_t), hipMemcpyHostToDevice, s), -12);
+    VIT_HIP_TRY_RC(hipMemcpyAsync(ctx->ws_pos, pos_ids, n_tokens * sizeof(int32_t), hipMemcpyHostToDevice, s), -13);
+    VIT_HIP_TRY_RC(hipMemcpyAsync(ctx->ws_win, win_idx1, n_tokens * sizeof(int32_t), hipMemcpyHostToDevice, s), -14);
 
     // Patch GEMM + bias -> ws_x
-    VitLinDev patch_lin{ctx->patch_w, ctx->patch_b, d, ctx->patch_in_cols};
-    launch_gemm(ctx->ws_tmp_bf16, patch_lin, nullptr, ctx->ws_x, nullptr, n_tokens, 0, 0, s);
+    {
+        VitLinDev patch_lin{ctx->patch_w, ctx->patch_b, d, ctx->patch_in_cols};
+        VIT_HIP_TRY_RC(launch_gemm(ctx->ws_tmp_bf16, patch_lin, nullptr, ctx->ws_x, nullptr, n_tokens, 0, 0, s), -15);
+    }
     vit_add_pos_emb_kernel<<<n_tokens, 256, 0, s>>>(
         ctx->ws_x, ctx->ws_x_bf16, ctx->pos_emb, ctx->ws_pos, n_tokens, d, round_bf16);
+    VIT_HIP_TRY_RC(hipGetLastError(), -16);
     if (out_embed) {
-        check_hip(hipMemcpyAsync(out_embed, ctx->ws_x, static_cast<size_t>(n_tokens) * d * sizeof(float), hipMemcpyDeviceToHost, s));
+        VIT_HIP_TRY_RC(hipMemcpyAsync(out_embed, ctx->ws_x, static_cast<size_t>(n_tokens) * d * sizeof(float), hipMemcpyDeviceToHost, s), -17);
     }
-    check_hip(hipEventRecord(ev[1], s));
+    VIT_HIP_TRY_RC(hipEventRecord(ev[1], s), -18);
 
     // Encoder layers 0..=insert_after_layer
     for (int li = 0; li <= insert_after_layer; ++li) {
-        run_encoder_layer(ctx, li, n_tokens, round_bf16, s);
+        VIT_HIP_TRY_RC(run_encoder_layer(ctx, li, n_tokens, round_bf16, s), -20);
         if (li == 5 && out_layer5) {
-            check_hip(hipMemcpyAsync(out_layer5, ctx->ws_x, static_cast<size_t>(n_tokens) * d * sizeof(float), hipMemcpyDeviceToHost, s));
+            VIT_HIP_TRY_RC(hipMemcpyAsync(out_layer5, ctx->ws_x, static_cast<size_t>(n_tokens) * d * sizeof(float), hipMemcpyDeviceToHost, s), -21);
         }
     }
-    check_hip(hipEventRecord(ev[2], s));
+    VIT_HIP_TRY_RC(hipEventRecord(ev[2], s), -22);
 
     // Inserted vit_merger
-    launch_ln(ctx->ws_x, ctx->m_ln1, ctx->ws_tmp, nullptr, n_tokens, ctx->eps, round_bf16, s);
-    // Gather ln1 into ws_attn and residual x into ws_ff (using ws_ff as scratch >= n*d)
+    VIT_HIP_TRY_RC(launch_ln(ctx->ws_x, ctx->m_ln1, ctx->ws_tmp, nullptr, n_tokens, ctx->eps, round_bf16, s), -30);
     vit_gather_rows_kernel<<<n_tokens, 256, 0, s>>>(ctx->ws_tmp, ctx->ws_win, ctx->ws_attn, ctx->ws_attn_bf16, n_tokens, d);
+    VIT_HIP_TRY_RC(hipGetLastError(), -31);
     vit_gather_rows_kernel<<<n_tokens, 256, 0, s>>>(ctx->ws_x, ctx->ws_win, ctx->ws_ff, nullptr, n_tokens, d);
-    // Windowed QKV + attention (m_tokens windows of seq=4)
-    launch_gemm(ctx->ws_attn_bf16, ctx->m_qkv, nullptr, ctx->ws_qkv, nullptr, n_tokens, 0, round_bf16, s);
-    dim3 wgrid(n_tokens, ctx->num_heads);
-    float scale = 1.0f / sqrtf(static_cast<float>(ctx->head_dim));
-    vit_attn_hd72_kernel<<<wgrid, 32, 0, s>>>(
-        ctx->ws_qkv, ctx->ws_attn, ctx->ws_attn_bf16, m_tokens, 4, ctx->num_heads, scale, round_bf16);
-    // Out proj + residual (ws_ff holds res_w) -> ws_qkv (reuse first n*d of ws_qkv! size is 3*n*d)
-    launch_gemm(ctx->ws_attn_bf16, ctx->m_out, ctx->ws_ff, ctx->ws_qkv, nullptr, n_tokens, 0, round_bf16, s);
-    // patch_residual = mean of 4 tokens -> ws_res [m_tokens, d]
-    vit_window_mean4_kernel<<<m_tokens, 256, 0, s>>>(ctx->ws_qkv, ctx->ws_res, m_tokens, d);
-    // pre_norm on [m_tokens, 4*d] -> ws_tmp (f32 + bf16)
-    launch_ln(ctx->ws_qkv, ctx->m_pre, ctx->ws_tmp, ctx->ws_tmp_bf16, m_tokens, ctx->eps, round_bf16, s);
-    // linear_1 + gelu_tanh -> ws_ff (f32 + bf16)
-    launch_gemm(ctx->ws_tmp_bf16, ctx->m_l1, nullptr, ctx->ws_ff, ctx->ws_ff_bf16, m_tokens, 1, round_bf16, s);
-    // linear_2 + patch_res -> ws_x [m_tokens, d]
-    launch_gemm(ctx->ws_ff_bf16, ctx->m_l2, ctx->ws_res, ctx->ws_x, nullptr, m_tokens, 0, round_bf16, s);
-    if (out_merger) {
-        check_hip(hipMemcpyAsync(out_merger, ctx->ws_x, static_cast<size_t>(m_tokens) * d * sizeof(float), hipMemcpyDeviceToHost, s));
+    VIT_HIP_TRY_RC(hipGetLastError(), -32);
+    VIT_HIP_TRY_RC(launch_gemm(ctx->ws_attn_bf16, ctx->m_qkv, nullptr, ctx->ws_qkv, nullptr, n_tokens, 0, round_bf16, s), -33);
+    {
+        dim3 wgrid(n_tokens, ctx->num_heads);
+        float scale = 1.0f / sqrtf(static_cast<float>(ctx->head_dim));
+        vit_attn_hd72_kernel<<<wgrid, 32, 0, s>>>(
+            ctx->ws_qkv, ctx->ws_attn, ctx->ws_attn_bf16, m_tokens, 4, ctx->num_heads, scale, round_bf16);
+        VIT_HIP_TRY_RC(hipGetLastError(), -34);
     }
-    check_hip(hipEventRecord(ev[3], s));
+    VIT_HIP_TRY_RC(launch_gemm(ctx->ws_attn_bf16, ctx->m_out, ctx->ws_ff, ctx->ws_qkv, nullptr, n_tokens, 0, round_bf16, s), -35);
+    vit_window_mean4_kernel<<<m_tokens, 256, 0, s>>>(ctx->ws_qkv, ctx->ws_res, m_tokens, d);
+    VIT_HIP_TRY_RC(hipGetLastError(), -36);
+    VIT_HIP_TRY_RC(launch_ln(ctx->ws_qkv, ctx->m_pre, ctx->ws_tmp, ctx->ws_tmp_bf16, m_tokens, ctx->eps, round_bf16, s), -37);
+    VIT_HIP_TRY_RC(launch_gemm(ctx->ws_tmp_bf16, ctx->m_l1, nullptr, ctx->ws_ff, ctx->ws_ff_bf16, m_tokens, 1, round_bf16, s), -38);
+    VIT_HIP_TRY_RC(launch_gemm(ctx->ws_ff_bf16, ctx->m_l2, ctx->ws_res, ctx->ws_x, nullptr, m_tokens, 0, round_bf16, s), -39);
+    if (out_merger) {
+        VIT_HIP_TRY_RC(hipMemcpyAsync(out_merger, ctx->ws_x, static_cast<size_t>(m_tokens) * d * sizeof(float), hipMemcpyDeviceToHost, s), -40);
+    }
+    VIT_HIP_TRY_RC(hipEventRecord(ev[3], s), -41);
 
     // Encoder layers (insert_after_layer + 1)..depth
     for (int li = insert_after_layer + 1; li < ctx->depth; ++li) {
-        run_encoder_layer(ctx, li, m_tokens, round_bf16, s);
+        VIT_HIP_TRY_RC(run_encoder_layer(ctx, li, m_tokens, round_bf16, s), -50);
     }
-    check_hip(hipEventRecord(ev[4], s));
+    VIT_HIP_TRY_RC(hipEventRecord(ev[4], s), -51);
 
     // Post-LayerNorm -> ws_attn
-    launch_ln(ctx->ws_x, ctx->post_ln, ctx->ws_attn, nullptr, m_tokens, ctx->eps, round_bf16, s);
+    VIT_HIP_TRY_RC(launch_ln(ctx->ws_x, ctx->post_ln, ctx->ws_attn, nullptr, m_tokens, ctx->eps, round_bf16, s), -60);
     if (out_post_ln) {
-        check_hip(hipMemcpyAsync(out_post_ln, ctx->ws_attn, static_cast<size_t>(m_tokens) * d * sizeof(float), hipMemcpyDeviceToHost, s));
+        VIT_HIP_TRY_RC(hipMemcpyAsync(out_post_ln, ctx->ws_attn, static_cast<size_t>(m_tokens) * d * sizeof(float), hipMemcpyDeviceToHost, s), -61);
     }
-    check_hip(hipEventRecord(ev[5], s));
+    VIT_HIP_TRY_RC(hipEventRecord(ev[5], s), -62);
 
     // Resampler: gather 2x2 using win_idx2 -> pre_norm -> linear_1 + exact GELU -> linear_2
-    check_hip(hipMemcpyAsync(ctx->ws_win, win_idx2, m_tokens * sizeof(int32_t), hipMemcpyHostToDevice, s));
+    VIT_HIP_TRY_RC(hipMemcpyAsync(ctx->ws_win, win_idx2, m_tokens * sizeof(int32_t), hipMemcpyHostToDevice, s), -70);
     vit_gather_rows_kernel<<<m_tokens, 256, 0, s>>>(ctx->ws_attn, ctx->ws_win, ctx->ws_qkv, nullptr, m_tokens, d);
-    launch_ln(ctx->ws_qkv, ctx->r_pre, ctx->ws_tmp, ctx->ws_tmp_bf16, r_tokens, ctx->eps, round_bf16, s);
-    launch_gemm(ctx->ws_tmp_bf16, ctx->r_l1, nullptr, ctx->ws_ff, ctx->ws_ff_bf16, r_tokens, 2, round_bf16, s);
-    launch_gemm(ctx->ws_ff_bf16, ctx->r_l2, nullptr, ctx->ws_x, nullptr, r_tokens, 0, round_bf16, s);
+    VIT_HIP_TRY_RC(hipGetLastError(), -71);
+    VIT_HIP_TRY_RC(launch_ln(ctx->ws_qkv, ctx->r_pre, ctx->ws_tmp, ctx->ws_tmp_bf16, r_tokens, ctx->eps, round_bf16, s), -72);
+    VIT_HIP_TRY_RC(launch_gemm(ctx->ws_tmp_bf16, ctx->r_l1, nullptr, ctx->ws_ff, ctx->ws_ff_bf16, r_tokens, 2, round_bf16, s), -73);
+    VIT_HIP_TRY_RC(launch_gemm(ctx->ws_ff_bf16, ctx->r_l2, nullptr, ctx->ws_x, nullptr, r_tokens, 0, round_bf16, s), -74);
     if (out_resampler) {
-        check_hip(hipMemcpyAsync(out_resampler, ctx->ws_x,
-            static_cast<size_t>(r_tokens) * ctx->out_hidden_size * sizeof(float), hipMemcpyDeviceToHost, s));
+        VIT_HIP_TRY_RC(hipMemcpyAsync(out_resampler, ctx->ws_x,
+            static_cast<size_t>(r_tokens) * ctx->out_hidden_size * sizeof(float), hipMemcpyDeviceToHost, s), -75);
     }
-    check_hip(hipEventRecord(ev[6], s));
-    check_hip(hipStreamSynchronize(s));
+    VIT_HIP_TRY_RC(hipEventRecord(ev[6], s), -76);
+    VIT_HIP_TRY_RC(hipStreamSynchronize(s), -77);
 
     if (out_stage_ms) {
         float ms = 0.0f;
         for (int i = 0; i < 6; ++i) {
-            hipEventElapsedTime(&ms, ev[i], ev[i + 1]);
+            VIT_HIP_TRY_RC(hipEventElapsedTime(&ms, ev[i], ev[i + 1]), -78);
             out_stage_ms[i] = static_cast<double>(ms);
         }
-        hipEventElapsedTime(&ms, ev[0], ev[6]);
+        VIT_HIP_TRY_RC(hipEventElapsedTime(&ms, ev[0], ev[6]), -79);
         out_stage_ms[6] = static_cast<double>(ms);
     }
-    for (int i = 0; i < 7; ++i) hipEventDestroy(ev[i]);
-    return 0;
+
+cleanup:
+    for (int i = 0; i < 7; ++i) {
+        if (ev[i]) hipEventDestroy(ev[i]);
+    }
+    return rc;
 }
 
 } // extern "C"

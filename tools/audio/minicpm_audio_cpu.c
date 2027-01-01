@@ -848,28 +848,36 @@ int audio_encode_mel(
     return n_out;
 }
 
-/* Exact OpenBMB audition_stream_encode() contract.
- * Returns: >0 = number of pooled output rows written (10 for regular 1-s unit),
- *           0 = buffered / waiting for more samples (output untouched!),
+/* Extract one streaming mel window from arbitrary-sized PCM packets.
+ * Buffers until at least AUD_SR (16,000) raw samples are present on chunk 0 before applying
+ * leading zero-padding, so packet splitting (e.g. 50x320, 2x8000, 1x16000) yields identical
+ * chunk-0 state and pending=80.
+ *
+ * Returns:  1 = mel window emitted into out_mel (contiguous [80, mel_len_out]),
+ *           0 = buffered / waiting for more samples (outputs & encoder state untouched),
  *          <0 = error.
  */
-int audio_stream_encode(
+int audio_stream_extract_mel(
     const AudioModel *m, AudioSession *s,
     const float *pcm, size_t n_samples,
-    float *out_pooled_f32,
-    float *ck_mel_out, int *ck_mel_len_out,
-    float *ck_conv2, float *ck_l0, float *ck_l12, float *ck_l23,
-    float *ck_final_ln, float *ck_proj,
-    double *stage_ms_out /* [7]: mel, conv, qkvo, attn, ffn, ln, proj */
+    float *out_mel, int max_mel_len,
+    int *mel_len_out, int *trim_pre_out, int *trim_suf_out,
+    int *seq_id_out, int *fixed_floor_out, int *pcm_rolled_out,
+    double *mel_ms_out
 ) {
     int is_first = (s->chunk_idx == 0);
-    s->last_pcm_rolled = 0;
-    s->last_kv_cleared = 0;
-
-    vec_ensure(&s->pending, &s->pending_cap, s->pending_len + n_samples);
-    if (n_samples > 0) {
+    if (n_samples > 0 && pcm) {
+        vec_ensure(&s->pending, &s->pending_cap, s->pending_len + n_samples);
         memcpy(s->pending + s->pending_len, pcm, n_samples * sizeof(float));
         s->pending_len += n_samples;
+    }
+    /* Hold raw samples until a full 1-second unit arrives on the first chunk; never pad early. */
+    if (is_first && s->pending_len < AUD_SR) {
+        return 0;
+    }
+    size_t need = is_first ? AUD_FIRST_CHUNK : AUD_SR;
+    if (!is_first && s->pending_len < need) {
+        return 0;
     }
     if (is_first && s->pending_len < AUD_FIRST_REQUIRED) {
         size_t pad = AUD_FIRST_REQUIRED - s->pending_len;
@@ -878,9 +886,11 @@ int audio_stream_encode(
         memset(s->pending, 0, pad * sizeof(float));
         s->pending_len = AUD_FIRST_REQUIRED;
     }
-    size_t need = is_first ? AUD_FIRST_CHUNK : AUD_SR;
-    if (s->pending_len < need) return 0;
+    if (s->pending_len < need) {
+        return 0;
+    }
 
+    int pcm_rolled = 0;
     vec_ensure(&s->buffer, &s->buffer_cap, s->buffer_len + need);
     memcpy(s->buffer + s->buffer_len, s->pending, need * sizeof(float));
     s->buffer_len += need;
@@ -900,7 +910,7 @@ int audio_stream_encode(
             s->prefix_frames = 0;
             s->prefix_peak = -1e20;
             s->pcm_rollovers++;
-            s->last_pcm_rolled = 1;
+            pcm_rolled = 1;
         }
     }
 
@@ -914,31 +924,74 @@ int audio_stream_encode(
 
     int64_t emit_start = ((core_start - AUD_REDUNDANCY) > 0 ? (core_start - AUD_REDUNDANCY) : 0) - s->base_T;
     int64_t emit_end = core_end + AUD_REDUNDANCY - s->base_T;
-    s->last_emitted_T = core_end;
+    int mel_len = (int)(emit_end - emit_start);
+    if (mel_len <= 0 || mel_len > max_mel_len) return -2;
 
+    s->last_emitted_T = core_end;
     int fixed_floor = (L < (size_t)5 * AUD_SR) ? 1 : 0;
     s->last_fixed_floor = fixed_floor;
-    int mel_len = (int)(emit_end - emit_start);
-    float *mel_buf = (float *)malloc((size_t)AUD_N_MEL * mel_len * sizeof(float));
+    s->last_pcm_rolled = pcm_rolled;
 
     double tm0 = omp_get_wtime();
+    float *mel_buf = out_mel ? out_mel : (float *)malloc((size_t)AUD_N_MEL * mel_len * sizeof(float));
     int got = compute_mel_window(m, s->buffer, L, fixed_floor, emit_start, emit_end,
                                  &s->prefix_frames, &s->prefix_peak, mel_buf);
     double ms_mel = (omp_get_wtime() - tm0) * 1e3;
-    if (ck_mel_out && got > 0) memcpy(ck_mel_out, mel_buf, (size_t)AUD_N_MEL * got * sizeof(float));
-    if (ck_mel_len_out) *ck_mel_len_out = got;
-    if (got <= 0) { free(mel_buf); return -1; }
+    if (!out_mel) free(mel_buf);
+    if (got <= 0) return -1;
 
     int prefix_frames_trim = is_first ? 0 : AUD_REDUNDANCY;
     int trim_pre = prefix_frames_trim > 0 ? (prefix_frames_trim + 1) / 2 : 0;
     int trim_suf = (AUD_REDUNDANCY + 1) / 2;
+    int seq_id = s->chunk_idx;
+
+    s->last_mel_len = got;
+    s->last_n_conv = (got - 1) / 2 + 1;
+    s->last_trim_pre = trim_pre;
+    s->last_trim_suf = trim_suf;
+    s->chunk_idx++;
+
+    if (mel_len_out) *mel_len_out = got;
+    if (trim_pre_out) *trim_pre_out = trim_pre;
+    if (trim_suf_out) *trim_suf_out = trim_suf;
+    if (seq_id_out) *seq_id_out = seq_id;
+    if (fixed_floor_out) *fixed_floor_out = fixed_floor;
+    if (pcm_rolled_out) *pcm_rolled_out = pcm_rolled;
+    if (mel_ms_out) *mel_ms_out = ms_mel;
+    return 1;
+}
+
+/* Exact OpenBMB audition_stream_encode() contract.
+ * Returns: >0 = number of pooled output rows written (10 for regular 1-s unit),
+ *           0 = buffered / waiting for more samples (output untouched!),
+ *          <0 = error.
+ */
+int audio_stream_encode(
+    const AudioModel *m, AudioSession *s,
+    const float *pcm, size_t n_samples,
+    float *out_pooled_f32,
+    float *ck_mel_out, int *ck_mel_len_out,
+    float *ck_conv2, float *ck_l0, float *ck_l12, float *ck_l23,
+    float *ck_final_ln, float *ck_proj,
+    double *stage_ms_out /* [7]: mel, conv, qkvo, attn, ffn, ln, proj */
+) {
+    float mel_buf[AUD_N_MEL * 104];
+    int got = 0, trim_pre = 0, trim_suf = 0, seq_id = 0, fixed_floor = 0, pcm_rolled = 0;
+    double ms_mel = 0.0;
+    int rc = audio_stream_extract_mel(
+        m, s, pcm, n_samples, mel_buf, 104,
+        &got, &trim_pre, &trim_suf, &seq_id, &fixed_floor, &pcm_rolled, &ms_mel
+    );
+    if (rc <= 0) return rc;
+    (void)seq_id; (void)fixed_floor; (void)pcm_rolled;
+    if (ck_mel_out && got > 0) memcpy(ck_mel_out, mel_buf, (size_t)AUD_N_MEL * got * sizeof(float));
+    if (ck_mel_len_out) *ck_mel_len_out = got;
+
     double enc_ms[6] = {0};
     int n_out = audio_encode_mel(
         m, s, mel_buf, got, trim_pre, trim_suf, out_pooled_f32,
         ck_conv2, ck_l0, ck_l12, ck_l23, ck_final_ln, ck_proj, enc_ms
     );
-    free(mel_buf);
-    s->chunk_idx++;
     if (stage_ms_out) {
         stage_ms_out[0] = ms_mel;
         for (int i = 0; i < 6; ++i) stage_ms_out[i + 1] = enc_ms[i];
