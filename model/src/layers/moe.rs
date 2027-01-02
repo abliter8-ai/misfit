@@ -3935,18 +3935,76 @@ fn jobs_by_rows(
     let split: fn(usize, &(dyn Fn(usize) + Sync)) =
         if n <= RUNS_MAX || guided() { pool::par_for_guided } else { pool::par_for };
     let ffmax = jobs.iter().map(|j| j.mats[0].rows.div_ceil(QK) * QK).max().unwrap_or(QK);
-    // each CPU job's input vectors, gathered side by side
-    let mut rowsq = crate::scratch::q8("moe.rowsq", np * nb);
-    for (_, j) in jobs.iter().enumerate().filter(|(ji, _)| cpu_job(*ji)) {
-        for (i, &t) in j.toks.iter().enumerate() {
-            rowsq.sub_mut((j.p0 + i) * nb..(j.p0 + i + 1) * nb).copy_from(xq.sub(t * nb..(t + 1) * nb));
+    // each CPU job's input vectors, gathered side by side (skip when all CPU gate/up mats are FITQ2)
+    let any_non_fitq2_gu = jobs.iter().enumerate().any(|(ji, j)| {
+        cpu_job(ji) && !j.toks.is_empty() && (j.mats[0].ty != kernels::TY_FITQ2 || j.mats[1].ty != kernels::TY_FITQ2)
+    });
+    let mut rowsq = crate::scratch::q8("moe.rowsq", if any_non_fitq2_gu { np * nb } else { 0 });
+    if any_non_fitq2_gu {
+        for (_, j) in jobs.iter().enumerate().filter(|(ji, _)| cpu_job(*ji)) {
+            for (i, &t) in j.toks.iter().enumerate() {
+                rowsq.sub_mut((j.p0 + i) * nb..(j.p0 + i + 1) * nb).copy_from(xq.sub(t * nb..(t + 1) * nb));
+            }
         }
     }
     // 3. gate and up: tasks of RC rows of one matrix of one job, against that job's vectors. Pair p's gate row r goes
     //    to gu[p * 2 * ffmax + r], and its up row to gu[p * 2 * ffmax + ffmax + r]
     const RC: usize = 16;
+    let use_ftq_view = kernels::fitq2::supports_range_view();
+    let shared_gu_spec: Option<(usize, usize, Option<&[u32]>, usize, usize)> = if use_ftq_view && n > 0 {
+        let mut first: Option<(usize, usize, Option<&[u32]>)> = None;
+        let mut matches = 0usize;
+        for (ji, j) in jobs.iter().enumerate().filter(|(ji, j)| cpu_job(*ji) && !j.toks.is_empty()) {
+            for which in 0..2 {
+                if j.mats[which].ty != kernels::TY_FITQ2 {
+                    continue;
+                }
+                if let Some(v) = kernels::fitq2::Fitq2View::parse(j.mats[which].data)
+                    && v.cols_k == dm
+                {
+                    let key = (v.cols_k, v.rot_in, v.suh_bits);
+                    if let Some(f) = first {
+                        if f == key {
+                            matches += 1;
+                        }
+                    } else {
+                        first = Some(key);
+                        matches = 1;
+                    }
+                }
+            }
+        }
+        first.filter(|_| matches >= 2).map(|(k, rot_in, suh)| {
+            let (b, n_blk) = kernels::fitq2::Fitq2A8::layout(k, rot_in);
+            (k, rot_in, suh, b, n_blk)
+        })
+    } else {
+        None
+    };
+    let (sq_len, sm_len) = shared_gu_spec.map_or((0, 0), |(k, _, _, _, n_blk)| (n * k, n * n_blk));
+    let mut shared_q8 = crate::scratch::buf::<i8>("moe.ftq_sq", sq_len);
+    let mut shared_sx = crate::scratch::buf::<f32>("moe.ftq_ssx", sm_len);
+    let mut shared_sa = crate::scratch::buf::<i32>("moe.ftq_ssa", sm_len);
+    if let Some((k, rot_in, suh, b, n_blk)) = shared_gu_spec {
+        let qp = SyncPtr::new(&mut shared_q8);
+        let sp = SyncPtr::new(&mut shared_sx);
+        let ap = SyncPtr::new(&mut shared_sa);
+        let n_chunks = n.div_ceil(4);
+        pool::par_for(n_chunks, &|c| {
+            let t0 = c * 4;
+            let t1 = (t0 + 4).min(n);
+            let mut tmp = crate::scratch::buf::<f32>("moe.ftq_tok", k);
+            for t in t0..t1 {
+                tmp[..k].copy_from_slice(&xn[t * dm..t * dm + k]);
+                // SAFETY: each token `t` owns disjoint rows of `shared_q8`, `shared_sx`, and `shared_sa`.
+                let (qo, so, ao) = unsafe { (qp.slice(t * k, k), sp.slice(t * n_blk, n_blk), ap.slice(t * n_blk, n_blk)) };
+                kernels::fitq2::Fitq2A8::finish_row_slice(&mut tmp[..k], qo, so, ao, rot_in, b, suh);
+            }
+        });
+    }
     let mut gu_ftq: Vec<[Option<kernels::fitq2::Fitq2A8>; 2]> = (0..jobs.len()).map(|_| [None, None]).collect();
     let mut gu_meta: Vec<[(usize, usize, Option<&[u32]>); 2]> = vec![[(0, 0, None); 2]; jobs.len()];
+    let mut gu_uses_shared: Vec<[bool; 2]> = vec![[false; 2]; jobs.len()];
     let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
     let order: Vec<usize> =
         shared_job.into_iter().chain((0..jobs.len()).filter(|&ji| Some(ji) != shared_job)).collect();
@@ -3959,7 +4017,12 @@ fn jobs_by_rows(
                 }
                 let view = kernels::fitq2::Fitq2View::parse(j.mats[which].data).expect("valid FTQ2 slab");
                 let key = (view.cols_k, view.rot_in, view.suh_bits);
-                if which == 1 && gu_ftq[ji][0].is_some() && gu_meta[ji][0] == key {
+                if let Some((sk, srot, ssuh, _, _)) = shared_gu_spec
+                    && key == (sk, srot, ssuh)
+                {
+                    gu_uses_shared[ji][which] = true;
+                    gu_meta[ji][which] = key;
+                } else if which == 1 && gu_ftq[ji][0].is_some() && gu_meta[ji][0] == key {
                     gu_meta[ji][1] = key;
                 } else {
                     let is_identity = j.toks.len() == n && j.toks.iter().enumerate().all(|(i, &t)| i == t);
@@ -4040,7 +4103,6 @@ fn jobs_by_rows(
             if m.ty == kernels::TY_FITQ2 {
                 if nv > 0 {
                     let view = kernels::fitq2::Fitq2View::parse(m.data).expect("valid FTQ2 slab");
-                    let a8 = gu_ftq[ji][which].as_ref().unwrap_or_else(|| gu_ftq[ji][0].as_ref().unwrap());
                     let rn = if kernels::fitq2::prefers_whole_matrix_dispatch_for_m(nv)
                         || (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) != 0
                     {
@@ -4051,7 +4113,36 @@ fn jobs_by_rows(
                     let ys_len = (nv - 1) * 2 * ffmax + view.rows_n;
                     // SAFETY: each task owns disjoint rot_out-aligned rows r0..r0+rn for job `ji`'s `nv` pairs.
                     let ys = unsafe { gp.slice(j.p0 * 2 * ffmax + which * ffmax, ys_len) };
-                    kernels::fitq2::fitq2_matmul_range(&view, a8, ys, 2 * ffmax, r0 / 16, (r0 + rn) / 16);
+                    if gu_uses_shared[ji][which]
+                        && let Some((_, _, _, b, n_blk)) = shared_gu_spec
+                    {
+                        let row_idx = if Some(ji) == shared_job { None } else { Some(j.toks.as_slice()) };
+                        if !kernels::fitq2::fitq2_matmul_range_view(
+                            &view,
+                            &shared_q8,
+                            &shared_sx,
+                            &shared_sa,
+                            b,
+                            n_blk,
+                            nv,
+                            row_idx,
+                            ys,
+                            2 * ffmax,
+                            r0 / 16,
+                            (r0 + rn) / 16,
+                        ) {
+                            let mut x_g = vec![0.0f32; nv * dm];
+                            for (i, &t) in j.toks.iter().enumerate() {
+                                x_g[i * dm..(i + 1) * dm].copy_from_slice(&xn[t * dm..(t + 1) * dm]);
+                            }
+                            let mut a8_fb = kernels::fitq2::Fitq2A8::default();
+                            a8_fb.prepare_from_f32(&x_g, dm, nv, view.cols_k, view.rot_in, view.suh_bits, nv >= 2);
+                            kernels::fitq2::fitq2_matmul_range(&view, &a8_fb, ys, 2 * ffmax, r0 / 16, (r0 + rn) / 16);
+                        }
+                    } else {
+                        let a8 = gu_ftq[ji][which].as_ref().unwrap_or_else(|| gu_ftq[ji][0].as_ref().unwrap());
+                        kernels::fitq2::fitq2_matmul_range(&view, a8, ys, 2 * ffmax, r0 / 16, (r0 + rn) / 16);
+                    }
                 }
                 return;
             }
@@ -4092,9 +4183,76 @@ fn jobs_by_rows(
         .enumerate()
         .filter(|(ji, j)| cpu_job(*ji) && !j.toks.is_empty())
         .all(|(_, j)| j.mats[2].ty == kernels::TY_FITQ2);
-    let mut h_f32 = crate::scratch::buf::<f32>("moe.h_f32", if all_down_fitq2 { np * ffmax } else { 0 });
+    let shared_down_spec: Option<(usize, usize, Option<&[u32]>, usize, usize)> = if all_down_fitq2 && use_ftq_view {
+        let mut spec: Option<(usize, usize, Option<&[u32]>)> = None;
+        let mut ok = true;
+        for (ji, j) in jobs.iter().enumerate().filter(|(ji, j)| cpu_job(*ji) && !j.toks.is_empty()) {
+            let Some(dv) = kernels::fitq2::Fitq2View::parse(j.mats[2].data) else {
+                ok = false;
+                break;
+            };
+            let ff = j.mats[0].rows;
+            if dv.cols_k < ff {
+                ok = false;
+                break;
+            }
+            let key = (dv.cols_k, dv.rot_in, dv.suh_bits);
+            if let Some(s) = spec {
+                if s != key {
+                    ok = false;
+                    break;
+                }
+            } else {
+                spec = Some(key);
+            }
+        }
+        if ok {
+            spec.map(|(k, rot_in, suh)| {
+                let (b, n_blk) = kernels::fitq2::Fitq2A8::layout(k, rot_in);
+                (k, rot_in, suh, b, n_blk)
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (dq_len, dm_len) = shared_down_spec.map_or((0, 0), |(k, _, _, _, n_blk)| (np * k, np * n_blk));
+    let mut down_q8 = crate::scratch::buf::<i8>("moe.ftq_dq", dq_len);
+    let mut down_sx = crate::scratch::buf::<f32>("moe.ftq_dsx", dm_len);
+    let mut down_sa = crate::scratch::buf::<i32>("moe.ftq_dsa", dm_len);
+    let mut h_f32 = crate::scratch::buf::<f32>("moe.h_f32", if all_down_fitq2 && shared_down_spec.is_none() { np * ffmax } else { 0 });
     let mut h_q8 = crate::scratch::q8("moe.h_q8", if all_down_fitq2 { 0 } else { hoff[np] });
-    if all_down_fitq2 {
+    if let Some((k, rot_in, suh, b, n_blk)) = shared_down_spec {
+        let qp = SyncPtr::new(&mut down_q8);
+        let sp = SyncPtr::new(&mut down_sx);
+        let ap = SyncPtr::new(&mut down_sa);
+        // Chunk by 16 pairs so adjacent writes to compact `down_sx`/`down_sa` (16 B/pair when n_blk=4)
+        // never false-share cache lines across cores, and TLS scratch is fetched once per chunk.
+        let n_chunks = np.div_ceil(16);
+        pool::par_for(n_chunks, &|c| {
+            let p_lo = c * 16;
+            let p_hi = (p_lo + 16).min(np);
+            let mut tmp = crate::scratch::buf::<f32>("moe.ftq_dtok", k);
+            for p in p_lo..p_hi {
+                if !cpu_job(pj[p]) {
+                    continue;
+                }
+                let ff = jobs[pj[p]].mats[0].rows;
+                let (gt, up) =
+                    (&gu[p * 2 * ffmax..p * 2 * ffmax + ff], &gu[p * 2 * ffmax + ffmax..p * 2 * ffmax + ffmax + ff]);
+                for r in 0..ff {
+                    tmp[r] = crate::act::glu(ly.gelu, gt[r], up[r]);
+                }
+                if ff < k {
+                    tmp[ff..k].fill(0.0);
+                }
+                // SAFETY: each pair `p` owns disjoint rows of `down_q8`, `down_sx`, and `down_sa`.
+                let (qo, so, ao) = unsafe { (qp.slice(p * k, k), sp.slice(p * n_blk, n_blk), ap.slice(p * n_blk, n_blk)) };
+                kernels::fitq2::Fitq2A8::finish_row_slice(&mut tmp[..k], qo, so, ao, rot_in, b, suh);
+            }
+        });
+    } else if all_down_fitq2 {
         let hfp = SyncPtr::new(&mut h_f32);
         pool::par_for(np, &|p| {
             if !cpu_job(pj[p]) {
@@ -4141,13 +4299,15 @@ fn jobs_by_rows(
                 continue;
             }
             let view = kernels::fitq2::Fitq2View::parse(j.mats[2].data).expect("valid FTQ2 slab");
-            down_ftq[ji] = Some(if all_down_fitq2 {
-                prepare_fitq2_a8_from_f32(&h_f32[j.p0 * ffmax..], ffmax, nv, &view, nv >= 2)
-            } else {
-                let hv = h_q8.sub(hoff[j.p0]..hoff[j.p0 + nv]);
-                let hnb = hv.len() / nv;
-                prepare_fitq2_a8_from_q8(hv, nv, hnb, &view, nv >= 2)
-            });
+            if shared_down_spec.is_none() {
+                down_ftq[ji] = Some(if all_down_fitq2 {
+                    prepare_fitq2_a8_from_f32(&h_f32[j.p0 * ffmax..], ffmax, nv, &view, nv >= 2)
+                } else {
+                    let hv = h_q8.sub(hoff[j.p0]..hoff[j.p0 + nv]);
+                    let hnb = hv.len() / nv;
+                    prepare_fitq2_a8_from_q8(hv, nv, hnb, &view, nv >= 2)
+                });
+            }
             if kernels::fitq2::prefers_whole_matrix_dispatch_for_m(nv)
                 || (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) != 0
             {
@@ -4208,7 +4368,6 @@ fn jobs_by_rows(
             if m.ty == kernels::TY_FITQ2 {
                 if nv > 0 {
                     let view = kernels::fitq2::Fitq2View::parse(m.data).expect("valid FTQ2 slab");
-                    let a8 = down_ftq[ji].as_ref().unwrap();
                     let rn = if kernels::fitq2::prefers_whole_matrix_dispatch_for_m(nv)
                         || (view.flags & kernels::fitq2::FITQ2_FLAG_REORDER_MASK) != 0
                     {
@@ -4218,7 +4377,39 @@ fn jobs_by_rows(
                     };
                     // SAFETY: each task owns disjoint rot_out-aligned rows r0..r0+rn for job `ji`'s output rows.
                     let ys = unsafe { dp.slice(j.p0 * dm, nv * dm) };
-                    kernels::fitq2::fitq2_matmul_range(&view, a8, ys, dm, r0 / 16, (r0 + rn) / 16);
+                    if let Some((k, rot_in, suh, b, n_blk)) = shared_down_spec {
+                        if !kernels::fitq2::fitq2_matmul_range_view(
+                            &view,
+                            &down_q8[j.p0 * k..(j.p0 + nv) * k],
+                            &down_sx[j.p0 * n_blk..(j.p0 + nv) * n_blk],
+                            &down_sa[j.p0 * n_blk..(j.p0 + nv) * n_blk],
+                            b,
+                            n_blk,
+                            nv,
+                            None,
+                            ys,
+                            dm,
+                            r0 / 16,
+                            (r0 + rn) / 16,
+                        ) {
+                            let ff = j.mats[0].rows;
+                            let mut h_fb = vec![0.0f32; nv * k];
+                            for i in 0..nv {
+                                let p = j.p0 + i;
+                                let gt = &gu[p * 2 * ffmax..p * 2 * ffmax + ff];
+                                let up = &gu[p * 2 * ffmax + ffmax..p * 2 * ffmax + ffmax + ff];
+                                for r in 0..ff {
+                                    h_fb[i * k + r] = crate::act::glu(ly.gelu, gt[r], up[r]);
+                                }
+                            }
+                            let mut a8_fb = kernels::fitq2::Fitq2A8::default();
+                            a8_fb.prepare_from_f32(&h_fb, k, nv, k, rot_in, suh, nv >= 2);
+                            kernels::fitq2::fitq2_matmul_range(&view, &a8_fb, ys, dm, r0 / 16, (r0 + rn) / 16);
+                        }
+                    } else {
+                        let a8 = down_ftq[ji].as_ref().unwrap();
+                        kernels::fitq2::fitq2_matmul_range(&view, a8, ys, dm, r0 / 16, (r0 + rn) / 16);
+                    }
                 }
                 return;
             }

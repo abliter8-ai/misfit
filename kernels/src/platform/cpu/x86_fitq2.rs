@@ -383,25 +383,32 @@ unsafe fn reduce_16_zmm(a0: __m512i, a1: __m512i, a2: __m512i, a3: __m512i) -> _
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
-unsafe fn avx512_panel<const CODE_IDX: usize, const BM: usize>(
+unsafe fn avx512_panel<const CODE_IDX: usize, const BM: usize, const INDEXED: bool>(
     view: &Fitq2View<'_>,
-    a8: &Fitq2A8,
+    act_base: *const i8,
+    sx_ptr: *const f32,
+    sa_ptr: *const i32,
+    k: usize,
+    a8_block: usize,
+    n_blk: usize,
+    row_idx: *const usize,
     dst: &mut [f32],
     y_stride: usize,
     nt_begin: usize,
     nt_end: usize,
     m0: usize,
 ) {
-    let k = view.cols_k;
     let kt_total = k / 16;
-    let tiles_per_blk = a8.a8_block / 16;
-    let n_blk = a8.blocks_per_row;
+    let tiles_per_blk = a8_block / 16;
     let w_words = view.words_per_tile;
     let c2 = view.centre_x2;
     let tiles = view.tiles_u32();
-    let act_base = a8.q8_linear.as_ptr();
-    // SAFETY: AVX-512 F/BW/VL/VNNI guaranteed; slice lengths validated by Fitq2View and Fitq2A8.
+    // SAFETY: AVX-512 F/BW/VL/VNNI guaranteed; slice lengths validated by Fitq2View and caller.
     unsafe {
+        let mut src_rows = [0usize; BM];
+        for bm in 0..BM {
+            src_rows[bm] = if INDEXED { *row_idx.add(m0 + bm) } else { m0 + bm };
+        }
         let v_half_unit = _mm512_set1_ps(0.5f32 * view.unit);
         for nt in nt_begin..nt_end {
             let mut facc = [_mm512_setzero_ps(); BM];
@@ -416,7 +423,7 @@ unsafe fn avx512_panel<const CODE_IDX: usize, const BM: usize>(
                     let tw = core::slice::from_raw_parts(tw_ptr, w_words);
                     let [w0, w1, w2, w3] = decode_tile_4x4_zmm::<CODE_IDX>(tw);
                     for bm in 0..BM {
-                        let ap = act_base.add((m0 + bm) * k + kt * 16);
+                        let ap = act_base.add(src_rows[bm] * k + kt * 16);
                         let a_bcast = _mm512_broadcast_i32x4(_mm_loadu_si128(ap.cast()));
                         acc[bm][0] = _mm512_dpbusd_epi32(acc[bm][0], w0, a_bcast);
                         acc[bm][1] = _mm512_dpbusd_epi32(acc[bm][1], w1, a_bcast);
@@ -426,8 +433,9 @@ unsafe fn avx512_panel<const CODE_IDX: usize, const BM: usize>(
                 }
                 for bm in 0..BM {
                     let raw16 = reduce_16_zmm(acc[bm][0], acc[bm][1], acc[bm][2], acc[bm][3]);
-                    let sa = a8.sum_a[(m0 + bm) * n_blk + kb];
-                    let sx = a8.sx[(m0 + bm) * n_blk + kb];
+                    let meta_idx = src_rows[bm] * n_blk + kb;
+                    let sa = *sa_ptr.add(meta_idx);
+                    let sx = *sx_ptr.add(meta_idx);
                     let centered = _mm512_sub_epi32(_mm512_slli_epi32::<1>(raw16), _mm512_set1_epi32(c2 * sa));
                     facc[bm] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(centered), _mm512_set1_ps(sx), facc[bm]);
                 }
@@ -445,9 +453,15 @@ unsafe fn avx512_panel<const CODE_IDX: usize, const BM: usize>(
 /// Tile-outer strip panel for `m > 4`: decodes each 16x16 weight tile ONCE per strip of up to 32 tokens,
 /// keeping L1D-resident accumulators (`<= 8 KiB`) and exact per-`kb` FP32 accumulation order.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
-unsafe fn avx512_strip<const CODE_IDX: usize>(
+unsafe fn avx512_strip<const CODE_IDX: usize, const INDEXED: bool>(
     view: &Fitq2View<'_>,
-    a8: &Fitq2A8,
+    act_base: *const i8,
+    sx_ptr: *const f32,
+    sa_ptr: *const i32,
+    k: usize,
+    a8_block: usize,
+    n_blk: usize,
+    row_idx: *const usize,
     dst: &mut [f32],
     y_stride: usize,
     nt_begin: usize,
@@ -456,16 +470,17 @@ unsafe fn avx512_strip<const CODE_IDX: usize>(
     mlen: usize,
 ) {
     debug_assert!(mlen > 0 && mlen <= 32);
-    let k = view.cols_k;
     let kt_total = k / 16;
-    let tiles_per_blk = a8.a8_block / 16;
-    let n_blk = a8.blocks_per_row;
+    let tiles_per_blk = a8_block / 16;
     let w_words = view.words_per_tile;
     let c2 = view.centre_x2;
     let tiles = view.tiles_u32();
-    let act_base = a8.q8_linear.as_ptr();
     // SAFETY: AVX-512 F/BW/VL/VNNI guaranteed; `mlen <= 32` bounds all local arrays.
     unsafe {
+        let mut src_rows = [0usize; 32];
+        for bm in 0..mlen {
+            src_rows[bm] = if INDEXED { *row_idx.add(m0 + bm) } else { m0 + bm };
+        }
         let v_half_unit = _mm512_set1_ps(0.5f32 * view.unit);
         for nt in nt_begin..nt_end {
             let mut facc = [_mm512_setzero_ps(); 32];
@@ -480,7 +495,7 @@ unsafe fn avx512_strip<const CODE_IDX: usize>(
                     let tw = core::slice::from_raw_parts(tw_ptr, w_words);
                     let [w0, w1, w2, w3] = decode_tile_4x4_zmm::<CODE_IDX>(tw);
                     for bm in 0..mlen {
-                        let ap = act_base.add((m0 + bm) * k + kt * 16);
+                        let ap = act_base.add(src_rows[bm] * k + kt * 16);
                         let a_bcast = _mm512_broadcast_i32x4(_mm_loadu_si128(ap.cast()));
                         acc[bm][0] = _mm512_dpbusd_epi32(acc[bm][0], w0, a_bcast);
                         acc[bm][1] = _mm512_dpbusd_epi32(acc[bm][1], w1, a_bcast);
@@ -490,8 +505,9 @@ unsafe fn avx512_strip<const CODE_IDX: usize>(
                 }
                 for bm in 0..mlen {
                     let raw16 = reduce_16_zmm(acc[bm][0], acc[bm][1], acc[bm][2], acc[bm][3]);
-                    let sa = a8.sum_a[(m0 + bm) * n_blk + kb];
-                    let sx = a8.sx[(m0 + bm) * n_blk + kb];
+                    let meta_idx = src_rows[bm] * n_blk + kb;
+                    let sa = *sa_ptr.add(meta_idx);
+                    let sx = *sx_ptr.add(meta_idx);
                     let centered = _mm512_sub_epi32(_mm512_slli_epi32::<1>(raw16), _mm512_set1_epi32(c2 * sa));
                     facc[bm] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(centered), _mm512_set1_ps(sx), facc[bm]);
                 }
@@ -507,45 +523,128 @@ unsafe fn avx512_strip<const CODE_IDX: usize>(
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
-unsafe fn avx512_range_code<const CODE_IDX: usize>(
+unsafe fn avx512_range_code_impl<const CODE_IDX: usize, const INDEXED: bool>(
     view: &Fitq2View<'_>,
-    a8: &Fitq2A8,
+    act_base: *const i8,
+    sx_ptr: *const f32,
+    sa_ptr: *const i32,
+    a8_block: usize,
+    n_blk: usize,
+    m: usize,
+    row_idx: *const usize,
     dst: &mut [f32],
     y_stride: usize,
     nt_begin: usize,
     nt_end: usize,
 ) {
+    let k = view.cols_k;
     let mut m0 = 0;
     // SAFETY: caller guarantees AVX-512 F/BW/VL/VNNI.
     unsafe {
-        if a8.m == 1 {
-            avx512_panel::<CODE_IDX, 1>(view, a8, dst, y_stride, nt_begin, nt_end, 0);
+        if m == 1 {
+            avx512_panel::<CODE_IDX, 1, INDEXED>(
+                view, act_base, sx_ptr, sa_ptr, k, a8_block, n_blk, row_idx, dst, y_stride, nt_begin, nt_end, 0,
+            );
             return;
         }
-        if CODE_IDX != 15 && a8.m > 4 {
-            while m0 < a8.m {
-                let mlen = (a8.m - m0).min(32);
+        if CODE_IDX != 15 && m > 4 {
+            while m0 < m {
+                let mlen = (m - m0).min(32);
                 match mlen {
-                    1 => avx512_panel::<CODE_IDX, 1>(view, a8, dst, y_stride, nt_begin, nt_end, m0),
-                    2 => avx512_panel::<CODE_IDX, 2>(view, a8, dst, y_stride, nt_begin, nt_end, m0),
-                    3 => avx512_panel::<CODE_IDX, 3>(view, a8, dst, y_stride, nt_begin, nt_end, m0),
-                    4 => avx512_panel::<CODE_IDX, 4>(view, a8, dst, y_stride, nt_begin, nt_end, m0),
-                    _ => avx512_strip::<CODE_IDX>(view, a8, dst, y_stride, nt_begin, nt_end, m0, mlen),
+                    1 => avx512_panel::<CODE_IDX, 1, INDEXED>(
+                        view, act_base, sx_ptr, sa_ptr, k, a8_block, n_blk, row_idx, dst, y_stride, nt_begin, nt_end, m0,
+                    ),
+                    2 => avx512_panel::<CODE_IDX, 2, INDEXED>(
+                        view, act_base, sx_ptr, sa_ptr, k, a8_block, n_blk, row_idx, dst, y_stride, nt_begin, nt_end, m0,
+                    ),
+                    3 => avx512_panel::<CODE_IDX, 3, INDEXED>(
+                        view, act_base, sx_ptr, sa_ptr, k, a8_block, n_blk, row_idx, dst, y_stride, nt_begin, nt_end, m0,
+                    ),
+                    4 => avx512_panel::<CODE_IDX, 4, INDEXED>(
+                        view, act_base, sx_ptr, sa_ptr, k, a8_block, n_blk, row_idx, dst, y_stride, nt_begin, nt_end, m0,
+                    ),
+                    _ => avx512_strip::<CODE_IDX, INDEXED>(
+                        view, act_base, sx_ptr, sa_ptr, k, a8_block, n_blk, row_idx, dst, y_stride, nt_begin, nt_end, m0, mlen,
+                    ),
                 }
                 m0 += mlen;
             }
             return;
         }
-        while m0 + 4 <= a8.m {
-            avx512_panel::<CODE_IDX, 4>(view, a8, dst, y_stride, nt_begin, nt_end, m0);
+        while m0 + 4 <= m {
+            avx512_panel::<CODE_IDX, 4, INDEXED>(
+                view, act_base, sx_ptr, sa_ptr, k, a8_block, n_blk, row_idx, dst, y_stride, nt_begin, nt_end, m0,
+            );
             m0 += 4;
         }
-        match a8.m - m0 {
-            3 => avx512_panel::<CODE_IDX, 3>(view, a8, dst, y_stride, nt_begin, nt_end, m0),
-            2 => avx512_panel::<CODE_IDX, 2>(view, a8, dst, y_stride, nt_begin, nt_end, m0),
-            1 => avx512_panel::<CODE_IDX, 1>(view, a8, dst, y_stride, nt_begin, nt_end, m0),
+        match m - m0 {
+            3 => avx512_panel::<CODE_IDX, 3, INDEXED>(
+                view, act_base, sx_ptr, sa_ptr, k, a8_block, n_blk, row_idx, dst, y_stride, nt_begin, nt_end, m0,
+            ),
+            2 => avx512_panel::<CODE_IDX, 2, INDEXED>(
+                view, act_base, sx_ptr, sa_ptr, k, a8_block, n_blk, row_idx, dst, y_stride, nt_begin, nt_end, m0,
+            ),
+            1 => avx512_panel::<CODE_IDX, 1, INDEXED>(
+                view, act_base, sx_ptr, sa_ptr, k, a8_block, n_blk, row_idx, dst, y_stride, nt_begin, nt_end, m0,
+            ),
             _ => {}
         }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn avx512_range_code<const CODE_IDX: usize>(
+    view: &Fitq2View<'_>,
+    q8_linear: *const i8,
+    sx: *const f32,
+    sa: *const i32,
+    a8_block: usize,
+    n_blk: usize,
+    m: usize,
+    dst: &mut [f32],
+    y_stride: usize,
+    nt_begin: usize,
+    nt_end: usize,
+) {
+    // SAFETY: caller guarantees AVX-512 F/BW/VL/VNNI and valid slice bounds.
+    unsafe {
+        avx512_range_code_impl::<CODE_IDX, false>(
+            view,
+            q8_linear,
+            sx,
+            sa,
+            a8_block,
+            n_blk,
+            m,
+            core::ptr::null(),
+            dst,
+            y_stride,
+            nt_begin,
+            nt_end,
+        );
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn avx512_range_code_indexed<const CODE_IDX: usize>(
+    view: &Fitq2View<'_>,
+    q8_linear: *const i8,
+    sx: *const f32,
+    sa: *const i32,
+    a8_block: usize,
+    n_blk: usize,
+    m: usize,
+    row_idx: *const usize,
+    dst: &mut [f32],
+    y_stride: usize,
+    nt_begin: usize,
+    nt_end: usize,
+) {
+    // SAFETY: caller guarantees AVX-512 F/BW/VL/VNNI and valid slice + row_idx bounds.
+    unsafe {
+        avx512_range_code_impl::<CODE_IDX, true>(
+            view, q8_linear, sx, sa, a8_block, n_blk, m, row_idx, dst, y_stride, nt_begin, nt_end,
+        );
     }
 }
 
@@ -564,9 +663,84 @@ pub unsafe fn fitq2_avx512vnni_range(
 ) {
     // SAFETY: feature flags match target_feature attribute.
     unsafe {
-        dispatch_code!(view.code_idx, avx512_range_code, view, a8, dst, y_stride, nt_begin, nt_end);
+        dispatch_code!(
+            view.code_idx,
+            avx512_range_code,
+            view,
+            a8.q8_linear.as_ptr(),
+            a8.sx.as_ptr(),
+            a8.sum_a.as_ptr(),
+            a8.a8_block,
+            a8.blocks_per_row,
+            a8.m,
+            dst,
+            y_stride,
+            nt_begin,
+            nt_end
+        );
     }
     apply_output_epilogue(view, a8.m, dst, y_stride, nt_begin, nt_end);
+}
+
+/// AVX-512 VNNI FITQ 2.0 matmul over borrowed A8 buffers, optionally gathering rows zero-copy via `row_idx`.
+///
+/// # Safety
+/// Caller guarantees AVX-512 F/BW/VL/VNNI and that all indices in `row_idx` (or `0..m`) are in range of
+/// `q8_linear`, `sx`, and `sum_a`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+pub unsafe fn fitq2_avx512vnni_range_rows(
+    view: &Fitq2View<'_>,
+    q8_linear: &[i8],
+    sx: &[f32],
+    sum_a: &[i32],
+    a8_block: usize,
+    blocks_per_row: usize,
+    m: usize,
+    row_idx: Option<&[usize]>,
+    dst: &mut [f32],
+    y_stride: usize,
+    nt_begin: usize,
+    nt_end: usize,
+) {
+    // SAFETY: feature flags match target_feature attribute; caller guarantees bounds.
+    unsafe {
+        if let Some(rows) = row_idx {
+            debug_assert_eq!(rows.len(), m);
+            dispatch_code!(
+                view.code_idx,
+                avx512_range_code_indexed,
+                view,
+                q8_linear.as_ptr(),
+                sx.as_ptr(),
+                sum_a.as_ptr(),
+                a8_block,
+                blocks_per_row,
+                m,
+                rows.as_ptr(),
+                dst,
+                y_stride,
+                nt_begin,
+                nt_end
+            );
+        } else {
+            dispatch_code!(
+                view.code_idx,
+                avx512_range_code,
+                view,
+                q8_linear.as_ptr(),
+                sx.as_ptr(),
+                sum_a.as_ptr(),
+                a8_block,
+                blocks_per_row,
+                m,
+                dst,
+                y_stride,
+                nt_begin,
+                nt_end
+            );
+        }
+    }
+    apply_output_epilogue(view, m, dst, y_stride, nt_begin, nt_end);
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]

@@ -882,10 +882,15 @@ impl Fitq2A8 {
         cfg!(target_arch = "aarch64")
     }
 
+    #[inline]
+    pub fn layout(k: usize, rot_in: usize) -> (usize, usize) {
+        let b = choose_a8_block(k, rot_in);
+        (b, k / b)
+    }
+
     pub fn prepare_space(&mut self, m: usize, k: usize, rot_in: usize, build_mm2x8: bool) {
         let build_mm2x8 = build_mm2x8 && Self::needs_mm2x8();
-        let b = choose_a8_block(k, rot_in);
-        let n_blk = k / b;
+        let (b, n_blk) = Self::layout(k, rot_in);
         let m_pairs = m.div_ceil(2);
         self.m = m;
         self.k = k;
@@ -895,9 +900,6 @@ impl Fitq2A8 {
         self.q8_linear.resize(m * k, 0);
         self.sx.resize(m * n_blk, 0.0);
         self.sum_a.resize(m * n_blk, 0);
-        if self.tmp_row.len() < k {
-            self.tmp_row.resize(k, 0.0);
-        }
         if build_mm2x8 {
             self.q8_mm2x8.resize(m_pairs * k * 2, 0);
         } else {
@@ -1082,6 +1084,9 @@ impl Fitq2A8 {
     ) {
         let build_mm2x8 = build_mm2x8 && Self::needs_mm2x8();
         self.prepare_space(m, k, rot_in, build_mm2x8);
+        if self.tmp_row.len() < k {
+            self.tmp_row.resize(k, 0.0);
+        }
         for row_idx in 0..m {
             self.tmp_row[..k].copy_from_slice(&x[row_idx * x_stride..row_idx * x_stride + k]);
             self.finish_row(row_idx, rot_in, suh_bits);
@@ -1105,6 +1110,9 @@ impl Fitq2A8 {
         debug_assert!(k <= nb * 256);
         let build_mm2x8 = build_mm2x8 && Self::needs_mm2x8();
         self.prepare_space(nv, k, rot_in, build_mm2x8);
+        if self.tmp_row.len() < k {
+            self.tmp_row.resize(k, 0.0);
+        }
         for v in 0..nv {
             Self::unpack_q8g_row(&g[v * nb..(v + 1) * nb], k, &mut self.tmp_row[..k]);
             self.finish_row(v, rot_in, suh_bits);
@@ -1835,6 +1843,110 @@ pub fn fitq2_matmul_batch(jobs: &mut [(&Fitq2View<'_>, &Fitq2A8, &mut [f32], usi
     }
     for (view, a8, dst, y_stride) in jobs.iter_mut() {
         fitq2_matmul_range(view, a8, dst, *y_stride, 0, view.rows_n / 16);
+    }
+}
+
+/// Returns `true` if `fitq2_matmul_range_view` has a zero-copy kernel active on this host.
+#[inline]
+pub fn supports_range_view() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        matches!(cached_backend(), Ok(info) if info.selected == Fitq2Backend::X86Avx512Vnni)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Zero-copy borrowed-buffer FITQ 2.0 matmul with optional `row_idx` gather (`X86Avx512Vnni`).
+/// Returns `false` if this backend/layout does not support borrowed views (caller falls back to `Fitq2A8`).
+#[allow(clippy::too_many_arguments)]
+pub fn fitq2_matmul_range_view(
+    view: &Fitq2View<'_>,
+    q8_linear: &[i8],
+    sx: &[f32],
+    sum_a: &[i32],
+    a8_block: usize,
+    blocks_per_row: usize,
+    m: usize,
+    row_idx: Option<&[usize]>,
+    dst: &mut [f32],
+    y_stride: usize,
+    nt_begin: usize,
+    nt_end: usize,
+) -> bool {
+    if m == 0 || nt_begin >= nt_end {
+        return true;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let Ok(info) = cached_backend() else { return false };
+        if info.selected != Fitq2Backend::X86Avx512Vnni {
+            return false;
+        }
+        if view.cols_k == 0 || blocks_per_row == 0 || a8_block == 0 || view.cols_k != a8_block * blocks_per_row {
+            return false;
+        }
+        if nt_end > view.rows_n / 16 {
+            return false;
+        }
+        if let Some(rows) = row_idx {
+            if rows.len() != m {
+                return false;
+            }
+            for &r in rows {
+                if (r + 1) * view.cols_k > q8_linear.len()
+                    || (r + 1) * blocks_per_row > sx.len()
+                    || (r + 1) * blocks_per_row > sum_a.len()
+                {
+                    return false;
+                }
+            }
+        } else if m * view.cols_k > q8_linear.len()
+            || m * blocks_per_row > sx.len()
+            || m * blocks_per_row > sum_a.len()
+        {
+            return false;
+        }
+        let expanded_view;
+        let view = match maybe_get_expanded(view) {
+            Some(ExpandedTiles::Plain6(_)) => return false,
+            Some(ExpandedTiles::Plain8(buf)) => {
+                expanded_view = Fitq2View {
+                    code_id: CODE_PLAIN8,
+                    code_idx: 15,
+                    words_per_tile: 64,
+                    tiles_bytes: buf,
+                    ..*view
+                };
+                &expanded_view
+            }
+            None => view,
+        };
+        // SAFETY: cached_backend verified AVX-512 F/BW/VL/VNNI and bounds were checked above.
+        unsafe {
+            crate::x86_fitq2::fitq2_avx512vnni_range_rows(
+                view,
+                q8_linear,
+                sx,
+                sum_a,
+                a8_block,
+                blocks_per_row,
+                m,
+                row_idx,
+                dst,
+                y_stride,
+                nt_begin,
+                nt_end,
+            );
+        }
+        true
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (view, q8_linear, sx, sum_a, a8_block, blocks_per_row, m, row_idx, dst, y_stride, nt_begin, nt_end);
+        false
     }
 }
 
