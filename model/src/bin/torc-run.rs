@@ -89,7 +89,7 @@ pub fn main() {
     // else the tuned value, else the rule: 512 on one machine's CPU); block=1 asks for the token-by-token read
     let block: usize = args.iter().find_map(|a| a.strip_prefix("block=")).and_then(|v| v.parse().ok()).unwrap_or(0);
     // the positional arguments are what is left once the name=value options and the flags are taken out
-    const OPTIONS: [&str; 18] = [
+    const OPTIONS: [&str; 20] = [
         "dump=",
         "block=",
         "reads=",
@@ -108,14 +108,20 @@ pub fn main() {
         "dflash-dump=",
         "bench-batch=",
         "threads=",
+        "embed=",
+        "planes=",
     ];
-    const FLAGS: [&str; 6] = ["nologits", "warmup", "pipespec", "lastlogits", "klayall", "serve-tp"];
+    const FLAGS: [&str; 7] = ["nologits", "warmup", "pipespec", "lastlogits", "klayall", "serve-tp", "serve-units"];
     let pos: Vec<&String> =
         args.iter().filter(|a| !OPTIONS.iter().any(|o| a.starts_with(o)) && !FLAGS.contains(&a.as_str())).collect();
-    // a pipeline, TP, batch-bench, or expert worker reads no tokens, so the tokens file may be left out
-    let serving = args
-        .iter()
-        .any(|a| a.starts_with("serve-pipe=") || a.starts_with("serve-ep=") || a == "serve-tp" || a.starts_with("bench-batch="));
+    // a pipeline, TP, batch-bench, unit-stream, or expert worker reads no tokens, so the tokens file may be left out
+    let serving = args.iter().any(|a| {
+        a.starts_with("serve-pipe=")
+            || a.starts_with("serve-ep=")
+            || a == "serve-tp"
+            || a == "serve-units"
+            || a.starts_with("bench-batch=")
+    });
     // an Inkling 2 file: a pipeline worker runs Inkling's own forward pass (below)
     let arch_name = pos.first().and_then(|p| {
         format::read::Model::open(p)
@@ -401,6 +407,67 @@ pub fn main() {
             eprintln!("misfit-run: {e}");
         }
         return;
+    }
+    if args.iter().any(|a| a == "serve-units") {
+        let blk = if block > 0 { block } else { model::tune::block() };
+        if let Err(e) = serve_units(&mut m, nv, n_ctx, blk) {
+            eprintln!("misfit-run serve-units: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let embed_args: Vec<&str> = args.iter().filter_map(|a| a.strip_prefix("embed=")).collect();
+    if !embed_args.is_empty() {
+        let dm = m.h.d_model as usize;
+        let np = tokens.len();
+        let mut spans: Vec<(u32, Vec<f32>)> = Vec::with_capacity(embed_args.len());
+        for spec in embed_args {
+            let (start_s, path) = spec.split_once(':').unwrap_or_else(|| {
+                eprintln!("misfit-run: invalid embed= spec '{spec}' (expected start:path.f32)");
+                std::process::exit(2);
+            });
+            let start: u32 = start_s.parse().unwrap_or_else(|_| {
+                eprintln!("misfit-run: invalid embed start '{start_s}'");
+                std::process::exit(2);
+            });
+            let rows = load_f32_rows(path, dm).unwrap_or_else(|e| {
+                eprintln!("misfit-run: {e}");
+                std::process::exit(2);
+            });
+            let n_rows = rows.len() / dm;
+            if start as usize + n_rows > np {
+                eprintln!("misfit-run: embed span {start}+{n_rows} exceeds prompt len {np}");
+                std::process::exit(2);
+            }
+            spans.push((start, rows));
+        }
+        let planes: Vec<[u32; 4]> = if let Some(p_path) = args.iter().find_map(|a| a.strip_prefix("planes=")) {
+            let raw_p = std::fs::read(p_path).unwrap_or_else(|e| {
+                eprintln!("misfit-run: cannot read planes file {p_path}: {e}");
+                std::process::exit(2);
+            });
+            if raw_p.len() != np * 16 {
+                eprintln!("misfit-run: planes file size {} != expected {} ({np} * 16)", raw_p.len(), np * 16);
+                std::process::exit(2);
+            }
+            raw_p
+                .chunks_exact(16)
+                .map(|c| {
+                    [
+                        u32::from_le_bytes(c[0..4].try_into().unwrap()),
+                        u32::from_le_bytes(c[4..8].try_into().unwrap()),
+                        u32::from_le_bytes(c[8..12].try_into().unwrap()),
+                        u32::from_le_bytes(c[12..16].try_into().unwrap()),
+                    ]
+                })
+                .collect()
+        } else {
+            (0..np).map(|p| [p as u32; 4]).collect()
+        };
+        if let Err(e) = m.set_vision(spans, Vec::new(), planes) {
+            eprintln!("misfit-run: set_vision failed: {e}");
+            std::process::exit(1);
+        }
     }
     let mut out = dump.map(|p| std::io::BufWriter::new(std::fs::File::create(p).expect("dump file")));
     // gen=N [mtp=D]: greedy generation of N tokens after the prompt (the n tokens read), either plain (one decode per
@@ -1362,4 +1429,227 @@ fn token_bytes(m: &model::Model, pos: f64) -> [f64; 4] {
 fn f32_bytes(v: &[f32]) -> &[u8] {
     // SAFETY: f32 has no padding and u8 no alignment; the byte slice covers exactly the f32s and borrows them
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v)) }
+}
+
+/// Reads raw little-endian FP32 embedding rows (`n_rows * dm`), validating alignment and finiteness.
+fn load_f32_rows(path: &str, dm: usize) -> Result<Vec<f32>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read embedding file {path}: {e}"))?;
+    let stride = dm * 4;
+    if bytes.is_empty() || !bytes.len().is_multiple_of(stride) {
+        return Err(format!("embedding file {path} size {} is not a positive multiple of {stride}", bytes.len()));
+    }
+    let mut rows = Vec::with_capacity(bytes.len() / 4);
+    for c in bytes.chunks_exact(4) {
+        let v = f32::from_le_bytes(c.try_into().unwrap());
+        if !v.is_finite() {
+            return Err(format!("embedding file {path} contains non-finite value"));
+        }
+        rows.push(v);
+    }
+    Ok(rows)
+}
+
+/// Streaming multimodal unit runner over stdin/stdout (one JSON response line per command).
+/// Commands: `RESET`, `UNIT <json>`, `QUIT`.
+fn serve_units(m: &mut model::Model, nv: usize, n_ctx: u32, blk: usize) -> Result<(), String> {
+    use std::io::BufRead;
+    let dm = m.h.d_model as usize;
+    let ready = serde_json::json!({
+        "event": "ready",
+        "d_model": dm,
+        "n_vocab": nv,
+        "n_ctx": n_ctx,
+        "block": blk,
+    });
+    let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+    writeln!(stdout, "{ready}").map_err(|e| e.to_string())?;
+    stdout.flush().map_err(|e| e.to_string())?;
+
+    let mut pos_cursor: u32 = 0;
+    let mut all_planes: Vec<[u32; 4]> = Vec::new();
+    let mut has_mm = false;
+    let mut lg = vec![0.0f32; nv];
+    let mut l1 = vec![0.0f32; nv];
+    let stdin = std::io::stdin();
+    for line_res in stdin.lock().lines() {
+        let line = line_res.map_err(|e| e.to_string())?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "QUIT" {
+            writeln!(stdout, "{{\"event\":\"bye\"}}").map_err(|e| e.to_string())?;
+            stdout.flush().map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        if trimmed == "RESET" {
+            m.clear_states();
+            m.set_vision(Vec::new(), Vec::new(), Vec::new()).map_err(|e| e.0)?;
+            pos_cursor = 0;
+            all_planes.clear();
+            has_mm = false;
+            writeln!(stdout, "{{\"event\":\"reset_ok\"}}").map_err(|e| e.to_string())?;
+            stdout.flush().map_err(|e| e.to_string())?;
+            continue;
+        }
+        let Some(payload) = trimmed.strip_prefix("UNIT ") else {
+            return Err(format!("unknown command: {trimmed}"));
+        };
+        let cmd: serde_json::Value = serde_json::from_str(payload).map_err(|e| format!("bad UNIT json: {e}"))?;
+        let unit_id = cmd.get("id").cloned().unwrap_or(serde_json::Value::Null);
+        let tok_arr = cmd
+            .get("tokens")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "UNIT missing tokens array".to_string())?;
+        if tok_arr.is_empty() {
+            return Err("UNIT tokens array is empty".to_string());
+        }
+        let tokens: Vec<u32> = tok_arr
+            .iter()
+            .map(|v| v.as_u64().and_then(|x| u32::try_from(x).ok()).ok_or_else(|| "invalid token id".to_string()))
+            .collect::<Result<_, _>>()?;
+        let gen_n = cmd.get("gen").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let top_k = cmd.get("top_k").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+        let probe_tokens: Vec<u32> = cmd
+            .get("probe_tokens")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_u64().and_then(|x| u32::try_from(x).ok())).collect())
+            .unwrap_or_default();
+
+        let mut spans: Vec<(u32, Vec<f32>)> = Vec::new();
+        let mut n_span_rows = 0usize;
+        if let Some(span_arr) = cmd.get("spans").and_then(|v| v.as_array()) {
+            for sp in span_arr {
+                let offset = sp
+                    .get("offset")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|x| u32::try_from(x).ok())
+                    .ok_or_else(|| "span missing offset".to_string())?;
+                let path = sp.get("path").and_then(|v| v.as_str()).ok_or_else(|| "span missing path".to_string())?;
+                let rows = load_f32_rows(path, dm)?;
+                let nr = rows.len() / dm;
+                if let Some(exp) = sp.get("n_rows").and_then(|v| v.as_u64())
+                    && exp as usize != nr
+                {
+                    return Err(format!("span {path} has {nr} rows, expected {exp}"));
+                }
+                if offset as usize + nr > tokens.len() {
+                    return Err(format!("span {path} ({offset}+{nr}) exceeds unit tokens {}", tokens.len()));
+                }
+                n_span_rows += nr;
+                spans.push((pos_cursor + offset, rows));
+            }
+        }
+        let unit_start = pos_cursor;
+        let base_t = all_planes.last().map_or(0u32, |p| p[0] + 1);
+        if let Some(pl_arr) = cmd.get("planes").and_then(|v| v.as_array()) {
+            if pl_arr.len() != tokens.len() {
+                return Err(format!("planes len {} != tokens len {}", pl_arr.len(), tokens.len()));
+            }
+            for item in pl_arr {
+                let arr = item.as_array().ok_or_else(|| "plane entry must be [t,h,w,s]".to_string())?;
+                if arr.len() != 4 {
+                    return Err("plane entry must have length 4".to_string());
+                }
+                let p4 = [
+                    arr[0].as_u64().ok_or_else(|| "bad plane".to_string())? as u32,
+                    arr[1].as_u64().ok_or_else(|| "bad plane".to_string())? as u32,
+                    arr[2].as_u64().ok_or_else(|| "bad plane".to_string())? as u32,
+                    arr[3].as_u64().ok_or_else(|| "bad plane".to_string())? as u32,
+                ];
+                all_planes.push(p4);
+            }
+        } else {
+            for i in 0..tokens.len() {
+                let t = base_t + i as u32;
+                all_planes.push([t; 4]);
+            }
+        }
+        if !spans.is_empty() {
+            has_mm = true;
+            m.set_vision(spans, Vec::new(), all_planes.clone()).map_err(|e| e.0)?;
+        } else if has_mm {
+            // Keep existing pos4/planes extended for text-only units in a multimodal session.
+            m.set_vision(vec![(0, Vec::new())], Vec::new(), all_planes.clone()).map_err(|e| e.0)?;
+        }
+        let unit_t0 = Instant::now();
+        let pf_t0 = Instant::now();
+        let n = tokens.len();
+        if n > blk {
+            let split = n - blk;
+            m.prefill_blocks_at(&tokens[..split], unit_start, blk, false, &mut |_, _| {}).map_err(|e| e.0)?;
+            m.prefill_last(&tokens[split..], unit_start + split as u32, &mut lg).map_err(|e| e.0)?;
+        } else {
+            m.prefill_last(&tokens, unit_start, &mut lg).map_err(|e| e.0)?;
+        }
+        let prefill_ms = pf_t0.elapsed().as_secs_f64() * 1e3;
+        if lg.iter().any(|v| !v.is_finite()) {
+            return Err("non-finite logits after prefill_last".to_string());
+        }
+        if m.hidden.len() < dm || m.hidden[m.hidden.len() - dm..].iter().any(|v| !v.is_finite()) {
+            return Err("non-finite hidden row after prefill_last".to_string());
+        }
+        let h_row = &m.hidden[m.hidden.len() - dm..];
+        let hidden_l2 = h_row.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+        let hidden_hash = blake3::hash(f32_bytes(h_row)).to_hex().to_string();
+        let logits_hash = blake3::hash(f32_bytes(&lg)).to_hex().to_string();
+
+        let mut probes = serde_json::Map::new();
+        for &pt in &probe_tokens {
+            if (pt as usize) < nv {
+                probes.insert(pt.to_string(), serde_json::json!(lg[pt as usize]));
+            }
+        }
+        let mut top_idx: Vec<usize> = (0..nv).collect();
+        let take_k = top_k.min(nv);
+        if take_k > 0 {
+            top_idx.select_nth_unstable_by(take_k - 1, |&a, &b| lg[b].total_cmp(&lg[a]).then_with(|| a.cmp(&b)));
+            top_idx.truncate(take_k);
+            top_idx.sort_by(|&a, &b| lg[b].total_cmp(&lg[a]).then_with(|| a.cmp(&b)));
+        }
+        let top_json: Vec<serde_json::Value> =
+            top_idx.iter().map(|&i| serde_json::json!([i, lg[i]])).collect();
+
+        pos_cursor += n as u32;
+        let dec_t0 = Instant::now();
+        let mut gen_ids: Vec<u32> = Vec::with_capacity(gen_n);
+        if gen_n > 0 {
+            let mut next_tok = model::ops::argmax(&lg) as u32;
+            for i in 0..gen_n {
+                gen_ids.push(next_tok);
+                let p = pos_cursor + i as u32;
+                let t_plane = all_planes.last().map_or(p, |q| q[0] + 1);
+                all_planes.push([t_plane; 4]);
+                m.decode(next_tok, p, &mut l1).map_err(|e| e.0)?;
+                if l1.iter().any(|v| !v.is_finite()) {
+                    return Err(format!("non-finite logits at decode step {i}"));
+                }
+                next_tok = model::ops::argmax(&l1) as u32;
+            }
+            pos_cursor += gen_n as u32;
+        }
+        let decode_ms = dec_t0.elapsed().as_secs_f64() * 1e3;
+        let total_ms = unit_t0.elapsed().as_secs_f64() * 1e3;
+
+        let resp = serde_json::json!({
+            "event": "unit_ok",
+            "id": unit_id,
+            "pos0": unit_start,
+            "pos_end": pos_cursor,
+            "n_tok": n,
+            "n_span_rows": n_span_rows,
+            "prefill_ms": prefill_ms,
+            "decode_ms": decode_ms,
+            "total_ms": total_ms,
+            "gen_ids": gen_ids,
+            "top": top_json,
+            "probes": probes,
+            "logits_blake3": logits_hash,
+            "hidden_blake3": hidden_hash,
+            "hidden_l2": hidden_l2,
+        });
+        writeln!(stdout, "{resp}").map_err(|e| e.to_string())?;
+        stdout.flush().map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }

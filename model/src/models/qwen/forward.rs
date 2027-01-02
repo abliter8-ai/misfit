@@ -1539,6 +1539,52 @@ impl Model {
         Ok(())
     }
 
+    /// Prefills `tokens` starting at `pos0` and computes logits/hidden for the last token only (`logits.len() == n_vocab`).
+    pub fn prefill_last(&mut self, tokens: &[u32], pos0: u32, logits: &mut [f32]) -> Result<()> {
+        let n = tokens.len();
+        if n == 0 {
+            return Ok(());
+        }
+        let nv = self.n_vocab()?;
+        if logits.len() != nv {
+            return err("prefill_last requires logits buffer of length n_vocab");
+        }
+        if pos0 as usize + n > self.n_ctx as usize {
+            return err("block past the context");
+        }
+        if self.hcm.is_some() || self.pipe().is_some() {
+            if n > 1 {
+                self.prefill_blocks_at(&tokens[..n - 1], pos0, n - 1, false, &mut |_, _| {})?;
+            }
+            return self.prefill(&tokens[n - 1..], pos0 + (n - 1) as u32, logits);
+        }
+        let nl = self.layers.len();
+        self.std_embed_at(tokens, pos0)?;
+        self.blind_pass(false);
+        self.std_layers_counted(pos0, n, 0, nl)?;
+        let h = self.h.clone();
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        if self.metal_dirty_from_gpu {
+            self.sync_metal_to_cpu();
+        }
+        #[cfg(feature = "hip")]
+        if self.hip_dirty_from_gpu {
+            self.sync_hip_to_cpu();
+        }
+        let dm = h.d_model as usize;
+        let nb = dm / QK;
+        let tm = std::time::Instant::now();
+        let mut xn = vec![0.0f32; dm];
+        let mut xq = Q8::new(nb);
+        norm_rows(&h, &mut xn, xq.view_mut(), &self.px[(n - 1) * dm..n * dm], &self.out_norm, 1);
+        self.hidden.clear();
+        self.hidden.extend_from_slice(&xn);
+        let out = self.w.head()?;
+        crate::moe::apply_group_multi(&mut [(Mat::of(&out), logits)], xq.view(), 1);
+        self.prof.out += tm.elapsed().as_secs_f64();
+        Ok(())
+    }
+
     /// Says that nothing reads the end of the pass that follows (`yes`: no logits asked for, no hidden rows kept). Its
     /// last layer then runs its mixer, whose cache or state the next tokens need, and not its experts, which feed only
     /// the head and the draft block. Not when a tensor trace or a drafter's capture wants the whole layer.
